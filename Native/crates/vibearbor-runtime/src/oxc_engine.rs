@@ -85,7 +85,7 @@ pub fn transform_module(
     }
 }
 
-fn source_type_for_filename(filename: &str) -> SourceType {
+pub(crate) fn source_type_for_filename(filename: &str) -> SourceType {
     let ext = Path::new(filename)
         .extension()
         .and_then(|e| e.to_str())
@@ -289,12 +289,12 @@ fn run_transform(
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
-struct DefineEntry {
-    segments: Vec<String>,
-    replacement_js: String,
+pub(crate) struct DefineEntry {
+    pub(crate) segments: Vec<String>,
+    pub(crate) replacement_js: String,
 }
 
-fn parse_defines(defines_json: Option<&str>) -> Result<Vec<DefineEntry>, String> {
+pub(crate) fn parse_defines(defines_json: Option<&str>) -> Result<Vec<DefineEntry>, String> {
     let Some(raw) = defines_json.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(Vec::new());
     };
@@ -333,7 +333,7 @@ fn parse_defines(defines_json: Option<&str>) -> Result<Vec<DefineEntry>, String>
     Ok(entries)
 }
 
-struct SpanZeroer;
+pub(crate) struct SpanZeroer;
 
 impl<'a> VisitMut<'a> for SpanZeroer {
     fn visit_span(&mut self, it: &mut Span) {
@@ -341,7 +341,7 @@ impl<'a> VisitMut<'a> for SpanZeroer {
     }
 }
 
-fn parse_replacement_expr<'a>(allocator: &'a Allocator, js_expr: &str) -> Expression<'a> {
+pub(crate) fn parse_replacement_expr<'a>(allocator: &'a Allocator, js_expr: &str) -> Expression<'a> {
     let wrapped = allocator.alloc_str(&format!("({js_expr});"));
     let mut parsed = Parser::new(allocator, wrapped, SourceType::mjs()).parse();
     if !parsed.diagnostics.has_errors() {
@@ -473,7 +473,7 @@ impl<'a, 's> VisitMut<'a> for DefineReplacer<'a, 's> {
     }
 }
 
-fn apply_defines<'a>(
+pub(crate) fn apply_defines<'a>(
     allocator: &'a Allocator,
     program: &mut Program<'a>,
     scoping: &Scoping,
@@ -499,7 +499,7 @@ fn apply_defines<'a>(
 // Module Metadata Collection (`exports_json`)
 // ---------------------------------------------------------------------------
 
-fn js_str_lossy(s: JSStr<'_>) -> String {
+pub(crate) fn js_str_lossy(s: JSStr<'_>) -> String {
     s.as_str()
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| String::from_utf8_lossy(s.as_bytes()).into_owned())
@@ -729,7 +729,7 @@ impl<'a, 's> CjsReferenceRewriter<'a, 's> {
     }
 }
 
-fn is_simple_js_ident(s: &str) -> bool {
+pub(crate) fn is_simple_js_ident(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -818,7 +818,15 @@ fn parse_statements<'a>(allocator: &'a Allocator, code: &str) -> Vec<Statement<'
     parsed.program.body.into_iter().collect()
 }
 
-fn convert_esm_to_cjs<'a>(allocator: &'a Allocator, program: &mut Program<'a>) {
+pub(crate) fn convert_esm_to_cjs<'a>(allocator: &'a Allocator, program: &mut Program<'a>) {
+    convert_esm_to_cjs_opts(allocator, program, true);
+}
+
+pub(crate) fn convert_esm_to_cjs_opts<'a>(
+    allocator: &'a Allocator,
+    program: &mut Program<'a>,
+    emit_runtime_helpers: bool,
+) {
     // Check if there are any ESM declarations or `import.meta` at all.
     let has_esm_stmts = program.body.iter().any(|s| {
         matches!(
@@ -1117,7 +1125,7 @@ fn convert_esm_to_cjs<'a>(allocator: &'a Allocator, program: &mut Program<'a>) {
 
     let body_after_rewrite: Vec<Statement<'a>> = program.body.drain(..).collect();
 
-    if need_to_esm {
+    if need_to_esm && emit_runtime_helpers {
         program.body.extend(parse_statements(
             allocator,
             "function __toESM(mod) {\n\
@@ -1135,7 +1143,7 @@ fn convert_esm_to_cjs<'a>(allocator: &'a Allocator, program: &mut Program<'a>) {
         ));
     }
 
-    if need_export_star {
+    if need_export_star && emit_runtime_helpers {
         program.body.extend(parse_statements(
             allocator,
             "function __exportStar(fromMod, toExports) {\n\
@@ -1242,6 +1250,14 @@ fn strip_xml_comments_and_prolog(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while !rest.is_empty() {
+        if rest.starts_with("<![CDATA[") {
+            if let Some(end) = rest[9..].find("]]>") {
+                let take = 9 + end + 3;
+                out.push_str(&rest[..take]);
+                rest = &rest[take..];
+                continue;
+            }
+        }
         if rest.starts_with("<?") {
             if let Some(end) = rest.find("?>") {
                 rest = &rest[end + 2..];
@@ -1268,6 +1284,49 @@ fn strip_xml_comments_and_prolog(input: &str) -> String {
             break;
         }
     }
+    out
+}
+
+fn escape_jsx_text(text: &str) -> String {
+    if !text.contains(['{', '}']) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    for ch in text.chars() {
+        match ch {
+            '{' => out.push_str("{\"{\"}"),
+            '}' => out.push_str("{\"}\"}"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn unwrap_cdata_segments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("<![CDATA[") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 9..];
+        if let Some(end) = after.find("]]>") {
+            out.push_str(&after[..end]);
+            rest = &after[end + 3..];
+        } else {
+            out.push_str(after);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -1426,8 +1485,21 @@ fn svg_to_react_jsx(source: &str, filename: &str) -> Result<String, String> {
     let mut is_first_tag = true;
 
     while let Some(lt_pos) = rest.find('<') {
-        out.push_str(&rest[..lt_pos]);
+        out.push_str(&escape_jsx_text(&rest[..lt_pos]));
         let after_lt = &rest[lt_pos + 1..];
+
+        if let Some(after_cdata) = after_lt.strip_prefix("![CDATA[") {
+            let Some(cdata_end) = after_cdata.find("]]>") else {
+                return Err("svgr: unterminated CDATA section".to_string());
+            };
+            let cdata_text = &after_cdata[..cdata_end];
+            let lit = serde_json::to_string(cdata_text).unwrap_or_else(|_| "\"\"".to_string());
+            out.push('{');
+            out.push_str(&lit);
+            out.push('}');
+            rest = &after_cdata[cdata_end + 3..];
+            continue;
+        }
 
         if after_lt.starts_with('/') {
             if let Some(gt_pos) = after_lt.find('>') {
@@ -1465,6 +1537,52 @@ fn svg_to_react_jsx(source: &str, filename: &str) -> Result<String, String> {
         } else {
             raw_inner
         };
+        let tag_name = inner.split_whitespace().next().unwrap_or("");
+
+        if tag_name.eq_ignore_ascii_case("script") {
+            let after_tag = &after_lt[gt + 1..];
+            if self_closing {
+                rest = after_tag;
+            } else if let Some(close_pos) = find_ascii_ci(after_tag, "</script") {
+                let after_close = &after_tag[close_pos..];
+                if let Some(close_gt) = after_close.find('>') {
+                    rest = &after_close[close_gt + 1..];
+                } else {
+                    rest = "";
+                }
+            } else {
+                rest = "";
+            }
+            continue;
+        }
+
+        if tag_name.eq_ignore_ascii_case("style") {
+            let rewritten = rewrite_svg_tag_attrs(inner, false);
+            out.push('<');
+            out.push_str(&rewritten);
+            let after_tag = &after_lt[gt + 1..];
+            if self_closing {
+                out.push_str(" />");
+                rest = after_tag;
+            } else {
+                out.push('>');
+                let Some(close_pos) = find_ascii_ci(after_tag, "</style") else {
+                    return Err("svgr: unterminated <style> element".to_string());
+                };
+                let after_close = &after_tag[close_pos..];
+                let Some(close_gt) = after_close.find('>') else {
+                    return Err("svgr: malformed </style> tag".to_string());
+                };
+                let css_text = unwrap_cdata_segments(&after_tag[..close_pos]);
+                let lit =
+                    serde_json::to_string(&css_text).unwrap_or_else(|_| "\"\"".to_string());
+                out.push('{');
+                out.push_str(&lit);
+                out.push_str("}</style>");
+                rest = &after_close[close_gt + 1..];
+            }
+            continue;
+        }
 
         let rewritten = rewrite_svg_tag_attrs(inner, is_first_tag);
         is_first_tag = false;
@@ -1477,7 +1595,7 @@ fn svg_to_react_jsx(source: &str, filename: &str) -> Result<String, String> {
         }
         rest = &after_lt[gt + 1..];
     }
-    out.push_str(rest);
+    out.push_str(&escape_jsx_text(rest));
 
     let comp_name = component_name_from_filename(filename);
     Ok(format!(
@@ -1508,7 +1626,7 @@ struct ResolverOptionsJson {
     alias: Option<BTreeMap<String, StringOrVec>>,
 }
 
-fn get_or_create_resolver(options_json: Option<&str>) -> Result<Arc<Resolver>, String> {
+pub(crate) fn get_or_create_resolver(options_json: Option<&str>) -> Result<Arc<Resolver>, String> {
     let key = options_json.map(str::trim).unwrap_or("").to_string();
 
     {

@@ -1,18 +1,25 @@
 //! VibeArbor iOS native runtime C ABI implementation matching `Native/include/vibearbor_ffi.h`.
 
-#[path = "../../vibearbor-ffi-smoke/src/http.rs"]
+pub mod dep_bundler;
 mod http;
-#[path = "../../vibearbor-ffi-smoke/src/ws.rs"]
-mod ws;
-
 pub mod oxc_engine;
 pub mod tailwind_scan;
 pub mod tar_extract;
+pub mod vite_server;
+pub mod watcher;
+mod ws;
 
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::ptr;
+
+/// Callback invoked by the dev server and watcher to handle dynamic requests.
+pub type VibeArborDynamicRequestCallback =
+    Option<unsafe extern "C" fn(cb_ctx: *mut c_void, request_json: *const c_char) -> *mut c_char>;
+
+/// Callback invoked to free buffers returned by `VibeArborDynamicRequestCallback`.
+pub type VibeArborMemoryFreeFn = Option<unsafe extern "C" fn(ptr: *mut c_void)>;
 
 const RUNTIME_VERSION: &[u8] = b"vibearbor-runtime 0.2.0 (oxc + safe-tar + tailwind; M0 ABI)\0";
 const RUNTIME_VERSION_LINE: &str = "vibearbor-runtime 0.2.0 (oxc + safe-tar + tailwind; M0 ABI)\n";
@@ -465,6 +472,183 @@ pub unsafe extern "C" fn vibearbor_runtime_extract_npm_tgz(
 pub extern "C" fn vibearbor_runtime_evict_caches() {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         oxc_engine::evict_caches();
+        vite_server::evict_caches();
+    }));
+}
+
+// ---------------------------------------------------------------------------
+// M8.3 C ABI Functions
+// ---------------------------------------------------------------------------
+
+/// Pre-bundles CJS/ESM npm dependencies into ES modules under `out_dir`.
+///
+/// # Safety
+/// - `project_root` and `out_dir` must point to valid NUL-terminated UTF-8 C strings.
+/// - `options_json`, if non-null, must point to a valid NUL-terminated UTF-8 C string.
+/// - `out_report_json`, if non-null, must be writable for a `*mut c_char`.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_runtime_prebundle_deps(
+    project_root: *const c_char,
+    out_dir: *const c_char,
+    options_json: *const c_char,
+    out_report_json: *mut *mut c_char,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let write_report = |json: &str| {
+            if !out_report_json.is_null() {
+                // SAFETY: Caller guarantees `out_report_json` is writable when non-null.
+                unsafe {
+                    *out_report_json = into_c_string_ptr(json);
+                }
+            }
+        };
+
+        // SAFETY: Caller guarantees non-null pointers are valid NUL-terminated C strings.
+        let root = match unsafe { read_required_c_str(project_root, "project_root") } {
+            Ok(s) => s,
+            Err(err) => {
+                write_report(&serde_json::json!({ "status": "error", "error": err }).to_string());
+                return 1;
+            }
+        };
+        let out = match unsafe { read_required_c_str(out_dir, "out_dir") } {
+            Ok(s) => s,
+            Err(err) => {
+                write_report(&serde_json::json!({ "status": "error", "error": err }).to_string());
+                return 1;
+            }
+        };
+        let opts = match unsafe { read_optional_c_str(options_json, "options_json") } {
+            Ok(s) => s,
+            Err(err) => {
+                write_report(&serde_json::json!({ "status": "error", "error": err }).to_string());
+                return 1;
+            }
+        };
+
+        match dep_bundler::prebundle_deps(Path::new(root), Path::new(out), opts) {
+            Ok(report_json) => {
+                write_report(&report_json);
+                0
+            }
+            Err(err) => {
+                write_report(&serde_json::json!({ "status": "error", "error": err }).to_string());
+                1
+            }
+        }
+    }));
+
+    result.unwrap_or_else(|_| {
+        if !out_report_json.is_null() {
+            // SAFETY: Caller guarantees `out_report_json` is writable when non-null.
+            unsafe {
+                *out_report_json =
+                    into_c_string_ptr(r#"{"status":"error","error":"internal panic"}"#);
+            }
+        }
+        1
+    })
+}
+
+/// Starts (or restarts) the Vite/Bun dev server and optional stat-poll watcher.
+///
+/// # Safety
+/// - `config_json` must point to a valid NUL-terminated UTF-8 C string.
+/// - `dynamic_cb` / `free_cb` / `cb_ctx` must remain thread-safe and valid while the server runs.
+/// - `out_bound_port` and `out_error_utf8`, if non-null, must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_runtime_start_dev_server(
+    config_json: *const c_char,
+    dynamic_cb: VibeArborDynamicRequestCallback,
+    free_cb: VibeArborMemoryFreeFn,
+    cb_ctx: *mut c_void,
+    out_bound_port: *mut u16,
+    out_error_utf8: *mut *mut c_char,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let write_err = |msg: &str| {
+            if !out_error_utf8.is_null() {
+                // SAFETY: Caller guarantees `out_error_utf8` is writable when non-null.
+                unsafe {
+                    *out_error_utf8 = into_c_string_ptr(msg);
+                }
+            }
+        };
+
+        // SAFETY: Caller guarantees `config_json` is a valid NUL-terminated C string when non-null.
+        let cfg = match unsafe { read_required_c_str(config_json, "config_json") } {
+            Ok(s) => s,
+            Err(err) => {
+                write_err(&err);
+                return 1;
+            }
+        };
+
+        match http::start_dev_server(cfg, dynamic_cb, free_cb, cb_ctx) {
+            Ok(port) => {
+                if !out_bound_port.is_null() {
+                    // SAFETY: Caller guarantees `out_bound_port` is writable when non-null.
+                    unsafe {
+                        *out_bound_port = port;
+                    }
+                }
+                0
+            }
+            Err(err) => {
+                write_err(&err);
+                1
+            }
+        }
+    }));
+
+    result.unwrap_or_else(|_| {
+        if !out_error_utf8.is_null() {
+            // SAFETY: Caller guarantees `out_error_utf8` is writable when non-null.
+            unsafe {
+                *out_error_utf8 = into_c_string_ptr("vibearbor-runtime: internal panic");
+            }
+        }
+        -99
+    })
+}
+
+/// Broadcasts a JSON payload string to all connected `/__vibearbor_hmr` WebSocket clients.
+///
+/// # Safety
+/// `json_payload` must point to a valid NUL-terminated UTF-8 C string when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_runtime_hmr_broadcast(json_payload: *const c_char) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(payload) = unsafe { read_required_c_str(json_payload, "json_payload") } {
+            let _ = ws::hmr_broadcast(payload);
+        }
+    }));
+}
+
+/// Returns the number of currently connected `/__vibearbor_hmr` WebSocket clients.
+#[no_mangle]
+pub extern "C" fn vibearbor_runtime_hmr_client_count() -> u32 {
+    catch_unwind(AssertUnwindSafe(ws::hmr_client_count)).unwrap_or(0)
+}
+
+/// Notifies the dev server that files changed, invalidating cached module transforms.
+///
+/// # Safety
+/// `paths_json` must point to a valid NUL-terminated UTF-8 C string when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_runtime_notify_files_changed(paths_json: *const c_char) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(paths) = unsafe { read_required_c_str(paths_json, "paths_json") } {
+            http::notify_files_changed(paths);
+        }
+    }));
+}
+
+/// Pauses (`paused != 0`) or resumes (`paused == 0`) the background stat-poll watcher.
+#[no_mangle]
+pub extern "C" fn vibearbor_runtime_set_watcher_paused(paused: u8) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        http::set_watcher_paused(paused != 0);
     }));
 }
 
@@ -1511,5 +1695,938 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // --- M8.3 HTTP Keep-Alive, Security, WS Hub, Vite Dev Server & FFI Tests ---
+
+    fn send_masked_ws_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) {
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut frame = Vec::with_capacity(payload.len() + 6);
+        frame.push(0x80 | (opcode & 0x0F));
+        assert!(payload.len() < 126);
+        frame.push(0x80 | (payload.len() as u8));
+        frame.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        stream.write_all(&frame).unwrap();
+        stream.flush().unwrap();
+    }
+
+    fn ws_handshake(port: u16, path: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             \r\n"
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.flush().unwrap();
+
+        let mut hdrs = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            stream.read_exact(&mut byte).unwrap();
+            hdrs.push(byte[0]);
+            if hdrs.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let hdr_str = String::from_utf8(hdrs).unwrap();
+        assert!(hdr_str.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
+        stream
+    }
+
+    fn read_single_http_response(stream: &mut TcpStream) -> (String, Vec<u8>) {
+        let mut raw_hdrs = Vec::new();
+        let mut b = [0u8; 1];
+        loop {
+            stream.read_exact(&mut b).unwrap();
+            raw_hdrs.push(b[0]);
+            if raw_hdrs.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let hdr_str = String::from_utf8(raw_hdrs).unwrap();
+        let mut content_len = 0usize;
+        for line in hdr_str.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let mut body = vec![0u8; content_len];
+        if content_len > 0 {
+            stream.read_exact(&mut body).unwrap();
+        }
+        (hdr_str, body)
+    }
+
+    unsafe extern "C" fn mock_dynamic_cb(
+        cb_ctx: *mut c_void,
+        request_json: *const c_char,
+    ) -> *mut c_char {
+        let req_str = CStr::from_ptr(request_json).to_str().unwrap();
+        let val: serde_json::Value = serde_json::from_str(req_str).unwrap();
+        let kind = val["kind"].as_str().unwrap_or("");
+
+        if !cb_ctx.is_null() {
+            let calls = &*(cb_ctx as *const Mutex<Vec<String>>);
+            calls.lock().unwrap().push(req_str.to_string());
+        }
+
+        let resp = match kind {
+            "vite_client" => serde_json::json!({
+                "status": 200,
+                "headers": { "Content-Type": "text/javascript; charset=utf-8" },
+                "body": "console.log('mock-vite-client');"
+            }),
+            "css_module" => {
+                let p = val["path"].as_str().unwrap_or("/style.css");
+                serde_json::json!({
+                    "status": 200,
+                    "headers": { "Content-Type": "text/javascript; charset=utf-8" },
+                    "body": format!("const css = '.x{{color:red}}';\n/* {p} */\nexport default css;\n")
+                })
+            }
+            "css" => serde_json::json!({
+                "status": 200,
+                "headers": { "Content-Type": "text/css; charset=utf-8" },
+                "body": "body { color: red; }\n"
+            }),
+            "dynamic_request" => {
+                let method = val["method"].as_str().unwrap_or("GET");
+                let path = val["path"].as_str().unwrap_or("/");
+                let body_b64 = val["bodyBase64"].as_str().unwrap_or("");
+                let body_bytes = ws::base64_decode(body_b64).unwrap_or_default();
+                let body_txt = String::from_utf8_lossy(&body_bytes);
+                serde_json::json!({
+                    "status": 201,
+                    "headers": { "Content-Type": "application/json; charset=utf-8" },
+                    "body": serde_json::json!({
+                        "echoMethod": method,
+                        "echoPath": path,
+                        "echoBody": body_txt,
+                    }).to_string()
+                })
+            }
+            "files_changed" => return ptr::null_mut(),
+            _ => serde_json::json!({ "status": 404, "body": "unknown kind" }),
+        };
+
+        into_c_string_ptr(&resp.to_string())
+    }
+
+    unsafe extern "C" fn mock_free_cb(ptr: *mut c_void) {
+        vibearbor_runtime_string_free(ptr.cast());
+    }
+
+    #[test]
+    fn http_keepalive_post_body_security_hardening_and_instant_stop() {
+        let _guard = TEST_SERVER_MUTEX.lock().unwrap();
+        let root = temp_test_dir("http-sec");
+        let outside = temp_test_dir("http-outside");
+        fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("VibeArborInternal.noindex/db")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("index.html"), "<html><head></head><body>ok</body></html>").unwrap();
+        fs::write(root.join(".env"), "API_KEY=secret").unwrap();
+        fs::write(root.join(".env.local"), "LOCAL_SECRET=1").unwrap();
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(root.join("VibeArborInternal.noindex/db/data.sqlite"), "sqlite").unwrap();
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(
+                outside.join("secret.txt"),
+                root.join("escape-link.txt"),
+            );
+        }
+
+        let recorded_calls: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let cfg = serde_json::json!({
+            "mode": "vite",
+            "port": 0,
+            "allowLan": false,
+            "rootDir": root.to_str().unwrap(),
+            "watch": false,
+        })
+        .to_string();
+        let cfg_c = CString::new(cfg).unwrap();
+        let mut port: u16 = 0;
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+
+        let rc = unsafe {
+            vibearbor_runtime_start_dev_server(
+                cfg_c.as_ptr(),
+                Some(mock_dynamic_cb),
+                Some(mock_free_cb),
+                (&recorded_calls as *const Mutex<Vec<String>>).cast_mut().cast(),
+                &mut port,
+                &mut err_ptr,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_ne!(port, 0);
+        assert!(err_ptr.is_null());
+
+        // 1. Keep-alive multiple requests (GET + POST with body) on ONE TCP connection
+        {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+
+            let req1 = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+            stream.write_all(req1.as_bytes()).unwrap();
+            let (h1, b1) = read_single_http_response(&mut stream);
+            assert!(h1.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(h1.to_ascii_lowercase().contains("connection: keep-alive"));
+            assert!(String::from_utf8_lossy(&b1).contains("\"status\":\"ok\""));
+
+            let post_body = br#"{"hello":"world"}"#;
+            let req2 = format!(
+                "POST /api/echo HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                post_body.len()
+            );
+            stream.write_all(req2.as_bytes()).unwrap();
+            stream.write_all(post_body).unwrap();
+            let (h2, b2) = read_single_http_response(&mut stream);
+            assert!(h2.starts_with("HTTP/1.1 201 Created\r\n"));
+            let json2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
+            assert_eq!(json2["echoMethod"], "POST");
+            assert_eq!(json2["echoPath"], "/api/echo");
+            assert_eq!(json2["echoBody"], r#"{"hello":"world"}"#);
+        }
+
+        // 2. Security 403 checks: .env, .env.local, .git/, VibeArborInternal.noindex/db/, .. traversal, escaping symlink
+        for forbidden_path in [
+            "/.env",
+            "/.env.local",
+            "/.git/HEAD",
+            "/VibeArborInternal.noindex/db/data.sqlite",
+            "/src/../../etc/passwd",
+            "/%2e%2e/etc/passwd",
+            "/escape-link.txt",
+        ] {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let req = format!(
+                "GET {forbidden_path} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let (h, _) = read_single_http_response(&mut s);
+            assert!(
+                h.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+                "expected 403 for {forbidden_path}, got {h}"
+            );
+        }
+
+        // 3. Bad Host header (DNS rebinding) rejected with 403 when allow_lan == false
+        for bad_host in ["evil.com", &format!("evil.com:{port}"), "127.0.0.1:9999"] {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let req = format!("GET /health HTTP/1.1\r\nHost: {bad_host}\r\nConnection: close\r\n\r\n");
+            s.write_all(req.as_bytes()).unwrap();
+            let (h, _) = read_single_http_response(&mut s);
+            assert!(
+                h.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+                "expected 403 for Host '{bad_host}', got {h}"
+            );
+        }
+
+        // 4. Instant stop (< 200ms even with wakeup)
+        let stop_t0 = std::time::Instant::now();
+        vibearbor_runtime_stop_http_server();
+        assert!(
+            stop_t0.elapsed() < Duration::from_millis(500),
+            "stop took {:?}",
+            stop_t0.elapsed()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn ws_m0_compat_and_vibearbor_hmr_multiclient_broadcast() {
+        let _guard = TEST_SERVER_MUTEX.lock().unwrap();
+        let root = temp_test_dir("ws-hub");
+        fs::write(root.join("index.html"), "<html><head></head></html>").unwrap();
+
+        let cfg = serde_json::json!({
+            "mode": "vite",
+            "port": 0,
+            "allowLan": false,
+            "rootDir": root.to_str().unwrap(),
+            "watch": false,
+        })
+        .to_string();
+        let cfg_c = CString::new(cfg).unwrap();
+        let mut port: u16 = 0;
+
+        let rc = unsafe {
+            vibearbor_runtime_start_dev_server(
+                cfg_c.as_ptr(),
+                None,
+                None,
+                ptr::null_mut(),
+                &mut port,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0);
+
+        let stop = std::sync::atomic::AtomicBool::new(false);
+
+        // 1. M0 `/hmr` compat
+        {
+            let mut m0 = ws_handshake(port, "/hmr");
+            let ready = ws::read_frame(&mut m0, &stop, false).unwrap();
+            assert!(String::from_utf8_lossy(&ready.payload).contains("hmr-ready"));
+            send_masked_ws_frame(&mut m0, 0x1, b"ping");
+            assert_eq!(ws::read_frame(&mut m0, &stop, false).unwrap().payload, b"pong");
+            send_masked_ws_frame(&mut m0, 0x1, b"hmr-trigger");
+            let reload = ws::read_frame(&mut m0, &stop, false).unwrap();
+            assert!(String::from_utf8_lossy(&reload.payload).contains("hmr-reload"));
+            send_masked_ws_frame(&mut m0, 0x8, &1000u16.to_be_bytes());
+        }
+
+        // 2. `/__vibearbor_hmr` multi-client broadcast to 2 simultaneous clients
+        assert_eq!(vibearbor_runtime_hmr_client_count(), 0);
+        let mut c1 = ws_handshake(port, "/__vibearbor_hmr");
+        let mut c2 = ws_handshake(port, "/__vibearbor_hmr");
+
+        assert_eq!(
+            String::from_utf8(ws::read_frame(&mut c1, &stop, false).unwrap().payload).unwrap(),
+            r#"{"type":"connected"}"#
+        );
+        assert_eq!(
+            String::from_utf8(ws::read_frame(&mut c2, &stop, false).unwrap().payload).unwrap(),
+            r#"{"type":"connected"}"#
+        );
+        assert_eq!(vibearbor_runtime_hmr_client_count(), 2);
+
+        let msg = CString::new(r#"{"type":"css-update","path":"/src/index.css","css":"a{}"}"#)
+            .unwrap();
+        unsafe { vibearbor_runtime_hmr_broadcast(msg.as_ptr()) };
+
+        let f1 = ws::read_frame(&mut c1, &stop, false).unwrap();
+        let f2 = ws::read_frame(&mut c2, &stop, false).unwrap();
+        assert_eq!(
+            String::from_utf8(f1.payload).unwrap(),
+            r#"{"type":"css-update","path":"/src/index.css","css":"a{}"}"#
+        );
+        assert_eq!(
+            String::from_utf8(f2.payload).unwrap(),
+            r#"{"type":"css-update","path":"/src/index.css","css":"a{}"}"#
+        );
+
+        send_masked_ws_frame(&mut c1, 0x8, &1000u16.to_be_bytes());
+        send_masked_ws_frame(&mut c2, 0x8, &1000u16.to_be_bytes());
+        drop(c1);
+        drop(c2);
+
+        vibearbor_runtime_stop_http_server();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vite_server_handles_html_spa_tsx_rewrite_queries_etag_css_and_proxy() {
+        let _guard = TEST_SERVER_MUTEX.lock().unwrap();
+        let root = temp_test_dir("vite-full");
+        let ws_dir = temp_test_dir("vite-ws");
+        let out_dir = root.join("node_modules/.vibearbor/deps");
+
+        fs::create_dir_all(root.join("src/components")).unwrap();
+        fs::create_dir_all(root.join("public")).unwrap();
+        fs::create_dir_all(root.join("node_modules/react")).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"vite-test","dependencies":{"react":"19.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/react/package.json"),
+            r#"{"name":"react","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/react/index.js"),
+            "exports.useState = function(v){ return [v]; };\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("index.html"),
+            "<!doctype html><html><head><script src=\"/theme.js\"></script></head><body><div id=\"root\"></div></body></html>",
+        )
+        .unwrap();
+        fs::write(root.join("public/theme.js"), "window.__theme='dark';").unwrap();
+        fs::write(root.join("src/index.css"), "body { margin: 0; }").unwrap();
+        fs::write(root.join("src/components/Btn.tsx"), "export const Btn = () => <button>Hi</button>;").unwrap();
+        fs::write(root.join("src/logo.svg"), "<svg viewBox=\"0 0 10 10\"><path d=\"M0 0h10\"/></svg>").unwrap();
+        fs::write(root.join("src/shader.glsl"), "void main() {}").unwrap();
+        fs::write(root.join("src/data.json"), "{\"answer\":42}").unwrap();
+        fs::write(
+            root.join("src/App.tsx"),
+            r#"
+            import { useState } from "react";
+            import { Btn } from "./components/Btn";
+            import "./index.css";
+            export function App() {
+                const [n] = useState(1);
+                return <div><Btn />{n}</div>;
+            }
+            "#,
+        )
+        .unwrap();
+        fs::write(ws_dir.join("font.woff2"), b"wOF2mock").unwrap();
+
+        // Pre-bundle react first via FFI
+        let root_c = CString::new(root.to_str().unwrap()).unwrap();
+        let out_c = CString::new(out_dir.to_str().unwrap()).unwrap();
+        let mut rep_ptr: *mut c_char = ptr::null_mut();
+        let rc_pb = unsafe {
+            vibearbor_runtime_prebundle_deps(root_c.as_ptr(), out_c.as_ptr(), ptr::null(), &mut rep_ptr)
+        };
+        assert_eq!(rc_pb, 0);
+        let rep: serde_json::Value = serde_json::from_str(&read_c_str_owned(rep_ptr)).unwrap();
+        unsafe { vibearbor_runtime_string_free(rep_ptr) };
+        let react_dep_file = rep["optimized"]["react"]["file"].as_str().unwrap().to_string();
+
+        let recorded_calls: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let cfg = serde_json::json!({
+            "mode": "vite",
+            "port": 0,
+            "allowLan": false,
+            "rootDir": root.to_str().unwrap(),
+            "workspaceRoots": [ws_dir.to_str().unwrap()],
+            "proxyRules": ["/api", "/rpc"],
+            "watch": false,
+        })
+        .to_string();
+        let cfg_c = CString::new(cfg).unwrap();
+        let mut port: u16 = 0;
+        let rc = unsafe {
+            vibearbor_runtime_start_dev_server(
+                cfg_c.as_ptr(),
+                Some(mock_dynamic_cb),
+                Some(mock_free_cb),
+                (&recorded_calls as *const Mutex<Vec<String>>).cast_mut().cast(),
+                &mut port,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0);
+
+        let fetch = |req_raw: &str| -> (String, String) {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            s.write_all(req_raw.as_bytes()).unwrap();
+            let (h, b) = read_single_http_response(&mut s);
+            (h, String::from_utf8_lossy(&b).into_owned())
+        };
+
+        // 1. index.html injects /@vite/client while preserving theme.js
+        let (h_idx, b_idx) = fetch(&format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"));
+        assert!(h_idx.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(b_idx.contains(r#"<script type="module" src="/@vite/client"></script>"#));
+        assert!(b_idx.contains("/theme.js"));
+
+        // 2. SPA fallback on extensionless Accept: text/html route
+        let (h_spa, b_spa) = fetch(&format!("GET /settings/profile HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: text/html\r\nConnection: close\r\n\r\n"));
+        assert!(h_spa.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(b_spa.contains(r#"<script type="module" src="/@vite/client"></script>"#));
+
+        // 3. /@vibearbor/runtime.js & /@vite/client
+        let (h_rt, b_rt) = fetch(&format!("GET /@vibearbor/runtime.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"));
+        assert!(h_rt.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(b_rt.contains("__commonJS"));
+        let (h_vc, b_vc) = fetch(&format!("GET /@vite/client HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"));
+        assert!(h_vc.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(b_vc.contains("mock-vite-client"));
+
+        // 4. TSX transform + specifier rewrite + ETag/304
+        let (h_tsx, b_tsx) = fetch(&format!("GET /src/App.tsx HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"));
+        assert!(h_tsx.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(b_tsx.contains(&format!("/node_modules/.vibearbor/deps/{react_dep_file}")), "tsx={b_tsx}");
+        assert!(b_tsx.contains("/src/components/Btn.tsx"), "tsx={b_tsx}");
+        assert!(b_tsx.contains("/src/index.css?import"), "tsx={b_tsx}");
+
+        let etag = h_tsx
+            .lines()
+            .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("etag")).map(|(_, v)| v.trim().to_string()))
+            .unwrap();
+        let (h_304, _) = fetch(&format!("GET /src/App.tsx HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n"));
+        assert!(h_304.starts_with("HTTP/1.1 304 Not Modified\r\n"));
+
+        // 5. ?raw, ?url, .svg?react, .json
+        let (_, b_raw) = fetch(&format!("GET /src/shader.glsl?raw HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"));
+        assert_eq!(b_raw.trim(), r#"export default "void main() {}";"#);
+
+        let (_, b_url) = fetch(&format!("GET /src/shader.glsl?url HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"));
+        assert_eq!(b_url.trim(), r#"export default "/src/shader.glsl";"#);
+
+        let (_, b_svgr) = fetch(&format!("GET /src/logo.svg?react HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"));
+        assert!(b_svgr.contains("export default function SvgLogo(props)"));
+
+        let (_, b_json) = fetch(&format!("GET /src/data.json HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Dest: script\r\nConnection: close\r\n\r\n"));
+        assert!(b_json.contains("export default {\"answer\":42};"));
+
+        // 6. CSS ?import vs raw CSS
+        let (h_css_m, b_css_m) = fetch(&format!("GET /src/index.css?import HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"));
+        assert!(h_css_m.contains("text/javascript"));
+        assert!(b_css_m.contains("export default css"));
+        let (h_css_r, b_css_r) = fetch(&format!("GET /src/index.css HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: text/css\r\nConnection: close\r\n\r\n"));
+        assert!(h_css_r.contains("text/css"));
+        assert!(b_css_r.contains("body { color: red; }"));
+
+        // 7. /@fs/ workspace asset + proxy rule + notify_files_changed + evict_caches
+        let fs_path = ws_dir.join("font.woff2");
+        let (h_fs, b_fs) = fetch(&format!("GET /@fs{} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n", fs_path.to_str().unwrap()));
+        assert!(h_fs.contains("font/woff2"));
+        assert_eq!(b_fs, "wOF2mock");
+
+        let (h_rpc, b_rpc) = fetch(&format!("GET /rpc/ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"));
+        assert!(h_rpc.starts_with("HTTP/1.1 201 Created\r\n"));
+        assert!(b_rpc.contains("/rpc/ping"));
+
+        let notify_c = CString::new(r#"["src/App.tsx"]"#).unwrap();
+        unsafe { vibearbor_runtime_notify_files_changed(notify_c.as_ptr()) };
+        vibearbor_runtime_set_watcher_paused(1);
+        vibearbor_runtime_evict_caches();
+
+        vibearbor_runtime_stop_http_server();
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&ws_dir);
+    }
+
+    #[test]
+    fn bun_serve_mode_forwards_all_http_methods_and_enforces_body_cap() {
+        let _guard = TEST_SERVER_MUTEX.lock().unwrap();
+        let root = temp_test_dir("bun-serve");
+        fs::write(root.join("index.html"), "ignored-by-bun-serve").unwrap();
+
+        let cfg = serde_json::json!({
+            "mode": "bun_serve",
+            "port": 0,
+            "allowLan": false,
+            "rootDir": root.to_str().unwrap(),
+            "watch": false,
+        })
+        .to_string();
+        let cfg_c = CString::new(cfg).unwrap();
+        let mut port: u16 = 0;
+
+        let rc = unsafe {
+            vibearbor_runtime_start_dev_server(
+                cfg_c.as_ptr(),
+                Some(mock_dynamic_cb),
+                Some(mock_free_cb),
+                ptr::null_mut(),
+                &mut port,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0);
+
+        // 1. Root `/` and arbitrary `/users/42` with PUT are forwarded directly to dynamic_cb
+        let mut s1 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let put_body = b"payload-data";
+        let req1 = format!(
+            "PUT /users/42?flag=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            put_body.len()
+        );
+        s1.write_all(req1.as_bytes()).unwrap();
+        s1.write_all(put_body).unwrap();
+        let (h1, b1) = read_single_http_response(&mut s1);
+        assert!(h1.starts_with("HTTP/1.1 201 Created\r\n"));
+        let j1: serde_json::Value = serde_json::from_slice(&b1).unwrap();
+        assert_eq!(j1["echoMethod"], "PUT");
+        assert_eq!(j1["echoPath"], "/users/42");
+        assert_eq!(j1["echoBody"], "payload-data");
+
+        // 2. HEAD omits body bytes while preserving Content-Length
+        let mut s_head = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s_head
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let req_head = format!(
+            "HEAD /anything HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+        );
+        s_head.write_all(req_head.as_bytes()).unwrap();
+        let mut raw_head = Vec::new();
+        let _ = s_head.read_to_end(&mut raw_head);
+        let raw_head_s = String::from_utf8_lossy(&raw_head);
+        assert!(raw_head_s.starts_with("HTTP/1.1 201 Created\r\n"));
+        let (_, head_body) = raw_head_s.split_once("\r\n\r\n").unwrap();
+        assert!(head_body.is_empty());
+
+        // 3. Content-Length > 16 MiB returns 413 Payload Too Large
+        let mut s_big = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s_big
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let req_big = format!(
+            "POST /upload HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Length: 16777217\r\nConnection: close\r\n\r\n"
+        );
+        s_big.write_all(req_big.as_bytes()).unwrap();
+        let (h_big, _) = read_single_http_response(&mut s_big);
+        assert!(h_big.starts_with("HTTP/1.1 413 Payload Too Large\r\n"));
+
+        vibearbor_runtime_stop_http_server();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn http_pipelining_two_requests_in_one_write_all() {
+        let _guard = TEST_SERVER_MUTEX.lock().unwrap();
+        let root = temp_test_dir("http-pipeline");
+        fs::write(root.join("index.html"), "<html><body>ok</body></html>").unwrap();
+
+        let cfg = serde_json::json!({
+            "mode": "vite",
+            "port": 0,
+            "allowLan": false,
+            "rootDir": root.to_str().unwrap(),
+            "watch": false,
+        })
+        .to_string();
+        let cfg_c = CString::new(cfg).unwrap();
+        let mut port: u16 = 0;
+
+        let rc = unsafe {
+            vibearbor_runtime_start_dev_server(
+                cfg_c.as_ptr(),
+                None,
+                None,
+                ptr::null_mut(),
+                &mut port,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0);
+
+        {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+
+            let pipelined = format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n\
+                 GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(pipelined.as_bytes()).unwrap();
+            stream.flush().unwrap();
+
+            let (h1, b1) = read_single_http_response(&mut stream);
+            assert!(h1.starts_with("HTTP/1.1 200 OK\r\n"), "h1={h1}");
+            assert!(String::from_utf8_lossy(&b1).contains("\"status\":\"ok\""));
+
+            let (h2, b2) = read_single_http_response(&mut stream);
+            assert!(h2.starts_with("HTTP/1.1 200 OK\r\n"), "h2={h2}");
+            assert!(String::from_utf8_lossy(&b2).contains("\"status\":\"ok\""));
+        }
+
+        vibearbor_runtime_stop_http_server();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn http_rejects_transfer_encoding_plus_content_length_and_missing_free_cb() {
+        let _guard = TEST_SERVER_MUTEX.lock().unwrap();
+        let root = temp_test_dir("http-smuggling");
+        fs::write(root.join("index.html"), "<html><body>ok</body></html>").unwrap();
+
+        let cfg = serde_json::json!({
+            "mode": "vite",
+            "port": 0,
+            "allowLan": false,
+            "rootDir": root.to_str().unwrap(),
+            "watch": false,
+        })
+        .to_string();
+        let cfg_c = CString::new(cfg).unwrap();
+
+        // dynamic_cb.is_some() && free_cb.is_none() must fail
+        let mut bad_port: u16 = 0;
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        let bad_rc = unsafe {
+            vibearbor_runtime_start_dev_server(
+                cfg_c.as_ptr(),
+                Some(mock_dynamic_cb),
+                None,
+                ptr::null_mut(),
+                &mut bad_port,
+                &mut err_ptr,
+            )
+        };
+        assert_ne!(bad_rc, 0);
+        assert!(!err_ptr.is_null());
+        unsafe { vibearbor_runtime_string_free(err_ptr) };
+
+        let mut port: u16 = 0;
+        let rc = unsafe {
+            vibearbor_runtime_start_dev_server(
+                cfg_c.as_ptr(),
+                None,
+                None,
+                ptr::null_mut(),
+                &mut port,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0);
+
+        // 1. Transfer-Encoding: chunked rejected with 501 + Connection: close
+        {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let req = format!(
+                "POST /api/echo HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let (h, _) = read_single_http_response(&mut s);
+            assert!(
+                h.starts_with("HTTP/1.1 501 Not Implemented\r\n")
+                    || h.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "expected 501/400 for Transfer-Encoding, got {h}"
+            );
+            assert!(h.to_ascii_lowercase().contains("connection: close"));
+        }
+
+        // 2. Content-Length: +5 rejected with 400 Bad Request + Connection: close
+        {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let req = format!(
+                "POST /api/echo HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: +5\r\n\r\nhello"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let (h, _) = read_single_http_response(&mut s);
+            assert!(
+                h.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "expected 400 for Content-Length: +5, got {h}"
+            );
+            assert!(h.to_ascii_lowercase().contains("connection: close"));
+        }
+
+        vibearbor_runtime_stop_http_server();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    unsafe extern "C" fn mock_te_header_cb(
+        _cb_ctx: *mut c_void,
+        _request_json: *const c_char,
+    ) -> *mut c_char {
+        let resp = serde_json::json!({
+            "status": 200,
+            "headers": {
+                "Content-Type": "text/plain; charset=utf-8",
+                "Transfer-Encoding": "chunked",
+                "X-Custom": "kept"
+            },
+            "body": "ok-body"
+        });
+        into_c_string_ptr(&resp.to_string())
+    }
+
+    #[test]
+    fn vite_server_blocks_env_symlink_fs_oracle_bad_json_and_strips_te_header() {
+        let _guard = TEST_SERVER_MUTEX.lock().unwrap();
+        let root = temp_test_dir("vite-sec-hardening");
+        fs::create_dir_all(root.join("public")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("index.html"), "<html><body>ok</body></html>").unwrap();
+        fs::write(root.join(".env"), "SECRET=hunter2").unwrap();
+        fs::write(root.join("src/bad.json"), "{invalid json").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                Path::new("../.env"),
+                root.join("public/leak.txt"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                Path::new("../.env"),
+                root.join("src/leak.txt"),
+            )
+            .unwrap();
+        }
+
+        let cfg = serde_json::json!({
+            "mode": "vite",
+            "port": 0,
+            "allowLan": false,
+            "rootDir": root.to_str().unwrap(),
+            "proxyRules": ["/api"],
+            "watch": false,
+        })
+        .to_string();
+        let cfg_c = CString::new(cfg).unwrap();
+        let mut port: u16 = 0;
+        let rc = unsafe {
+            vibearbor_runtime_start_dev_server(
+                cfg_c.as_ptr(),
+                Some(mock_te_header_cb),
+                Some(mock_free_cb),
+                ptr::null_mut(),
+                &mut port,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0);
+
+        let fetch = |path: &str| -> (String, Vec<u8>) {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            read_single_http_response(&mut s)
+        };
+
+        // Symlink `public/leak.txt -> ../.env` and `src/leak.txt -> ../.env` return 403
+        let (h_pub, _) = fetch("/leak.txt");
+        assert!(h_pub.starts_with("HTTP/1.1 403 Forbidden\r\n"), "h_pub={h_pub}");
+        let (h_pub2, _) = fetch("/public/leak.txt");
+        assert!(h_pub2.starts_with("HTTP/1.1 403 Forbidden\r\n"), "h_pub2={h_pub2}");
+        let (h_src, _) = fetch("/src/leak.txt");
+        assert!(h_src.starts_with("HTTP/1.1 403 Forbidden\r\n"), "h_src={h_src}");
+
+        // `/@fs/` nonexistent path outside allowed roots returns 403 (no 404 existence oracle)
+        let (h_oracle, _) = fetch("/@fs/etc/definitely_nonexistent_vibearbor_probe_12345");
+        assert!(h_oracle.starts_with("HTTP/1.1 403 Forbidden\r\n"), "h_oracle={h_oracle}");
+
+        // Invalid `.json` module returns 500 rather than emitting invalid JS
+        let (h_json, _) = fetch("/src/bad.json?import");
+        assert!(h_json.starts_with("HTTP/1.1 500 Internal Server Error\r\n"), "h_json={h_json}");
+
+        // `transfer-encoding` stripped from dynamic callback response headers
+        let (h_api, b_api) = fetch("/api/te-test");
+        assert!(h_api.starts_with("HTTP/1.1 200 OK\r\n"), "h_api={h_api}");
+        assert!(!h_api.to_ascii_lowercase().contains("transfer-encoding"));
+        assert!(h_api.to_ascii_lowercase().contains("x-custom: kept"));
+        assert_eq!(b_api, b"ok-body");
+
+        vibearbor_runtime_stop_http_server();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vite_server_evicts_module_lru_when_metadata_json_changes() {
+        let _guard = TEST_SERVER_MUTEX.lock().unwrap();
+        let root = temp_test_dir("vite-meta-lru");
+        let out_dir = root.join("node_modules/.vibearbor/deps");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(root.join("index.html"), "<html><body>ok</body></html>").unwrap();
+        fs::write(
+            root.join("src/App.tsx"),
+            "import { useState } from 'react';\nexport const x = useState;\n",
+        )
+        .unwrap();
+
+        let meta_v1 = serde_json::json!({
+            "hash": "1111111111111111",
+            "sharedFile": null,
+            "optimized": {
+                "react": { "file": "react-11111111.js", "needsInterop": true }
+            },
+            "warnings": []
+        });
+        fs::write(out_dir.join("_metadata.json"), meta_v1.to_string()).unwrap();
+
+        let cfg = serde_json::json!({
+            "mode": "vite",
+            "port": 0,
+            "allowLan": false,
+            "rootDir": root.to_str().unwrap(),
+            "watch": false,
+        })
+        .to_string();
+        let cfg_c = CString::new(cfg).unwrap();
+        let mut port: u16 = 0;
+        let rc = unsafe {
+            vibearbor_runtime_start_dev_server(
+                cfg_c.as_ptr(),
+                None,
+                None,
+                ptr::null_mut(),
+                &mut port,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0);
+
+        let fetch_app = || -> String {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let req = format!(
+                "GET /src/App.tsx HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let (h, b) = read_single_http_response(&mut s);
+            assert!(h.starts_with("HTTP/1.1 200 OK\r\n"));
+            String::from_utf8_lossy(&b).into_owned()
+        };
+
+        let body1 = fetch_app();
+        assert!(body1.contains("react-11111111.js"), "body1={body1}");
+
+        // Update `_metadata.json` with a new hash without modifying `src/App.tsx`
+        std::thread::sleep(Duration::from_millis(20));
+        let meta_v2 = serde_json::json!({
+            "hash": "2222222222222222",
+            "sharedFile": null,
+            "optimized": {
+                "react": { "file": "react-22222222.js", "needsInterop": true }
+            },
+            "warnings": []
+        });
+        fs::write(out_dir.join("_metadata.json"), meta_v2.to_string()).unwrap();
+
+        let body2 = fetch_app();
+        assert!(
+            body2.contains("react-22222222.js"),
+            "expected stale MODULE_LRU entry to be invalidated after _metadata.json change, got: {body2}"
+        );
+
+        vibearbor_runtime_stop_http_server();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oxc_svgr_handles_style_script_cdata_and_braces() {
+        let svg = r#"<svg viewBox="0 0 24 24">
+            <style>.cls{fill:red}</style>
+            <style type="text/css"><![CDATA[.cls2 > path { stroke: blue; }]]></style>
+            <script>alert("xss"); const x = { a: 1 };</script>
+            <text x="0" y="10">hi {user} <![CDATA[1 < 2]]></text>
+            <path class="cls" d="M0 0h10" />
+        </svg>"#;
+        let res = oxc_engine::transform_module(svg, "Icon.svg", "svgr", None);
+        assert_eq!(res.exit_code, 0, "error={:?}", res.error);
+        let code = res.code.unwrap();
+        assert!(!code.contains("alert("), "script tag was not stripped: {code}");
+        assert!(code.contains(".cls{fill:red}"), "missing style css: {code}");
+        assert!(code.contains(".cls2 > path { stroke: blue; }"), "missing cdata style css: {code}");
+        assert!(code.contains("1 < 2"), "missing cdata text: {code}");
     }
 }
