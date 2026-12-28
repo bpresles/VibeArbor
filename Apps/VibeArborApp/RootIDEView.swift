@@ -9,9 +9,9 @@ import VibeArborUI
 /// SwiftTerm + Rust Shell, Code Editor, Changes, Enhanced Browser, Local Pages, Settings, and Diagnostics.
 struct RootIDEView: View {
     enum SectionDestination: String, CaseIterable, Identifiable {
+        case orchestration = "Orchestration"
         case workspace = "Workspace (Split)"
         case agent = "Agent (Oh My Pi)"
-        case orchestration = "Orchestration"
         case terminal = "Terminal"
         case editor = "Editor"
         case changes = "Changes"
@@ -344,14 +344,6 @@ struct RootIDEView: View {
     private var sidebarContent: some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("IDE Panes")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .textCase(.uppercase)
-                    .padding(.horizontal, 12)
-                    .padding(.top, 8)
-                    .padding(.bottom, 2)
-
                 ForEach(SectionDestination.allCases) { destination in
                     let isSelected = selectedSection == destination
                     Button {
@@ -384,6 +376,7 @@ struct RootIDEView: View {
                 }
             }
             .padding(.horizontal, 10)
+            .padding(.top, 8)
             .padding(.bottom, 6)
             .background(Color(.secondarySystemGroupedBackground))
 
@@ -4145,9 +4138,9 @@ struct RootIDEView: View {
     // MARK: - Magic Keyboard Shortcuts & Command Palette
 
     private static let numberedShortcutSections: [SectionDestination] = [
+        .orchestration,
         .workspace,
         .agent,
-        .orchestration,
         .terminal,
         .editor,
         .changes,
