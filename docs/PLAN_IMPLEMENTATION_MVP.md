@@ -348,6 +348,9 @@ Le moteur JS/TS actuel (`VibeArborJSRuntime.swift`) ne résout pas les vrais tar
 Source de vérité unique dans `ompConfigRoot` (`/workspace/.omp/agent/{config.yml,models.yml,agents/*.md,skills/,prompts/}`) lue nativement par `@oh-my-pi/pi-coding-agent` v19.8.15.
 
 - **Rôles & Modèles (`modelRoles`) :** Gestion des rôles intégrés (`default`, `smol`, `slow`, `plan`, `commit`, `task`, `vision`, `tiny`, `memory`, `advisor`) et création de rôles personnalisés (`architect`, `dev`, `review`, …), affectation `provider/model:thinkingLevel`, sélection `enabledModels` et ordre `modelProviderOrder`.
+- **Fenêtre de contexte & métadonnées par modèle (`models.yml` + auto-découverte) :**
+  - Auto-découverte native Swift des catalogues modèles (ex. `GET https://openrouter.ai/api/v1/models`, `/v1/models` et `/api/show` pour Ollama/LM Studio LAN) afin de récupérer automatiquement la vraie fenêtre de contexte (`contextWindow`, ex. `1M` pour `deepseek/deepseek-v4.1-flash-1214` au lieu du fallback `128K` actuel de `ModelRegistryShim`), `maxTokens` de sortie, tarification *input/output/cache* et capacités (`reasoning`, `vision`).
+  - Édition et surcharge manuelle par modèle dans l'UI M11 (`contextWindow`, `maxTokens`, `reasoning`, coût `input`/`output`, seuil d'auto-compaction) persistée dans `/workspace/.omp/agent/models.yml` et synchronisée vers `ModelRegistryShim` et la statusline.
 - **Éditeur d'Agents personnalisés (`agents/*.md`) avec 4 exemples clonables :** `software-architect`, `senior-dev`, `code-reviewer`, `scout` — édition guidée du frontmatter YAML (`name`, `description`, chaîne de repli `model` avec alias `@role`, `thinkingLevel`, `tools`, `spawns`, `memory`, `agentSoftRequestBudget`, `disabledAgents`) et éditeur Markdown du *system prompt*.
 - **5 suggestions concrètes retenues pour M11 :**
   1. **Skills & Prompt Templates** (`.omp/agent/skills/*.md` et slash-commands réutilisables comme `/review-pr`, `/fix-tests`).
