@@ -265,3 +265,93 @@ Chaque jalon est structuré pour permettre à un agent **Orchestrateur** de rép
 3. **Conformité DPLA Section 3.3.1B :** L'application n'offre aucune galerie ou boutique d'applications (*no storefront*). L'utilisateur travaille sur ses propres dépôts Git dont l'intégralité du code source est visible et modifiable dans l'éditeur natif *Files* (Runestone), et le panneau d'aperçu web (`WKWebView`) reste encadré en permanence par les outils de développement et Mini-DevTools de l'IDE.
 4. **Conformité Guideline 3.1.2 (StoreKit 2) :** L'application propose un abonnement Mensuel et un abonnement Annuel incluant chacun une offre d'introduction gratuite de 14 jours gérée nativement par StoreKit 2, ainsi qu'un achat unique perpétuel (*Lifetime*). Si un utilisateur ne renouvelle pas à l'issue de l'essai, l'application bascule en mode *Lecture & Export seul* afin qu'il conserve toujours un accès complet à ses fichiers locaux.
 5. **Environnement de test Reviewer :** Fournir l'URL d'un dépôt Git public de démonstration (TypeScript + Vite + SQLite) ainsi qu'une clé API LLM de test plafonnée dédiée à l'équipe App Review et une vidéo de parcours de 90 secondes.
+
+---
+
+## 6. Suivi d'avancement M0–M7 & Feuille de route Post-MVP (Jalons M8 à M11)
+
+### 6.1 Récapitulatif M0 → M7 (Livrés & vérifiés localement)
+
+- **Jalons M0 à M5 (MVP complet 100 % SwiftUI) :** Architecture `ExtensionKit` multi-workers (`BunRuntimeWorker`, `GitCommandWorker`, `AgentRuntimeWorker`), extension `VibeArborFileProvider`, Live Activities `VibeArborWidgets`, monétisation StoreKit 2 (essais gratuits 14j, Lifetime, `.offerCodeRedemption`), gouverneur mémoire adaptatif (`MemoryGovernor`), multi-fenêtrage `UIScene`, `Mini-DevTools` intégrés (`WKWebView`), et mode « Lecture & Export seul ».
+- **Jalon M6 (Git SSH & confort Shell/IDE) :** Transport Git SSH in-process (`libssh2` + OpenSSL `no-dso` statiques, `known_hosts` TOFU en `VibeArborInternal.noindex/db/known_hosts`), complétion interactive de type `zsh` (`ShellTabCompleter`), persistance des onglets Agent/Terminal, correction de l'approbation session `[S]`.
+- **Jalon M7 (`b05b6a4`..`7dfd103` — Vrai Oh My Pi v19.8.15) :** Intégration complète d'`@oh-my-pi/pi-coding-agent` v19.8.15 (`InteractiveMode`, `AppFrame`, `StatusLineHost`, 99 slash commands) servi via `OmpSchemeHandler` (`vibearbor-omp://local`) sous CSP stricte `'wasm-unsafe-eval'`, VFS 3 couches (`OmpVfsBridge`), persistance SQLite `omp_kv`, MCP Streamable HTTP / HTTP+SSE uniquement (rejet `stdio`), police terminal `HackNerdFontMono-Regular.ttf` embarquée, statusline pastel OpenRouter native (`OpenRouterKeyInfoClient` avec allowlist stricte et blocage des redirections), et audit Release 6 binaires **CLEAN** (`RELEASE_DEBUG_MENU_STRIPPED`, 6/6 `PrivacyInfo.xcprivacy` valides).
+
+### 6.2 Jalon M8 — Vrai runtime Bun & Vite dev local (100 % conforme App Store 2.5.2)
+
+Le moteur JS/TS actuel (`VibeArborJSRuntime.swift`) ne résout pas les vrais tarballs npm et utilise un `TypeScriptStripper` regex mono-fichier. Le jalon M8 remplace cette couche par un runtime complet **zéro-fork, zéro-JIT hors `WKWebView`, zéro binaire natif téléchargé, zéro script `postinstall`**.
+
+**4 projets réels de référence analysés :**
+
+| Projet | Stack principale | Périmètre M8 |
+|---|---|---|
+| `ComparateurProgrammes2027` | React 19, Vite 8, Tailwind CSS v4 (`@tailwindcss/vite`, `@theme`, `@custom-variant dark`), `lucide-react`, `@fontsource-variable/*`, `bun test`, `api/*.ts` | Cible complète (`bun install`, `bun test`, `bun run dev`, `api/*.ts` GET, `typecheck`) |
+| `Simulateur2027` | React 19, Vite 8, Tailwind CSS v4, `@radix-ui/*`, `motion`, `zod`, `zustand`, `public/fonts/*`, `vitest` | Cible complète (`bun install`, `bun run dev`, `bench`, `vitest run` domaine) |
+| `balivernologie` | Monorepo `workspaces` (`frontend` + `backend`), React 19, Vite, Tailwind CSS v3 (`postcss.config.js`), alias `@/`, `.svg?react`, TanStack Router/Query, `axios` | Frontend complet (`workspaces`, Tailwind v3, SVGR) ; backend NestJS/TypeORM/Docker hors périmètre (`pg` → `PGlite` / DB distante) |
+| `videogenerator` | Scripts TS, `bun test`, `web/server.ts` (`Bun.serve`) | Scripts TS, `bun test` et `Bun.serve` inclus ; rendu vidéo Remotion Chrome/ffmpeg explicitement hors périmètre iPadOS |
+
+**Découpage technique en 4 phases :**
+
+- **M8.1 — Moteur Rust `oxc`, extraction tar/gzip sécurisée & vrai `bun install`/`add`/`remove` :**
+  - Nouveau crate autonome `Native/crates/vibearbor-runtime` compilé dans `Native/build/VibeArborRuntime.xcframework` (`aarch64-apple-ios` + `aarch64-apple-ios-sim`), sans `mimalloc`/`jemalloc` ni `rayon` :
+    - `oxc` (`oxc_parser`, `oxc_semantic`, `oxc_transformer`, `oxc_codegen`, `oxc_resolver`) pour transpilation TS/TSX/JSX, ESM→CJS, SVGR, `check` et résolution `exports`/`conditions`/`tsconfig.json` `paths` ;
+    - `flate2` (`miniz_oxide` pur Rust) + `tar` avec blocage strict traversal/symlinks/zip-bomb et porte binaire App Store 2.5.2 (extensions `.node`/`.dylib`/`.so`/`.so.*`/`.dll`/`.exe` **et** magic bytes Mach-O/ELF/PE) ;
+    - scanner rapide de candidats Tailwind (`tailwind_scan.rs`) respectant `.gitignore` et `@source`.
+  - `Semver.swift` + `NpmInstaller.swift` (`URLSession` HTTPS + métadonnées abrégées avec cache `ETag`, vérification SRI `CryptoKit.SHA512`, lecture non mutante de `bun.lock` JSONC, hoisting/nesting `workspaces`, cache global APFS CoW `Darwin.clonefile`, skip propre des `optionalDependencies` natives `@tailwindcss/oxide-*`/`@rolldown/binding-*`/`@esbuild/*`/`lightningcss-*`/`fsevents`, zéro exécution de scripts lifecycle, `vibearbor.lock.json` v2 et `.vibearbor-bins.json`).
+  - Extensions XPC non bloquantes (`runCommandWithID`, `cancelCommand`, `startDevServer`, `getDevServerStatus`, `notifyFilesChanged`, `setDevServerWatcherPaused` et callbacks `BunWorkerClientXPCProtocol` avec polling de secours).
+- **M8.2 — Exécution JS/TS multi-fichiers, APIs Node/Bun, event loop coopératif & `bun:test`/`vitest` :**
+  - Retrait complet du `TypeScriptStripper` regex.
+  - `JSEventLoop.swift` mono-thread par session (`setTimeout`/`setInterval`, `queueMicrotask`, `fetch` via `URLSession`, `AbortController`, `URL`/`URLSearchParams`, `TextEncoder`/`TextDecoder`, `structuredClone`, `Headers`/`Request`/`Response`, `crypto`, `performance.now()`, `drainUntilIdle(timeout:)` annulable).
+  - `JSSession.swift` (`autoreleasepool`) + `ModuleLoader.swift` (ESM→CJS à *live bindings* via `oxc`, cache circulaire, `tsconfig.json` `paths`, `workspaces`).
+  - `NodeBuiltins.swift` (`node:fs`, `node:fs/promises`, `node:path`, `node:url`, `node:buffer`, `node:crypto`, `node:process`, `node:os`, `node:events`, `node:util`, `node:assert`, `node:module`, `node:sqlite`) confinés par `SandboxPolicy` (blocage de `VibeArborInternal.noindex/db/`), plus `Bun.{file,write,serve,Glob,sleep,nanoseconds,hash,deepEquals,escapeHTML,resolveSync}` et `bun:sqlite` (transactions + paramètres nommés).
+  - `TestRunner.swift` (`bun:test` + shim `vitest` : async, `beforeAll`/`afterAll`, `vi.fn`/`spyOn`/mocks, matchers complets, `--bail`/`--timeout`/`-t`, avertissement clair pour `jsdom`/snapshots).
+  - Routage shell étendu dans `ShellSessionManager` : `bun`, `bunx`, `node`, `npx`, `vite`, `vitest`, `tsc`.
+- **M8.3 — Serveur dev compatible Vite, pré-bundler CJS→ESM, Tailwind v4/v3, HMR & `BrowserPane` :**
+  - `dep_bundler.rs` : pré-bundling multi-entrées CJS→ESM avec *shared chunk splitting* (garantit un **singleton React 19 unique** entre `react`, `react-dom/client`, `react/jsx-runtime`, `lucide-react`, `@radix-ui/*`, `zustand`, `motion`, `@tanstack/*`), pliage mort `process.env.NODE_ENV`, aplatissement des barrels (`lucide-react`), découverte statique des exports nommés CJS et invalidation `_metadata.json`.
+  - `http.rs` + `ws.rs` + `vite_server.rs` + `watcher.rs` : HTTP/1.1 keep-alive (64 connexions, toutes méthodes HTTP, self-pipe de réveil sans sleep 10 ms, garde `Host`/sandbox bloquant `.env*`/`.git/`/`VibeArborInternal.noindex/db/`), hub broadcast WebSocket `/__vibearbor_hmr` (en conservant `/hmr` M0), injection `/@vite/client`, `public/`, fallback SPA, `?raw`/`?url`/`.svg?react`, cache LRU 32 Mo, `ETag`/`304`, callback dynamique (`server.proxy`, `api/*.ts`, compilation CSS), et stat-poll APFS borné 500–750 ms pausable en arrière-plan.
+  - Assets pure-JS signés dans `BunRuntimeWorker.appex/BunRuntime/` (`tailwind-v4-compiler.js`, `tailwind-v3-compiler.js` lazy, `vite-client.js`), sans `@tailwindcss/oxide` ; `TailwindCompilerHost.swift` résolvant `@theme`, `@custom-variant dark` et réécrivant les URLs `woff2` (`@fontsource-variable/*`) vers `/@fs/...`.
+  - `PackageScriptParser.swift` (`.env*`, `--bun`, `--cwd`, `&&`, garde anti-récursion, démarrage détaché non bloquant du terminal), `DevServerCoordinator.swift`, déclencheurs HMR (`CodeEditorPaneView.onSaveFile` + `OmpVfsBridge.onFilesMutated` debouncé 150 ms), commande `varbor dev-server {status|start|stop|logs}`, arrêt lors du changement de workspace, et pastille de statut dans `EnhancedBrowserPaneView` (`● :5173`, switch LAN + IP locale, Reload, Stop).
+- **M8.4 — Validation des 4 projets, `tsc`, `Bun.serve`, suite smoke & audit Release :**
+  - `TypeScriptCheckerRunner.swift` (`node_modules/typescript/lib/typescript.js` en `JSContext` jetable si `os_proc_available_memory() > 700 Mo`).
+  - `Bun.serve` bout-en-bout (`videogenerator/web/server.ts`) + messages explicites hors périmètre (Remotion/ffmpeg).
+  - Suite `#if DEBUG && os(iOS)` `M8SmokeRunner.swift` (`--auto-m8-smoke`), vérifications sur le simulateur (dont `ComparateurProgrammes2027`), mise à jour de `APP_STORE_REVIEW_NOTES.md`, et audit Release 6 binaires (`nm -u -m`, `footprint`, `plutil -lint`, absence de chaînes DEBUG).
+
+**Budgets mémoire Jetsam cibles (`phys_footprint`, palier iPad 8 Go) :**
+
+| Phase / État | Cible stable | Plafond pic | Atténuation sous pression mémoire |
+|---|---:|---:|---|
+| `BunRuntimeWorker` inactif | ≤ 40 Mo | 50 Mo | Chargement paresseux des compilateurs JS |
+| `bun install` (200–400 paquets) | ≤ 120 Mo | 180 Mo | Streaming sur disque, max 6 téléchargements, `autoreleasepool` |
+| Serveur dev Vite + Tailwind v4 + cache | ≤ 220 Mo | 350 Mo | Cache modules LRU 32 Mo ; compilateur v3 déchargé si inutilisé |
+| Aperçu `WKWebView` (`WebContent`) | ≤ 150 Mo | 200 Mo | Cycle de vie WebKit standard |
+| `bun test` / `vitest run` | ≤ 100 Mo | 160 Mo | `JSContext` isolé libéré à chaque fichier (`autoreleasepool`) |
+| `tsc -b --noEmit` (lazy) | — | 450 Mo | Garde-fou : refus/avertissement si RAM disponible < 700 Mo |
+
+### 6.3 Jalon M9 — Accès réseau sortant maîtrisé pour Oh My Pi & le shell (App Store 2.5.2)
+
+- **Outil natif OMP `web_fetch` & builtin shell `curl` :** Exécutés exclusivement via `URLSession` natif Swift (zéro sous-processus), avec conversion HTML → texte/Markdown, support JSON/RSS, timeouts/plafonds de taille, et protection SSRF bloquant le réseau privé/LAN hors autorisation explicite.
+- **Médiation obligatoire par `ACPPermissionPolicy` :** Approbation tactile par domaine, par session ou refus, avec journal d'audit lisible dans l'IDE.
+- **Recherche web optionnelle (`web_search`) :** Intégration BYOK (Brave Search, Tavily ou Exa — clés API conservées strictement dans le Keychain `ThisDeviceOnly` côté Swift) et/ou serveurs MCP HTTP distants.
+
+### 6.4 Jalon M10 — Refonte des Réglages façon « Réglages iPadOS »
+
+- **Navigation split-view en popover / sheet large (`NavigationSplitView` 2 colonnes, raccourci `⌘,`) :** Accessible depuis la barre latérale sans réinitialiser ni masquer l'état du workspace actif.
+- **Colonne de gauche à sections claires (badges SF Symbols colorés style iPadOS) séparant nettement Git et Oh My Pi :**
+  1. **Général & Apparence** — Thème, maintien d'écran actif (`isIdleTimerDisabled`), police/taille du terminal et de l'éditeur.
+  2. **Git & Forges** — Identité (`user.name` / `user.email`), clés SSH (Keychain `ThisDeviceOnly` / Face ID) + `known_hosts` TOFU, comptes GitHub (Device Flow / PAT) & GitLab (Cloud / Self-Hosted).
+  3. **Oh My Pi (Agent IA)** — Providers BYOK/LAN & ordre de priorité, statusline & apparence TUI, permissions & budgets de session, serveurs MCP HTTP/SSE, et accès vers Agents & Rôles (M11).
+  4. **Runtime & Réseau local** — Cache global Bun + purge, exposition LAN du serveur dev, gestion `PGlite`.
+  5. **Abonnement VibeArbor Pro** — État StoreKit 2, changement d'offre, *Restaurer les achats*, `.offerCodeRedemption`.
+  6. **Diagnostics & Mémoire** — `MemoryGovernor`, télémétrie Jetsam, export de journaux anonymisés, licences open-source.
+
+### 6.5 Jalon M11 — Personnalisation avancée d'Oh My Pi (Agents, Rôles, Modèles & Suggestions)
+
+Source de vérité unique dans `ompConfigRoot` (`/workspace/.omp/agent/{config.yml,models.yml,agents/*.md,skills/,prompts/}`) lue nativement par `@oh-my-pi/pi-coding-agent` v19.8.15.
+
+- **Rôles & Modèles (`modelRoles`) :** Gestion des rôles intégrés (`default`, `smol`, `slow`, `plan`, `commit`, `task`, `vision`, `tiny`, `memory`, `advisor`) et création de rôles personnalisés (`architect`, `dev`, `review`, …), affectation `provider/model:thinkingLevel`, sélection `enabledModels` et ordre `modelProviderOrder`.
+- **Éditeur d'Agents personnalisés (`agents/*.md`) avec 4 exemples clonables :** `software-architect`, `senior-dev`, `code-reviewer`, `scout` — édition guidée du frontmatter YAML (`name`, `description`, chaîne de repli `model` avec alias `@role`, `thinkingLevel`, `tools`, `spawns`, `memory`, `agentSoftRequestBudget`, `disabledAgents`) et éditeur Markdown du *system prompt*.
+- **5 suggestions concrètes retenues pour M11 :**
+  1. **Skills & Prompt Templates** (`.omp/agent/skills/*.md` et slash-commands réutilisables comme `/review-pr`, `/fix-tests`).
+  2. **Éditeur visuel `AGENTS.md` / `CLAUDE.md` par dépôt** avec gabarits prêts à l'emploi.
+  3. **Règles fines d'approbation & garde-fous de coût** (`session.warnCost` / `session.maxCost`, politiques allow/ask/deny par outil, commande ou domaine).
+  4. **Presets de Statusline & TUI** (Pastel OpenRouter avec plafonds hebdo/mensuels éditables, Compact iPad Split, Minimal, thèmes `titanium`/`light`, `symbolPreset`, `hideThinkingBlock`).
+  5. **Import / Export de profil Oh My Pi Mac ↔ iPad sans secrets** (archive `.omp-profile.zip` contenant `config.yml`, `agents/*.md`, `skills/`, expurgée de toute clé API — import en 1 tap via *Fichiers* / AirDrop).
