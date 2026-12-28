@@ -5,13 +5,17 @@ import VibeArborContracts
 import VibeArborCore
 import VibeArborUI
 
-/// Primary iPadOS IDE workspace shell uniting Workspaces, Agent (`omp acp`), SwiftTerm + Rust Shell,
-/// Loopback Browser, Settings (SSH, Forges, AI Providers), WASIHost, and Diagnostics.
+/// Primary iPadOS IDE workspace shell uniting Workspaces, Split-Pane Workspace, Agent (`omp acp`),
+/// SwiftTerm + Rust Shell, Code Editor, Changes, Enhanced Browser, Local Pages, Settings, and Diagnostics.
 struct RootIDEView: View {
     enum SectionDestination: String, CaseIterable, Identifiable {
+        case workspace = "Workspace (Split)"
         case agent = "Agent (Oh My Pi)"
         case terminal = "Terminal"
+        case editor = "Editor"
+        case changes = "Changes"
         case browser = "Browser"
+        case pages = "Pages"
         case settings = "Settings"
         #if DEBUG
         case diagnostics = "Diagnostics"
@@ -21,9 +25,13 @@ struct RootIDEView: View {
 
         var systemImage: String {
             switch self {
+            case .workspace: return "square.split.2x1"
             case .agent: return "sparkles"
             case .terminal: return "terminal.fill"
+            case .editor: return "chevron.left.forwardslash.chevron.right"
+            case .changes: return "arrow.triangle.branch"
             case .browser: return "globe"
+            case .pages: return "doc.richtext"
             case .settings: return "gearshape.fill"
             #if DEBUG
             case .diagnostics: return "ladybug.fill"
@@ -43,10 +51,23 @@ struct RootIDEView: View {
     private let githubClient = GitHubForgeClient()
     private let gitlabClient = GitLabForgeClient()
     private let nativeGit = NativeGitService()
+    private let diagnosticsService = TypeScriptDiagnosticsService()
+    private let workspaceExporter = WorkspaceExporter()
+    private let fileProviderSyncNotifier = FileProviderSyncNotifier()
+    private let localPageStore: LocalPageStore
 
     private static let m1SmokeLogger = Logger(subsystem: "app.vibearbor.ios", category: "m1-smoke")
     private static let m2SmokeLogger = Logger(subsystem: "app.vibearbor.ios", category: "m2-smoke")
+    private static let persistenceLogger = Logger(subsystem: "app.vibearbor.ios", category: "persistence")
+    private nonisolated static let readOnlyMutationMessage =
+        "Read & Export Only mode — unlock VibeArbor Pro to modify files or repositories."
+    fileprivate nonisolated static let readOnlyExecuteMessage =
+        "Read & Export Only mode — unlock VibeArbor Pro to execute commands.\n"
+    private nonisolated static let readOnlyAgentToolMessage =
+        "Read & Export Only mode — unlock VibeArbor Pro to run agent tools."
     private nonisolated static let gitNetworkSubcommands: Set<String> = ["clone", "fetch", "pull", "push", "ls-remote", "remote"]
+
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var bunWorkerHost = BunWorkerHost()
     @State private var gitWorkerHost = GitWorkerHost()
@@ -54,15 +75,27 @@ struct RootIDEView: View {
     @State private var acpOrchestrator: ACPOrchestrator
     @State private var wasiHost = WASIHost()
     @State private var shellSessionManager = ShellSessionManager()
+    @State private var entitlementGate = EntitlementGate()
+    @State private var browserBridge = BrowserBridge()
 
     @State private var selectedSection: SectionDestination = .agent
     @State private var selectedWorkspacePath: String = ""
-    @State private var shellBridge: NativeShellRuntimeBridge?
+    @State private var activeWorkspaceID: UUID
+    @State private var workspaceLayout: WorkspaceLayoutState
+    @State private var focusedPaneID: UUID?
+    @State private var detectedPorts: [PortConfig] = []
+    @State private var primaryBrowserPaneID = UUID()
+    @State private var database: VibeArborDatabase?
+    @State private var internalCLIRouter: InternalCLIRouter?
+
+    @State private var shellBridge: (any ShellRuntimeBridge)?
+    @State private var entitlementExpiryTask: Task<Void, Never>?
     @State private var llmProviders: [LLMProviderConfig] = []
     @State private var selectedProviderID: UUID?
-    @State private var reloadToken: Int = 0
-    @State private var consoleEntries: [ConsoleLogEntry] = []
-    @State private var isConsoleExpanded: Bool = true
+    @State private var isShowingPaywallSheet: Bool = false
+    @State private var isExportingWorkspace: Bool = false
+    @State private var exportedArchiveItem: ExportedArchiveItem?
+    @State private var alertMessage: String?
     @State private var activeSmokeStatus: String?
 
     init() {
@@ -70,6 +103,8 @@ struct RootIDEView: View {
         let keychain = SecurityKeychainStore()
         let policy = ACPPermissionPolicy(appGroupContainer: container)
         let providerStore = LLMProviderStore(keychain: keychain, appGroupContainer: container)
+        let pagesRoot = container.layoutURLs().internalRoot
+            .appendingPathComponent("pages", isDirectory: true)
 
         self.appGroupContainer = container
         self.keychainStore = keychain
@@ -77,12 +112,24 @@ struct RootIDEView: View {
         self.forgeAccountStore = ForgeAccountStore(keychain: keychain, appGroupContainer: container)
         self.llmProviderStore = providerStore
         self.permissionPolicy = policy
+        self.localPageStore = LocalPageStore(pagesRoot: pagesRoot)
+
         let initialOrchestrator = ACPOrchestrator(
             llmClient: UnifiedLLMClient(),
             permissionPolicy: policy
         )
         self.liveOrchestratorBox = LiveOrchestratorBox(initialOrchestrator)
         self._acpOrchestrator = State(initialValue: initialOrchestrator)
+
+        let initialWorkspaceID = UUID()
+        let initialPane = PaneDescriptor(kind: .terminal, title: "Terminal")
+        let initialLayout = SplitPaneTreeEngine.initialLayout(
+            workspaceID: initialWorkspaceID,
+            initialPane: initialPane
+        )
+        self._activeWorkspaceID = State(initialValue: initialWorkspaceID)
+        self._workspaceLayout = State(initialValue: initialLayout)
+        self._focusedPaneID = State(initialValue: initialPane.id)
     }
 
     var body: some View {
@@ -101,12 +148,70 @@ struct RootIDEView: View {
                 .accessibilityHidden(true)
         }
         .task {
+            entitlementGate.startTransactionListener()
+            await entitlementGate.refreshAll()
+            scheduleEntitlementExpiryRefresh()
+            _ = await fileProviderSyncNotifier.registerDomainIfNeeded()
             reloadLLMProviders()
             await bootstrapWorkspaceShell()
             #if DEBUG
             await runAutoM1SmokeIfRequested()
             await runAutoM2SmokeIfRequested()
+            await runAutoM3SmokeIfRequested()
             #endif
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                Task {
+                    await entitlementGate.refreshEntitlements()
+                }
+            }
+        }
+        .onChange(of: entitlementGate.status) { _, _ in
+            scheduleEntitlementExpiryRefresh()
+        }
+        .onDisappear {
+            entitlementExpiryTask?.cancel()
+            entitlementExpiryTask = nil
+        }
+        .onChange(of: selectedWorkspacePath) { _, newPath in
+            reloadDetectedPorts(for: newPath)
+        }
+        .onChange(of: bunWorkerHost.boundServerPort) { _, newPort in
+            guard let newPort else { return }
+            let targetURL = "http://127.0.0.1:\(newPort)/"
+            try? browserBridge.navigate(
+                workspaceID: activeWorkspaceID,
+                paneID: primaryBrowserPaneID,
+                urlString: targetURL
+            )
+        }
+        .sheet(isPresented: $isShowingPaywallSheet) {
+            OnboardingPaywallView(
+                entitlementGate: entitlementGate,
+                onContinueReadOnly: {
+                    isShowingPaywallSheet = false
+                },
+                onUnlocked: {
+                    isShowingPaywallSheet = false
+                }
+            )
+        }
+        .sheet(item: $exportedArchiveItem) { item in
+            ExportArchiveSheet(archiveURL: item.url)
+        }
+        .alert(
+            "VibeArbor",
+            isPresented: Binding(
+                get: { alertMessage != nil },
+                set: { if !$0 { alertMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                alertMessage = nil
+            }
+        } message: {
+            Text(alertMessage ?? "")
         }
     }
 
@@ -114,34 +219,48 @@ struct RootIDEView: View {
 
     private var sidebarContent: some View {
         VStack(spacing: 0) {
-            List {
-                Section("IDE Panes") {
-                    ForEach(SectionDestination.allCases) { destination in
-                        Button {
-                            selectedSection = destination
-                        } label: {
-                            HStack {
-                                Label(destination.rawValue, systemImage: destination.systemImage)
-                                Spacer()
-                                if selectedSection == destination {
-                                    Image(systemName: "checkmark")
-                                        .font(.caption.weight(.bold))
-                                        .foregroundStyle(Color.accentColor)
-                                }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("IDE Panes")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .textCase(.uppercase)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 10)
+                    .padding(.bottom, 2)
+
+                ForEach(SectionDestination.allCases) { destination in
+                    let isSelected = selectedSection == destination
+                    Button {
+                        selectedSection = destination
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: destination.systemImage)
+                                .frame(width: 20)
+                                .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                            Text(destination.rawValue)
+                                .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                                .foregroundStyle(isSelected ? Color.accentColor : .primary)
+                            Spacer()
+                            if isSelected {
+                                Image(systemName: "checkmark")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(Color.accentColor)
                             }
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                        .listRowBackground(
-                            selectedSection == destination
-                                ? Color.accentColor.opacity(0.14)
-                                : Color.clear
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(
+                            isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                         )
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                 }
             }
-            .listStyle(.sidebar)
-            .frame(maxHeight: 270)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 8)
+            .background(Color(.secondarySystemGroupedBackground))
 
             Divider()
 
@@ -152,6 +271,7 @@ struct RootIDEView: View {
                 githubClient: githubClient,
                 gitlabClient: gitlabClient,
                 selectedWorkspacePath: $selectedWorkspacePath,
+                isReadOnly: entitlementGate.isReadOnly,
                 onFetchWorktrees: { repoPath in
                     await fetchWorktrees(repoPath: repoPath)
                 },
@@ -177,35 +297,48 @@ struct RootIDEView: View {
             )
         }
         .navigationTitle("VibeArbor")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    isShowingPaywallSheet = true
+                } label: {
+                    Label(
+                        entitlementGate.isReadOnly ? "VibeArbor Pro" : entitlementGate.status.badgeText,
+                        systemImage: entitlementGate.isReadOnly ? "crown" : "checkmark.seal.fill"
+                    )
+                }
+            }
+        }
     }
 
     // MARK: - Detail Content
 
     private var detailContent: some View {
-        ZStack {
-            Group {
-                if let shellBridge {
-                    TerminalPaneView(
-                        title: selectedWorkspaceTitle,
-                        initialCwd: selectedWorkspacePath,
-                        shellBridge: shellBridge,
-                        onCwdChanged: { updatedCwd in
-                            selectedWorkspacePath = updatedCwd
-                        }
-                    )
-                } else {
-                    ProgressView("Initializing VibeArbor Shell…")
+        VStack(spacing: 0) {
+            ReadOnlyBannerView(
+                entitlementGate: entitlementGate,
+                isExporting: isExportingWorkspace,
+                onExport: {
+                    Task { await exportCurrentWorkspace() }
+                },
+                onUpgrade: {
+                    isShowingPaywallSheet = true
+                }
+            )
+
+            ZStack {
+                gatedTerminalPaneView(title: selectedWorkspaceTitle)
+                    .opacity(isTerminalVisible ? 1 : 0)
+                    .allowsHitTesting(isTerminalVisible)
+                    .accessibilityHidden(!isTerminalVisible)
+                    .zIndex(isTerminalVisible ? 2 : 0)
+
+                if selectedSection != .terminal {
+                    nonTerminalDetailContent
+                        .zIndex(1)
                 }
             }
-            .opacity(isTerminalVisible ? 1 : 0)
-            .allowsHitTesting(isTerminalVisible)
-            .accessibilityHidden(!isTerminalVisible)
-            .zIndex(isTerminalVisible ? 2 : 0)
-
-            if selectedSection != .terminal {
-                nonTerminalDetailContent
-                    .zIndex(1)
-            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -216,25 +349,50 @@ struct RootIDEView: View {
     @ViewBuilder
     private var nonTerminalDetailContent: some View {
         switch selectedSection {
-        case .agent:
-            ChatPaneView(
-                orchestrator: acpOrchestrator,
-                providers: llmProviders,
-                selectedProviderID: $selectedProviderID,
-                activeWorktreePath: selectedWorkspacePath,
-                loadAPIKey: { [llmProviderStore] provider in
-                    try? llmProviderStore.loadAPIKey(for: provider)
+        case .workspace:
+            SplitPaneTreeView(
+                layout: $workspaceLayout,
+                focusedPaneID: $focusedPaneID,
+                onCreatePane: { kind in
+                    makePaneDescriptor(for: kind)
                 },
-                tuiContent: {
-                    Color.clear
+                paneContent: { descriptor, _ in
+                    splitPaneContent(for: descriptor)
                 }
             )
+
+        case .agent:
+            gatedChatPaneView {
+                Color.clear
+            }
 
         case .terminal:
             EmptyView()
 
+        case .editor:
+            makeCodeEditorPaneView(initialFilePath: nil)
+                .id(selectedWorkspacePath)
+
+        case .changes:
+            makeChangesPaneView()
+                .id(selectedWorkspacePath)
+
         case .browser:
-            browserPane
+            EnhancedBrowserPaneView(
+                paneID: primaryBrowserPaneID,
+                workspaceID: activeWorkspaceID,
+                title: "Browser",
+                initialURLString: currentLoopbackURL?.absoluteString ?? defaultDetectedPreviewURLString,
+                detectedPorts: detectedPorts,
+                browserBridge: browserBridge
+            )
+
+        case .pages:
+            PagesPaneView(
+                pageStore: localPageStore,
+                workspaceID: activeWorkspaceID,
+                isReadOnly: entitlementGate.isReadOnly
+            )
 
         case .settings:
             SettingsView(
@@ -258,94 +416,358 @@ struct RootIDEView: View {
         }
     }
 
-    private var browserPane: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                HStack(spacing: 6) {
-                    Image(systemName: "network")
-                        .foregroundStyle(.secondary)
-                    Text(currentLoopbackURL?.absoluteString ?? "http://127.0.0.1:<stopped>")
-                        .font(.subheadline.monospaced())
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer()
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+    @ViewBuilder
+    private func splitPaneContent(for descriptor: PaneDescriptor) -> some View {
+        switch descriptor.kind {
+        case .terminal:
+            gatedTerminalPaneView(title: descriptor.title)
 
-                Button("Reload") {
-                    reloadToken &+= 1
-                }
-                .buttonStyle(.bordered)
-                .disabled(currentLoopbackURL == nil)
-            }
-            .padding(10)
-
-            Divider()
-
-            if let serverURL = currentLoopbackURL {
-                LoopbackWebView(
-                    url: serverURL,
-                    reloadToken: reloadToken,
-                    onConsoleMessage: { entry in
-                        consoleEntries.append(entry)
-                        if consoleEntries.count > 200 {
-                            consoleEntries.removeFirst(consoleEntries.count - 200)
-                        }
-                    },
-                    onNavigationFinished: { _ in },
-                    onNavigationError: { errorText in
-                        consoleEntries.append(ConsoleLogEntry(level: .error, message: errorText))
-                    }
-                )
-            } else {
-                ContentUnavailableView(
-                    "Loopback Preview Stopped",
-                    systemImage: "globe",
-                    description: Text("Start a Bun dev server from the Terminal (`bun ...`) or Diagnostics pane to preview it here.")
-                )
+        case .chatACP:
+            gatedChatPaneView {
+                EmptyView()
             }
 
-            Divider()
+        case .editor:
+            makeCodeEditorPaneView(initialFilePath: descriptor.filePath)
 
-            VStack(spacing: 0) {
-                HStack {
-                    Button {
-                        isConsoleExpanded.toggle()
-                    } label: {
-                        Label("JS Console (\(consoleEntries.count))", systemImage: isConsoleExpanded ? "chevron.down" : "chevron.right")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .buttonStyle(.plain)
-                    Spacer()
-                    Button("Clear") {
-                        consoleEntries.removeAll()
-                    }
-                    .font(.caption)
-                    .disabled(consoleEntries.isEmpty)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color(.secondarySystemBackground))
+        case .changes:
+            makeChangesPaneView()
 
-                if isConsoleExpanded {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 4) {
-                            ForEach(consoleEntries) { entry in
-                                Text("[\(entry.level.badgeText)] \(entry.message)")
-                                    .font(.caption2.monospaced())
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
+        case .browser:
+            EnhancedBrowserPaneView(
+                paneID: descriptor.id,
+                workspaceID: activeWorkspaceID,
+                title: descriptor.title,
+                initialURLString: descriptor.urlString ?? currentLoopbackURL?.absoluteString ?? defaultDetectedPreviewURLString,
+                detectedPorts: detectedPorts,
+                browserBridge: browserBridge
+            )
+
+        case .pages:
+            PagesPaneView(
+                pageStore: localPageStore,
+                workspaceID: activeWorkspaceID,
+                initialSlug: descriptor.pageSlug,
+                isReadOnly: entitlementGate.isReadOnly
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func gatedTerminalPaneView(title: String) -> some View {
+        ZStack {
+            Group {
+                if let shellBridge {
+                    TerminalPaneView(
+                        title: title,
+                        initialCwd: selectedWorkspacePath,
+                        shellBridge: shellBridge,
+                        onCwdChanged: { updatedCwd in
+                            selectedWorkspacePath = updatedCwd
                         }
-                        .padding(10)
-                    }
-                    .frame(height: 150)
+                    )
+                } else {
+                    ProgressView("Initializing VibeArbor Shell…")
                 }
+            }
+            .opacity(entitlementGate.isReadOnly ? 0.15 : 1)
+            .allowsHitTesting(!entitlementGate.isReadOnly)
+            .accessibilityHidden(entitlementGate.isReadOnly)
+
+            if entitlementGate.isReadOnly {
+                readOnlyExecutionLockOverlay(
+                    title: "Terminal Locked in Read & Export Only Mode",
+                    subtitle: "Interactive shell, Bun, Git, and Oh My Pi execution require an active VibeArbor Pro trial or subscription. Existing terminal scrollback stays preserved.",
+                    systemImage: "terminal.fill"
+                )
             }
         }
-        .navigationTitle("Browser")
-        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    @ViewBuilder
+    private func gatedChatPaneView<TUIContent: View>(
+        @ViewBuilder tuiContent: @escaping () -> TUIContent
+    ) -> some View {
+        let isLocked = !entitlementGate.canExecute || !entitlementGate.canMutate
+        ZStack {
+            ChatPaneView(
+                orchestrator: acpOrchestrator,
+                providers: llmProviders,
+                selectedProviderID: $selectedProviderID,
+                activeWorktreePath: selectedWorkspacePath,
+                loadAPIKey: { [llmProviderStore] provider in
+                    try? llmProviderStore.loadAPIKey(for: provider)
+                },
+                tuiContent: tuiContent
+            )
+            .opacity(isLocked ? 0.15 : 1)
+            .allowsHitTesting(!isLocked)
+            .accessibilityHidden(isLocked)
+
+            if isLocked {
+                readOnlyExecutionLockOverlay(
+                    title: "Oh My Pi Agent Locked in Read & Export Only Mode",
+                    subtitle: "Running AI agent turns and executing workspace tools require an active VibeArbor Pro trial or subscription.",
+                    systemImage: "sparkles"
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func readOnlyExecutionLockOverlay(
+        title: String,
+        subtitle: String,
+        systemImage: String
+    ) -> some View {
+        ZStack {
+            Rectangle()
+                .fill(.ultraThinMaterial)
+
+            VStack(spacing: 16) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 36, weight: .semibold))
+                    .foregroundStyle(.orange)
+
+                Label("Read & Export Only", systemImage: "lock.fill")
+                    .font(.caption.weight(.bold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color.orange.opacity(0.16), in: Capsule())
+                    .foregroundStyle(.orange)
+
+                Text(title)
+                    .font(.title3.weight(.semibold))
+                    .multilineTextAlignment(.center)
+
+                Text(subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 460)
+
+                HStack(spacing: 12) {
+                    Button {
+                        Task { await exportCurrentWorkspace() }
+                    } label: {
+                        if isExportingWorkspace {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Label("Export ZIP", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isExportingWorkspace)
+
+                    Button {
+                        isShowingPaywallSheet = true
+                    } label: {
+                        Label("Unlock Pro", systemImage: "crown.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .padding(.top, 4)
+            }
+            .padding(28)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
+            )
+            .padding(24)
+        }
+    }
+
+    private func makeCodeEditorPaneView(initialFilePath: String?) -> CodeEditorPaneView {
+        CodeEditorPaneView(
+            worktreePath: selectedWorkspacePath,
+            initialFilePath: initialFilePath,
+            isReadOnly: entitlementGate.isReadOnly,
+            diagnosticsService: diagnosticsService,
+            onSaveFile: { filePath, content in
+                guard entitlementGate.canMutate else {
+                    throw ReadOnlyMutationError.blocked(Self.readOnlyMutationMessage)
+                }
+                try content.write(toFile: filePath, atomically: true, encoding: .utf8)
+                await fileProviderSyncNotifier.scheduleWorkingSetSignal()
+            }
+        )
+    }
+
+    private func makeChangesPaneView() -> ChangesPaneView {
+        ChangesPaneView(
+            isReadOnly: entitlementGate.isReadOnly,
+            defaultBaseBranch: "main",
+            onRefresh: {
+                let repoPath = await MainActor.run { self.selectedWorkspacePath }
+                guard !repoPath.isEmpty else {
+                    return (nil, [], "No workspace selected.")
+                }
+                switch nativeGit.status(repoPath: repoPath) {
+                case let .success(status):
+                    switch nativeGit.diff(repoPath: repoPath) {
+                    case let .success(diffs):
+                        return (status, diffs, nil)
+                    case let .failure(diffError):
+                        return (status, [], diffError.localizedDescription)
+                    }
+                case let .failure(statusError):
+                    return (nil, [], statusError.localizedDescription)
+                }
+            },
+            onStageAll: {
+                let allowed = await MainActor.run { self.entitlementGate.canMutate }
+                guard allowed else { return Self.readOnlyMutationMessage }
+
+                let repoPath = await MainActor.run { self.selectedWorkspacePath }
+                guard !repoPath.isEmpty else { return "No workspace selected." }
+
+                do {
+                    let output = try await gitWorkerHost.runGitCLI(argv: ["add", "-A"], cwd: repoPath)
+                    if output.exitCode == 0 {
+                        await fileProviderSyncNotifier.scheduleWorkingSetSignal()
+                        return nil
+                    }
+                    return output.stderr.isEmpty ? output.stdout : output.stderr
+                } catch {
+                    return error.localizedDescription
+                }
+            },
+            onCommit: { message in
+                let allowed = await MainActor.run { self.entitlementGate.canMutate }
+                guard allowed else { return Self.readOnlyMutationMessage }
+
+                let repoPath = await MainActor.run { self.selectedWorkspacePath }
+                guard !repoPath.isEmpty else { return "No workspace selected." }
+
+                do {
+                    let output = try await gitWorkerHost.runGitCLI(
+                        argv: ["commit", "-m", message],
+                        cwd: repoPath
+                    )
+                    if output.exitCode == 0 {
+                        await fileProviderSyncNotifier.scheduleWorkingSetSignal()
+                        return nil
+                    }
+                    return output.stderr.isEmpty ? output.stdout : output.stderr
+                } catch {
+                    return error.localizedDescription
+                }
+            },
+            onPush: {
+                let allowed = await MainActor.run { self.entitlementGate.canMutate }
+                guard allowed else { return Self.readOnlyMutationMessage }
+
+                let repoPath = await MainActor.run { self.selectedWorkspacePath }
+                guard !repoPath.isEmpty else { return "No workspace selected." }
+
+                let sshKey = (try? sshKeyManager.listKeys())?.first
+                let pem = sshKey.flatMap { try? sshKeyManager.loadPrivateKeyPEM(for: $0.id) }
+                let account = (try? forgeAccountStore.listAccounts())?.first
+                let token = account.flatMap { try? forgeAccountStore.loadToken(for: $0) }
+
+                do {
+                    let output = try await gitWorkerHost.runGitCLI(
+                        argv: ["push"],
+                        cwd: repoPath,
+                        sshPrivateKeyPEM: pem,
+                        sshPublicKey: sshKey?.publicKeyOpenSSH,
+                        httpsUsername: account?.username,
+                        httpsToken: token
+                    )
+                    return output.exitCode == 0
+                        ? nil
+                        : (output.stderr.isEmpty ? output.stdout : output.stderr)
+                } catch {
+                    return error.localizedDescription
+                }
+            },
+            onCreatePR: { title, body, baseBranch in
+                let allowed = await MainActor.run { self.entitlementGate.canMutate }
+                guard allowed else {
+                    return .failure(ReadOnlyMutationError.blocked(Self.readOnlyMutationMessage))
+                }
+
+                let repoPath = await MainActor.run { self.selectedWorkspacePath }
+                guard !repoPath.isEmpty else {
+                    return .failure(ReadOnlyMutationError.blocked("No workspace selected."))
+                }
+
+                do {
+                    let accounts = try forgeAccountStore.listAccounts()
+                    guard let account = accounts.first else {
+                        return .failure(
+                            ReadOnlyMutationError.blocked(
+                                "No GitHub or GitLab account configured in Settings."
+                            )
+                        )
+                    }
+                    guard let token = try forgeAccountStore.loadToken(for: account) else {
+                        return .failure(
+                            ReadOnlyMutationError.blocked(
+                                "Missing forge token in Keychain for @\(account.username)."
+                            )
+                        )
+                    }
+
+                    let sourceBranch: String
+                    switch nativeGit.status(repoPath: repoPath) {
+                    case let .success(status) where !status.isDetached && !status.branch.isEmpty:
+                        sourceBranch = status.branch
+                    default:
+                        return .failure(
+                            ReadOnlyMutationError.blocked(
+                                "Unable to determine current branch for Pull Request creation."
+                            )
+                        )
+                    }
+
+                    let remoteOut = try await gitWorkerHost.runGitCLI(
+                        argv: ["remote", "get-url", "origin"],
+                        cwd: repoPath
+                    )
+                    guard remoteOut.exitCode == 0,
+                          let slug = Self.parseRemoteSlug(from: remoteOut.stdout)
+                    else {
+                        return .failure(
+                            ReadOnlyMutationError.blocked(
+                                "Unable to resolve 'origin' remote repository slug."
+                            )
+                        )
+                    }
+
+                    switch account.kind {
+                    case .github:
+                        let pr = try await githubClient.createPullRequest(
+                            owner: slug.owner,
+                            repo: slug.repo,
+                            title: title,
+                            head: sourceBranch,
+                            base: baseBranch,
+                            body: body,
+                            token: token
+                        )
+                        return .success(pr)
+
+                    case .gitlab:
+                        let mr = try await gitlabClient.createMergeRequest(
+                            hostURL: account.hostURL,
+                            projectIDOrPath: slug.fullPath,
+                            title: title,
+                            sourceBranch: sourceBranch,
+                            targetBranch: baseBranch,
+                            description: body,
+                            token: token,
+                            allowInsecureLocalLAN: account.hostURL.hasPrefix("http://")
+                        )
+                        return .success(mr)
+                    }
+                } catch {
+                    return .failure(error)
+                }
+            }
+        )
     }
 
     // MARK: - Helpers & Shell / Git / Agent Orchestration
@@ -355,9 +777,100 @@ struct RootIDEView: View {
         return URL(string: "http://127.0.0.1:\(port)/")
     }
 
+    private var defaultDetectedPreviewURLString: String {
+        if let port = detectedPorts.first(where: \.preview)?.defaultPort ?? detectedPorts.first?.defaultPort {
+            return "http://127.0.0.1:\(port)"
+        }
+        return "http://127.0.0.1:3000"
+    }
+
     private var selectedWorkspaceTitle: String {
         let name = URL(fileURLWithPath: selectedWorkspacePath).lastPathComponent
         return name.isEmpty ? "Shell" : name
+    }
+
+    private func makePaneDescriptor(for kind: PaneKind) -> PaneDescriptor {
+        switch kind {
+        case .terminal:
+            return PaneDescriptor(kind: .terminal, title: "Terminal")
+        case .chatACP:
+            return PaneDescriptor(kind: .chatACP, title: "Agent (Oh My Pi)")
+        case .editor:
+            return PaneDescriptor(kind: .editor, title: "Code Editor")
+        case .changes:
+            return PaneDescriptor(kind: .changes, title: "Changes")
+        case .browser:
+            return PaneDescriptor(
+                kind: .browser,
+                title: "Browser",
+                urlString: currentLoopbackURL?.absoluteString ?? defaultDetectedPreviewURLString
+            )
+        case .pages:
+            return PaneDescriptor(kind: .pages, title: "Pages")
+        }
+    }
+
+    private func reloadDetectedPorts(for workspacePath: String) {
+        guard !workspacePath.isEmpty else {
+            detectedPorts = []
+            return
+        }
+        let rootURL = URL(fileURLWithPath: workspacePath, isDirectory: true)
+        if let config = try? ConfigTomlParser.load(from: rootURL) {
+            detectedPorts = config.ports.values.sorted { $0.defaultPort < $1.defaultPort }
+        } else {
+            detectedPorts = []
+        }
+    }
+
+    private func exportCurrentWorkspace() async {
+        guard !isExportingWorkspace else { return }
+        isExportingWorkspace = true
+        defer { isExportingWorkspace = false }
+
+        let targetPath: String = {
+            if !selectedWorkspacePath.isEmpty {
+                return selectedWorkspacePath
+            }
+            return appGroupContainer.layoutURLs().repos.path
+        }()
+        let workspaceURL = URL(fileURLWithPath: targetPath, isDirectory: true)
+
+        do {
+            let zipURL = try workspaceExporter.exportWorkspaceToZIP(workspaceURL: workspaceURL)
+            exportedArchiveItem = ExportedArchiveItem(url: zipURL)
+        } catch {
+            alertMessage = "Workspace export failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func scheduleEntitlementExpiryRefresh() {
+        entitlementExpiryTask?.cancel()
+        entitlementExpiryTask = nil
+
+        let expirationDate: Date?
+        switch entitlementGate.status {
+        case let .activeTrial(_, exp, _), let .activeSubscription(_, exp, _):
+            expirationDate = exp
+        case .lifetimeUnlocked, .readAndExportOnly:
+            expirationDate = nil
+        }
+
+        guard let expirationDate else { return }
+
+        let rawDelay = max(1.0, expirationDate.timeIntervalSinceNow + 1.0)
+        let cappedDelay = min(rawDelay, 86_400.0)
+
+        entitlementExpiryTask = Task {
+            do {
+                try await Task.sleep(for: .seconds(cappedDelay))
+                guard !Task.isCancelled else { return }
+                await entitlementGate.refreshEntitlements()
+                scheduleEntitlementExpiryRefresh()
+            } catch {
+                // Task cancelled when status changed or view disappeared.
+            }
+        }
     }
 
     private func reloadLLMProviders() {
@@ -373,19 +886,47 @@ struct RootIDEView: View {
         if selectedWorkspacePath.isEmpty {
             selectedWorkspacePath = initialCwd
         }
+        reloadDetectedPorts(for: selectedWorkspacePath)
+
+        do {
+            database = try VibeArborDatabase(appGroupContainer: appGroupContainer)
+        } catch {
+            database = nil
+        }
 
         let cliRouter = InternalCLIRouter(
             appGroupContainer: appGroupContainer,
             sshKeyManager: sshKeyManager,
             terminalSessionsProvider: { [shellSessionManager] in
                 await shellSessionManager.listSessions()
+            },
+            panesHandler: { args, cwd in
+                await self.handlePanesCLI(args: args, cwd: cwd)
+            },
+            browserHandler: { args, cwd in
+                await self.handleBrowserCLI(args: args, cwd: cwd)
+            },
+            pagesHandler: { args, cwd in
+                await self.handlePagesCLI(args: args, cwd: cwd)
+            },
+            tasksHandler: { args, cwd in
+                await self.handleTasksCLI(args: args, cwd: cwd)
             }
         )
+        internalCLIRouter = cliRouter
+
+        let canExecute: @Sendable () async -> Bool = { [entitlementGate] in
+            await MainActor.run { entitlementGate.canExecute }
+        }
 
         let fallbackSandboxRoot = layout?.repos.path ?? initialCwd
         let baseRouter = CompositeExternalCommandRouter(
             internalCLIRouter: cliRouter,
-            gitHandler: { [gitWorkerHost, sshKeyManager] argv, cwd, _ in
+            gitHandler: { [gitWorkerHost, sshKeyManager, canExecute] argv, cwd, _ in
+                guard await canExecute() else {
+                    return (1, "", Self.readOnlyExecuteMessage)
+                }
+
                 let requiresNetworkCredentials = Self.isGitNetworkCommand(argv)
                 let preferredKey: SSHKeyMetadata?
                 let pem: String?
@@ -410,7 +951,11 @@ struct RootIDEView: View {
                     return (1, "", "Git worker error: \(error.localizedDescription)\n")
                 }
             },
-            bunHandler: { [bunWorkerHost] argv, cwd, _ in
+            bunHandler: { [bunWorkerHost, canExecute] argv, cwd, _ in
+                guard await canExecute() else {
+                    return (1, "", Self.readOnlyExecuteMessage)
+                }
+
                 await bunWorkerHost.ensureWorkerRunning()
                 let scopedSandbox = await MainActor.run {
                     self.resolveBunSandboxRoot(preferredPath: cwd, fallback: fallbackSandboxRoot, layout: layout)
@@ -431,29 +976,36 @@ struct RootIDEView: View {
             agentWorkerHost: agentWorkerHost,
             orchestratorProvider: { [liveOrchestratorBox] in
                 (liveOrchestratorBox.current.state, liveOrchestratorBox.current.mode)
-            }
+            },
+            canExecute: canExecute
         )
 
-        let bridge = NativeShellRuntimeBridge(
+        let nativeBridge = NativeShellRuntimeBridge(
             initialCwd: initialCwd,
             sandboxRoot: fallbackSandboxRoot,
             router: rootRouter
         )
-        _ = await shellSessionManager.createSession(title: "Main", initialCwd: initialCwd, bridge: bridge)
-        shellBridge = bridge
+        let gatedBridge = GatedShellRuntimeBridge(
+            underlying: nativeBridge,
+            initialCwd: initialCwd,
+            canExecute: canExecute
+        )
+        _ = await shellSessionManager.createSession(title: "Main", initialCwd: initialCwd, bridge: gatedBridge)
+        shellBridge = gatedBridge
 
         // Wire live out-of-process tools for ACPOrchestrator
         let wiredOrchestrator = ACPOrchestrator(
             llmClient: llmClient,
             permissionPolicy: permissionPolicy,
-            toolExecutor: { [agentWorkerHost, gitWorkerHost, bunWorkerHost] toolCall, worktreeRoot in
+            toolExecutor: { [agentWorkerHost, gitWorkerHost, bunWorkerHost, entitlementGate] toolCall, worktreeRoot in
                 try await Self.executeACPTool(
                     toolCall: toolCall,
                     worktreeRoot: worktreeRoot,
                     agentWorkerHost: agentWorkerHost,
                     gitWorkerHost: gitWorkerHost,
                     bunWorkerHost: bunWorkerHost,
-                    externalRouter: rootRouter
+                    externalRouter: rootRouter,
+                    entitlementGate: entitlementGate
                 )
             }
         )
@@ -483,9 +1035,23 @@ struct RootIDEView: View {
         agentWorkerHost: AgentWorkerHost,
         gitWorkerHost: GitWorkerHost,
         bunWorkerHost: BunWorkerHost,
-        externalRouter: ExternalCommandRouting
+        externalRouter: ExternalCommandRouting,
+        entitlementGate: EntitlementGate
     ) async throws -> ACPToolExecutionOutput {
         let kind = ACPOrchestrator.inferToolKind(from: toolCall.name)
+        let isAllowed = await MainActor.run {
+            entitlementGate.canMutate && entitlementGate.canExecute
+        }
+        guard isAllowed else {
+            return ACPToolExecutionOutput(
+                toolKind: kind,
+                title: toolCall.name,
+                outputSummary: Self.readOnlyAgentToolMessage,
+                diffPatch: nil,
+                status: "failed"
+            )
+        }
+
         let args = (try? JSONSerialization.jsonObject(with: Data(toolCall.argumentsJSON.utf8)) as? [String: Any]) ?? [:]
 
         switch kind {
@@ -609,6 +1175,10 @@ struct RootIDEView: View {
         account: ForgeAccount?,
         sshKey: SSHKeyMetadata?
     ) async throws {
+        guard entitlementGate.canMutate else {
+            throw ReadOnlyMutationError.blocked(Self.readOnlyMutationMessage)
+        }
+
         let layout = try appGroupContainer.prepareDirectoryLayout()
         let destinationURL = try WorkspacePathValidator.resolveValidatedChildDirectory(
             named: destinationName,
@@ -635,6 +1205,7 @@ struct RootIDEView: View {
                 userInfo: [NSLocalizedDescriptionKey: output.stderr.isEmpty ? output.stdout : output.stderr]
             )
         }
+        await fileProviderSyncNotifier.scheduleWorkingSetSignal()
     }
 
     private func createWorktree(
@@ -643,6 +1214,10 @@ struct RootIDEView: View {
         worktreeName: String,
         createBranch: Bool
     ) async throws {
+        guard entitlementGate.canMutate else {
+            throw ReadOnlyMutationError.blocked(Self.readOnlyMutationMessage)
+        }
+
         let layout = try appGroupContainer.prepareDirectoryLayout()
         let repoName = URL(fileURLWithPath: repoPath).lastPathComponent
         let repoWorktreesRoot = try WorkspacePathValidator.resolveValidatedChildDirectory(
@@ -675,6 +1250,7 @@ struct RootIDEView: View {
             )
         }
         selectedWorkspacePath = wtURL.path
+        await fileProviderSyncNotifier.scheduleWorkingSetSignal()
     }
 
     private func checkoutPRAsWorktree(
@@ -682,6 +1258,10 @@ struct RootIDEView: View {
         pullRequest: ForgePullRequest,
         account: ForgeAccount?
     ) async throws {
+        guard entitlementGate.canMutate else {
+            throw ReadOnlyMutationError.blocked(Self.readOnlyMutationMessage)
+        }
+
         let token = try account.flatMap { try forgeAccountStore.loadToken(for: $0) }
         let fetchResult = try await gitWorkerHost.runGitCLI(
             argv: ["fetch", "origin", pullRequest.sourceBranch],
@@ -702,6 +1282,733 @@ struct RootIDEView: View {
             worktreeName: "pr-\(pullRequest.number)",
             createBranch: false
         )
+    }
+
+    // MARK: - InternalCLIRouter M3 Handlers
+
+    private func handlePanesCLI(args: [String], cwd: String) async -> ShellExecutionResult {
+        let action = args.first?.lowercased() ?? "list"
+        let rest = Array(args.dropFirst())
+
+        return await MainActor.run {
+            switch action {
+            case "list":
+                let panes = SplitPaneTreeEngine.allPanes(in: workspaceLayout)
+                var lines = [
+                    "Panes (\(panes.count)) sidebarOpen=\(workspaceLayout.sidebar.open) sidebarFullScreen=\(workspaceLayout.sidebar.fullScreen):",
+                ]
+                for pane in panes {
+                    let marker = pane.id == focusedPaneID ? "*" : "-"
+                    lines.append("\(marker) \(pane.id.uuidString) | \(pane.kind.rawValue) | \(pane.title)")
+                }
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: lines.joined(separator: "\n") + "\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+
+            case "equalize":
+                workspaceLayout = SplitPaneTreeEngine.equalize(in: workspaceLayout)
+                return ShellExecutionResult(exitCode: 0, stdout: "Equalized splits.\n", stderr: "", updatedCwd: cwd)
+
+            case "sidebar":
+                let sub = rest.first?.lowercased() ?? "toggle"
+                switch sub {
+                case "show", "open":
+                    workspaceLayout = SplitPaneTreeEngine.setSidebar(in: workspaceLayout, open: true)
+                case "hide", "close":
+                    workspaceLayout = SplitPaneTreeEngine.setSidebar(in: workspaceLayout, open: false, fullScreen: false)
+                case "fullscreen":
+                    workspaceLayout = SplitPaneTreeEngine.setSidebar(in: workspaceLayout, open: true, fullScreen: true)
+                case "normal", "exit-fullscreen":
+                    workspaceLayout = SplitPaneTreeEngine.setSidebar(in: workspaceLayout, open: true, fullScreen: false)
+                case "toggle":
+                    workspaceLayout = SplitPaneTreeEngine.setSidebar(in: workspaceLayout, open: !workspaceLayout.sidebar.open)
+                default:
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Usage: panes sidebar <show|hide|fullscreen|normal|toggle>\n",
+                        updatedCwd: cwd
+                    )
+                }
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "Sidebar open=\(workspaceLayout.sidebar.open) fullScreen=\(workspaceLayout.sidebar.fullScreen)\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+
+            case "open":
+                let rawKind = rest.first?.lowercased() ?? "changes"
+                guard let kind = Self.parsePaneKind(rawKind) else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown pane kind '\(rawKind)'. Expected: changes|editor|browser|pages|terminal|agent\n",
+                        updatedCwd: cwd
+                    )
+                }
+                let targetArg = rest.dropFirst().first
+                let validatedURL: String? = if kind == .browser, let targetArg {
+                    (try? BrowserURLPolicy.validateAndNormalize(targetArg))?.absoluteString
+                } else {
+                    nil
+                }
+                if kind == .browser, targetArg != nil, validatedURL == nil {
+                    return ShellExecutionResult(
+                        exitCode: 1,
+                        stdout: "",
+                        stderr: "Disallowed or invalid browser URL.\n",
+                        updatedCwd: cwd
+                    )
+                }
+
+                let descriptor = makePaneDescriptor(for: kind)
+                let result = SplitPaneTreeEngine.openSidebarPane(
+                    in: workspaceLayout,
+                    kind: kind,
+                    title: descriptor.title,
+                    filePath: kind == .editor ? targetArg : nil,
+                    urlString: kind == .browser ? (validatedURL ?? descriptor.urlString) : nil,
+                    pageSlug: kind == .pages ? targetArg : nil
+                )
+                workspaceLayout = result.state
+                focusedPaneID = result.paneID
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "Opened \(kind.rawValue) pane \(result.paneID.uuidString)\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+
+            case "split":
+                let dirRaw = rest.first?.lowercased() ?? "right"
+                let direction: SplitInsertionDirection
+                let kindIndex: Int
+                if let parsed = Self.parseSplitDirection(dirRaw) {
+                    direction = parsed
+                    kindIndex = 1
+                } else {
+                    direction = .right
+                    kindIndex = 0
+                }
+                let kindRaw = rest.dropFirst(kindIndex).first?.lowercased() ?? "terminal"
+                guard let kind = Self.parsePaneKind(kindRaw) else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown pane kind '\(kindRaw)'\n",
+                        updatedCwd: cwd
+                    )
+                }
+                let newPane = makePaneDescriptor(for: kind)
+                if let targetID = focusedPaneID ?? workspaceLayout.tabs.first?.panes.first?.id {
+                    workspaceLayout = SplitPaneTreeEngine.split(
+                        in: workspaceLayout,
+                        paneID: targetID,
+                        direction: direction,
+                        newPane: newPane
+                    )
+                } else {
+                    let result = SplitPaneTreeEngine.newTab(in: workspaceLayout, pane: newPane)
+                    workspaceLayout = result.state
+                }
+                focusedPaneID = newPane.id
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "Split \(direction.rawValue) with \(kind.rawValue) pane \(newPane.id.uuidString)\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+
+            case "new-tab":
+                let inSidebar = rest.contains("--sidebar")
+                let nonFlags = rest.filter { !$0.hasPrefix("--") }
+                let kindRaw = nonFlags.first?.lowercased() ?? "terminal"
+                guard let kind = Self.parsePaneKind(kindRaw) else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown pane kind '\(kindRaw)'\n",
+                        updatedCwd: cwd
+                    )
+                }
+                let pane = makePaneDescriptor(for: kind)
+                let result = SplitPaneTreeEngine.newTab(in: workspaceLayout, pane: pane, inSidebar: inSidebar)
+                workspaceLayout = result.state
+                focusedPaneID = pane.id
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "Created tab \(result.tabID.uuidString) with pane \(pane.id.uuidString)\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+
+            case "close":
+                let explicitID = rest.first.flatMap(UUID.init(uuidString:))
+                guard let targetID = explicitID ?? focusedPaneID else {
+                    return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "No pane to close.\n", updatedCwd: cwd)
+                }
+                workspaceLayout = SplitPaneTreeEngine.close(in: workspaceLayout, paneID: targetID)
+                if focusedPaneID == targetID {
+                    focusedPaneID = SplitPaneTreeEngine.allPanes(in: workspaceLayout).first?.id
+                }
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "Closed pane \(targetID.uuidString)\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+
+            case "resize":
+                guard let first = rest.first else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Usage: panes resize [paneID] <ratio>\n",
+                        updatedCwd: cwd
+                    )
+                }
+                let targetID: UUID?
+                let ratioVal: Double?
+                if let parsedID = UUID(uuidString: first), rest.count >= 2 {
+                    targetID = parsedID
+                    ratioVal = Double(rest[1])
+                } else {
+                    targetID = focusedPaneID ?? workspaceLayout.tabs.first?.panes.first?.id
+                    ratioVal = Double(first)
+                }
+                guard let paneID = targetID, let ratio = ratioVal else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Usage: panes resize [paneID] <ratio>\n",
+                        updatedCwd: cwd
+                    )
+                }
+                workspaceLayout = SplitPaneTreeEngine.resize(in: workspaceLayout, paneID: paneID, ratio: ratio)
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "Resized pane \(paneID.uuidString) to \(ratio)\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+
+            case "swap":
+                guard rest.count >= 2,
+                      let paneA = UUID(uuidString: rest[0]),
+                      let paneB = UUID(uuidString: rest[1])
+                else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Usage: panes swap <paneA-uuid> <paneB-uuid>\n",
+                        updatedCwd: cwd
+                    )
+                }
+                workspaceLayout = SplitPaneTreeEngine.swap(in: workspaceLayout, paneA: paneA, paneB: paneB)
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "Swapped panes \(paneA.uuidString) and \(paneB.uuidString)\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+
+            default:
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unknown panes action '\(action)'\n",
+                    updatedCwd: cwd
+                )
+            }
+        }
+    }
+
+    private func handleBrowserCLI(args: [String], cwd: String) async -> ShellExecutionResult {
+        let action = args.first?.lowercased() ?? "list"
+        let rest = Array(args.dropFirst())
+
+        if ["open", "navigate", "eval", "screenshot"].contains(action) {
+            let canExecute = await MainActor.run { entitlementGate.canExecute }
+            guard canExecute else {
+                return ShellExecutionResult(
+                    exitCode: 1,
+                    stdout: "",
+                    stderr: Self.readOnlyExecuteMessage,
+                    updatedCwd: cwd
+                )
+            }
+        }
+
+        switch action {
+        case "list":
+            let output: String = await MainActor.run {
+                let panes = browserBridge.listPanes(workspaceID: activeWorkspaceID)
+                if panes.isEmpty {
+                    return "Browser panes: 0\n"
+                }
+                let lines = panes.map { pane in
+                    "- \(pane.paneID.uuidString) | \(pane.title) | \(pane.currentURL ?? "<none>") | lan=\(pane.allowLAN)"
+                }
+                return "Browser panes (\(panes.count)):\n" + lines.joined(separator: "\n") + "\n"
+            }
+            return ShellExecutionResult(exitCode: 0, stdout: output, stderr: "", updatedCwd: cwd)
+
+        case "open":
+            guard let urlArg = rest.first else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Usage: browser open <url> [--lan]\n",
+                    updatedCwd: cwd
+                )
+            }
+            let allowLAN = rest.contains("--lan")
+            return await MainActor.run {
+                do {
+                    let summary = try browserBridge.open(
+                        workspaceID: activeWorkspaceID,
+                        urlString: urlArg,
+                        allowLAN: allowLAN
+                    )
+                    return ShellExecutionResult(
+                        exitCode: 0,
+                        stdout: "Opened browser pane \(summary.paneID.uuidString) -> \(summary.currentURL ?? urlArg)\n",
+                        stderr: "",
+                        updatedCwd: cwd
+                    )
+                } catch {
+                    return ShellExecutionResult(
+                        exitCode: 1,
+                        stdout: "",
+                        stderr: "\(error.localizedDescription)\n",
+                        updatedCwd: cwd
+                    )
+                }
+            }
+
+        case "navigate":
+            guard !rest.isEmpty else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Usage: browser navigate [paneID] <url>\n",
+                    updatedCwd: cwd
+                )
+            }
+            return await MainActor.run {
+                do {
+                    let targetPaneID: UUID
+                    let urlString: String
+                    if rest.count >= 2, let parsed = UUID(uuidString: rest[0]) {
+                        targetPaneID = parsed
+                        urlString = rest[1]
+                    } else if let firstPane = browserBridge.listPanes(workspaceID: activeWorkspaceID).first {
+                        targetPaneID = firstPane.paneID
+                        urlString = rest[0]
+                    } else {
+                        return ShellExecutionResult(
+                            exitCode: 1,
+                            stdout: "",
+                            stderr: "No browser pane open in active workspace.\n",
+                            updatedCwd: cwd
+                        )
+                    }
+                    try browserBridge.navigate(workspaceID: activeWorkspaceID, paneID: targetPaneID, urlString: urlString)
+                    return ShellExecutionResult(
+                        exitCode: 0,
+                        stdout: "Navigated pane \(targetPaneID.uuidString) to \(urlString)\n",
+                        stderr: "",
+                        updatedCwd: cwd
+                    )
+                } catch {
+                    return ShellExecutionResult(
+                        exitCode: 1,
+                        stdout: "",
+                        stderr: "\(error.localizedDescription)\n",
+                        updatedCwd: cwd
+                    )
+                }
+            }
+
+        case "console":
+            let output: ShellExecutionResult = await MainActor.run {
+                let explicitID = rest.first.flatMap(UUID.init(uuidString:))
+                guard let paneID = explicitID ?? browserBridge.listPanes(workspaceID: activeWorkspaceID).first?.paneID else {
+                    return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "No browser pane available.\n", updatedCwd: cwd)
+                }
+                let logs = browserBridge.consoleLogs(workspaceID: activeWorkspaceID, paneID: paneID, maxLines: 100)
+                if logs.isEmpty {
+                    return ShellExecutionResult(exitCode: 0, stdout: "Console logs: 0\n", stderr: "", updatedCwd: cwd)
+                }
+                let formatted = logs.map { "[\($0.level.badgeText)] \($0.message)" }.joined(separator: "\n")
+                return ShellExecutionResult(exitCode: 0, stdout: formatted + "\n", stderr: "", updatedCwd: cwd)
+            }
+            return output
+
+        case "network":
+            let output: ShellExecutionResult = await MainActor.run {
+                let explicitID = rest.first.flatMap(UUID.init(uuidString:))
+                guard let paneID = explicitID ?? browserBridge.listPanes(workspaceID: activeWorkspaceID).first?.paneID else {
+                    return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "No browser pane available.\n", updatedCwd: cwd)
+                }
+                let logs = browserBridge.networkLogs(workspaceID: activeWorkspaceID, paneID: paneID, maxLines: 100)
+                if logs.isEmpty {
+                    return ShellExecutionResult(exitCode: 0, stdout: "Network logs: 0\n", stderr: "", updatedCwd: cwd)
+                }
+                let formatted = logs.map { entry in
+                    "\(entry.kind.rawValue.uppercased()) \(entry.method) \(entry.statusCode.map(String.init) ?? "-") \(entry.url)"
+                }.joined(separator: "\n")
+                return ShellExecutionResult(exitCode: 0, stdout: formatted + "\n", stderr: "", updatedCwd: cwd)
+            }
+            return output
+
+        case "eval":
+            guard !rest.isEmpty else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Usage: browser eval [paneID] <js-code>\n",
+                    updatedCwd: cwd
+                )
+            }
+            let resolved: (UUID, String, UUID)? = await MainActor.run {
+                let wsID = activeWorkspaceID
+                if rest.count >= 2, let parsed = UUID(uuidString: rest[0]) {
+                    return (wsID, rest.dropFirst().joined(separator: " "), parsed)
+                }
+                if let first = browserBridge.listPanes(workspaceID: wsID).first {
+                    return (wsID, rest.joined(separator: " "), first.paneID)
+                }
+                return nil
+            }
+            guard let (wsID, code, paneID) = resolved else {
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "No browser pane available.\n", updatedCwd: cwd)
+            }
+            guard BrowserURLPolicy.isAllowedReadOnlyAutomatedEval(code) else {
+                return ShellExecutionResult(
+                    exitCode: 1,
+                    stdout: "",
+                    stderr: "Blocked automated browser eval: only safe read-only DOM inspection expressions are permitted.\n",
+                    updatedCwd: cwd
+                )
+            }
+            do {
+                let result = try await browserBridge.evaluateJS(
+                    workspaceID: wsID,
+                    paneID: paneID,
+                    code: code,
+                    enforceAutomatedPolicy: true
+                )
+                return ShellExecutionResult(exitCode: 0, stdout: result + "\n", stderr: "", updatedCwd: cwd)
+            } catch {
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "\(error.localizedDescription)\n", updatedCwd: cwd)
+            }
+
+        case "screenshot":
+            let resolved: (UUID, UUID)? = await MainActor.run {
+                let explicitID = rest.first.flatMap(UUID.init(uuidString:))
+                guard let paneID = explicitID ?? browserBridge.listPanes(workspaceID: activeWorkspaceID).first?.paneID else {
+                    return nil
+                }
+                return (activeWorkspaceID, paneID)
+            }
+            guard let (wsID, paneID) = resolved else {
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "No browser pane available.\n", updatedCwd: cwd)
+            }
+            do {
+                let png = try await browserBridge.captureScreenshotPNG(workspaceID: wsID, paneID: paneID)
+                let layout = try appGroupContainer.prepareDirectoryLayout()
+                let outURL = layout.run.appendingPathComponent("browser-screenshot-\(Int(Date().timeIntervalSince1970)).png")
+                try png.write(to: outURL, options: .atomic)
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "Saved screenshot (\(png.count) bytes) to \(outURL.path)\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            } catch {
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "\(error.localizedDescription)\n", updatedCwd: cwd)
+            }
+
+        default:
+            return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Unknown browser action '\(action)'\n", updatedCwd: cwd)
+        }
+    }
+
+    private func handlePagesCLI(args: [String], cwd: String) async -> ShellExecutionResult {
+        let action = args.first?.lowercased() ?? "list"
+        let rest = Array(args.dropFirst())
+
+        switch action {
+        case "list":
+            let pages = localPageStore.listPages()
+            if pages.isEmpty {
+                return ShellExecutionResult(exitCode: 0, stdout: "Local pages: 0\n", stderr: "", updatedCwd: cwd)
+            }
+            let lines = pages.map { "- \($0.slug) | \($0.title) | \($0.directoryPath)" }
+            return ShellExecutionResult(
+                exitCode: 0,
+                stdout: "Local pages (\(pages.count)):\n" + lines.joined(separator: "\n") + "\n",
+                stderr: "",
+                updatedCwd: cwd
+            )
+
+        case "publish":
+            let canMutate = await MainActor.run { entitlementGate.canMutate }
+            guard canMutate else {
+                return ShellExecutionResult(
+                    exitCode: 1,
+                    stdout: "",
+                    stderr: "\(Self.readOnlyMutationMessage)\n",
+                    updatedCwd: cwd
+                )
+            }
+            guard rest.count >= 2 else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Usage: pages publish <slug> [title] <html>\n",
+                    updatedCwd: cwd
+                )
+            }
+            let slug = rest[0]
+            let title = rest.count >= 3 ? rest[1] : slug
+            let html = rest.count >= 3 ? rest.dropFirst(2).joined(separator: " ") : rest[1]
+            let wsID = await MainActor.run { activeWorkspaceID }
+            let db = await MainActor.run { database }
+            do {
+                let record = try localPageStore.publish(
+                    slug: slug,
+                    title: title,
+                    htmlContent: html,
+                    workspaceID: wsID
+                )
+                if let db {
+                    do {
+                        try await db.upsertLocalPage(record)
+                    } catch {
+                        Self.persistenceLogger.error(
+                            "Failed to persist local page '\(record.slug, privacy: .public)': \(error.localizedDescription, privacy: .public)"
+                        )
+                    }
+                }
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "Published page '\(record.slug)' at \(record.directoryPath)\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            } catch {
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "\(error.localizedDescription)\n", updatedCwd: cwd)
+            }
+
+        default:
+            return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Unknown pages action '\(action)'\n", updatedCwd: cwd)
+        }
+    }
+
+    private func handleTasksCLI(args: [String], cwd: String) async -> ShellExecutionResult {
+        let action = args.first?.lowercased() ?? "list"
+        let rest = Array(args.dropFirst())
+        let db = await MainActor.run { database }
+
+        guard let db else {
+            return ShellExecutionResult(
+                exitCode: 1,
+                stdout: "",
+                stderr: "VibeArborDatabase is unavailable.\n",
+                updatedCwd: cwd
+            )
+        }
+
+        do {
+            switch action {
+            case "list":
+                let tasks = try await db.listAllTasks()
+                if tasks.isEmpty {
+                    return ShellExecutionResult(exitCode: 0, stdout: "Tasks: 0\n", stderr: "", updatedCwd: cwd)
+                }
+                let lines = tasks.map { "- \($0.id.uuidString) | [\($0.status.rawValue)] \($0.title)" }
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "Tasks (\(tasks.count)):\n" + lines.joined(separator: "\n") + "\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+
+            case "create":
+                let canMutate = await MainActor.run { entitlementGate.canMutate }
+                guard canMutate else {
+                    return ShellExecutionResult(
+                        exitCode: 1,
+                        stdout: "",
+                        stderr: "\(Self.readOnlyMutationMessage)\n",
+                        updatedCwd: cwd
+                    )
+                }
+                let title = rest.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !title.isEmpty else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Usage: tasks create <title>\n",
+                        updatedCwd: cwd
+                    )
+                }
+                let project: ProjectRecord
+                if let existing = try await db.listProjects().first {
+                    project = existing
+                } else {
+                    let workspacePath = await MainActor.run { selectedWorkspacePath }
+                    let fallbackPath = workspacePath.isEmpty ? cwd : workspacePath
+                    let name = URL(fileURLWithPath: fallbackPath).lastPathComponent
+                    let created = ProjectRecord(
+                        name: name.isEmpty ? "default" : name,
+                        rootPath: fallbackPath,
+                        forgeKind: "local"
+                    )
+                    try await db.upsertProject(created)
+                    project = created
+                }
+
+                let task = TaskRecord(projectID: project.id, title: title)
+                try await db.upsertTask(task)
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "Created task \(task.id.uuidString) [\(task.status.rawValue)] \(task.title)\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+
+            case "update":
+                let canMutate = await MainActor.run { entitlementGate.canMutate }
+                guard canMutate else {
+                    return ShellExecutionResult(
+                        exitCode: 1,
+                        stdout: "",
+                        stderr: "\(Self.readOnlyMutationMessage)\n",
+                        updatedCwd: cwd
+                    )
+                }
+                guard rest.count >= 2,
+                      let taskID = UUID(uuidString: rest[0]),
+                      let status = Self.parseTaskStatus(rest[1])
+                else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Usage: tasks update <taskID> <todo|inProgress|done|blocked> [title...]\n",
+                        updatedCwd: cwd
+                    )
+                }
+                guard let existing = try await db.fetchTask(id: taskID) else {
+                    return ShellExecutionResult(
+                        exitCode: 1,
+                        stdout: "",
+                        stderr: "Task \(taskID.uuidString) not found.\n",
+                        updatedCwd: cwd
+                    )
+                }
+                let updatedTitle = rest.count >= 3 ? rest.dropFirst(2).joined(separator: " ") : existing.title
+                let updated = TaskRecord(
+                    id: existing.id,
+                    projectID: existing.projectID,
+                    workspaceID: existing.workspaceID,
+                    title: updatedTitle,
+                    description: existing.description,
+                    status: status,
+                    dependenciesJSON: existing.dependenciesJSON,
+                    updatedAt: Date()
+                )
+                try await db.upsertTask(updated)
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "Updated task \(updated.id.uuidString) -> [\(updated.status.rawValue)] \(updated.title)\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+
+            default:
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unknown tasks action '\(action)'\n",
+                    updatedCwd: cwd
+                )
+            }
+        } catch {
+            return ShellExecutionResult(
+                exitCode: 1,
+                stdout: "",
+                stderr: "\(error.localizedDescription)\n",
+                updatedCwd: cwd
+            )
+        }
+    }
+
+    private nonisolated static func parsePaneKind(_ raw: String) -> PaneKind? {
+        switch raw.lowercased() {
+        case "terminal", "term":
+            return .terminal
+        case "agent", "chat", "chatacp", "acp":
+            return .chatACP
+        case "editor", "code":
+            return .editor
+        case "changes", "diff", "git":
+            return .changes
+        case "browser", "web":
+            return .browser
+        case "pages", "page":
+            return .pages
+        default:
+            return nil
+        }
+    }
+
+    private nonisolated static func parseSplitDirection(_ raw: String) -> SplitInsertionDirection? {
+        switch raw.lowercased() {
+        case "left": return .left
+        case "right": return .right
+        case "up": return .up
+        case "down": return .down
+        default: return nil
+        }
+    }
+
+    private nonisolated static func parseTaskStatus(_ raw: String) -> TaskStatus? {
+        switch raw.lowercased() {
+        case "todo": return .todo
+        case "inprogress", "in_progress", "in-progress": return .inProgress
+        case "done": return .done
+        case "blocked": return .blocked
+        default: return nil
+        }
+    }
+
+    private nonisolated static func parseRemoteSlug(from rawRemoteURL: String) -> (owner: String, repo: String, fullPath: String)? {
+        let trimmed = rawRemoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let rawPath: String
+        if let url = URL(string: trimmed), url.scheme != nil {
+            rawPath = url.path
+        } else if let colonIdx = trimmed.firstIndex(of: ":") {
+            rawPath = String(trimmed[trimmed.index(after: colonIdx)...])
+        } else {
+            rawPath = trimmed
+        }
+
+        var cleaned = rawPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if cleaned.hasSuffix(".git") {
+            cleaned = String(cleaned.dropLast(4))
+        }
+        let segments = cleaned.split(separator: "/").map(String.init)
+        guard segments.count >= 2 else { return nil }
+        return (owner: segments[0], repo: segments[1], fullPath: segments.joined(separator: "/"))
     }
 
     // MARK: - M1 Automated Simulator Smoke Hook
@@ -1022,6 +2329,29 @@ struct RootIDEView: View {
         }
     }
 
+    // MARK: - M3 Automated Simulator Smoke Hook
+
+    private func runAutoM3SmokeIfRequested() async {
+        let context = M3SmokeContext(
+            appGroupContainer: appGroupContainer,
+            bunWorkerHost: bunWorkerHost,
+            entitlementGate: entitlementGate,
+            browserBridge: browserBridge,
+            diagnosticsService: diagnosticsService,
+            workspaceExporter: workspaceExporter,
+            localPageStore: localPageStore,
+            internalCLIRouter: internalCLIRouter,
+            activeWorkspaceID: activeWorkspaceID,
+            setSelectedSection: { destination in
+                selectedSection = destination
+            },
+            setActiveSmokeStatus: { status in
+                activeSmokeStatus = status
+            }
+        )
+        await M3SmokeRunner.runIfRequested(context: context)
+    }
+
     private enum SmokeFailure: LocalizedError {
         case step(String)
         var errorDescription: String? {
@@ -1030,6 +2360,69 @@ struct RootIDEView: View {
         }
     }
     #endif
+}
+
+private struct ExportedArchiveItem: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct ExportArchiveSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let archiveURL: URL
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 18) {
+                Image(systemName: "archivebox.fill")
+                    .font(.system(size: 44))
+                    .foregroundStyle(.tint)
+
+                Text("Workspace Exported")
+                    .font(.title2.bold())
+
+                Text(archiveURL.lastPathComponent)
+                    .font(.subheadline.monospaced())
+                    .multilineTextAlignment(.center)
+
+                Text(archiveURL.path)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .textSelection(.enabled)
+
+                ShareLink(item: archiveURL) {
+                    Label("Share or Save ZIP…", systemImage: "square.and.arrow.up")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent)
+                .padding(.top, 8)
+            }
+            .padding(24)
+            .frame(maxWidth: 460)
+            .navigationTitle("Export Workspace")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
+}
+
+private enum ReadOnlyMutationError: LocalizedError {
+    case blocked(String)
+
+    var errorDescription: String? {
+        if case let .blocked(message) = self {
+            return message
+        }
+        return nil
+    }
 }
 
 @MainActor
@@ -1041,17 +2434,69 @@ private final class LiveOrchestratorBox {
     }
 }
 
+private final class GatedShellRuntimeBridge: ShellRuntimeBridge, @unchecked Sendable {
+    private let underlying: any ShellRuntimeBridge
+    private let canExecute: @Sendable () async -> Bool
+    private let cwdLock = NSLock()
+    private var lastKnownCwd: String
+
+    init(
+        underlying: any ShellRuntimeBridge,
+        initialCwd: String,
+        canExecute: @escaping @Sendable () async -> Bool
+    ) {
+        self.underlying = underlying
+        self.lastKnownCwd = initialCwd
+        self.canExecute = canExecute
+    }
+
+    func version() async -> String {
+        await underlying.version()
+    }
+
+    func interrupt() async {
+        await underlying.interrupt()
+    }
+
+    func eval(_ commandLine: String) async -> ShellExecutionResult {
+        guard await canExecute() else {
+            let cwd = cwdLock.withLock { lastKnownCwd }
+            return ShellExecutionResult(
+                exitCode: 1,
+                stdout: "",
+                stderr: RootIDEView.readOnlyExecuteMessage,
+                updatedCwd: cwd
+            )
+        }
+        let result = await underlying.eval(commandLine)
+        if !result.updatedCwd.isEmpty {
+            cwdLock.withLock {
+                lastKnownCwd = result.updatedCwd
+            }
+        }
+        return result
+    }
+}
+
 private struct RootExternalCommandRouter: ExternalCommandRouting {
     let composite: CompositeExternalCommandRouter
     let agentWorkerHost: AgentWorkerHost
     let orchestratorProvider: @MainActor () -> (AgentSessionState, AgentInteractionMode)
+    let canExecute: @Sendable () async -> Bool
 
     func executeExternalCommand(
         argv: [String],
         cwd: String,
         stdin: String?
     ) async -> (exitCode: Int32, stdout: String, stderr: String) {
-        if argv.first?.lowercased() == "omp" {
+        let command = argv.first?.lowercased() ?? ""
+        if !InternalCLIRouter.handlesCommand(command) {
+            guard await canExecute() else {
+                return (1, "", RootIDEView.readOnlyExecuteMessage)
+            }
+        }
+
+        if command == "omp" {
             let sub = argv.dropFirst().first?.lowercased() ?? "status"
             switch sub {
             case "version", "--version", "-v":

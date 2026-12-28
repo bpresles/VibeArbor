@@ -1,0 +1,1190 @@
+import Darwin
+import Foundation
+import SwiftUI
+import UIKit
+import VibeArborContracts
+import VibeArborCore
+
+/// Lightweight native `UITextView`-backed code editor pane with line-number gutter,
+/// live syntax highlighting, worktree file browser, multi-tab management, completions,
+/// global workspace search, and TypeScript/JS/JSON diagnostics.
+public struct CodeEditorPaneView: View {
+    private let worktreePath: String
+    private let initialFilePath: String?
+    private let isReadOnly: Bool
+    private let diagnosticsService: TypeScriptDiagnosticsService
+    private let onSaveFile: (@MainActor (_ filePath: String, _ content: String) async throws -> Void)?
+
+    @State private var tabs: [EditorTabModel] = []
+    @State private var activeTabID: UUID?
+    @State private var buffers: [UUID: String] = [:]
+    @State private var diagnostics: [EditorDiagnostic] = []
+    @State private var completions: [EditorCompletionItem] = []
+    @State private var activePrefix: String = ""
+
+    @State private var showFileBrowser: Bool = false
+    @State private var showDiagnosticsPanel: Bool = true
+    @State private var showGlobalSearchSheet: Bool = false
+    @State private var workspaceFiles: [String] = []
+
+    @State private var searchQuery: String = ""
+    @State private var searchResults: [WorkspaceSearchMatch] = []
+    @State private var statusMessage: String?
+    @State private var errorMessage: String?
+
+    @State private var jumpRequest: EditorJumpRequest?
+    @State private var completionInsertRequest: EditorCompletionInsertRequest?
+    @State private var diagnosticsTask: Task<Void, Never>?
+
+    public init(
+        worktreePath: String,
+        initialFilePath: String? = nil,
+        isReadOnly: Bool = false,
+        diagnosticsService: TypeScriptDiagnosticsService = TypeScriptDiagnosticsService(),
+        onSaveFile: (@MainActor (_ filePath: String, _ content: String) async throws -> Void)? = nil
+    ) {
+        self.worktreePath = worktreePath
+        self.initialFilePath = initialFilePath
+        self.isReadOnly = isReadOnly
+        self.diagnosticsService = diagnosticsService
+        self.onSaveFile = onSaveFile
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            editorToolbar
+            Divider()
+
+            if !tabs.isEmpty {
+                editorTabBar
+                Divider()
+            }
+
+            if let errorMessage {
+                bannerRow(text: errorMessage, tint: .red, icon: "exclamationmark.triangle.fill") {
+                    self.errorMessage = nil
+                }
+                Divider()
+            } else if let statusMessage {
+                bannerRow(text: statusMessage, tint: .green, icon: "checkmark.circle.fill") {
+                    self.statusMessage = nil
+                }
+                Divider()
+            }
+
+            HStack(spacing: 0) {
+                if showFileBrowser {
+                    fileBrowserSidebar
+                        .frame(width: 220)
+                    Divider()
+                }
+
+                editorBody
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
+            if !isReadOnly && !completions.isEmpty && activeTab != nil {
+                Divider()
+                completionStrip
+            }
+
+            if showDiagnosticsPanel && !diagnostics.isEmpty {
+                Divider()
+                diagnosticsPanel
+            }
+        }
+        .background(Color(.systemBackground))
+        .onAppear {
+            refreshWorkspaceFiles()
+            if tabs.isEmpty, let initialFilePath {
+                openFile(atPath: initialFilePath)
+            }
+        }
+        .onDisappear {
+            diagnosticsTask?.cancel()
+        }
+        .sheet(isPresented: $showGlobalSearchSheet) {
+            globalSearchSheet
+        }
+    }
+
+    // MARK: - Active Tab Accessors
+
+    private var activeTab: EditorTabModel? {
+        guard let activeTabID else { return tabs.first }
+        return tabs.first(where: { $0.id == activeTabID }) ?? tabs.first
+    }
+
+    private var activeContentBinding: Binding<String> {
+        Binding(
+            get: {
+                guard let tab = activeTab else { return "" }
+                return buffers[tab.id] ?? ""
+            },
+            set: { newValue in
+                guard !isReadOnly, let tab = activeTab else { return }
+                buffers[tab.id] = newValue
+                markTabDirty(tab.id, isDirty: true)
+                scheduleDiagnostics(for: tab.filePath, content: newValue)
+            }
+        )
+    }
+
+    // MARK: - Toolbar & Tab Bar
+
+    private var editorToolbar: some View {
+        HStack(spacing: 8) {
+            Button {
+                if !showFileBrowser {
+                    refreshWorkspaceFiles()
+                }
+                showFileBrowser.toggle()
+            } label: {
+                Label("Files", systemImage: showFileBrowser ? "sidebar.left" : "folder")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Toggle Worktree File Browser")
+
+            if let tab = activeTab {
+                Text(relativeDisplayPath(for: tab.filePath))
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            } else {
+                Text("No file open")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            if isReadOnly {
+                Label("Read Only", systemImage: "lock.fill")
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule()
+                            .fill(Color.orange.opacity(0.15))
+                    )
+                    .foregroundStyle(.orange)
+            }
+
+            Button {
+                showGlobalSearchSheet = true
+            } label: {
+                Label("Search", systemImage: "magnifyingglass")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button {
+                showDiagnosticsPanel.toggle()
+            } label: {
+                let errors = diagnostics.filter { $0.severity == .error }.count
+                let warnings = diagnostics.filter { $0.severity == .warning }.count
+                HStack(spacing: 4) {
+                    Image(systemName: errors > 0 ? "xmark.octagon.fill" : "checkmark.seal")
+                        .foregroundStyle(errors > 0 ? .red : .secondary)
+                    Text("\(errors + warnings)")
+                        .font(.caption.monospacedDigit())
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Toggle Diagnostics Panel")
+
+            Button {
+                Task { await saveActiveTab() }
+            } label: {
+                Label("Save", systemImage: "square.and.arrow.down")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(isReadOnly || activeTab?.isDirty != true)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color(.secondarySystemBackground))
+    }
+
+    private var editorTabBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                ForEach(tabs) { tab in
+                    let isSelected = tab.id == activeTab?.id
+                    HStack(spacing: 6) {
+                        Button {
+                            selectTab(tab)
+                        } label: {
+                            HStack(spacing: 5) {
+                                if tab.isDirty {
+                                    Circle()
+                                        .fill(Color.orange)
+                                        .frame(width: 6, height: 6)
+                                }
+                                Text(tab.displayName)
+                                    .font(.caption.weight(isSelected ? .semibold : .regular))
+                                    .lineLimit(1)
+                            }
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            closeTab(tab.id)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(isSelected ? Color.accentColor.opacity(0.16) : Color(.tertiarySystemBackground))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: 1)
+                    )
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+        }
+        .background(Color(.secondarySystemBackground))
+    }
+
+    // MARK: - File Browser
+
+    private var fileBrowserSidebar: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Files")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    refreshWorkspaceFiles()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color(.secondarySystemBackground))
+
+            Divider()
+
+            if workspaceFiles.isEmpty {
+                Text("No readable files")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(workspaceFiles, id: \.self) { filePath in
+                    Button {
+                        openFile(atPath: filePath)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "doc.text")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Text(relativeDisplayPath(for: filePath))
+                                .font(.caption.monospaced())
+                                .lineLimit(1)
+                                .truncationMode(.head)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .listRowBackground(
+                        filePath == activeTab?.filePath
+                            ? Color.accentColor.opacity(0.12)
+                            : Color.clear
+                    )
+                }
+                .listStyle(.plain)
+            }
+        }
+        .background(Color(.systemBackground))
+    }
+
+    // MARK: - Editor Canvas
+
+    @ViewBuilder
+    private var editorBody: some View {
+        if let tab = activeTab {
+            NativeCodeTextViewRepresentable(
+                text: activeContentBinding,
+                activeTabID: tab.id,
+                filePath: tab.filePath,
+                isReadOnly: isReadOnly,
+                jumpRequest: $jumpRequest,
+                completionInsertRequest: $completionInsertRequest,
+                onCursorContextChanged: { line, prefix in
+                    updateCursorLine(tab.id, line: line)
+                    activePrefix = prefix
+                    if isReadOnly || prefix.isEmpty {
+                        completions = []
+                    } else {
+                        let content = buffers[tab.id] ?? ""
+                        completions = diagnosticsService.completions(
+                            for: prefix,
+                            in: content,
+                            filePath: tab.filePath
+                        )
+                    }
+                }
+            )
+            .id(tab.id)
+        } else {
+            VStack(spacing: 10) {
+                Image(systemName: "doc.text.magnifyingglass")
+                    .font(.largeTitle)
+                    .foregroundStyle(.secondary)
+                Text("Select a file from the worktree or run Global Search")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Button("Browse Worktree Files") {
+                    refreshWorkspaceFiles()
+                    showFileBrowser = true
+                }
+                .buttonStyle(.bordered)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    // MARK: - Completions & Diagnostics
+
+    private var completionStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(completions.prefix(16)) { item in
+                    Button {
+                        completionInsertRequest = EditorCompletionInsertRequest(
+                            prefixLength: activePrefix.utf16.count,
+                            insertText: item.insertText
+                        )
+                        completions = []
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(item.kind == "keyword" ? "K" : "S")
+                                .font(.caption2.weight(.bold).monospaced())
+                                .foregroundStyle(item.kind == "keyword" ? .pink : .teal)
+                            Text(item.label)
+                                .font(.caption.monospaced())
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(Color(.tertiarySystemBackground))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+        }
+        .background(Color(.secondarySystemBackground))
+    }
+
+    private var diagnosticsPanel: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Diagnostics (\(diagnostics.count))")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Hide") {
+                    showDiagnosticsPanel = false
+                }
+                .font(.caption)
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(Color(.secondarySystemBackground))
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(diagnostics) { item in
+                        Button {
+                            jumpRequest = EditorJumpRequest(line: item.line, column: item.column)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: item.severity.symbolName)
+                                    .font(.caption)
+                                    .foregroundStyle(item.severity.tintColor)
+                                Text("L\(item.line):\(item.column)")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Text(item.message)
+                                    .font(.caption)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                                Spacer()
+                                Text(item.source)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .frame(maxHeight: 130)
+        }
+        .background(Color(.systemBackground))
+    }
+
+    // MARK: - Global Search Sheet
+
+    private var globalSearchSheet: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    TextField("Search across workspace...", text: $searchQuery)
+                        .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .onSubmit {
+                            runGlobalSearch()
+                        }
+                    Button("Search") {
+                        runGlobalSearch()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(searchQuery.isEmpty)
+                }
+                .padding()
+
+                Divider()
+
+                if searchResults.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.title2)
+                            .foregroundStyle(.secondary)
+                        Text(searchQuery.isEmpty ? "Enter text to search workspace files" : "No matches found")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List(searchResults) { match in
+                        Button {
+                            openFile(atPath: match.filePath, jumpToLine: match.line)
+                            showGlobalSearchSheet = false
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text(relativeDisplayPath(for: match.filePath))
+                                        .font(.caption.weight(.semibold).monospaced())
+                                    Spacer()
+                                    Text("Line \(match.line)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Text(match.preview)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .listStyle(.plain)
+                }
+            }
+            .navigationTitle("Workspace Search")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") {
+                        showGlobalSearchSheet = false
+                    }
+                }
+            }
+        }
+    }
+
+    private func bannerRow(
+        text: String,
+        tint: Color,
+        icon: String,
+        onDismiss: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .foregroundStyle(tint)
+            Text(text)
+                .font(.caption)
+                .lineLimit(2)
+            Spacer()
+            Button {
+                onDismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(tint.opacity(0.1))
+    }
+
+    // MARK: - File Operations & Diagnostics
+
+    private func refreshWorkspaceFiles() {
+        workspaceFiles = WorktreeFileScanner.listFiles(inside: worktreePath)
+    }
+
+    private func openFile(atPath rawPath: String, jumpToLine: Int? = nil) {
+        guard let safePath = WorktreeFileScanner.resolveSafePath(rawPath, insideRoot: worktreePath) else {
+            errorMessage = "Blocked opening file outside worktree sandbox: \(rawPath)"
+            return
+        }
+
+        if let existing = tabs.first(where: { $0.filePath == safePath }) {
+            selectTab(existing)
+            if let jumpToLine {
+                jumpRequest = EditorJumpRequest(line: jumpToLine, column: 1)
+            }
+            return
+        }
+
+        guard let content = try? String(contentsOfFile: safePath, encoding: .utf8) else {
+            errorMessage = "Unable to read UTF-8 file: \(relativeDisplayPath(for: safePath))"
+            return
+        }
+
+        let displayName = URL(fileURLWithPath: safePath).lastPathComponent
+        let newTab = EditorTabModel(
+            filePath: safePath,
+            displayName: displayName,
+            isDirty: false,
+            cursorLine: jumpToLine ?? 1
+        )
+        tabs.append(newTab)
+        buffers[newTab.id] = content
+        activeTabID = newTab.id
+        errorMessage = nil
+        completions = []
+        runDiagnosticsNow(filePath: safePath, content: content)
+        if let jumpToLine {
+            jumpRequest = EditorJumpRequest(line: jumpToLine, column: 1)
+        }
+    }
+
+    private func selectTab(_ tab: EditorTabModel) {
+        activeTabID = tab.id
+        completions = []
+        let content = buffers[tab.id] ?? ""
+        runDiagnosticsNow(filePath: tab.filePath, content: content)
+    }
+
+    private func closeTab(_ tabID: UUID) {
+        tabs.removeAll { $0.id == tabID }
+        buffers.removeValue(forKey: tabID)
+        if activeTabID == tabID {
+            activeTabID = tabs.first?.id
+            if let next = activeTab {
+                runDiagnosticsNow(filePath: next.filePath, content: buffers[next.id] ?? "")
+            } else {
+                diagnostics = []
+                completions = []
+            }
+        }
+    }
+
+    private func markTabDirty(_ tabID: UUID, isDirty: Bool) {
+        guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
+        let existing = tabs[idx]
+        guard existing.isDirty != isDirty else { return }
+        tabs[idx] = EditorTabModel(
+            id: existing.id,
+            filePath: existing.filePath,
+            displayName: existing.displayName,
+            isDirty: isDirty,
+            cursorLine: existing.cursorLine
+        )
+    }
+
+    private func updateCursorLine(_ tabID: UUID, line: Int) {
+        guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
+        let existing = tabs[idx]
+        guard existing.cursorLine != line else { return }
+        tabs[idx] = EditorTabModel(
+            id: existing.id,
+            filePath: existing.filePath,
+            displayName: existing.displayName,
+            isDirty: existing.isDirty,
+            cursorLine: line
+        )
+    }
+
+    private func saveActiveTab() async {
+        guard !isReadOnly, let tab = activeTab else { return }
+        guard let safePath = WorktreeFileScanner.resolveSafePath(tab.filePath, insideRoot: worktreePath) else {
+            errorMessage = "Blocked saving outside worktree sandbox."
+            return
+        }
+        let content = buffers[tab.id] ?? ""
+        do {
+            if let onSaveFile {
+                try await onSaveFile(safePath, content)
+            } else {
+                try content.write(toFile: safePath, atomically: true, encoding: .utf8)
+            }
+            markTabDirty(tab.id, isDirty: false)
+            errorMessage = nil
+            statusMessage = "Saved \(tab.displayName)"
+            runDiagnosticsNow(filePath: safePath, content: content)
+        } catch {
+            errorMessage = "Save failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func scheduleDiagnostics(for filePath: String, content: String) {
+        diagnosticsTask?.cancel()
+        let service = diagnosticsService
+        diagnosticsTask = Task {
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled else { return }
+            let results = service.analyze(filePath: filePath, content: content)
+            guard !Task.isCancelled else { return }
+            diagnostics = results
+        }
+    }
+
+    private func runDiagnosticsNow(filePath: String, content: String) {
+        diagnosticsTask?.cancel()
+        diagnostics = diagnosticsService.analyze(filePath: filePath, content: content)
+    }
+
+    private func runGlobalSearch() {
+        searchResults = diagnosticsService.searchWorkspace(
+            rootPath: worktreePath,
+            query: searchQuery,
+            maxResults: 100
+        )
+    }
+
+    private func relativeDisplayPath(for filePath: String) -> String {
+        let rootPrefix = worktreePath.hasSuffix("/") ? worktreePath : worktreePath + "/"
+        if filePath.hasPrefix(rootPrefix) {
+            return String(filePath.dropFirst(rootPrefix.count))
+        }
+        if let canonicalRoot = WorktreeFileScanner.canonicalPath(for: worktreePath) {
+            let canonicalPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
+            if filePath.hasPrefix(canonicalPrefix) {
+                return String(filePath.dropFirst(canonicalPrefix.count))
+            }
+        }
+        return URL(fileURLWithPath: filePath).lastPathComponent
+    }
+}
+
+// MARK: - Helpers & Requests
+
+private struct EditorJumpRequest: Equatable {
+    let id = UUID()
+    let line: Int
+    let column: Int
+}
+
+private struct EditorCompletionInsertRequest: Equatable {
+    let id = UUID()
+    let prefixLength: Int
+    let insertText: String
+}
+
+private extension EditorDiagnosticSeverity {
+    var symbolName: String {
+        switch self {
+        case .error: "xmark.circle.fill"
+        case .warning: "exclamationmark.triangle.fill"
+        case .info: "info.circle.fill"
+        }
+    }
+
+    var tintColor: Color {
+        switch self {
+        case .error: .red
+        case .warning: .orange
+        case .info: .blue
+        }
+    }
+}
+
+// MARK: - Sandbox-Safe Worktree File Scanner
+
+private enum WorktreeFileScanner {
+    static func canonicalPath(for path: String) -> String? {
+        guard let cString = realpath(path, nil) else { return nil }
+        defer { free(cString) }
+        return String(cString: cString)
+    }
+
+    static func resolveSafePath(_ rawPath: String, insideRoot rootPath: String) -> String? {
+        guard let canonicalRoot = canonicalPath(for: rootPath),
+              let canonicalTarget = canonicalPath(for: rawPath)
+        else {
+            return nil
+        }
+        if canonicalTarget == canonicalRoot {
+            return canonicalTarget
+        }
+        let prefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
+        return canonicalTarget.hasPrefix(prefix) ? canonicalTarget : nil
+    }
+
+    static func listFiles(inside rootPath: String, limit: Int = 500) -> [String] {
+        guard let canonicalRoot = canonicalPath(for: rootPath) else { return [] }
+        let fileManager = FileManager.default
+        var results: [String] = []
+        var queue: [String] = [canonicalRoot]
+        var visitedDirs = Set<String>([canonicalRoot])
+
+        while !queue.isEmpty && results.count < limit {
+            let dir = queue.removeFirst()
+            guard let entries = try? fileManager.contentsOfDirectory(atPath: dir) else { continue }
+            for entry in entries.sorted() {
+                if results.count >= limit { break }
+                if entry == "node_modules" || entry == ".bun" { continue }
+                if entry == "objects" && URL(fileURLWithPath: dir).lastPathComponent == ".git" {
+                    continue
+                }
+                if entry == ".git" { continue }
+
+                let childPath = (dir as NSString).appendingPathComponent(entry)
+                var linkStat = stat()
+                guard lstat(childPath, &linkStat) == 0 else { continue }
+                let fileType = linkStat.st_mode & S_IFMT
+
+                if fileType == S_IFLNK {
+                    guard let resolved = resolveSafePath(childPath, insideRoot: canonicalRoot) else {
+                        continue
+                    }
+                    var targetStat = stat()
+                    guard stat(resolved, &targetStat) == 0 else { continue }
+                    let targetType = targetStat.st_mode & S_IFMT
+                    if targetType == S_IFDIR {
+                        if visitedDirs.insert(resolved).inserted {
+                            queue.append(resolved)
+                        }
+                    } else if targetType == S_IFREG {
+                        results.append(resolved)
+                    }
+                } else if fileType == S_IFDIR {
+                    if visitedDirs.insert(childPath).inserted {
+                        queue.append(childPath)
+                    }
+                } else if fileType == S_IFREG {
+                    results.append(childPath)
+                }
+            }
+        }
+
+        return results
+    }
+}
+
+// MARK: - Native UITextView + Synchronized Line Number Gutter
+
+private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
+    @Binding var text: String
+    let activeTabID: UUID?
+    let filePath: String
+    let isReadOnly: Bool
+    @Binding var jumpRequest: EditorJumpRequest?
+    @Binding var completionInsertRequest: EditorCompletionInsertRequest?
+    let onCursorContextChanged: @MainActor (Int, String) -> Void
+
+    init(
+        text: Binding<String>,
+        activeTabID: UUID? = nil,
+        filePath: String,
+        isReadOnly: Bool,
+        jumpRequest: Binding<EditorJumpRequest?>,
+        completionInsertRequest: Binding<EditorCompletionInsertRequest?>,
+        onCursorContextChanged: @escaping @MainActor (Int, String) -> Void
+    ) {
+        self._text = text
+        self.activeTabID = activeTabID
+        self.filePath = filePath
+        self.isReadOnly = isReadOnly
+        self._jumpRequest = jumpRequest
+        self._completionInsertRequest = completionInsertRequest
+        self.onCursorContextChanged = onCursorContextChanged
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> CodeEditorContainerView {
+        let container = CodeEditorContainerView()
+        let textView = container.textView
+        textView.delegate = context.coordinator
+        textView.isEditable = !isReadOnly
+        textView.isSelectable = true
+        textView.text = text
+        context.coordinator.lastSyncedText = text
+        context.coordinator.lastTabID = activeTabID
+        context.coordinator.applySyntaxHighlighting(in: container, forceFull: true)
+        container.gutterView.setNeedsDisplay()
+        return container
+    }
+
+    func updateUIView(_ container: CodeEditorContainerView, context: Context) {
+        context.coordinator.parent = self
+        context.coordinator.isSyncingFromSwiftUI = true
+        defer { context.coordinator.isSyncingFromSwiftUI = false }
+
+        let textView = container.textView
+        if textView.isEditable == isReadOnly {
+            textView.isEditable = !isReadOnly
+        }
+
+        let needsTextSync = text != context.coordinator.lastSyncedText
+            || context.coordinator.lastTabID != activeTabID
+        if needsTextSync && !context.coordinator.isApplyingInternalEdit {
+            let previousSelection = textView.selectedRange
+            if textView.text != text {
+                textView.text = text
+                let maxLoc = (text as NSString).length
+                let safeLoc = min(previousSelection.location, maxLoc)
+                textView.selectedRange = NSRange(location: safeLoc, length: 0)
+            }
+            context.coordinator.lastSyncedText = text
+            context.coordinator.lastTabID = activeTabID
+            context.coordinator.applySyntaxHighlighting(in: container, forceFull: true)
+            container.gutterView.setNeedsDisplay()
+        }
+
+        if let request = jumpRequest, context.coordinator.lastHandledJumpID != request.id {
+            context.coordinator.lastHandledJumpID = request.id
+            context.coordinator.jump(toLine: request.line, column: request.column, in: container)
+            Task { @MainActor in
+                jumpRequest = nil
+            }
+        }
+
+        if let insertRequest = completionInsertRequest,
+           context.coordinator.lastHandledInsertID != insertRequest.id
+        {
+            context.coordinator.lastHandledInsertID = insertRequest.id
+            let coordinator = context.coordinator
+            Task { @MainActor in
+                coordinator.insertCompletion(insertRequest, in: container)
+                completionInsertRequest = nil
+            }
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: NativeCodeTextViewRepresentable
+        var isApplyingInternalEdit = false
+        var isSyncingFromSwiftUI = false
+        var lastSyncedText: String = ""
+        var lastTabID: UUID?
+        var lastHandledJumpID: UUID?
+        var lastHandledInsertID: UUID?
+
+        init(parent: NativeCodeTextViewRepresentable) {
+            self.parent = parent
+        }
+
+        func textViewDidChange(_ textView: UITextView) {
+            guard !parent.isReadOnly, !isSyncingFromSwiftUI, !isApplyingInternalEdit else { return }
+            isApplyingInternalEdit = true
+            let updatedText = textView.text ?? ""
+            lastSyncedText = updatedText
+            parent.text = updatedText
+            if let container = textView.superview as? CodeEditorContainerView {
+                // Skip re-attributing textStorage while an IME/dictation marked-text session is active.
+                if textView.markedTextRange == nil {
+                    applySyntaxHighlighting(in: container, forceFull: false)
+                }
+                container.gutterView.setNeedsDisplay()
+            }
+            isApplyingInternalEdit = false
+            emitCursorContext(for: textView)
+        }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            guard !isSyncingFromSwiftUI, !isApplyingInternalEdit else { return }
+            emitCursorContext(for: textView)
+        }
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            guard let container = scrollView.superview as? CodeEditorContainerView else { return }
+            container.gutterView.setNeedsDisplay()
+            if (container.textView.text?.utf8.count ?? 0) > SyntaxHighlighter.maxFullHighlightByteCount {
+                applySyntaxHighlighting(in: container, forceFull: false)
+            }
+        }
+
+        func applySyntaxHighlighting(in container: CodeEditorContainerView, forceFull: Bool) {
+            let textView = container.textView
+            let selected = textView.selectedRange
+            let visibleRange: NSRange? = forceFull ? nil : visibleCharacterRange(in: textView)
+            SyntaxHighlighter.applyHighlighting(
+                to: textView.textStorage,
+                filePath: parent.filePath,
+                baseFont: CodeEditorContainerView.editorFont,
+                visibleRange: visibleRange
+            )
+            let total = (textView.text as NSString?)?.length ?? 0
+            let clampedLoc = min(selected.location, total)
+            let clampedLen = min(selected.length, max(0, total - clampedLoc))
+            textView.selectedRange = NSRange(location: clampedLoc, length: clampedLen)
+        }
+
+        func jump(toLine line: Int, column: Int, in container: CodeEditorContainerView) {
+            let textView = container.textView
+            let nsText = (textView.text ?? "") as NSString
+            var currentLine = 1
+            var offset = 0
+            while currentLine < max(1, line) && offset < nsText.length {
+                let lineRange = nsText.lineRange(for: NSRange(location: offset, length: 0))
+                offset = NSMaxRange(lineRange)
+                currentLine += 1
+            }
+            let targetLineRange = offset < nsText.length
+                ? nsText.lineRange(for: NSRange(location: offset, length: 0))
+                : NSRange(location: nsText.length, length: 0)
+            let colOffset = max(0, column - 1)
+            let finalOffset = min(nsText.length, min(NSMaxRange(targetLineRange), offset + colOffset))
+            let range = NSRange(location: finalOffset, length: 0)
+            textView.selectedRange = range
+            textView.scrollRangeToVisible(range)
+            container.gutterView.setNeedsDisplay()
+        }
+
+        func insertCompletion(
+            _ request: EditorCompletionInsertRequest,
+            in container: CodeEditorContainerView
+        ) {
+            guard !parent.isReadOnly else { return }
+            let textView = container.textView
+            let currentText = (textView.text ?? "") as NSString
+            let caret = min(max(0, textView.selectedRange.location), currentText.length)
+            let replaceStart = max(0, caret - max(0, request.prefixLength))
+
+            isApplyingInternalEdit = true
+            if let startPos = textView.position(from: textView.beginningOfDocument, offset: replaceStart),
+               let endPos = textView.position(from: textView.beginningOfDocument, offset: caret),
+               let textRange = textView.textRange(from: startPos, to: endPos)
+            {
+                textView.replace(textRange, withText: request.insertText)
+            } else {
+                let replaceRange = NSRange(location: replaceStart, length: caret - replaceStart)
+                let updated = currentText.replacingCharacters(in: replaceRange, with: request.insertText)
+                textView.text = updated
+            }
+
+            let updatedText = textView.text ?? ""
+            let maxCaret = (updatedText as NSString).length
+            let newCaret = min(replaceStart + (request.insertText as NSString).length, maxCaret)
+            textView.selectedRange = NSRange(location: newCaret, length: 0)
+            lastSyncedText = updatedText
+            parent.text = updatedText
+            isApplyingInternalEdit = false
+
+            if textView.markedTextRange == nil {
+                applySyntaxHighlighting(in: container, forceFull: false)
+            }
+            container.gutterView.setNeedsDisplay()
+            emitCursorContext(for: textView)
+        }
+
+        private func emitCursorContext(for textView: UITextView) {
+            let nsText = (textView.text ?? "") as NSString
+            let caret = min(textView.selectedRange.location, nsText.length)
+            let prefixSubstring = nsText.substring(to: caret)
+            let line = prefixSubstring.reduce(into: 1) { count, char in
+                if char == "\n" { count += 1 }
+            }
+
+            var wordPrefix = ""
+            for scalar in prefixSubstring.unicodeScalars.reversed() {
+                if CharacterSet.alphanumerics.contains(scalar) || scalar == "_" || scalar == "$" {
+                    wordPrefix.unicodeScalars.insert(scalar, at: wordPrefix.unicodeScalars.startIndex)
+                } else {
+                    break
+                }
+            }
+            parent.onCursorContextChanged(line, wordPrefix)
+        }
+
+        private func visibleCharacterRange(in textView: UITextView) -> NSRange? {
+            let layoutManager = textView.layoutManager
+            let visibleRect = CGRect(
+                origin: textView.contentOffset,
+                size: textView.bounds.size
+            )
+            let glyphRange = layoutManager.glyphRange(
+                forBoundingRect: visibleRect,
+                in: textView.textContainer
+            )
+            return layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+        }
+    }
+}
+
+private final class CodeEditorContainerView: UIView {
+    static let editorFont = UIFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
+    static let gutterFont = UIFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+    private static let gutterWidth: CGFloat = 46
+
+    let gutterView: LineNumberGutterView
+    let textView: UITextView
+
+    override init(frame: CGRect) {
+        self.textView = UITextView(frame: .zero)
+        self.gutterView = LineNumberGutterView(textView: textView)
+        super.init(frame: frame)
+
+        backgroundColor = .systemBackground
+
+        textView.font = Self.editorFont
+        textView.textColor = .label
+        textView.backgroundColor = .systemBackground
+        textView.autocapitalizationType = .none
+        textView.autocorrectionType = .no
+        textView.smartQuotesType = .no
+        textView.smartDashesType = .no
+        textView.smartInsertDeleteType = .no
+        textView.spellCheckingType = .no
+        textView.keyboardDismissMode = .interactive
+        textView.alwaysBounceVertical = true
+        textView.textContainerInset = UIEdgeInsets(top: 10, left: 6, bottom: 20, right: 10)
+        textView.translatesAutoresizingMaskIntoConstraints = false
+
+        gutterView.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(gutterView)
+        addSubview(textView)
+
+        NSLayoutConstraint.activate([
+            gutterView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            gutterView.topAnchor.constraint(equalTo: topAnchor),
+            gutterView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            gutterView.widthAnchor.constraint(equalToConstant: Self.gutterWidth),
+
+            textView.leadingAnchor.constraint(equalTo: gutterView.trailingAnchor),
+            textView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            textView.topAnchor.constraint(equalTo: topAnchor),
+            textView.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
+private final class LineNumberGutterView: UIView {
+    private weak var textView: UITextView?
+
+    init(textView: UITextView) {
+        self.textView = textView
+        super.init(frame: .zero)
+        backgroundColor = .secondarySystemBackground
+        contentMode = .redraw
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard let context = UIGraphicsGetCurrentContext(),
+              let textView
+        else { return }
+
+        UIColor.secondarySystemBackground.setFill()
+        context.fill(rect)
+
+        UIColor.separator.setFill()
+        context.fill(CGRect(x: bounds.width - 0.5, y: 0, width: 0.5, height: bounds.height))
+
+        let layoutManager = textView.layoutManager
+        let textContainer = textView.textContainer
+        let nsText = (textView.text ?? "") as NSString
+        let offsetY = textView.textContainerInset.top - textView.contentOffset.y
+
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: CodeEditorContainerView.gutterFont,
+            .foregroundColor: UIColor.secondaryLabel,
+        ]
+
+        let visibleRect = CGRect(origin: textView.contentOffset, size: textView.bounds.size)
+        let visibleGlyphRange = layoutManager.glyphRange(forBoundingRect: visibleRect, in: textContainer)
+        let visibleCharRange = layoutManager.characterRange(forGlyphRange: visibleGlyphRange, actualGlyphRange: nil)
+
+        var lineNumber = 1
+        var scanIndex = 0
+        while scanIndex < visibleCharRange.location && scanIndex < nsText.length {
+            if nsText.character(at: scanIndex) == 0x0A {
+                lineNumber += 1
+            }
+            scanIndex += 1
+        }
+
+        if nsText.length == 0 {
+            drawLineNumber(1, atY: offsetY + 1, attributes: attributes)
+            return
+        }
+
+        var charIndex = nsText.lineRange(for: NSRange(location: min(visibleCharRange.location, max(0, nsText.length - 1)), length: 0)).location
+        if charIndex < visibleCharRange.location && charIndex > 0 {
+            // Recompute exact line number at the start of the first visible line.
+            lineNumber = 1
+            for i in 0..<charIndex where nsText.character(at: i) == 0x0A {
+                lineNumber += 1
+            }
+        }
+
+        let maxVisibleChar = NSMaxRange(visibleCharRange)
+        while charIndex < nsText.length && charIndex <= maxVisibleChar {
+            let lineRange = nsText.lineRange(for: NSRange(location: charIndex, length: 0))
+            let glyphIndex = layoutManager.glyphIndexForCharacter(at: lineRange.location)
+            var lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
+            lineRect.origin.y += offsetY
+
+            if lineRect.maxY >= 0 && lineRect.minY <= bounds.height {
+                drawLineNumber(lineNumber, atY: lineRect.origin.y + 1, attributes: attributes)
+            }
+
+            charIndex = NSMaxRange(lineRange)
+            lineNumber += 1
+        }
+    }
+
+    private func drawLineNumber(_ number: Int, atY y: CGFloat, attributes: [NSAttributedString.Key: Any]) {
+        let label = "\(number)" as NSString
+        let size = label.size(withAttributes: attributes)
+        let drawPoint = CGPoint(x: bounds.width - size.width - 8, y: y)
+        label.draw(at: drawPoint, withAttributes: attributes)
+    }
+}

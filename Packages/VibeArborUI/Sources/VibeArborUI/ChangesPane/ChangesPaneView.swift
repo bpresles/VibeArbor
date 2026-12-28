@@ -1,0 +1,686 @@
+import Foundation
+import SwiftUI
+import VibeArborContracts
+
+/// Working-tree Git status, colored unified diff viewer, staging/commit/push actions,
+/// and Pull/Merge Request creation sheet (strictly excluding graphical inter-worktree merge UI).
+public struct ChangesPaneView: View {
+    private let isReadOnly: Bool
+    private let defaultBaseBranch: String
+    private let onRefresh: @Sendable () async -> (GitRepoStatus?, [GitDiffEntry], String?)
+    private let onStageAll: @Sendable () async -> String?
+    private let onCommit: @Sendable (_ message: String) async -> String?
+    private let onPush: @Sendable () async -> String?
+    private let onCreatePR: @Sendable (_ title: String, _ body: String, _ baseBranch: String) async -> Result<ForgePullRequest, Error>
+
+    @State private var status: GitRepoStatus?
+    @State private var diffs: [GitDiffEntry] = []
+    @State private var selectedFilePath: String?
+    @State private var commitMessage: String = ""
+
+    @State private var isBusy: Bool = false
+    @State private var statusBanner: String?
+    @State private var errorBanner: String?
+    @State private var createdPullRequest: ForgePullRequest?
+
+    @State private var showCreatePRSheet: Bool = false
+    @State private var prTitle: String = ""
+    @State private var prBody: String = ""
+    @State private var prBaseBranch: String = ""
+    @State private var isCreatingPR: Bool = false
+    @State private var prSheetError: String?
+
+    public init(
+        isReadOnly: Bool = false,
+        defaultBaseBranch: String = "main",
+        onRefresh: @escaping @Sendable () async -> (GitRepoStatus?, [GitDiffEntry], String?),
+        onStageAll: @escaping @Sendable () async -> String?,
+        onCommit: @escaping @Sendable (_ message: String) async -> String?,
+        onPush: @escaping @Sendable () async -> String?,
+        onCreatePR: @escaping @Sendable (_ title: String, _ body: String, _ baseBranch: String) async -> Result<ForgePullRequest, Error>
+    ) {
+        self.isReadOnly = isReadOnly
+        self.defaultBaseBranch = defaultBaseBranch
+        self.onRefresh = onRefresh
+        self.onStageAll = onStageAll
+        self.onCommit = onCommit
+        self.onPush = onPush
+        self.onCreatePR = onCreatePR
+        self._prBaseBranch = State(initialValue: defaultBaseBranch)
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            headerToolbar
+            Divider()
+
+            if isReadOnly {
+                readOnlyNoticeBanner
+                Divider()
+            }
+
+            if let errorBanner {
+                bannerView(text: errorBanner, tint: .red, icon: "exclamationmark.triangle.fill") {
+                    self.errorBanner = nil
+                }
+                Divider()
+            } else if let statusBanner {
+                bannerView(text: statusBanner, tint: .green, icon: "checkmark.circle.fill") {
+                    self.statusBanner = nil
+                }
+                Divider()
+            }
+
+            if let createdPullRequest {
+                createdPRBanner(createdPullRequest)
+                Divider()
+            }
+
+            GeometryReader { geometry in
+                if geometry.size.width >= 620 {
+                    HStack(spacing: 0) {
+                        fileListPane
+                            .frame(width: min(280, max(210, geometry.size.width * 0.3)))
+                        Divider()
+                        diffDetailPane
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                } else {
+                    VStack(spacing: 0) {
+                        compactFilePicker
+                        Divider()
+                        diffDetailPane
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+            }
+
+            Divider()
+            commitAndGitActionBar
+        }
+        .background(Color(.systemBackground))
+        .task {
+            await performRefresh()
+        }
+        .sheet(isPresented: $showCreatePRSheet) {
+            createPRSheet
+        }
+    }
+
+    // MARK: - Header Toolbar
+
+    private var headerToolbar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.triangle.branch")
+                .foregroundStyle(.secondary)
+
+            if let status {
+                Text(status.isDetached ? "HEAD detached" : status.branch)
+                    .font(.subheadline.weight(.semibold).monospaced())
+                    .lineLimit(1)
+
+                if let oid = status.headOID, !oid.isEmpty {
+                    Text(String(oid.prefix(7)))
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Text("Changes")
+                    .font(.subheadline.weight(.semibold))
+            }
+
+            let changeCount = status?.changes.count ?? diffs.count
+            Text("\(changeCount) changed")
+                .font(.caption2.weight(.medium))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(
+                    Capsule()
+                        .fill(Color(.tertiarySystemBackground))
+                )
+                .foregroundStyle(.secondary)
+
+            Spacer()
+
+            Button {
+                Task { await performRefresh() }
+            } label: {
+                if isBusy {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(isBusy)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color(.secondarySystemBackground))
+    }
+
+    private var readOnlyNoticeBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "lock.fill")
+                .foregroundStyle(.orange)
+            Text("Read & Export Only — Git status and unified diffs remain viewable; stage, commit, push, and PR creation are disabled.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.1))
+    }
+
+    // MARK: - File List & Picker
+
+    private var allFilePaths: [String] {
+        var seen = Set<String>()
+        var paths: [String] = []
+        for change in status?.changes ?? [] where seen.insert(change.path).inserted {
+            paths.append(change.path)
+        }
+        for diff in diffs where seen.insert(diff.path).inserted {
+            paths.append(diff.path)
+        }
+        return paths
+    }
+
+    private var filteredDiffs: [GitDiffEntry] {
+        guard let selectedFilePath else { return diffs }
+        return diffs.filter { $0.path == selectedFilePath }
+    }
+
+    private var fileListPane: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Changed Files")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if selectedFilePath != nil {
+                    Button("Show All") {
+                        selectedFilePath = nil
+                    }
+                    .font(.caption)
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color(.secondarySystemBackground))
+
+            Divider()
+
+            if allFilePaths.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
+                    Text("Working tree clean")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List {
+                    Button {
+                        selectedFilePath = nil
+                    } label: {
+                        HStack {
+                            Label("All Changed Files", systemImage: "doc.on.doc")
+                                .font(.caption.weight(selectedFilePath == nil ? .semibold : .regular))
+                            Spacer()
+                            Text("\(diffs.count)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .listRowBackground(selectedFilePath == nil ? Color.accentColor.opacity(0.12) : Color.clear)
+
+                    ForEach(allFilePaths, id: \.self) { path in
+                        let change = status?.changes.first(where: { $0.path == path })
+                        let diff = diffs.first(where: { $0.path == path })
+                        Button {
+                            selectedFilePath = path
+                        } label: {
+                            HStack(spacing: 6) {
+                                if let change {
+                                    statusBadge(for: change)
+                                }
+                                Text(path)
+                                    .font(.caption.monospaced())
+                                    .lineLimit(1)
+                                    .truncationMode(.head)
+                                Spacer()
+                                if let diff {
+                                    HStack(spacing: 4) {
+                                        Text("+\(diff.additions)")
+                                            .foregroundStyle(.green)
+                                        Text("-\(diff.deletions)")
+                                            .foregroundStyle(.red)
+                                    }
+                                    .font(.caption2.monospacedDigit())
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .listRowBackground(selectedFilePath == path ? Color.accentColor.opacity(0.12) : Color.clear)
+                    }
+                }
+                .listStyle(.plain)
+            }
+        }
+        .background(Color(.systemBackground))
+    }
+
+    private var compactFilePicker: some View {
+        HStack(spacing: 8) {
+            Text("Filter:")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Picker("File", selection: $selectedFilePath) {
+                Text("All Files (\(diffs.count))").tag(String?.none)
+                ForEach(allFilePaths, id: \.self) { path in
+                    Text(path).tag(Optional(path))
+                }
+            }
+            .pickerStyle(.menu)
+            Spacer()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Color(.secondarySystemBackground))
+    }
+
+    private func statusBadge(for change: GitFileChange) -> some View {
+        let (code, color): (String, Color) = switch change.status {
+        case .added: ("A", .green)
+        case .modified: ("M", .orange)
+        case .deleted: ("D", .red)
+        case .renamed: ("R", .blue)
+        case .untracked: ("?", .teal)
+        case .conflicted: ("!", .purple)
+        }
+        return HStack(spacing: 2) {
+            Text(code)
+                .font(.caption2.weight(.bold).monospaced())
+                .foregroundStyle(color)
+            if change.staged {
+                Circle()
+                    .fill(Color.green)
+                    .frame(width: 5, height: 5)
+            }
+        }
+    }
+
+    // MARK: - Unified Diff Viewer
+
+    private var diffDetailPane: some View {
+        ScrollView {
+            if filteredDiffs.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "text.alignleft")
+                        .font(.largeTitle)
+                        .foregroundStyle(.secondary)
+                    Text(allFilePaths.isEmpty ? "No uncommitted changes" : "No unified diff patch for selection")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 220)
+            } else {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    ForEach(filteredDiffs) { entry in
+                        DiffFileCard(entry: entry)
+                    }
+                }
+                .padding(10)
+            }
+        }
+        .background(Color(.systemBackground))
+    }
+
+    // MARK: - Commit & Git Actions
+
+    private var commitAndGitActionBar: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                TextField("Commit message...", text: $commitMessage)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(isReadOnly || isBusy)
+
+                Button("Stage All") {
+                    Task { await performStageAll() }
+                }
+                .buttonStyle(.bordered)
+                .disabled(isReadOnly || isBusy)
+
+                Button("Commit") {
+                    Task { await performCommit() }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isReadOnly || isBusy || commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                Button("Push") {
+                    Task { await performPush() }
+                }
+                .buttonStyle(.bordered)
+                .disabled(isReadOnly || isBusy)
+
+                Button {
+                    if prTitle.isEmpty {
+                        let firstLine = commitMessage
+                            .split(separator: "\n", maxSplits: 1)
+                            .first
+                            .map(String.init) ?? ""
+                        prTitle = firstLine
+                    }
+                    if prBaseBranch.isEmpty {
+                        prBaseBranch = defaultBaseBranch
+                    }
+                    prSheetError = nil
+                    showCreatePRSheet = true
+                } label: {
+                    Label("Create PR", systemImage: "arrow.triangle.pull")
+                }
+                .buttonStyle(.bordered)
+                .disabled(isReadOnly || isBusy)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color(.secondarySystemBackground))
+    }
+
+    // MARK: - Create PR Sheet
+
+    private var createPRSheet: some View {
+        NavigationStack {
+            Form {
+                Section("Pull Request Details") {
+                    TextField("Title", text: $prTitle)
+                    TextField("Base branch (e.g. main)", text: $prBaseBranch)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                }
+
+                Section("Description") {
+                    TextEditor(text: $prBody)
+                        .frame(minHeight: 110)
+                }
+
+                if let prSheetError {
+                    Section {
+                        Label(prSheetError, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .navigationTitle("Create Pull Request")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        showCreatePRSheet = false
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        Task { await submitCreatePR() }
+                    } label: {
+                        if isCreatingPR {
+                            ProgressView()
+                        } else {
+                            Text("Create PR")
+                        }
+                    }
+                    .disabled(
+                        isReadOnly
+                            || isCreatingPR
+                            || prTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || prBaseBranch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+                }
+            }
+        }
+    }
+
+    private func createdPRBanner(_ pr: ForgePullRequest) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.seal.fill")
+                .foregroundStyle(.green)
+            Text("PR #\(pr.number): \(pr.title) (\(pr.sourceBranch) -> \(pr.targetBranch))")
+                .font(.caption.weight(.medium))
+                .lineLimit(1)
+            Spacer()
+            if let url = URL(string: pr.webURL) {
+                Link("Open", destination: url)
+                    .font(.caption.weight(.semibold))
+            }
+            Button {
+                createdPullRequest = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.green.opacity(0.1))
+    }
+
+    private func bannerView(
+        text: String,
+        tint: Color,
+        icon: String,
+        onDismiss: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .foregroundStyle(tint)
+            Text(text)
+                .font(.caption)
+                .lineLimit(2)
+            Spacer()
+            Button {
+                onDismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(tint.opacity(0.1))
+    }
+
+    // MARK: - Async Action Drivers
+
+    private func performRefresh() async {
+        isBusy = true
+        defer { isBusy = false }
+        let (newStatus, newDiffs, error) = await onRefresh()
+        status = newStatus
+        diffs = newDiffs
+        if let selectedFilePath, !allFilePaths.contains(selectedFilePath) {
+            self.selectedFilePath = nil
+        }
+        if let error, !error.isEmpty {
+            errorBanner = error
+        } else {
+            errorBanner = nil
+        }
+    }
+
+    private func performStageAll() async {
+        guard !isReadOnly else { return }
+        isBusy = true
+        if let error = await onStageAll() {
+            errorBanner = error
+            isBusy = false
+            return
+        }
+        statusBanner = "Staged all changes"
+        isBusy = false
+        await performRefresh()
+    }
+
+    private func performCommit() async {
+        guard !isReadOnly else { return }
+        let trimmed = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        isBusy = true
+        if let error = await onCommit(trimmed) {
+            errorBanner = error
+            isBusy = false
+            return
+        }
+        commitMessage = ""
+        statusBanner = "Committed changes"
+        isBusy = false
+        await performRefresh()
+    }
+
+    private func performPush() async {
+        guard !isReadOnly else { return }
+        isBusy = true
+        defer { isBusy = false }
+        if let error = await onPush() {
+            errorBanner = error
+            return
+        }
+        errorBanner = nil
+        statusBanner = "Pushed to remote"
+    }
+
+    private func submitCreatePR() async {
+        guard !isReadOnly else { return }
+        let title = prTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = prBaseBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty, !base.isEmpty else { return }
+
+        isCreatingPR = true
+        defer { isCreatingPR = false }
+
+        let result = await onCreatePR(title, prBody, base)
+        switch result {
+        case let .success(pr):
+            createdPullRequest = pr
+            prSheetError = nil
+            showCreatePRSheet = false
+            statusBanner = "Created PR #\(pr.number)"
+        case let .failure(error):
+            prSheetError = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - Unified Diff File Card
+
+private struct DiffFileCard: View {
+    let entry: GitDiffEntry
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "doc.plaintext")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let oldPath = entry.oldPath, oldPath != entry.path {
+                    Text("\(oldPath) -> \(entry.path)")
+                        .font(.caption.weight(.semibold).monospaced())
+                        .lineLimit(1)
+                } else {
+                    Text(entry.path)
+                        .font(.caption.weight(.semibold).monospaced())
+                        .lineLimit(1)
+                }
+                Spacer()
+                HStack(spacing: 6) {
+                    Text("+\(entry.additions)")
+                        .foregroundStyle(.green)
+                    Text("-\(entry.deletions)")
+                        .foregroundStyle(.red)
+                }
+                .font(.caption2.weight(.semibold).monospacedDigit())
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color(.secondarySystemBackground))
+
+            Divider()
+
+            ScrollView(.horizontal, showsIndicators: true) {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    let lines = entry.patch.split(separator: "\n", omittingEmptySubsequences: false)
+                    ForEach(Array(lines.enumerated()), id: \.offset) { _, rawLine in
+                        let line = String(rawLine)
+                        let style = DiffLineStyle.classify(line)
+                        Text(line.isEmpty ? " " : line)
+                            .font(.system(size: 12, weight: style.isBold ? .semibold : .regular, design: .monospaced))
+                            .foregroundStyle(style.foregroundColor)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(style.backgroundColor)
+                    }
+                }
+                .frame(minWidth: 420, alignment: .leading)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color(.separator), lineWidth: 1)
+        )
+    }
+}
+
+private struct DiffLineStyle {
+    let foregroundColor: Color
+    let backgroundColor: Color
+    let isBold: Bool
+
+    static func classify(_ line: String) -> DiffLineStyle {
+        if line.hasPrefix("@@") {
+            return DiffLineStyle(
+                foregroundColor: .cyan,
+                backgroundColor: Color.blue.opacity(0.11),
+                isBold: true
+            )
+        }
+        if line.hasPrefix("+++") || line.hasPrefix("---") || line.hasPrefix("diff ") || line.hasPrefix("index ") {
+            return DiffLineStyle(
+                foregroundColor: .secondary,
+                backgroundColor: Color(.tertiarySystemBackground).opacity(0.5),
+                isBold: true
+            )
+        }
+        if line.hasPrefix("+") {
+            return DiffLineStyle(
+                foregroundColor: .green,
+                backgroundColor: Color.green.opacity(0.13),
+                isBold: false
+            )
+        }
+        if line.hasPrefix("-") {
+            return DiffLineStyle(
+                foregroundColor: .red,
+                backgroundColor: Color.red.opacity(0.13),
+                isBold: false
+            )
+        }
+        return DiffLineStyle(
+            foregroundColor: .primary,
+            backgroundColor: .clear,
+            isBold: false
+        )
+    }
+}

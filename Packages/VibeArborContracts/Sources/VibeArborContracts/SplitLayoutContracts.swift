@@ -1,0 +1,120 @@
+import Foundation
+
+/// Axis along which a split container divides its two child nodes.
+public enum SplitDirection: String, Codable, Sendable, Equatable, CaseIterable {
+    case row
+    case column
+}
+
+/// Relative placement when inserting a new pane adjacent to an existing pane.
+public enum SplitInsertionDirection: String, Codable, Sendable, Equatable, CaseIterable {
+    case left
+    case right
+    case up
+    case down
+}
+
+/// Kind of tool or content hosted inside a workspace pane.
+public enum PaneKind: String, Codable, Sendable, Equatable, CaseIterable {
+    case terminal
+    case chatACP
+    case editor
+    case changes
+    case browser
+    case pages
+}
+
+/// Metadata describing an individual pane instance within a workspace tab.
+public struct PaneDescriptor: Codable, Sendable, Identifiable, Equatable {
+    public let id: UUID
+    public let kind: PaneKind
+    public let title: String
+    public let terminalID: UUID?
+    public let filePath: String?
+    public let urlString: String?
+    public let pageSlug: String?
+
+    public init(
+        id: UUID = UUID(),
+        kind: PaneKind,
+        title: String,
+        terminalID: UUID? = nil,
+        filePath: String? = nil,
+        urlString: String? = nil,
+        pageSlug: String? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.terminalID = terminalID
+        self.filePath = filePath
+        self.urlString = urlString
+        self.pageSlug = pageSlug
+    }
+}
+
+/// Recursive binary split-tree representing the layout of panes inside a tab.
+public indirect enum SplitNode: Codable, Sendable, Equatable {
+    case pane(paneID: UUID)
+    case split(direction: SplitDirection, ratio: Double, first: SplitNode, second: SplitNode)
+}
+
+/// Layout and pane descriptors for a single tab in either the main workspace or sidebar.
+public struct WorkspaceTabState: Codable, Sendable, Identifiable, Equatable {
+    public let id: UUID
+    public let title: String
+    public let layout: SplitNode
+    public let panes: [PaneDescriptor]
+
+    public init(
+        id: UUID = UUID(),
+        title: String,
+        layout: SplitNode,
+        panes: [PaneDescriptor]
+    ) {
+        self.id = id
+        self.title = title
+        self.layout = layout
+        self.panes = panes
+    }
+}
+
+/// Persistent layout state for the auxiliary right-hand sidebar.
+public struct SidebarLayoutState: Codable, Sendable, Equatable {
+    public let open: Bool
+    public let fullScreen: Bool
+    public let activeTabID: UUID?
+    public let tabs: [WorkspaceTabState]
+
+    public init(
+        open: Bool = false,
+        fullScreen: Bool = false,
+        activeTabID: UUID? = nil,
+        tabs: [WorkspaceTabState] = []
+    ) {
+        self.open = open
+        self.fullScreen = fullScreen
+        self.activeTabID = activeTabID
+        self.tabs = tabs
+    }
+}
+
+/// Complete multi-tab and sidebar layout state scoped to a workspace.
+public struct WorkspaceLayoutState: Codable, Sendable, Equatable {
+    public let workspaceID: UUID
+    public let activeTabID: UUID?
+    public let tabs: [WorkspaceTabState]
+    public let sidebar: SidebarLayoutState
+
+    public init(
+        workspaceID: UUID,
+        activeTabID: UUID? = nil,
+        tabs: [WorkspaceTabState] = [],
+        sidebar: SidebarLayoutState = SidebarLayoutState()
+    ) {
+        self.workspaceID = workspaceID
+        self.activeTabID = activeTabID
+        self.tabs = tabs
+        self.sidebar = sidebar
+    }
+}

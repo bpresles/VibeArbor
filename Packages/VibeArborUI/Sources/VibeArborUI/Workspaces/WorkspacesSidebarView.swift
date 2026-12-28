@@ -26,6 +26,7 @@ public struct WorkspacesSidebarView: View {
     private let gitlabClient: GitLabForgeClient
 
     @Binding private var selectedWorkspacePath: String
+    public let isReadOnly: Bool
     private let onFetchWorktrees: @Sendable (_ repoPath: String) async -> [GitWorktreeInfo]
     private let onCloneRepository: @Sendable (
         _ cloneURL: String,
@@ -62,6 +63,7 @@ public struct WorkspacesSidebarView: View {
         githubClient: GitHubForgeClient = GitHubForgeClient(),
         gitlabClient: GitLabForgeClient = GitLabForgeClient(),
         selectedWorkspacePath: Binding<String>,
+        isReadOnly: Bool = false,
         onFetchWorktrees: @escaping @Sendable (_ repoPath: String) async -> [GitWorktreeInfo] = { _ in [] },
         onCloneRepository: @escaping @Sendable (
             _ cloneURL: String,
@@ -87,6 +89,7 @@ public struct WorkspacesSidebarView: View {
         self.githubClient = githubClient
         self.gitlabClient = gitlabClient
         self._selectedWorkspacePath = selectedWorkspacePath
+        self.isReadOnly = isReadOnly
         self.onFetchWorktrees = onFetchWorktrees
         self.onCloneRepository = onCloneRepository
         self.onCreateWorktree = onCreateWorktree
@@ -109,20 +112,21 @@ public struct WorkspacesSidebarView: View {
                 } label: {
                     Label("Clone Repository…", systemImage: "square.and.arrow.down")
                 }
+                .disabled(isReadOnly)
 
                 Button {
                     isShowingNewWorktreeSheet = true
                 } label: {
                     Label("New Worktree…", systemImage: "plus.rectangle.on.folder")
                 }
-                .disabled(repositories.isEmpty)
+                .disabled(isReadOnly || repositories.isEmpty)
 
                 Button {
                     isShowingCheckoutPRSheet = true
                 } label: {
                     Label("Checkout PR as Worktree…", systemImage: "arrow.triangle.pull")
                 }
-                .disabled(repositories.isEmpty || accounts.isEmpty)
+                .disabled(isReadOnly || repositories.isEmpty || accounts.isEmpty)
             } header: {
                 Text("Workspace Actions")
             }

@@ -366,4 +366,312 @@ struct VibeArborContractsTests {
         let rewriteData = try JSONEncoder().encode(rewrite)
         #expect(try JSONDecoder().decode(BunShimRewrite.self, from: rewriteData) == rewrite)
     }
+
+    @Test("SplitLayoutContracts nested SplitNode tree and layout state Codable round-trips")
+    func splitLayoutContractsRoundTrip() throws {
+        let pane1ID = UUID()
+        let pane2ID = UUID()
+        let pane3ID = UUID()
+        let terminalID = UUID()
+        let workspaceID = UUID()
+        let mainTabID = UUID()
+        let sidebarTabID = UUID()
+
+        #expect(SplitDirection.row.rawValue == "row")
+        #expect(SplitDirection.column.rawValue == "column")
+        #expect(SplitInsertionDirection.left.rawValue == "left")
+        #expect(SplitInsertionDirection.right.rawValue == "right")
+        #expect(SplitInsertionDirection.up.rawValue == "up")
+        #expect(SplitInsertionDirection.down.rawValue == "down")
+        #expect(PaneKind.allCases == [.terminal, .chatACP, .editor, .changes, .browser, .pages])
+
+        let p1 = PaneDescriptor(id: pane1ID, kind: .terminal, title: "Shell", terminalID: terminalID)
+        let p2 = PaneDescriptor(id: pane2ID, kind: .editor, title: "App.swift", filePath: "Apps/App.swift")
+        let p3 = PaneDescriptor(id: pane3ID, kind: .browser, title: "Preview", urlString: "http://127.0.0.1:3000")
+        let p4 = PaneDescriptor(kind: .pages, title: "Report", pageSlug: "build-summary")
+
+        let nestedTree = SplitNode.split(
+            direction: .row,
+            ratio: 0.55,
+            first: .pane(paneID: pane1ID),
+            second: .split(
+                direction: .column,
+                ratio: 0.5,
+                first: .pane(paneID: pane2ID),
+                second: .pane(paneID: pane3ID)
+            )
+        )
+
+        let mainTab = WorkspaceTabState(
+            id: mainTabID,
+            title: "Main",
+            layout: nestedTree,
+            panes: [p1, p2, p3]
+        )
+        let sidebarTab = WorkspaceTabState(
+            id: sidebarTabID,
+            title: "Pages",
+            layout: .pane(paneID: p4.id),
+            panes: [p4]
+        )
+
+        let layout = WorkspaceLayoutState(
+            workspaceID: workspaceID,
+            activeTabID: mainTabID,
+            tabs: [mainTab],
+            sidebar: SidebarLayoutState(
+                open: true,
+                fullScreen: false,
+                activeTabID: sidebarTabID,
+                tabs: [sidebarTab]
+            )
+        )
+
+        let data = try JSONEncoder().encode(layout)
+        let decoded = try JSONDecoder().decode(WorkspaceLayoutState.self, from: data)
+        #expect(decoded == layout)
+    }
+
+    @Test("BrowserContracts Codable round-trips, badgeText, and ResponsiveViewportPreset sizes")
+    func browserContractsRoundTrip() throws {
+        let now = Date(timeIntervalSince1970: 1_766_930_000)
+
+        #expect(BrowserConsoleLevel.log.badgeText == "LOG")
+        #expect(BrowserConsoleLevel.info.badgeText == "INFO")
+        #expect(BrowserConsoleLevel.warn.badgeText == "WARN")
+        #expect(BrowserConsoleLevel.error.badgeText == "ERR")
+        #expect(BrowserConsoleLevel.exception.badgeText == "EXC")
+
+        let consoleEntry = BrowserConsoleEntry(
+            id: UUID(),
+            timestamp: now,
+            level: .error,
+            message: "Uncaught ReferenceError: foo is not defined"
+        )
+        let consoleData = try JSONEncoder().encode(consoleEntry)
+        #expect(try JSONDecoder().decode(BrowserConsoleEntry.self, from: consoleData) == consoleEntry)
+
+        let networkEntry = BrowserNetworkEntry(
+            id: UUID(),
+            timestamp: now,
+            kind: .fetch,
+            method: "POST",
+            url: "http://127.0.0.1:3000/api/items",
+            statusCode: 201,
+            durationMs: 42,
+            requestBodyPreview: #"{"name":"demo"}"#,
+            responsePreview: #"{"id":1}"#,
+            errorMessage: nil
+        )
+        let networkData = try JSONEncoder().encode(networkEntry)
+        #expect(try JSONDecoder().decode(BrowserNetworkEntry.self, from: networkData) == networkEntry)
+
+        let wsEntry = BrowserNetworkEntry(
+            id: UUID(),
+            timestamp: now,
+            kind: .websocket,
+            method: "GET",
+            url: "ws://127.0.0.1:3000/hmr",
+            errorMessage: "Connection closed"
+        )
+        let wsData = try JSONEncoder().encode(wsEntry)
+        #expect(try JSONDecoder().decode(BrowserNetworkEntry.self, from: wsData) == wsEntry)
+
+        #expect(ResponsiveViewportPreset.allCases == [.auto, .iPhone, .iPadSplit, .desktop])
+        #expect(ResponsiveViewportPreset.auto.id == "auto")
+        #expect(ResponsiveViewportPreset.auto.width == nil)
+        #expect(ResponsiveViewportPreset.auto.height == nil)
+        #expect(ResponsiveViewportPreset.iPhone.width == 390)
+        #expect(ResponsiveViewportPreset.iPhone.height == 844)
+        #expect(ResponsiveViewportPreset.iPadSplit.width == 504)
+        #expect(ResponsiveViewportPreset.iPadSplit.height == 1024)
+        #expect(ResponsiveViewportPreset.desktop.width == 1280)
+        #expect(ResponsiveViewportPreset.desktop.height == 800)
+        for preset in ResponsiveViewportPreset.allCases {
+            #expect(!preset.displayName.isEmpty)
+        }
+
+        let paneID = UUID()
+        let summary = BrowserPaneSummary(
+            paneID: paneID,
+            workspaceID: UUID(),
+            title: "Dev Server",
+            currentURL: "http://127.0.0.1:5173",
+            allowLAN: true
+        )
+        #expect(summary.id == paneID)
+        let summaryData = try JSONEncoder().encode(summary)
+        #expect(try JSONDecoder().decode(BrowserPaneSummary.self, from: summaryData) == summary)
+    }
+
+    @Test("StoreKitContracts EntitlementStatus permissions and Codable round-trips")
+    func storeKitContractsAndEntitlementPermissions() throws {
+        #expect(VibeArborProductID.monthly.rawValue == "app.vibearbor.pro.monthly")
+        #expect(VibeArborProductID.yearly.rawValue == "app.vibearbor.pro.yearly")
+        #expect(VibeArborProductID.lifetime.rawValue == "app.vibearbor.pro.lifetime")
+        #expect(VibeArborProductID.allCases.count == 3)
+
+        let expiration = Date(timeIntervalSince1970: 1_768_140_000)
+        let statuses: [EntitlementStatus] = [
+            .activeTrial(productID: VibeArborProductID.monthly.rawValue, expirationDate: expiration, willAutoRenew: true),
+            .activeSubscription(productID: VibeArborProductID.yearly.rawValue, expirationDate: expiration, willAutoRenew: false),
+            .lifetimeUnlocked,
+            .readAndExportOnly(reason: .trialNotStarted),
+            .readAndExportOnly(reason: .subscriptionExpired),
+            .readAndExportOnly(reason: .revoked),
+            .readAndExportOnly(reason: .unverified),
+        ]
+
+        for status in statuses {
+            #expect(!status.badgeText.isEmpty)
+            switch status {
+            case .activeTrial, .activeSubscription, .lifetimeUnlocked:
+                #expect(status.canMutate == true)
+                #expect(status.canExecute == true)
+                #expect(status.isReadOnly == false)
+            case .readAndExportOnly:
+                #expect(status.canMutate == false)
+                #expect(status.canExecute == false)
+                #expect(status.isReadOnly == true)
+            }
+        }
+
+        let data = try JSONEncoder().encode(statuses)
+        let decoded = try JSONDecoder().decode([EntitlementStatus].self, from: data)
+        #expect(decoded == statuses)
+    }
+
+    @Test("PersistenceContracts Codable round-trips")
+    func persistenceContractsRoundTrip() throws {
+        let now = Date(timeIntervalSince1970: 1_766_930_000)
+        let projectID = UUID()
+        let workspaceID = UUID()
+
+        let project = ProjectRecord(
+            id: projectID,
+            name: "VibeArbor",
+            rootPath: "/repos/VibeArbor",
+            forgeKind: "github",
+            forgeBaseURL: "https://github.com",
+            remoteURL: "git@github.com:octocat/VibeArbor.git",
+            defaultBranch: "main",
+            createdAt: now
+        )
+        #expect(try JSONDecoder().decode(ProjectRecord.self, from: JSONEncoder().encode(project)) == project)
+
+        let workspace = WorkspaceRecord(
+            id: workspaceID,
+            projectID: projectID,
+            parentWorkspaceID: nil,
+            name: "feat-m3",
+            branch: "feat/m3",
+            prNumber: 108,
+            worktreePath: "/worktrees/feat-m3",
+            tagsJSON: #"["ios","m3"]"#,
+            allowLANServer: false,
+            setupStatus: "ready",
+            createdAt: now
+        )
+        #expect(try JSONDecoder().decode(WorkspaceRecord.self, from: JSONEncoder().encode(workspace)) == workspace)
+
+        let sceneLayout = SceneLayoutRecord(
+            sceneID: "scene-main-1",
+            activeWorkspaceID: workspaceID,
+            mainTabsJSON: #"[{"id":"tab1"}]"#,
+            sidebarOpen: true,
+            sidebarFullScreen: false,
+            sidebarTabsJSON: "[]",
+            updatedAt: now
+        )
+        #expect(sceneLayout.id == "scene-main-1")
+        #expect(try JSONDecoder().decode(SceneLayoutRecord.self, from: JSONEncoder().encode(sceneLayout)) == sceneLayout)
+
+        let session = AgentSessionRecord(
+            id: UUID(),
+            workspaceID: workspaceID,
+            mode: "chatACP",
+            providerID: UUID(),
+            modelID: "claude-sonnet-4",
+            state: "idle",
+            transcriptPath: "/transcripts/s1.jsonl",
+            updatedAt: now
+        )
+        #expect(try JSONDecoder().decode(AgentSessionRecord.self, from: JSONEncoder().encode(session)) == session)
+
+        let terminal = TerminalRecord(
+            id: UUID(),
+            workspaceID: workspaceID,
+            title: "dev",
+            cwd: "/worktrees/feat-m3",
+            workerUUID: "worker-1",
+            listeningPortsJSON: "[3000,8787]",
+            scrollbackPath: "/scrollback/t1.log",
+            createdAt: now
+        )
+        #expect(try JSONDecoder().decode(TerminalRecord.self, from: JSONEncoder().encode(terminal)) == terminal)
+
+        #expect(TaskStatus.allCases == [.todo, .inProgress, .done, .blocked])
+        let task = TaskRecord(
+            id: UUID(),
+            projectID: projectID,
+            workspaceID: workspaceID,
+            title: "Implement M3.0",
+            description: "Contracts and StoreKit policies",
+            status: .inProgress,
+            dependenciesJSON: "[]",
+            updatedAt: now
+        )
+        #expect(try JSONDecoder().decode(TaskRecord.self, from: JSONEncoder().encode(task)) == task)
+
+        let page = LocalPageRecord(
+            id: UUID(),
+            slug: "coverage-report",
+            workspaceID: workspaceID,
+            title: "Coverage Report",
+            directoryPath: "/pages/coverage-report",
+            entryFile: "index.html",
+            createdAt: now
+        )
+        #expect(try JSONDecoder().decode(LocalPageRecord.self, from: JSONEncoder().encode(page)) == page)
+    }
+
+    @Test("EditorContracts Codable round-trips")
+    func editorContractsRoundTrip() throws {
+        let diagnostic = EditorDiagnostic(
+            id: UUID(),
+            filePath: "Sources/Main.swift",
+            line: 24,
+            column: 9,
+            severity: .warning,
+            message: "Unused variable 'x'",
+            source: "swiftc"
+        )
+        #expect(try JSONDecoder().decode(EditorDiagnostic.self, from: JSONEncoder().encode(diagnostic)) == diagnostic)
+
+        let completion = EditorCompletionItem(
+            id: "comp-1",
+            label: "splitLayout",
+            insertText: "splitLayout()",
+            detail: "func splitLayout() -> SplitNode",
+            kind: "function"
+        )
+        #expect(try JSONDecoder().decode(EditorCompletionItem.self, from: JSONEncoder().encode(completion)) == completion)
+
+        let tab = EditorTabModel(
+            id: UUID(),
+            filePath: "Sources/Main.swift",
+            displayName: "Main.swift",
+            isDirty: true,
+            cursorLine: 42
+        )
+        #expect(try JSONDecoder().decode(EditorTabModel.self, from: JSONEncoder().encode(tab)) == tab)
+
+        let match = WorkspaceSearchMatch(
+            id: UUID(),
+            filePath: "Sources/Main.swift",
+            line: 12,
+            preview: "let status = EntitlementStatus.lifetimeUnlocked"
+        )
+        #expect(try JSONDecoder().decode(WorkspaceSearchMatch.self, from: JSONEncoder().encode(match)) == match)
+    }
 }

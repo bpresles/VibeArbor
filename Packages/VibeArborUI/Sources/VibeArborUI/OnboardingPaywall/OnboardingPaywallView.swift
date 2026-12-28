@@ -1,0 +1,466 @@
+import Foundation
+import SwiftUI
+import VibeArborContracts
+import VibeArborCore
+
+/// StoreKit 2 onboarding and upgrade paywall compliant with App Store Guideline 3.1.2c.
+public struct OnboardingPaywallView: View {
+    private enum LegalSheet: String, Identifiable {
+        case termsOfService
+        case privacyPolicy
+
+        var id: String { rawValue }
+    }
+
+    private struct PlanDescriptor {
+        let productID: VibeArborProductID
+        let title: String
+        let subtitle: String
+        let badge: String?
+        let fallbackPrice: String
+        let fallbackBasePrice: String
+        let periodSuffix: String
+        let periodWord: String
+    }
+
+    @State private var selectedProductID: VibeArborProductID = .yearly
+    @State private var activeLegalSheet: LegalSheet?
+    @State private var statusMessage: String?
+
+    private let entitlementGate: EntitlementGate
+    private let onContinueReadOnly: () -> Void
+    private let onUnlocked: () -> Void
+
+    private static let capabilities: [(icon: String, title: String, detail: String)] = [
+        ("terminal", "Native Terminal & Rust Shell", "Interactive PTY sessions with persistent local workspaces."),
+        ("bolt.horizontal.circle", "Bun JS/TS Runtime", "Fast local JavaScript & TypeScript scripts with WASM shims."),
+        ("cpu", "Oh My Pi Agent (BYOK)", "Autonomous coding agent using your own API keys or LAN models."),
+        ("arrow.triangle.branch", "Git Worktrees", "Parallel isolated branches with zero cloud lock-in."),
+        ("chevron.left.forwardslash.chevron.right", "Editor & Mini-DevTools", "Code editing, diffs, previews, and local inspection."),
+    ]
+
+    private static let planDescriptors: [PlanDescriptor] = [
+        PlanDescriptor(
+            productID: .yearly,
+            title: "VibeArbor Pro Yearly",
+            subtitle: "14-day free trial",
+            badge: "Best Value — 14-day free trial",
+            fallbackPrice: "$79.99/yr",
+            fallbackBasePrice: "$79.99",
+            periodSuffix: "/yr",
+            periodWord: "year"
+        ),
+        PlanDescriptor(
+            productID: .monthly,
+            title: "VibeArbor Pro Monthly",
+            subtitle: "14-day free trial",
+            badge: nil,
+            fallbackPrice: "$9.99/mo",
+            fallbackBasePrice: "$9.99",
+            periodSuffix: "/mo",
+            periodWord: "month"
+        ),
+        PlanDescriptor(
+            productID: .lifetime,
+            title: "VibeArbor Pro Lifetime",
+            subtitle: "One-time purchase — perpetual unlock",
+            badge: "Perpetual",
+            fallbackPrice: "$79.99 once",
+            fallbackBasePrice: "$79.99",
+            periodSuffix: "",
+            periodWord: ""
+        ),
+    ]
+
+    public init(
+        entitlementGate: EntitlementGate,
+        onContinueReadOnly: @escaping () -> Void = {},
+        onUnlocked: @escaping () -> Void = {}
+    ) {
+        self.entitlementGate = entitlementGate
+        self.onContinueReadOnly = onContinueReadOnly
+        self.onUnlocked = onUnlocked
+    }
+
+    public var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    headerSection
+                    capabilitiesSection
+                    planSelectionSection
+                    disclosureSection
+                    feedbackSection
+                    actionsSection
+                    legalFooterSection
+                }
+                .padding(24)
+                .frame(maxWidth: 720)
+                .frame(maxWidth: .infinity)
+            }
+            .navigationTitle("VibeArbor Pro")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .task {
+                if entitlementGate.products.isEmpty {
+                    await entitlementGate.refreshAll()
+                }
+            }
+            .sheet(item: $activeLegalSheet) { sheet in
+                legalSheetView(for: sheet)
+            }
+        }
+    }
+
+    // MARK: - Sections
+
+    private var headerSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Image(systemName: "tree.fill")
+                    .font(.system(size: 32, weight: .semibold))
+                    .foregroundStyle(.tint)
+                    .padding(10)
+                    .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("VibeArbor Pro")
+                        .font(.largeTitle.bold())
+                    Text("Local-first IDE, terminal, Bun runtime & BYOK coding agent.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private var capabilitiesSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Everything Included")
+                .font(.headline)
+
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(Self.capabilities, id: \.title) { item in
+                    HStack(alignment: .top, spacing: 12) {
+                        Image(systemName: item.icon)
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.tint)
+                            .frame(width: 24, alignment: .center)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.title)
+                                .font(.subheadline.weight(.semibold))
+                            Text(item.detail)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+        }
+    }
+
+    private var planSelectionSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Choose Your Plan")
+                    .font(.headline)
+                Spacer()
+                if entitlementGate.products.isEmpty {
+                    Text("Offline fallback pricing")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                }
+            }
+
+            VStack(spacing: 10) {
+                ForEach(Self.planDescriptors, id: \.productID) { descriptor in
+                    planCard(for: descriptor)
+                }
+            }
+        }
+    }
+
+    private func planCard(for descriptor: PlanDescriptor) -> some View {
+        let storeProduct = entitlementGate.products.first { $0.id == descriptor.productID.rawValue }
+        let isSelected = selectedProductID == descriptor.productID
+
+        let title = storeProduct?.displayName ?? descriptor.title
+        let subtitle: String = {
+            if let introTrial = storeProduct?.introTrialLabel {
+                return introTrial
+            }
+            return descriptor.subtitle
+        }()
+        let priceText: String = {
+            if let storeProduct {
+                return storeProduct.displayPrice + descriptor.periodSuffix
+            }
+            return "\(descriptor.fallbackPrice) (est.)"
+        }()
+
+        return Button {
+            selectedProductID = descriptor.productID
+            statusMessage = nil
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(title)
+                            .font(.headline)
+                            .foregroundStyle(.primary)
+
+                        if let badge = descriptor.badge {
+                            Text(badge)
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(
+                                    descriptor.productID == .yearly
+                                        ? Color.accentColor.opacity(0.18)
+                                        : Color.secondary.opacity(0.14),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(descriptor.productID == .yearly ? Color.accentColor : Color.secondary)
+                        }
+                    }
+
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(priceText)
+                        .font(.headline.monospacedDigit())
+                        .foregroundStyle(.primary)
+                    if storeProduct == nil {
+                        Text("Offline est.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(isSelected ? Color.accentColor.opacity(0.09) : Color.secondary.opacity(0.06))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(
+                        isSelected ? Color.accentColor : Color.secondary.opacity(0.22),
+                        lineWidth: isSelected ? 2 : 1
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var disclosureSection: some View {
+        Text(disclosureText)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder
+    private var feedbackSection: some View {
+        if let error = entitlementGate.lastError {
+            Label(error, systemImage: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.red)
+        } else if let statusMessage {
+            Label(statusMessage, systemImage: "info.circle.fill")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var actionsSection: some View {
+        VStack(spacing: 12) {
+            Button {
+                Task {
+                    await purchaseSelectedPlan()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    if entitlementGate.isLoading {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Text(primaryCTATitle)
+                        .font(.headline)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(entitlementGate.isLoading || selectedProduct == nil)
+
+            if !entitlementGate.isLoading && selectedProduct == nil {
+                Text("StoreKit products unavailable offline — retry or continue in Read & Export Only mode.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+
+            HStack(spacing: 16) {
+                Button("Restore Purchases") {
+                    Task {
+                        await restorePurchases()
+                    }
+                }
+                .buttonStyle(.bordered)
+                .disabled(entitlementGate.isLoading)
+
+                Spacer()
+
+                Button("Continue in Read & Export Only Mode") {
+                    onContinueReadOnly()
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var legalFooterSection: some View {
+        HStack(spacing: 16) {
+            Button("Terms of Service") {
+                activeLegalSheet = .termsOfService
+            }
+            .font(.caption)
+
+            Text("•")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Button("Privacy Policy") {
+                activeLegalSheet = .privacyPolicy
+            }
+            .font(.caption)
+
+            Spacer()
+        }
+        .foregroundStyle(.secondary)
+    }
+
+    // MARK: - Helpers
+
+    private var selectedDescriptor: PlanDescriptor {
+        Self.planDescriptors.first { $0.productID == selectedProductID } ?? Self.planDescriptors[0]
+    }
+
+    private var selectedProduct: EntitlementProductSummary? {
+        entitlementGate.products.first { $0.id == selectedProductID.rawValue }
+    }
+
+    private var selectedPrice: String {
+        selectedProduct?.displayPrice ?? selectedDescriptor.fallbackBasePrice
+    }
+
+    private var disclosureText: String {
+        switch selectedProductID {
+        case .monthly, .yearly:
+            let periodWord = selectedDescriptor.periodWord
+            return "Free for 14 days, then renews automatically at \(selectedPrice)/\(periodWord) unless cancelled at least 24 hours before the end of the trial. Cancel anytime during your trial and keep full access until day 14. After expiration, VibeArbor switches to Read & Export Only mode so you always keep access to your files."
+        case .lifetime:
+            return "One-time purchase of \(selectedPrice). No recurring charges or auto-renewal. Permanently unlocks all VibeArbor Pro features."
+        }
+    }
+
+    private var primaryCTATitle: String {
+        switch selectedProductID {
+        case .lifetime:
+            return "Unlock Lifetime"
+        case .monthly, .yearly:
+            return "Start 14-Day Free Trial"
+        }
+    }
+
+    private func purchaseSelectedPlan() async {
+        statusMessage = nil
+        let outcome = await entitlementGate.purchase(productID: selectedProductID.rawValue)
+        switch outcome {
+        case .purchased:
+            onUnlocked()
+        case .pending:
+            statusMessage = "Purchase is pending approval. VibeArbor will unlock automatically once approved."
+        case .userCancelled:
+            statusMessage = nil
+        case .unverified, .failed:
+            break
+        }
+    }
+
+    private func restorePurchases() async {
+        statusMessage = nil
+        await entitlementGate.restorePurchases()
+        if !entitlementGate.isReadOnly {
+            onUnlocked()
+        } else if entitlementGate.lastError == nil {
+            statusMessage = "No active Pro purchases or trials were found for this Apple Account."
+        }
+    }
+
+    private func legalSheetView(for sheet: LegalSheet) -> some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text(legalTitle(for: sheet))
+                        .font(.title2.bold())
+                    Text(legalBody(for: sheet))
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(24)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .navigationTitle(legalTitle(for: sheet))
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        activeLegalSheet = nil
+                    }
+                }
+            }
+        }
+    }
+
+    private func legalTitle(for sheet: LegalSheet) -> String {
+        switch sheet {
+        case .termsOfService:
+            return "Terms of Service"
+        case .privacyPolicy:
+            return "Privacy Policy"
+        }
+    }
+
+    private func legalBody(for sheet: LegalSheet) -> String {
+        switch sheet {
+        case .termsOfService:
+            return "VibeArbor Pro is available via Monthly or Yearly auto-renewing subscriptions (each including a 14-day free introductory trial for eligible accounts) or as a one-time Lifetime purchase. Subscriptions renew automatically unless cancelled at least 24 hours before the end of the current period in your Apple Account settings. You must supply your own API keys (BYOK) for third-party LLM providers and comply with their terms. Upon trial or subscription expiration without renewal, VibeArbor transitions gracefully to Read & Export Only mode: you retain full access to browse, read, search, and export your local repositories, files, and transcripts, while code mutation and runtime execution remain disabled until an active entitlement is restored."
+        case .privacyPolicy:
+            return "VibeArbor is a local-first, Bring-Your-Own-Key (BYOK) developer environment for iPadOS. We collect zero telemetry, analytics, crash tracking, or usage profiling. All source code, Git repositories, worktrees, terminals, and local web pages remain strictly on your device. Your LLM API keys, Git/forge credentials, and SSH private keys are stored exclusively in the Apple Keychain on this device (ThisDeviceOnly) and are never transmitted to VibeArbor servers. Network requests are initiated only by you directly to the Git forges, LLM endpoints, or local network hosts you explicitly configure."
+        }
+    }
+}

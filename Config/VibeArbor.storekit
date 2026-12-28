@@ -5,7 +5,7 @@
       "policies" : [
         {
           "locale" : "en_US",
-          "policyText" : ""
+          "policyText" : "VibeArbor Privacy Policy: VibeArbor is a local-first, Bring-Your-Own-Key (BYOK) developer environment for iPadOS. We collect zero telemetry, analytics, crash tracking, or usage profiling. All source code, Git repositories, worktrees, terminals, and local web pages remain strictly on your device. Your LLM API keys, Git/forge credentials, and SSH private keys are stored exclusively in the Apple Keychain on this device (ThisDeviceOnly) and are never transmitted to VibeArbor servers. Network requests are initiated only by you directly to the Git forges, LLM endpoints, or local network hosts you explicitly configure."
         }
       ],
       "type" : "PrivacyPolicy"
@@ -15,7 +15,7 @@
       "policies" : [
         {
           "locale" : "en_US",
-          "policyText" : ""
+          "policyText" : "VibeArbor Terms of Service: VibeArbor Pro is available via Monthly or Yearly auto-renewing subscriptions (each including a 14-day free introductory trial for eligible accounts) or as a one-time Lifetime purchase. Subscriptions renew automatically unless cancelled at least 24 hours before the end of the current period in your Apple Account settings. You must supply your own API keys (BYOK) for third-party LLM providers and comply with their terms. Upon trial or subscription expiration without renewal, VibeArbor transitions gracefully to Read & Export Only mode: you retain full access to browse, read, search, and export your local repositories, files, and transcripts, while code mutation and runtime execution remain disabled until an active entitlement is restored."
         }
       ],
       "type" : "TermsOfService"

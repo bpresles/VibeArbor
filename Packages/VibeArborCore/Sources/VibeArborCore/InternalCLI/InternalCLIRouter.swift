@@ -16,21 +16,56 @@ public struct TerminalSessionSummary: Sendable, Equatable {
 
 /// Routes `varbor` (and aliases `paradev`, `superset`) internal CLI commands inside the shell.
 public struct InternalCLIRouter: Sendable {
+    public typealias CommandHandler = @Sendable (_ args: [String], _ cwd: String) async -> ShellExecutionResult
+
     public static let supportedAliases: Set<String> = ["varbor", "paradev", "superset"]
     public static let cliVersionString = "VibeArbor CLI 0.1.0 (aliases: varbor, paradev, superset)"
+
+    private static let panesSubcommands: Set<String> = [
+        "list", "split", "new-tab", "resize", "equalize", "swap", "close", "open", "sidebar",
+    ]
+    private static let browserSubcommands: Set<String> = [
+        "list", "open", "navigate", "console", "network", "eval", "screenshot",
+    ]
+    private static let pagesSubcommands: Set<String> = [
+        "list", "publish",
+    ]
+    private static let tasksSubcommands: Set<String> = [
+        "list", "create", "update",
+    ]
 
     private let appGroupContainer: AppGroupContainer
     private let sshKeyManager: SSHKeyManager
     private let terminalSessionsProvider: @Sendable () async -> [TerminalSessionSummary]
+    private let panesHandler: CommandHandler
+    private let browserHandler: CommandHandler
+    private let pagesHandler: CommandHandler
+    private let tasksHandler: CommandHandler
 
     public init(
         appGroupContainer: AppGroupContainer = AppGroupContainer(),
         sshKeyManager: SSHKeyManager = SSHKeyManager(),
-        terminalSessionsProvider: @escaping @Sendable () async -> [TerminalSessionSummary] = { [] }
+        terminalSessionsProvider: @escaping @Sendable () async -> [TerminalSessionSummary] = { [] },
+        panesHandler: @escaping CommandHandler = { args, cwd in
+            InternalCLIRouter.defaultUnconfiguredResult(domain: "panes", args: args, cwd: cwd)
+        },
+        browserHandler: @escaping CommandHandler = { args, cwd in
+            InternalCLIRouter.defaultUnconfiguredResult(domain: "browser", args: args, cwd: cwd)
+        },
+        pagesHandler: @escaping CommandHandler = { args, cwd in
+            InternalCLIRouter.defaultUnconfiguredResult(domain: "pages", args: args, cwd: cwd)
+        },
+        tasksHandler: @escaping CommandHandler = { args, cwd in
+            InternalCLIRouter.defaultUnconfiguredResult(domain: "tasks", args: args, cwd: cwd)
+        }
     ) {
         self.appGroupContainer = appGroupContainer
         self.sshKeyManager = sshKeyManager
         self.terminalSessionsProvider = terminalSessionsProvider
+        self.panesHandler = panesHandler
+        self.browserHandler = browserHandler
+        self.pagesHandler = pagesHandler
+        self.tasksHandler = tasksHandler
     }
 
     public static func handlesCommand(_ commandName: String) -> Bool {
@@ -60,6 +95,8 @@ public struct InternalCLIRouter: Sendable {
             )
         }
 
+        let remainingArgs = Array(subcommands.dropFirst())
+
         switch first {
         case "version", "--version", "-v":
             return ShellExecutionResult(
@@ -78,7 +115,7 @@ public struct InternalCLIRouter: Sendable {
             )
 
         case "workspaces":
-            let action = subcommands.dropFirst().first?.lowercased() ?? "list"
+            let action = remainingArgs.first?.lowercased() ?? "list"
             guard action == "list" else {
                 return ShellExecutionResult(
                     exitCode: 2,
@@ -90,7 +127,7 @@ public struct InternalCLIRouter: Sendable {
             return listWorkspaces(cwd: cwd)
 
         case "terminals":
-            let action = subcommands.dropFirst().first?.lowercased() ?? "list"
+            let action = remainingArgs.first?.lowercased() ?? "list"
             guard action == "list" else {
                 return ShellExecutionResult(
                     exitCode: 2,
@@ -102,7 +139,7 @@ public struct InternalCLIRouter: Sendable {
             return await listTerminals(cwd: cwd)
 
         case "ssh":
-            let action = subcommands.dropFirst().first?.lowercased() ?? "list"
+            let action = remainingArgs.first?.lowercased() ?? "list"
             guard action == "list" else {
                 return ShellExecutionResult(
                     exitCode: 2,
@@ -113,6 +150,46 @@ public struct InternalCLIRouter: Sendable {
             }
             return listSSHKeys(cwd: cwd)
 
+        case "panes":
+            return await dispatchSubcommand(
+                invokedName: invokedName,
+                domain: "panes",
+                allowedActions: Self.panesSubcommands,
+                args: remainingArgs,
+                cwd: cwd,
+                handler: panesHandler
+            )
+
+        case "browser":
+            return await dispatchSubcommand(
+                invokedName: invokedName,
+                domain: "browser",
+                allowedActions: Self.browserSubcommands,
+                args: remainingArgs,
+                cwd: cwd,
+                handler: browserHandler
+            )
+
+        case "pages":
+            return await dispatchSubcommand(
+                invokedName: invokedName,
+                domain: "pages",
+                allowedActions: Self.pagesSubcommands,
+                args: remainingArgs,
+                cwd: cwd,
+                handler: pagesHandler
+            )
+
+        case "tasks":
+            return await dispatchSubcommand(
+                invokedName: invokedName,
+                domain: "tasks",
+                allowedActions: Self.tasksSubcommands,
+                args: remainingArgs,
+                cwd: cwd,
+                handler: tasksHandler
+            )
+
         default:
             return ShellExecutionResult(
                 exitCode: 2,
@@ -121,6 +198,48 @@ public struct InternalCLIRouter: Sendable {
                 updatedCwd: cwd
             )
         }
+    }
+
+    private func dispatchSubcommand(
+        invokedName: String,
+        domain: String,
+        allowedActions: Set<String>,
+        args: [String],
+        cwd: String,
+        handler: CommandHandler
+    ) async -> ShellExecutionResult {
+        let normalizedArgs = args.isEmpty ? ["list"] : args
+        let action = normalizedArgs[0].lowercased()
+        guard allowedActions.contains(action) else {
+            let sortedActions = allowedActions.sorted().joined(separator: "|")
+            return ShellExecutionResult(
+                exitCode: 2,
+                stdout: "",
+                stderr: "Unknown \(domain) subcommand '\(action)'. Usage: \(invokedName) \(domain) <\(sortedActions)> [args...]\n",
+                updatedCwd: cwd
+            )
+        }
+        var forwarded = normalizedArgs
+        forwarded[0] = action
+        return await handler(forwarded, cwd)
+    }
+
+    public static func defaultUnconfiguredResult(domain: String, args: [String], cwd: String) -> ShellExecutionResult {
+        let action = args.first?.lowercased() ?? "list"
+        if action == "list" {
+            return ShellExecutionResult(
+                exitCode: 0,
+                stdout: "No \(domain) coordinator attached (0 items).\n",
+                stderr: "",
+                updatedCwd: cwd
+            )
+        }
+        return ShellExecutionResult(
+            exitCode: 1,
+            stdout: "",
+            stderr: "No \(domain) handler attached for '\(action)'.\n",
+            updatedCwd: cwd
+        )
     }
 
     private func listWorkspaces(cwd: String) -> ShellExecutionResult {
@@ -215,6 +334,10 @@ public struct InternalCLIRouter: Sendable {
           \(command) workspaces list
           \(command) terminals list
           \(command) ssh list
+          \(command) panes <list|split|new-tab|resize|equalize|swap|close|open|sidebar>
+          \(command) browser <list|open|navigate|console|network|eval|screenshot>
+          \(command) pages <list|publish>
+          \(command) tasks <list|create|update>
         """ + "\n"
     }
 }

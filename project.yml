@@ -70,6 +70,10 @@ targets:
       - sdk: libiconv.tbd
       - sdk: Security.framework
       - sdk: CoreFoundation.framework
+      - sdk: libsqlite3.tbd
+      - sdk: StoreKit.framework
+      - sdk: FileProvider.framework
+      - sdk: UniformTypeIdentifiers.framework
       - framework: Native/build/VibeArborShell.xcframework
         embed: false
       - framework: Native/build/VibeArborGit.xcframework
@@ -83,6 +87,10 @@ targets:
         codeSign: true
         link: false
       - target: AgentRuntimeWorker
+        embed: true
+        codeSign: true
+        link: false
+      - target: VibeArborFileProvider
         embed: true
         codeSign: true
         link: false
@@ -184,6 +192,38 @@ targets:
       - framework: Native/build/VibeArborOmpNatives.xcframework
         embed: false
 
+  VibeArborFileProvider:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - Apps/Extensions/VibeArborFileProvider
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(PRODUCT_BUNDLE_IDENTIFIER_PREFIX).fileprovider
+        CODE_SIGN_ENTITLEMENTS: Config/FileProvider.entitlements
+        TARGETED_DEVICE_FAMILY: "2"
+        SWIFT_VERSION: "6.0"
+        SWIFT_APPROACHABLE_CONCURRENCY: "YES"
+        SKIP_INSTALL: "YES"
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+    info:
+      path: Apps/Extensions/VibeArborFileProvider/Info.plist
+      properties:
+        CFBundleDisplayName: VibeArbor Files
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.fileprovider-nonui
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).FileProviderExtension
+          NSExtensionFileProviderSupportsEnumeration: true
+          NSExtensionFileProviderDocumentGroup: $(APP_GROUP_IDENTIFIER)
+    dependencies:
+      - package: VibeArborContracts
+      - package: VibeArborCore
+      - sdk: FileProvider.framework
+      - sdk: UniformTypeIdentifiers.framework
+
 schemes:
   VibeArborApp:
     build:
@@ -192,6 +232,7 @@ schemes:
         BunRuntimeWorker: all
         GitCommandWorker: all
         AgentRuntimeWorker: all
+        VibeArborFileProvider: all
     run:
       config: Debug
       storeKitConfiguration: Config/VibeArbor.storekit
