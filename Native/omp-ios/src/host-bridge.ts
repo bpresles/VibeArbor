@@ -4,6 +4,8 @@ import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 
 export type HostTransport = (message: Record<string, unknown>) => void;
 
+export type PermissionDecision = "allowOnce" | "allowSession" | "deny";
+
 export interface ToolExecutionBridgeResult {
 	ok: boolean;
 	outputSummary: string;
@@ -12,8 +14,111 @@ export interface ToolExecutionBridgeResult {
 	title?: string;
 }
 
+export interface StreamUsageInfo {
+	inputTokens: number;
+	outputTokens: number;
+	cacheReadTokens: number;
+	cacheWriteTokens: number;
+	reasoningTokens?: number;
+	durationMs?: number;
+	ttftMs?: number;
+}
+
+export type ExtendedAssistantUsage = AssistantMessage["usage"] & {
+	durationMs?: number;
+	ttftMs?: number;
+};
+
+export interface StreamUsageEvent {
+	streamId: string;
+	provider: string;
+	modelId: string;
+	usage: ExtendedAssistantUsage;
+	durationMs?: number;
+	ttftMs?: number;
+}
+
+export interface McpResolveSpecPayload {
+	transport: string;
+	url?: string;
+	headers?: Record<string, string>;
+	headerKeychainTags?: Record<string, string>;
+	isLANEndpoint?: boolean;
+	allowPlaintextLAN?: boolean;
+}
+
+export interface McpResolvedReply {
+	requestId: string;
+	ok: boolean;
+	error?: string;
+	transport?: string;
+	sessionId?: string;
+}
+
+export interface McpAttachedReply {
+	requestId: string;
+	tunnelId: string;
+	ok: boolean;
+	error?: string;
+}
+
+export interface McpTunnelHandlers {
+	onData: (data: string) => void;
+	onClose: (reason?: string) => void;
+}
+
+export interface OmpVcsWorktreeSnapshot {
+	path: string;
+	branch: string | null;
+	headSha: string | null;
+	isMain: boolean;
+}
+
+export interface OmpVcsSnapshot {
+	repoRoot: string;
+	branch: string | null;
+	headShortSha: string | null;
+	dirtyCount: number;
+	stagedCount: number;
+	ahead: number;
+	behind: number;
+	worktrees: OmpVcsWorktreeSnapshot[];
+	updatedAtMs: number;
+}
+
+export interface VcsGitResult {
+	requestId: string;
+	exitCode: number;
+	stdout: string;
+	stderr: string;
+}
+
+export interface HostProviderEntry {
+	id: string;
+	kind: string;
+	displayName: string;
+	baseURL: string;
+	defaultModel: string;
+	models: string[];
+	isLANEndpoint: boolean;
+	hasKey: boolean;
+}
+
+export interface ProvidersSyncPayload {
+	providers: HostProviderEntry[];
+	selectedProviderId: string | null;
+}
+
+export interface AgentsResult {
+	requestId: string;
+	ok: boolean;
+	error?: string;
+	data?: unknown;
+}
+
 interface PendingStream {
 	stream: ReturnType<typeof createAssistantMessageEventStream>;
+	model: Model;
 	partial: AssistantMessage;
 	textIndex: number | null;
 	textBuffer: string;
@@ -21,8 +126,8 @@ interface PendingStream {
 	settled: boolean;
 }
 
-interface PendingTool {
-	resolve: (result: ToolExecutionBridgeResult) => void;
+interface PendingRpc<T> {
+	resolve: (result: T) => void;
 	reject: (err: Error) => void;
 }
 
@@ -86,6 +191,17 @@ function makeCounterId(prefix: string, seq: number): string {
 	return `${prefix}-${Date.now().toString(36)}-${seq}`;
 }
 
+function finiteNumber(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function defaultHostTransport(payload: Record<string, unknown>): void {
+	const handler = (globalThis as any).webkit?.messageHandlers?.vaOmp;
+	if (handler && typeof handler.postMessage === "function") {
+		handler.postMessage(payload);
+	}
+}
+
 /**
  * Bidirectional structured bridge between the WKWebView `oh-my-pi` runtime and
  * native Swift (`UnifiedLLMClient` + Keychain + `ACPPermissionPolicy`).
@@ -94,20 +210,72 @@ function makeCounterId(prefix: string, seq: number): string {
 export class HostBridge {
 	#send: HostTransport;
 	#streams = new Map<string, PendingStream>();
-	#tools = new Map<string, PendingTool>();
+	#tools = new Map<string, PendingRpc<ToolExecutionBridgeResult>>();
+	#rpcs = new Map<string, PendingRpc<any>>();
+	#mcpTunnels = new Map<string, McpTunnelHandlers>();
+	#usageListeners = new Set<(event: StreamUsageEvent) => void>();
+	#vcsSnapshotListeners = new Set<(snapshot: OmpVcsSnapshot | null) => void>();
+	#providersSyncListeners = new Set<(payload: ProvidersSyncPayload) => void>();
+	#agentsChangedListeners = new Set<(snapshot: unknown) => void>();
+	#hydrateListeners = new Set<(payload: Record<string, unknown>) => void>();
 	#seq = 0;
 
 	constructor(transport?: HostTransport) {
-		this.#send = transport ?? ((payload) => {
-			const handler = (globalThis as any).webkit?.messageHandlers?.vaOmp;
-			if (handler && typeof handler.postMessage === "function") {
-				handler.postMessage(payload);
-			}
-		});
+		this.#send = transport ?? defaultHostTransport;
+	}
+
+	setTransport(transport: HostTransport | null): void {
+		this.#send = transport ?? defaultHostTransport;
 	}
 
 	post(message: Record<string, unknown>): void {
 		this.#send(message);
+	}
+
+	#callRpc<T>(
+		type: string,
+		prefix: string,
+		payload: Record<string, unknown>,
+		signal?: AbortSignal,
+	): Promise<T> {
+		const requestId = makeCounterId(prefix, ++this.#seq);
+		return new Promise<T>((resolve, reject) => {
+			if (signal?.aborted) {
+				reject(signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
+				return;
+			}
+			const onAbort = () => {
+				if (!this.#rpcs.has(requestId)) return;
+				this.#rpcs.delete(requestId);
+				reject(signal?.reason instanceof Error ? signal.reason : new Error("Aborted"));
+			};
+			signal?.addEventListener("abort", onAbort, { once: true });
+
+			this.#rpcs.set(requestId, {
+				resolve: res => {
+					signal?.removeEventListener("abort", onAbort);
+					resolve(res);
+				},
+				reject: err => {
+					signal?.removeEventListener("abort", onAbort);
+					reject(err);
+				},
+			});
+
+			this.post({
+				...payload,
+				type,
+				requestId,
+			});
+		});
+	}
+
+	#resolveRpc(requestId: string, value: unknown): boolean {
+		const pending = requestId ? this.#rpcs.get(requestId) : undefined;
+		if (!pending) return false;
+		this.#rpcs.delete(requestId);
+		pending.resolve(value);
+		return true;
 	}
 
 	/** Handle an inbound structured message pushed from Swift via `callAsyncJavaScript`. */
@@ -179,6 +347,55 @@ export class HostBridge {
 			return;
 		}
 
+		if (type === "llm.streamUsage") {
+			const streamId = String(payload.streamId ?? "");
+			const pending = this.#streams.get(streamId);
+			if (!pending || pending.settled) return;
+			const raw = (payload.usage && typeof payload.usage === "object" ? payload.usage : {}) as Record<string, unknown>;
+			const input = finiteNumber(raw.inputTokens) ?? 0;
+			const output = finiteNumber(raw.outputTokens) ?? 0;
+			const cacheRead = finiteNumber(raw.cacheReadTokens) ?? 0;
+			const cacheWrite = finiteNumber(raw.cacheWriteTokens) ?? 0;
+			const totalTokens = input + output + cacheRead + cacheWrite;
+			const reasoningTokens = finiteNumber(raw.reasoningTokens);
+			const durationMs = finiteNumber(raw.durationMs);
+			const ttftMs = finiteNumber(raw.ttftMs);
+
+			const rates = pending.model.cost;
+			const costInput = ((rates?.input ?? 0) / 1_000_000) * input;
+			const costOutput = ((rates?.output ?? 0) / 1_000_000) * output;
+			const costCacheRead = ((rates?.cacheRead ?? 0) / 1_000_000) * cacheRead;
+			const costCacheWrite = ((rates?.cacheWrite ?? 0) / 1_000_000) * cacheWrite;
+			const nextUsage: ExtendedAssistantUsage = {
+				input,
+				output,
+				cacheRead,
+				cacheWrite,
+				totalTokens,
+				...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+				cost: {
+					input: costInput,
+					output: costOutput,
+					cacheRead: costCacheRead,
+					cacheWrite: costCacheWrite,
+					total: costInput + costOutput + costCacheRead + costCacheWrite,
+				},
+				...(durationMs !== undefined ? { durationMs } : {}),
+				...(ttftMs !== undefined ? { ttftMs } : {}),
+			};
+			pending.partial.usage = nextUsage;
+			const event: StreamUsageEvent = {
+				streamId,
+				provider: pending.model.provider,
+				modelId: pending.model.id,
+				usage: nextUsage,
+				durationMs,
+				ttftMs,
+			};
+			for (const listener of this.#usageListeners) listener(event);
+			return;
+		}
+
 		if (type === "llm.streamDone") {
 			const streamId = String(payload.streamId ?? "");
 			const pending = this.#streams.get(streamId);
@@ -230,6 +447,95 @@ export class HostBridge {
 				isError: Boolean(payload.isError ?? !payload.ok),
 				title: typeof payload.title === "string" ? payload.title : undefined,
 			});
+			return;
+		}
+
+		if (type === "mcp.resolved") {
+			const requestId = String(payload.requestId ?? "");
+			this.#resolveRpc(requestId, {
+				requestId,
+				ok: Boolean(payload.ok),
+				error: typeof payload.error === "string" ? payload.error : undefined,
+				transport: typeof payload.transport === "string" ? payload.transport : undefined,
+				sessionId: typeof payload.sessionId === "string" ? payload.sessionId : undefined,
+			} satisfies McpResolvedReply);
+			return;
+		}
+
+		if (type === "mcp.attached") {
+			const requestId = String(payload.requestId ?? "");
+			this.#resolveRpc(requestId, {
+				requestId,
+				tunnelId: String(payload.tunnelId ?? ""),
+				ok: Boolean(payload.ok),
+				error: typeof payload.error === "string" ? payload.error : undefined,
+			} satisfies McpAttachedReply);
+			return;
+		}
+
+		if (type === "mcp.data") {
+			const tunnelId = String(payload.tunnelId ?? "");
+			const handlers = this.#mcpTunnels.get(tunnelId);
+			handlers?.onData(String(payload.data ?? ""));
+			return;
+		}
+
+		if (type === "mcp.close") {
+			const tunnelId = String(payload.tunnelId ?? "");
+			const handlers = this.#mcpTunnels.get(tunnelId);
+			if (handlers) {
+				this.#mcpTunnels.delete(tunnelId);
+				handlers.onClose(typeof payload.reason === "string" ? payload.reason : undefined);
+			}
+			return;
+		}
+
+		if (type === "vcs.snapshot") {
+			const snapshot = (payload.snapshot && typeof payload.snapshot === "object" ? payload.snapshot : null) as OmpVcsSnapshot | null;
+			const requestId = typeof payload.requestId === "string" ? payload.requestId : "";
+			for (const listener of this.#vcsSnapshotListeners) listener(snapshot);
+			if (requestId) this.#resolveRpc(requestId, snapshot);
+			return;
+		}
+
+		if (type === "vcs.gitResult") {
+			const requestId = String(payload.requestId ?? "");
+			this.#resolveRpc(requestId, {
+				requestId,
+				exitCode: typeof payload.exitCode === "number" ? payload.exitCode : 1,
+				stdout: String(payload.stdout ?? ""),
+				stderr: String(payload.stderr ?? ""),
+			} satisfies VcsGitResult);
+			return;
+		}
+
+		if (type === "providers.sync") {
+			const syncPayload: ProvidersSyncPayload = {
+				providers: Array.isArray(payload.providers) ? (payload.providers as HostProviderEntry[]) : [],
+				selectedProviderId: typeof payload.selectedProviderId === "string" ? payload.selectedProviderId : null,
+			};
+			for (const listener of this.#providersSyncListeners) listener(syncPayload);
+			return;
+		}
+
+		if (type === "agents.result") {
+			const requestId = String(payload.requestId ?? "");
+			this.#resolveRpc(requestId, {
+				requestId,
+				ok: Boolean(payload.ok),
+				error: typeof payload.error === "string" ? payload.error : undefined,
+				data: payload.data,
+			} satisfies AgentsResult);
+			return;
+		}
+
+		if (type === "agents.changed") {
+			for (const listener of this.#agentsChangedListeners) listener(payload.snapshot);
+			return;
+		}
+
+		if (type === "runtime.hydrate") {
+			for (const listener of this.#hydrateListeners) listener(payload);
 		}
 	}
 
@@ -250,6 +556,7 @@ export class HostBridge {
 			};
 			const pending: PendingStream = {
 				stream,
+				model,
 				partial,
 				textIndex: null,
 				textBuffer: "",
@@ -295,6 +602,9 @@ export class HostBridge {
 				systemPrompt,
 				messages: serializeMessages(context.messages),
 				tools: serializeTools(context.tools),
+				...(typeof options?.maxTokens === "number" ? { maxTokens: options.maxTokens } : {}),
+				...(typeof options?.temperature === "number" ? { temperature: options.temperature } : {}),
+				...(typeof options?.reasoning === "string" ? { reasoning: options.reasoning } : {}),
 			});
 
 			return stream;
@@ -343,4 +653,125 @@ export class HostBridge {
 			});
 		});
 	}
+
+	// ── MCP Bridge RPCs ─────────────────────────────────────────────────────
+
+	mcpResolve(serverId: string, spec: McpResolveSpecPayload, signal?: AbortSignal): Promise<McpResolvedReply> {
+		return this.#callRpc<McpResolvedReply>("mcp.resolve", "mcpr", { serverId, spec }, signal);
+	}
+
+	mcpAttach(serverId: string, tunnelId: string, signal?: AbortSignal): Promise<McpAttachedReply> {
+		return this.#callRpc<McpAttachedReply>("mcp.attach", "mcpa", { serverId, tunnelId }, signal);
+	}
+
+	mcpSend(tunnelId: string, data: string): string {
+		const requestId = makeCounterId("mcps", ++this.#seq);
+		this.post({ type: "mcp.send", requestId, tunnelId, data });
+		return requestId;
+	}
+
+	mcpDetach(tunnelId: string): string {
+		const requestId = makeCounterId("mcpd", ++this.#seq);
+		this.#mcpTunnels.delete(tunnelId);
+		this.post({ type: "mcp.detach", requestId, tunnelId });
+		return requestId;
+	}
+
+	onMcpTunnel(tunnelId: string, handlers: McpTunnelHandlers): () => void {
+		this.#mcpTunnels.set(tunnelId, handlers);
+		return () => {
+			if (this.#mcpTunnels.get(tunnelId) === handlers) {
+				this.#mcpTunnels.delete(tunnelId);
+			}
+		};
+	}
+
+	// ── VCS Bridge RPCs ─────────────────────────────────────────────────────
+
+	vcsRefresh(worktreeRoot: string, signal?: AbortSignal): Promise<OmpVcsSnapshot | null> {
+		return this.#callRpc<OmpVcsSnapshot | null>("vcs.refresh", "vcsr", { worktreeRoot }, signal);
+	}
+
+	vcsGitExec(worktreeRoot: string, argv: string[], signal?: AbortSignal): Promise<VcsGitResult> {
+		return this.#callRpc<VcsGitResult>("vcs.gitExec", "vcsg", { worktreeRoot, argv }, signal);
+	}
+
+	onVcsSnapshot(listener: (snapshot: OmpVcsSnapshot | null) => void): () => void {
+		this.#vcsSnapshotListeners.add(listener);
+		return () => { this.#vcsSnapshotListeners.delete(listener); };
+	}
+
+	// ── Provider / Model Sync ───────────────────────────────────────────────
+
+	emitModelChanged(providerId: string, modelId: string): void {
+		this.post({ type: "model.changed", providerId, modelId });
+	}
+
+	onProvidersSync(listener: (payload: ProvidersSyncPayload) => void): () => void {
+		this.#providersSyncListeners.add(listener);
+		return () => { this.#providersSyncListeners.delete(listener); };
+	}
+
+	// ── Agents RPCs ─────────────────────────────────────────────────────────
+
+	agentsList(params: Record<string, unknown> = {}, signal?: AbortSignal): Promise<AgentsResult> {
+		return this.#callRpc<AgentsResult>("agents.list", "agl", params, signal);
+	}
+
+	agentsSpawn(params: Record<string, unknown>, signal?: AbortSignal): Promise<AgentsResult> {
+		return this.#callRpc<AgentsResult>("agents.spawn", "ags", params, signal);
+	}
+
+	agentsSend(params: Record<string, unknown>, signal?: AbortSignal): Promise<AgentsResult> {
+		return this.#callRpc<AgentsResult>("agents.send", "agm", params, signal);
+	}
+
+	agentsClose(params: Record<string, unknown>, signal?: AbortSignal): Promise<AgentsResult> {
+		return this.#callRpc<AgentsResult>("agents.close", "agc", params, signal);
+	}
+
+	agentsSnapshot(params: Record<string, unknown> = {}, signal?: AbortSignal): Promise<AgentsResult> {
+		return this.#callRpc<AgentsResult>("agents.snapshot", "agn", params, signal);
+	}
+
+	onAgentsChanged(listener: (snapshot: unknown) => void): () => void {
+		this.#agentsChangedListeners.add(listener);
+		return () => { this.#agentsChangedListeners.delete(listener); };
+	}
+
+	// ── Permissions & Lifecycle ─────────────────────────────────────────────
+
+	resolvePermission(permissionId: string, decision: PermissionDecision): void {
+		this.post({ type: "permission.resolve", permissionId, decision });
+	}
+
+	onStreamUsage(listener: (event: StreamUsageEvent) => void): () => void {
+		this.#usageListeners.add(listener);
+		return () => { this.#usageListeners.delete(listener); };
+	}
+
+	onRuntimeHydrate(listener: (payload: Record<string, unknown>) => void): () => void {
+		this.#hydrateListeners.add(listener);
+		return () => { this.#hydrateListeners.delete(listener); };
+	}
+}
+
+let defaultHostBridge: HostBridge | null = null;
+const defaultBridgeChangeListeners = new Set<(bridge: HostBridge) => void>();
+
+export function getDefaultHostBridge(): HostBridge {
+	if (!defaultHostBridge) {
+		defaultHostBridge = new HostBridge();
+	}
+	return defaultHostBridge;
+}
+
+export function setDefaultHostBridge(bridge: HostBridge): void {
+	defaultHostBridge = bridge;
+	for (const listener of defaultBridgeChangeListeners) listener(bridge);
+}
+
+export function onDefaultHostBridgeChange(listener: (bridge: HostBridge) => void): () => void {
+	defaultBridgeChangeListeners.add(listener);
+	return () => { defaultBridgeChangeListeners.delete(listener); };
 }

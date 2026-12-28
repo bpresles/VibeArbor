@@ -2,7 +2,7 @@ import { Agent } from "@oh-my-pi/pi-agent-core/agent";
 import type { AgentEvent, AgentTool } from "@oh-my-pi/pi-agent-core/types";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { diffWords, highlightCode, initWasm, isWasmLoaded, nativeAddonStatus, visibleWidth } from "@oh-my-pi/pi-natives/browser";
-import { HostBridge, type HostTransport } from "./host-bridge";
+import { HostBridge, setDefaultHostBridge, type HostTransport } from "./host-bridge";
 import { OmpTUISurface, type TUIEntry } from "./omp-tui-surface";
 
 const OMP_VERSION = "19.8.15";
@@ -509,6 +509,7 @@ function attachGlobalRuntime(): void {
 	const g = globalThis as any;
 	if (typeof g.window === "undefined") return;
 	const runtime = new OmpAgentRuntime();
+	setDefaultHostBridge(runtime.bridge);
 	g.__vaOmpReceive = (payload: Record<string, unknown>) => runtime.bridge.receive(payload);
 	g.__vaOmp = {
 		status: () => runtime.status(),

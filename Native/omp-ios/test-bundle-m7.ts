@@ -24,20 +24,30 @@ const {
 	AgentStorage,
 	BUILTIN_SLASH_COMMANDS,
 	HistoryStorage,
+	HostBridge,
 	MCPManager,
+	NATIVE_KEYCHAIN_SENTINEL,
 	OmpAgentRuntime,
+	STDIO_UNAVAILABLE_ERROR,
 	SessionIndex,
 	SessionManager,
 	Settings,
 	StatusLineHost,
 	applyExternalChange,
+	createMcpHostAccess,
 	flushOmpStores,
 	flushVfsWrites,
+	getDefaultHostBridge,
+	getVcsSnapshot,
 	handleHostMessage,
 	handleVfsResult,
 	hydrateOmpKV,
 	hydrateVfs,
 	loadSkills,
+	mcpHostAccess,
+	modelRegistryShim,
+	refreshVcsSnapshot,
+	resetVcsForTest,
 	resetVfsForTest,
 	setOmpStoreTransport,
 	setVfsBridgeConfig,
@@ -46,6 +56,7 @@ const {
 	setVfsSyncFallback,
 	setVfsTransport,
 	statusLineHost,
+	vcsShim,
 	vfsStore,
 } = mod;
 
@@ -553,7 +564,424 @@ console.log(
 	assert.equal(vfsRpcs.some(r => r.type === "vfs.asyncOp"), false, "Unsupported symlink/link/chmod must not emit vfs.asyncOp");
 
 	(globalThis as any).XMLHttpRequest = prevXHR;
-	console.log("[6/6] M7.1-Fix-A regression checks OK (hydrate/aliasing, Layer 2 JSON+contentLoaded, FD/rename, vfs.result, bridgeToken guard)");
+	console.log("[6/7] M7.1-Fix-A regression checks OK (hydrate/aliasing, Layer 2 JSON+contentLoaded, FD/rename, vfs.result, bridgeToken guard)");
+}
+
+// 6. M7.2-B Verification Suite: llm.streamUsage + streamStart options, mcp-host-access-shim, pi-natives-vcs-shim, model-registry-shim, agents.*, permission.resolve.
+{
+	resetVfsForTest();
+	resetVcsForTest();
+	modelRegistryShim.resetForTest();
+
+	const bridgeMessages: Array<Record<string, unknown>> = [];
+	const bridge = getDefaultHostBridge();
+	bridge.setTransport((msg: Record<string, unknown>) => {
+		bridgeMessages.push(msg);
+	});
+
+	// 6a. llm.streamStart options + llm.streamUsage -> AssistantMessage.usage
+	const pricedModel = {
+		id: "claude-sonnet-4-5",
+		name: "Claude Sonnet 4.5",
+		api: "anthropic-messages",
+		provider: "anthropic",
+		baseUrl: "https://api.anthropic.com",
+		reasoning: true,
+		input: ["text"],
+		cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+		contextWindow: 200_000,
+		maxTokens: 64_000,
+	};
+	const usageEvents: Array<Record<string, unknown>> = [];
+	const offUsage = bridge.onStreamUsage((ev: any) => usageEvents.push(ev));
+
+	const streamFn = bridge.createHostStreamFn(() => "prov-anthropic");
+	const eventStream = streamFn(
+		pricedModel as any,
+		{ systemPrompt: "Be concise.", messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] } as any,
+		{ maxTokens: 2048, temperature: 0.2, reasoning: "high" } as any,
+	);
+	const startMsg = bridgeMessages.find(m => m.type === "llm.streamStart");
+	assert.ok(startMsg, "Expected llm.streamStart message");
+	assert.equal(startMsg!.maxTokens, 2048);
+	assert.equal(startMsg!.temperature, 0.2);
+	assert.equal(startMsg!.reasoning, "high");
+
+	const streamId = String(startMsg!.streamId);
+	handleHostMessage({ type: "llm.streamDelta", streamId, delta: "Hello!" });
+	handleHostMessage({
+		type: "llm.streamUsage",
+		streamId,
+		usage: {
+			inputTokens: 1000,
+			outputTokens: 200,
+			cacheReadTokens: 500,
+			cacheWriteTokens: 100,
+			reasoningTokens: 80,
+			durationMs: 420,
+			ttftMs: 95,
+		},
+	});
+	handleHostMessage({ type: "llm.streamDone", streamId });
+
+	const finalAssistant = await eventStream.result();
+	assert.equal(finalAssistant.usage.input, 1000);
+	assert.equal(finalAssistant.usage.output, 200);
+	assert.equal(finalAssistant.usage.cacheRead, 500);
+	assert.equal(finalAssistant.usage.cacheWrite, 100);
+	assert.equal(finalAssistant.usage.totalTokens, 1800);
+	assert.equal((finalAssistant.usage as any).reasoningTokens, 80);
+	assert.equal((finalAssistant.usage as any).durationMs, 420);
+	assert.equal((finalAssistant.usage as any).ttftMs, 95);
+	assert.ok(Math.abs(finalAssistant.usage.cost.total - (0.003 + 0.003 + 0.00015 + 0.000375)) < 1e-9);
+	assert.equal(usageEvents.length, 1);
+	offUsage();
+
+	// 6b. mcp-host-access-shim: stdio exact rejection + HTTP resolve/attach/send/mcp.data/detach/mcp.close
+	const mcpAccess = await mcpHostAccess();
+	assert.equal(mcpAccess.shared, false);
+	await assert.rejects(
+		() =>
+			mcpAccess.resolve({
+				transport: "stdio",
+				command: "npx",
+				args: ["-y", "foo"],
+				cwd: "/workspace",
+				env: {},
+				spawnEnv: {},
+				timeoutMs: 5000,
+			}),
+		(err: any) => err?.message === STDIO_UNAVAILABLE_ERROR && err?.message === "Local stdio MCP servers are unavailable on iPadOS (App Store sandbox). Use an HTTP Streamable or SSE endpoint.",
+	);
+	await assert.rejects(
+		() =>
+			mcpAccess.attach({
+				spec: {
+					transport: "stdio",
+					command: "node",
+					args: [],
+					cwd: "/workspace",
+					env: {},
+					spawnEnv: {},
+					timeoutMs: 5000,
+				},
+				era: "modern",
+				name: "bad-stdio",
+				instance: "inst-1",
+				idleMs: 0,
+			}),
+		(err: any) => err?.message === "Local stdio MCP servers are unavailable on iPadOS (App Store sandbox). Use an HTTP Streamable or SSE endpoint.",
+	);
+
+	// Mock HTTP resolve + attach + JSON-RPC round-trip
+	bridgeMessages.length = 0;
+	const remoteSpec = {
+		transport: "http" as const,
+		url: "https://mcp.example.com/rpc",
+		headers: { Authorization: "Bearer test" },
+		timeoutMs: 5000,
+	};
+	const resolvePromise = mcpAccess.resolve(remoteSpec);
+	const resolveReq = bridgeMessages.find(m => m.type === "mcp.resolve");
+	assert.ok(resolveReq?.requestId && resolveReq?.serverId, "Expected mcp.resolve RPC");
+	handleHostMessage({
+		type: "mcp.resolved",
+		requestId: resolveReq!.requestId,
+		ok: true,
+		transport: "http",
+		sessionId: "sess-mcp-1",
+	});
+	const resolved = await resolvePromise;
+	assert.equal(resolved.era, "modern");
+
+	const attachPromise = mcpAccess.attach({
+		spec: remoteSpec,
+		era: "modern",
+		name: "example-http",
+		instance: "inst-1",
+		idleMs: 60_000,
+	});
+	const attachReq = bridgeMessages.find(m => m.type === "mcp.attach");
+	assert.ok(attachReq?.requestId && attachReq?.tunnelId, "Expected mcp.attach RPC");
+	handleHostMessage({
+		type: "mcp.attached",
+		requestId: attachReq!.requestId,
+		tunnelId: attachReq!.tunnelId,
+		ok: true,
+	});
+	const attachment = await attachPromise;
+
+	const receivedChunks: string[] = [];
+	let closedReason: string | null | undefined;
+	const dec = new TextDecoder();
+	attachment.tunnel.start(
+		chunk => receivedChunks.push(dec.decode(chunk)),
+		reason => {
+			closedReason = reason;
+		},
+	);
+	assert.equal(attachment.tunnel.send('{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n'), true);
+	const sendReq = bridgeMessages.find(m => m.type === "mcp.send");
+	assert.equal(sendReq?.tunnelId, attachReq!.tunnelId);
+	assert.ok(String(sendReq?.data).includes('"tools/list"'));
+
+	// Internal omp/* notifications (omp/roots, omp/restart) must be intercepted locally and NOT forwarded over mcp.send
+	const sendCountBeforeInternal = bridgeMessages.filter(m => m.type === "mcp.send").length;
+	assert.equal(attachment.tunnel.send('{"jsonrpc":"2.0","method":"omp/roots","params":{"roots":[]}}\n'), true);
+	assert.equal(attachment.tunnel.send('{"jsonrpc":"2.0","method":"omp/restart","params":{}}\n'), true);
+	assert.equal(
+		bridgeMessages.filter(m => m.type === "mcp.send").length,
+		sendCountBeforeInternal,
+		"Internal omp/roots and omp/restart notifications must not be forwarded over mcp.send",
+	);
+
+	// Omit trailing "\n" in mock mcp.data to verify BridgeTunnel appends NDJSON newline framing automatically
+	handleHostMessage({
+		type: "mcp.data",
+		tunnelId: attachReq!.tunnelId,
+		data: '{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}',
+	});
+	assert.equal(receivedChunks.length, 1);
+	assert.equal(receivedChunks[0], '{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}\n');
+
+	// Remote close via mcp.close, plus local detach via createMcpHostAccess
+	handleHostMessage({ type: "mcp.close", tunnelId: attachReq!.tunnelId, reason: "server-shutdown" });
+	assert.equal(closedReason, "server-shutdown");
+
+	const isoAccess = createMcpHostAccess(bridge);
+	const attach2Promise = isoAccess.attach({
+		spec: remoteSpec,
+		era: "modern",
+		name: "example-http-2",
+		instance: "inst-2",
+		idleMs: 0,
+	});
+	const attach2Req = bridgeMessages.filter(m => m.type === "mcp.attach").at(-1)!;
+	handleHostMessage({ type: "mcp.attached", requestId: attach2Req.requestId, tunnelId: attach2Req.tunnelId, ok: true });
+	const att2 = await attach2Promise;
+	att2.release();
+	assert.ok(bridgeMessages.some(m => m.type === "mcp.detach" && m.tunnelId === attach2Req.tunnelId), "Expected mcp.detach on release");
+
+	// 6c. pi-natives-vcs-shim: .git/HEAD VFS read, cached snapshot + sync GET fallback + empty bridgeToken guard, gitExec, runPostCheckoutHook no-op, jj null
+	assert.equal(vcsShim.jj("/workspace/project"), null);
+	assert.equal(vcsShim.isPureJj("/workspace/project"), false);
+
+	const hookRes = await vcsShim.runPostCheckoutHook("/workspace/project", "abc1234");
+	assert.equal(hookRes.exitCode, 1);
+	assert.ok(new TextDecoder().decode(hookRes.stderr).includes("disabled on iPadOS"));
+
+	// Empty bridgeToken must fire zero sync GET /_va_bridge/vcs/snapshot XHRs
+	const prevXHR = (globalThis as any).XMLHttpRequest;
+	let vcsXhrCalls = 0;
+	(globalThis as any).XMLHttpRequest = class MockVcsXHR {
+		#headers = new Map<string, string>();
+		#url = "";
+		status = 404;
+		responseText = "";
+		open(_m: string, url: string) { this.#url = url; }
+		setRequestHeader(k: string, v: string) { this.#headers.set(k.toLowerCase(), v); }
+		send() {
+			vcsXhrCalls++;
+			if (this.#url === "vibearbor-omp://local/_va_bridge/vcs/snapshot" && this.#headers.get("x-va-bridge-token") === "tok-vcs-1") {
+				this.status = 200;
+				this.responseText = JSON.stringify({
+					repoRoot: "/workspace/snap-repo",
+					branch: "main",
+					headShortSha: "1234567",
+					dirtyCount: 2,
+					stagedCount: 1,
+					ahead: 0,
+					behind: 0,
+					worktrees: [{ path: "/workspace/snap-repo", branch: "main", headSha: "1234567", isMain: true }],
+					updatedAtMs: 1000,
+				});
+			}
+		}
+	};
+	setVfsBridgeConfig({ token: "", baseUrl: "vibearbor-omp://local/_va_bridge/vfs" });
+	assert.equal(vcsShim.gitInfo("/workspace/snap-repo"), null);
+	assert.equal(vcsXhrCalls, 0, "Empty bridgeToken must fire zero sync VCS XHRs");
+
+	// Non-empty bridgeToken triggers sync GET /_va_bridge/vcs/snapshot fallback
+	setVfsBridgeConfig({ token: "tok-vcs-1", baseUrl: "vibearbor-omp://local/_va_bridge/vfs" });
+	const snapGit = vcsShim.git("/workspace/snap-repo");
+	assert.ok(snapGit, "Expected sync GET /_va_bridge/vcs/snapshot fallback to resolve git repo");
+	assert.equal(vcsXhrCalls, 1);
+	assert.equal(snapGit!.headSync().branch, "main");
+	assert.equal(snapGit!.headSync().commit, "1234567");
+	assert.deepEqual(await snapGit!.statusSummary(), { staged: 1, unstaged: 2, untracked: 0 });
+	(globalThis as any).XMLHttpRequest = prevXHR;
+
+	// VFS .git/HEAD synchronous read takes priority for branch detection
+	hydrateVfs({
+		dirs: ["/workspace/vfs-repo/.git/refs/heads"],
+		files: {
+			"/workspace/vfs-repo/.git/HEAD": "ref: refs/heads/feat/m7-2b\n",
+			"/workspace/vfs-repo/.git/refs/heads/feat/m7-2b": "deadbeef1234567890deadbeef1234567890abcd\n",
+		},
+	});
+	const vfsGit = vcsShim.git("/workspace/vfs-repo");
+	assert.ok(vfsGit, "Expected VFS .git discovery");
+	assert.equal(vfsGit!.headSync().branch, "feat/m7-2b");
+	assert.equal(vfsGit!.headSync().commit, "deadbeef1234567890deadbeef1234567890abcd");
+
+	// vcs.snapshot push + vcs.refresh + vcs.gitExec
+	handleHostMessage({
+		type: "vcs.snapshot",
+		snapshot: {
+			repoRoot: "/workspace/vfs-repo",
+			branch: "feat/m7-2b",
+			headShortSha: "deadbee",
+			dirtyCount: 1,
+			stagedCount: 3,
+			ahead: 1,
+			behind: 0,
+			worktrees: [{ path: "/workspace/vfs-repo", branch: "feat/m7-2b", headSha: "deadbee", isMain: true }],
+			updatedAtMs: 2000,
+		},
+	});
+	assert.equal(getVcsSnapshot("/workspace/vfs-repo")?.stagedCount, 3);
+
+	const porcelainPromise = vfsGit!.statusPorcelain();
+	const execReq = bridgeMessages.find(m => m.type === "vcs.gitExec");
+	assert.equal(execReq?.worktreeRoot, "/workspace/vfs-repo");
+	assert.deepEqual(execReq?.argv, ["status", "--porcelain"]);
+	handleHostMessage({
+		type: "vcs.gitResult",
+		requestId: execReq!.requestId,
+		exitCode: 0,
+		stdout: "M  src/index.ts\n",
+		stderr: "",
+	});
+	assert.equal(await porcelainPromise, "M  src/index.ts\n");
+
+	const refreshPromise = refreshVcsSnapshot("/workspace/vfs-repo");
+	const refreshReq = bridgeMessages.find(m => m.type === "vcs.refresh");
+	assert.equal(refreshReq?.worktreeRoot, "/workspace/vfs-repo");
+	handleHostMessage({
+		type: "vcs.snapshot",
+		requestId: refreshReq!.requestId,
+		snapshot: {
+			repoRoot: "/workspace/vfs-repo",
+			branch: "feat/m7-2b",
+			headShortSha: "deadbee",
+			dirtyCount: 0,
+			stagedCount: 0,
+			ahead: 0,
+			behind: 0,
+			worktrees: [],
+			updatedAtMs: 3000,
+		},
+	});
+	assert.equal((await refreshPromise)?.dirtyCount, 0);
+
+	// 6d. model-registry-shim: providers.sync sanitized ingestion + selectModel -> model.changed
+	bridgeMessages.length = 0;
+	handleHostMessage({
+		type: "providers.sync",
+		providers: [
+			{
+				id: "anthropic-main",
+				kind: "anthropic",
+				displayName: "Anthropic",
+				baseURL: "https://api.anthropic.com",
+				defaultModel: "claude-sonnet-4-5",
+				models: ["claude-sonnet-4-5", "custom-claude-preview"],
+				isLANEndpoint: false,
+				hasKey: true,
+				rawSecretLeakAttempt: "sk-ant-should-never-be-kept",
+			},
+			{
+				id: "local-ollama",
+				kind: "ollama",
+				displayName: "Local Ollama",
+				baseURL: "http://192.168.1.10:11434",
+				defaultModel: "",
+				models: [],
+				isLANEndpoint: true,
+				hasKey: false,
+			},
+			{
+				id: "google-main",
+				kind: "googleGemini",
+				displayName: "Google Gemini",
+				baseURL: "https://generativelanguage.googleapis.com/v1beta",
+				defaultModel: "gemini-2.5-flash",
+				models: ["gemini-2.5-flash", "custom-gemini-preview"],
+				isLANEndpoint: false,
+				hasKey: true,
+			},
+		],
+		selectedProviderId: "anthropic-main",
+	});
+
+	assert.equal(modelRegistryShim.getApiKey("anthropic-main"), NATIVE_KEYCHAIN_SENTINEL);
+	assert.equal(modelRegistryShim.getApiKey("anthropic-main"), "__NATIVE_KEYCHAIN__");
+	assert.equal(modelRegistryShim.getApiKey("local-ollama"), undefined);
+	assert.equal((modelRegistryShim.getProvider("anthropic-main") as any)?.rawSecretLeakAttempt, undefined);
+	assert.equal(modelRegistryShim.getSelectedProviderId(), "anthropic-main");
+	assert.equal(modelRegistryShim.getSelectedModel()?.id, "claude-sonnet-4-5");
+	assert.ok((modelRegistryShim.getSelectedModel()?.cost?.input ?? 0) > 0, "Expected catalog pricing enriched for claude-sonnet-4-5");
+	assert.ok(modelRegistryShim.findModel("anthropic-main", "custom-claude-preview"), "Expected custom model entry");
+	assert.ok(modelRegistryShim.getAvailableModels("local-ollama").length > 0, "Expected curated fallback models for empty models list");
+
+	const geminiCatalogModel = modelRegistryShim.findModel("google-main", "gemini-2.5-flash");
+	assert.equal(geminiCatalogModel?.api, "google-generative-ai");
+	assert.ok((geminiCatalogModel?.cost?.input ?? 0) > 0, "Expected Google catalog pricing for gemini-2.5-flash");
+	assert.ok((geminiCatalogModel?.contextWindow ?? 0) >= 1_000_000, "Expected Google catalog contextWindow for gemini-2.5-flash");
+	const geminiCustomModel = modelRegistryShim.findModel("google-main", "custom-gemini-preview");
+	assert.equal(geminiCustomModel?.api, "google-generative-ai");
+
+	const selectedCustom = modelRegistryShim.selectModel("anthropic-main", "custom-claude-preview");
+	assert.equal(selectedCustom?.id, "custom-claude-preview");
+	const modelChangedMsg = bridgeMessages.find(m => m.type === "model.changed");
+	assert.deepEqual(modelChangedMsg, {
+		type: "model.changed",
+		providerId: "anthropic-main",
+		modelId: "custom-claude-preview",
+	});
+
+	// 6e. agents.* RPC round-trip + agents.changed listener + permission.resolve
+	const agentChanges: unknown[] = [];
+	const offAgents = bridge.onAgentsChanged(snap => agentChanges.push(snap));
+
+	const listPromise = bridge.agentsList({ worktreeRoot: "/workspace/vfs-repo" });
+	const listReq = bridgeMessages.find(m => m.type === "agents.list");
+	assert.ok(listReq?.requestId);
+	handleHostMessage({
+		type: "agents.result",
+		requestId: listReq!.requestId,
+		ok: true,
+		data: [{ id: "agent-1", status: "running" }],
+	});
+	const listRes = await listPromise;
+	assert.equal(listRes.ok, true);
+	assert.deepEqual(listRes.data, [{ id: "agent-1", status: "running" }]);
+
+	const spawnPromise = bridge.agentsSpawn({ prompt: "Check tests" });
+	const spawnReq = bridgeMessages.find(m => m.type === "agents.spawn");
+	handleHostMessage({
+		type: "agents.result",
+		requestId: spawnReq!.requestId,
+		ok: true,
+		data: { id: "agent-2" },
+	});
+	assert.equal((await spawnPromise).ok, true);
+
+	handleHostMessage({
+		type: "agents.changed",
+		snapshot: { agents: [{ id: "agent-2", status: "idle" }] },
+	});
+	assert.equal(agentChanges.length, 1);
+	offAgents();
+
+	bridge.resolvePermission("perm-42", "allowSession");
+	assert.deepEqual(
+		bridgeMessages.find(m => m.type === "permission.resolve"),
+		{ type: "permission.resolve", permissionId: "perm-42", decision: "allowSession" },
+	);
+
+	console.log("[7/7] M7.2-B checks OK (streamUsage+streamStart, mcp-host-access-shim, pi-natives-vcs-shim, model-registry-shim, agents.*, permission.resolve)");
 }
 
 console.log(`M7_BUNDLE_SIZE_BYTES=${bundleFile.size}`);

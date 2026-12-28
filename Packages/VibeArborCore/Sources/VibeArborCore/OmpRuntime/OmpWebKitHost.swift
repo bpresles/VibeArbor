@@ -20,10 +20,30 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
 
     @ObservationIgnored public var llmClient: UnifiedLLMClient
     @ObservationIgnored public let vfsBridge: OmpVfsBridge
+    @ObservationIgnored public let vcsSnapshotCache: OmpVcsSnapshotCache
+    @ObservationIgnored public var mcpClient: OmpMCPClient? {
+        didSet {
+            lifecycleBox.setMCPClient(mcpClient)
+            if let mcpClient {
+                configureMCPClient(mcpClient)
+            }
+        }
+    }
+    @ObservationIgnored public var mcpPermissionChecker: (@Sendable (_ serverID: String, _ toolName: String, _ argumentsJSON: String) async -> Bool)?
+    @ObservationIgnored public var vcsGitExecHandler: (@Sendable (_ worktreeRoot: String, _ argv: [String]) async -> (exitCode: Int32, stdout: String, stderr: String))?
+    @ObservationIgnored public var agentsHandler: (@Sendable (_ action: String, _ payload: [String: Any]) async -> (ok: Bool, error: String?, data: Any?))?
+    @ObservationIgnored public var onModelChanged: (@MainActor (_ providerID: String, _ modelID: String) -> Void)?
+    @ObservationIgnored public var onPermissionResolved: (@MainActor (_ permissionID: String, _ decision: String) -> Void)?
     @ObservationIgnored public var providerResolver: (@MainActor (_ providerID: String) -> (LLMProviderConfig, String?)?)?
     @ObservationIgnored public var toolExecutor: (@Sendable (_ toolName: String, _ argumentsJSON: String, _ toolCallID: String, _ worktreeRoot: String?) async -> (ok: Bool, title: String, outputSummary: String, diffPatch: String?, isError: Bool))?
     @ObservationIgnored public var workspaceFileListProvider: (@Sendable (_ worktreeRoot: String) async -> [String])?
-    @ObservationIgnored public var currentWorktreeRootProvider: (@MainActor () -> String)?
+    @ObservationIgnored public var currentWorktreeRootProvider: (@MainActor () -> String)? {
+        didSet {
+            if let resolved = currentWorktreeRootProvider?() {
+                worktreeRootBox.updateCachedRoot(resolved)
+            }
+        }
+    }
     @ObservationIgnored public var canMutateWorktreeProvider: (@MainActor () -> Bool)?
     @ObservationIgnored public var ompKVLoader: (@Sendable () async -> [String: [String: String]])?
     @ObservationIgnored public var onOmpKVSet: (@Sendable (_ namespace: String, _ key: String, _ valueJSON: String) async -> Void)?
@@ -47,14 +67,20 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
     public init(
         llmClient: UnifiedLLMClient = UnifiedLLMClient(),
         vfsBridge: OmpVfsBridge = OmpVfsBridge(),
+        vcsSnapshotCache: OmpVcsSnapshotCache = OmpVcsSnapshotCache(),
         schemeHandler: OmpSchemeHandler? = nil
     ) {
         self.llmClient = llmClient
         self.vfsBridge = vfsBridge
+        self.vcsSnapshotCache = vcsSnapshotCache
         let rootBox = self.worktreeRootBox
         let resolvedSchemeHandler = schemeHandler ?? OmpSchemeHandler(
             vfsBridge: vfsBridge,
-            worktreeRootProvider: { rootBox.resolve() }
+            worktreeRootProvider: { rootBox.resolveOnMainActor() },
+            vcsSnapshotProvider: {
+                let currentRoot = rootBox.resolveThreadSafe()
+                return vcsSnapshotCache.snapshotJSONData(for: currentRoot)
+            }
         )
         self.schemeHandler = resolvedSchemeHandler
 
@@ -318,11 +344,41 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
 
     /// Rehydrates the JS VFS and `omp_kv` store for a newly selected or refreshed workspace worktree.
     public func rehydrateWorkspace(worktreeRoot: String) async {
+        worktreeRootBox.updateCachedRoot(worktreeRoot)
         let generation = lifecycleBox.nextHydrationGeneration()
         let task = scheduleTrackedVfsTask { host in
             await host.pushHydrationPayload(worktreeRoot: worktreeRoot, generation: generation)
         }
         await task.value
+    }
+
+    /// Pushes sanitized LLM provider descriptors (without raw API keys) to the JS runtime.
+    public func syncProviders(_ providers: [[String: Any]], selectedProviderID: String?) async {
+        var payload: [String: Any] = [
+            "type": "providers.sync",
+            "providers": providers,
+        ]
+        payload["selectedProviderId"] = selectedProviderID.map { $0 as Any } ?? NSNull()
+        await sendToJS(payload)
+    }
+
+    /// Pushes a refreshed VCS snapshot to the JS runtime.
+    public func pushVcsSnapshot(_ snapshot: OmpVcsSnapshot) async {
+        guard let snapshotObj = Self.encodeCodableToJSONObject(snapshot) else {
+            return
+        }
+        await sendToJS([
+            "type": "vcs.snapshot",
+            "snapshot": snapshotObj,
+        ])
+    }
+
+    /// Pushes an updated orchestrated agents snapshot to the JS runtime.
+    public func pushAgentsChanged(_ snapshot: Any) async {
+        await sendToJS([
+            "type": "agents.changed",
+            "snapshot": snapshot,
+        ])
     }
 
     /// Suspends until all in-flight native VFS and `ompStore` write tasks complete (or are reset on termination).
@@ -374,8 +430,14 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
         _ = lifecycleBox.nextHydrationGeneration()
         lifecycleBox.cancelAllStreamTasks()
         lifecycleBox.cancelAllToolTasks()
+        lifecycleBox.cancelAllBridgeTasks()
         lifecycleBox.cancelAllVfsTasksAndResumeFlushWaiters()
         lifecycleBox.resumeAllReadinessWaiters(with: false)
+        if let client = mcpClient {
+            Task {
+                await client.cancelAll()
+            }
+        }
         onRuntimeTerminated?()
         loadRuntime()
     }
@@ -476,6 +538,38 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
             if let decision = body["decision"] as? String {
                 onTUIPermissionReply?(decision)
             }
+
+        case "permission.resolve":
+            let permissionID = body["permissionId"] as? String ?? ""
+            let decision = body["decision"] as? String ?? "deny"
+            onPermissionResolved?(permissionID, decision)
+
+        case "model.changed":
+            let providerID = body["providerId"] as? String ?? ""
+            let modelID = body["modelId"] as? String ?? ""
+            onModelChanged?(providerID, modelID)
+
+        case "mcp.resolve":
+            handleMCPResolve(body)
+
+        case "mcp.attach":
+            handleMCPAttach(body)
+
+        case "mcp.send":
+            handleMCPSend(body)
+
+        case "mcp.detach":
+            handleMCPDetach(body)
+
+        case "vcs.refresh":
+            handleVcsRefresh(body)
+
+        case "vcs.gitExec":
+            handleVcsGitExec(body)
+
+        case "agents.list", "agents.spawn", "agents.send", "agents.close", "agents.snapshot":
+            let action = String(type.dropFirst("agents.".count))
+            handleAgentsMessage(action: action, body: body)
 
         case "tui.prompt":
             // `omp-runtime.ts` already invokes `sendPrompt` directly on TUI submit.
@@ -628,6 +722,27 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
         let providerID = body["providerId"] as? String ?? ""
         let modelID = body["modelId"] as? String ?? ""
         let systemPrompt = body["systemPrompt"] as? String
+        let maxTokens: Int? = {
+            guard let number = body["maxTokens"] as? NSNumber,
+                  CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  number.doubleValue.isFinite,
+                  number.doubleValue >= 0,
+                  number.doubleValue <= Double(Int.max)
+            else {
+                return nil
+            }
+            return number.intValue
+        }()
+        let temperature: Double? = {
+            guard let number = body["temperature"] as? NSNumber,
+                  CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  number.doubleValue.isFinite
+            else {
+                return nil
+            }
+            return number.doubleValue
+        }()
+        let reasoningEffort = body["reasoning"] as? String
 
         guard let resolved = providerResolver?(providerID) else {
             Task { @MainActor [weak self] in
@@ -658,6 +773,11 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
                 self.lifecycleBox.removeStreamTaskIfCurrent(for: streamId, token: streamToken)
             }
 
+            let clock = ContinuousClock()
+            let startTime = clock.now
+            var firstTokenTime: ContinuousClock.Instant?
+            var latestUsage = LLMUsageSnapshot()
+
             do {
                 let stream = client.streamChat(
                     provider: provider,
@@ -665,7 +785,10 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
                     model: resolvedModel,
                     systemPrompt: systemPrompt,
                     messages: messages,
-                    tools: tools
+                    tools: tools,
+                    maxTokens: maxTokens,
+                    temperature: temperature,
+                    reasoningEffort: reasoningEffort
                 )
 
                 for try await event in stream {
@@ -681,6 +804,9 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
 
                     switch event {
                     case let .textDelta(delta):
+                        if firstTokenTime == nil {
+                            firstTokenTime = clock.now
+                        }
                         await self.sendToJS([
                             "type": "llm.streamDelta",
                             "streamId": streamId,
@@ -688,6 +814,9 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
                         ])
 
                     case let .toolCall(call):
+                        if firstTokenTime == nil {
+                            firstTokenTime = clock.now
+                        }
                         await self.sendToJS([
                             "type": "llm.streamToolCall",
                             "streamId": streamId,
@@ -695,6 +824,9 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
                             "name": call.name,
                             "argumentsJSON": call.argumentsJSON,
                         ])
+
+                    case let .usage(usage):
+                        latestUsage = usage
 
                     case .completed:
                         break
@@ -709,6 +841,22 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
                         "message": "Aborted",
                     ])
                 } else {
+                    let endTime = clock.now
+                    let durationMs = Self.elapsedMilliseconds(from: startTime, to: endTime)
+                    let ttftMs = firstTokenTime.map { Self.elapsedMilliseconds(from: startTime, to: $0) } ?? durationMs
+                    await self.sendToJS([
+                        "type": "llm.streamUsage",
+                        "streamId": streamId,
+                        "usage": [
+                            "inputTokens": latestUsage.inputTokens,
+                            "outputTokens": latestUsage.outputTokens,
+                            "cacheReadTokens": latestUsage.cacheReadTokens,
+                            "cacheWriteTokens": latestUsage.cacheWriteTokens,
+                            "reasoningTokens": latestUsage.reasoningTokens,
+                            "durationMs": latestUsage.durationMs ?? durationMs,
+                            "ttftMs": latestUsage.ttftMs ?? ttftMs,
+                        ],
+                    ])
                     await self.sendToJS([
                         "type": "llm.streamDone",
                         "streamId": streamId,
@@ -732,6 +880,241 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
         }
 
         lifecycleBox.setStreamTask(task, for: streamId, token: streamToken)
+    }
+
+    // MARK: - MCP / VCS / Agents Bridge Handlers
+
+    private func configureMCPClient(_ client: OmpMCPClient) {
+        Task { @MainActor [weak self, weak client] in
+            guard let self, let client else { return }
+            await client.setCallbacks(
+                permissionChecker: { [weak self] serverID, toolName, argumentsJSON in
+                    let checker = await MainActor.run { self?.mcpPermissionChecker }
+                    guard let checker else { return true }
+                    return await checker(serverID, toolName, argumentsJSON)
+                },
+                onData: { [weak self] tunnelId, data in
+                    await self?.emitMCPData(tunnelId: tunnelId, data: data)
+                },
+                onClose: { [weak self] tunnelId, reason in
+                    await self?.emitMCPClose(tunnelId: tunnelId, reason: reason)
+                }
+            )
+        }
+    }
+
+    private func emitMCPData(tunnelId: String, data: String) async {
+        await sendToJS([
+            "type": "mcp.data",
+            "tunnelId": tunnelId,
+            "data": data,
+        ])
+    }
+
+    private func emitMCPClose(tunnelId: String, reason: String?) async {
+        var payload: [String: Any] = [
+            "type": "mcp.close",
+            "tunnelId": tunnelId,
+        ]
+        if let reason {
+            payload["reason"] = reason
+        }
+        await sendToJS(payload)
+    }
+
+    private func handleMCPResolve(_ body: [String: Any]) {
+        guard let requestId = body["requestId"] as? String, !requestId.isEmpty else {
+            return
+        }
+        let serverId = body["serverId"] as? String ?? ""
+        let specDict = body["spec"] as? [String: Any] ?? [:]
+        let spec = Self.parseMCPSpec(from: specDict, serverId: serverId)
+        let client = mcpClient
+
+        scheduleBridgeTask { host in
+            guard let client else {
+                await host.sendToJS([
+                    "type": "mcp.resolved",
+                    "requestId": requestId,
+                    "ok": false,
+                    "error": "MCP client is not configured.",
+                ])
+                return
+            }
+            let outcome = await client.resolve(serverId: serverId, spec: spec)
+            if Task.isCancelled { return }
+            var reply: [String: Any] = [
+                "type": "mcp.resolved",
+                "requestId": requestId,
+                "ok": outcome.ok,
+            ]
+            if let error = outcome.error { reply["error"] = error }
+            if let transport = outcome.transport { reply["transport"] = transport }
+            if let sessionId = outcome.sessionId { reply["sessionId"] = sessionId }
+            await host.sendToJS(reply)
+        }
+    }
+
+    private func handleMCPAttach(_ body: [String: Any]) {
+        guard let requestId = body["requestId"] as? String, !requestId.isEmpty else {
+            return
+        }
+        let serverId = body["serverId"] as? String ?? ""
+        let tunnelId = body["tunnelId"] as? String ?? ""
+        let client = mcpClient
+
+        scheduleBridgeTask { host in
+            guard let client else {
+                await host.sendToJS([
+                    "type": "mcp.attached",
+                    "requestId": requestId,
+                    "tunnelId": tunnelId,
+                    "ok": false,
+                    "error": "MCP client is not configured.",
+                ])
+                return
+            }
+            let outcome = await client.attach(serverId: serverId, tunnelId: tunnelId)
+            if Task.isCancelled { return }
+            var reply: [String: Any] = [
+                "type": "mcp.attached",
+                "requestId": requestId,
+                "tunnelId": tunnelId,
+                "ok": outcome.ok,
+            ]
+            if let error = outcome.error { reply["error"] = error }
+            await host.sendToJS(reply)
+        }
+    }
+
+    private func handleMCPSend(_ body: [String: Any]) {
+        guard let tunnelId = body["tunnelId"] as? String, !tunnelId.isEmpty,
+              let data = body["data"] as? String
+        else {
+            return
+        }
+        let client = mcpClient
+        scheduleBridgeTask { _ in
+            guard let client else { return }
+            _ = await client.send(tunnelId: tunnelId, data: data)
+        }
+    }
+
+    private func handleMCPDetach(_ body: [String: Any]) {
+        guard let tunnelId = body["tunnelId"] as? String, !tunnelId.isEmpty else {
+            return
+        }
+        let client = mcpClient
+        scheduleBridgeTask { _ in
+            await client?.detach(tunnelId: tunnelId)
+        }
+    }
+
+    private func handleVcsRefresh(_ body: [String: Any]) {
+        guard let requestId = body["requestId"] as? String, !requestId.isEmpty else {
+            return
+        }
+        let rawRoot = (body["worktreeRoot"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let worktreeRoot = (rawRoot?.isEmpty == false)
+            ? rawRoot!
+            : (currentWorktreeRootProvider?() ?? "/workspace")
+        worktreeRootBox.updateCachedRoot(worktreeRoot)
+        let cache = vcsSnapshotCache
+
+        scheduleBridgeTask { host in
+            let snapshot = await cache.refresh(worktreeRoot: worktreeRoot)
+            if Task.isCancelled { return }
+            let snapshotObj: Any = snapshot.flatMap(Self.encodeCodableToJSONObject) ?? NSNull()
+            await host.sendToJS([
+                "type": "vcs.snapshot",
+                "requestId": requestId,
+                "snapshot": snapshotObj,
+            ])
+        }
+    }
+
+    private func handleVcsGitExec(_ body: [String: Any]) {
+        guard let requestId = body["requestId"] as? String, !requestId.isEmpty else {
+            return
+        }
+        let rawRoot = (body["worktreeRoot"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let worktreeRoot = (rawRoot?.isEmpty == false)
+            ? rawRoot!
+            : (currentWorktreeRootProvider?() ?? "/workspace")
+        let argv = body["argv"] as? [String] ?? []
+        let handler = vcsGitExecHandler
+
+        scheduleBridgeTask { host in
+            guard let handler else {
+                await host.sendToJS([
+                    "type": "vcs.gitResult",
+                    "requestId": requestId,
+                    "exitCode": 1,
+                    "stdout": "",
+                    "stderr": "VCS git handler is not configured.",
+                ])
+                return
+            }
+            let result = await handler(worktreeRoot, argv)
+            if Task.isCancelled { return }
+            await host.sendToJS([
+                "type": "vcs.gitResult",
+                "requestId": requestId,
+                "exitCode": Int(result.exitCode),
+                "stdout": result.stdout,
+                "stderr": result.stderr,
+            ])
+        }
+    }
+
+    private func handleAgentsMessage(action: String, body: [String: Any]) {
+        guard let requestId = body["requestId"] as? String, !requestId.isEmpty else {
+            return
+        }
+        let handler = agentsHandler
+        let payloadBox = OmpUncheckedSendableBox(body)
+
+        scheduleBridgeTask { host in
+            guard let handler else {
+                await host.sendToJS([
+                    "type": "agents.result",
+                    "requestId": requestId,
+                    "ok": false,
+                    "error": "Agents orchestration handler is not configured.",
+                ])
+                return
+            }
+            let resultBox = OmpUncheckedSendableBox(await handler(action, payloadBox.value))
+            if Task.isCancelled { return }
+            let result = resultBox.value
+            var reply: [String: Any] = [
+                "type": "agents.result",
+                "requestId": requestId,
+                "ok": result.ok,
+            ]
+            if let error = result.error {
+                reply["error"] = error
+            }
+            if let data = result.data {
+                reply["data"] = data
+            }
+            await host.sendToJS(reply)
+        }
+    }
+
+    private func scheduleBridgeTask(
+        _ work: @escaping @MainActor @Sendable (OmpWebKitHost) async -> Void
+    ) {
+        let taskID = UUID()
+        let box = lifecycleBox
+        let task = Task { @MainActor [weak self] in
+            defer {
+                box.removeBridgeTask(id: taskID)
+            }
+            guard let self else { return }
+            await work(self)
+        }
+        box.addBridgeTask(task, id: taskID)
     }
 
     private func handleToolExecute(_ body: [String: Any]) {
@@ -862,6 +1245,73 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
         return try? JSONDecoder().decode(T.self, from: data)
     }
 
+    private static func elapsedMilliseconds(
+        from start: ContinuousClock.Instant,
+        to end: ContinuousClock.Instant
+    ) -> Int {
+        let duration = start.duration(to: end)
+        let secondsMs = Int(duration.components.seconds) * 1000
+        let attoMs = Int(duration.components.attoseconds / 1_000_000_000_000_000)
+        return max(0, secondsMs + attoMs)
+    }
+
+    private static func parseMCPSpec(from dict: [String: Any], serverId: String) -> MCPServerSpec {
+        let transport = dict["transport"] as? String ?? ""
+        let url = dict["url"] as? String
+        let isLANEndpoint = (dict["isLANEndpoint"] as? Bool) ?? ((dict["isLANEndpoint"] as? NSNumber)?.boolValue ?? false)
+        let allowPlaintextLAN = (dict["allowPlaintextLAN"] as? Bool) ?? ((dict["allowPlaintextLAN"] as? NSNumber)?.boolValue ?? false)
+
+        var headers: [String: String]?
+        if let rawHeaders = dict["headers"] as? [String: Any] {
+            var parsed: [String: String] = [:]
+            for (k, v) in rawHeaders {
+                if let str = v as? String {
+                    parsed[k] = str
+                }
+            }
+            if !parsed.isEmpty {
+                headers = parsed
+            }
+        }
+
+        var tagMap: [String: String]?
+        if let rawTags = dict["headerKeychainTags"] as? [String: Any] {
+            var parsed: [String: String] = [:]
+            for (k, v) in rawTags {
+                if let str = v as? String {
+                    parsed[k] = str
+                }
+            }
+            if !parsed.isEmpty {
+                tagMap = parsed
+            }
+        } else if let rawHeaderNames = dict["headerKeychainTags"] as? [String] {
+            var parsed: [String: String] = [:]
+            for headerName in rawHeaderNames where !headerName.isEmpty {
+                parsed[headerName] = "\(OmpMCPClient.keychainTagPrefix)\(serverId).\(headerName)"
+            }
+            if !parsed.isEmpty {
+                tagMap = parsed
+            }
+        }
+
+        return MCPServerSpec(
+            transport: transport,
+            url: url,
+            headers: headers,
+            headerKeychainTags: tagMap,
+            isLANEndpoint: isLANEndpoint,
+            allowPlaintextLAN: allowPlaintextLAN
+        )
+    }
+
+    private static func encodeCodableToJSONObject<T: Encodable>(_ value: T) -> Any? {
+        guard let data = try? JSONEncoder().encode(value) else {
+            return nil
+        }
+        return try? JSONSerialization.jsonObject(with: data)
+    }
+
     private static func serializeJSONFragment(_ value: Any) -> String? {
         if JSONSerialization.isValidJSONObject(value),
            let data = try? JSONSerialization.data(withJSONObject: value)
@@ -907,9 +1357,34 @@ private enum OmpHostError: Error, LocalizedError {
     }
 }
 
-@MainActor
-private final class OmpWorktreeRootBox {
-    var resolve: @MainActor () -> String = { "/workspace" }
+private final class OmpWorktreeRootBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cachedRoot: String = "/workspace"
+    @MainActor var resolve: @MainActor () -> String = { "/workspace" }
+
+    @MainActor
+    func resolveOnMainActor() -> String {
+        let value = resolve()
+        updateCachedRoot(value)
+        return value
+    }
+
+    func updateCachedRoot(_ root: String) {
+        let trimmed = root.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        lock.withLock {
+            cachedRoot = trimmed
+        }
+    }
+
+    func resolveThreadSafe() -> String {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated {
+                resolveOnMainActor()
+            }
+        }
+        return lock.withLock { cachedRoot }
+    }
 }
 
 private final class OmpUncheckedSendableBox<T>: @unchecked Sendable {
@@ -925,6 +1400,8 @@ private final class OmpHostLifecycleBox: @unchecked Sendable {
     private var readinessWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
     private var streamTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
     private var toolTasks: [UUID: Task<Void, Never>] = [:]
+    private var bridgeTasks: [UUID: Task<Void, Never>] = [:]
+    private weak var mcpClient: OmpMCPClient?
     private var vfsQueueTail: Task<Void, Never>?
     private var vfsEpoch: UInt64 = 0
     private var vfsTasks: [UUID: Task<Void, Never>] = [:]
@@ -1025,6 +1502,35 @@ private final class OmpHostLifecycleBox: @unchecked Sendable {
         }
     }
 
+    func setMCPClient(_ client: OmpMCPClient?) {
+        lock.withLock {
+            mcpClient = client
+        }
+    }
+
+    func addBridgeTask(_ task: Task<Void, Never>, id: UUID) {
+        lock.withLock {
+            bridgeTasks[id] = task
+        }
+    }
+
+    func removeBridgeTask(id: UUID) {
+        _ = lock.withLock {
+            bridgeTasks.removeValue(forKey: id)
+        }
+    }
+
+    func cancelAllBridgeTasks() {
+        let tasks = lock.withLock { () -> [Task<Void, Never>] in
+            let current = Array(bridgeTasks.values)
+            bridgeTasks.removeAll()
+            return current
+        }
+        for task in tasks {
+            task.cancel()
+        }
+    }
+
     func hasPendingVfsTasks() -> Bool {
         lock.withLock {
             !vfsTasks.isEmpty
@@ -1110,6 +1616,13 @@ private final class OmpHostLifecycleBox: @unchecked Sendable {
         _ = nextHydrationGeneration()
         cancelAllStreamTasks()
         cancelAllToolTasks()
+        cancelAllBridgeTasks()
+        let client = lock.withLock { mcpClient }
+        if let client {
+            Task {
+                await client.cancelAll()
+            }
+        }
         cancelAllVfsTasksAndResumeFlushWaiters()
         resumeAllReadinessWaiters(with: false)
     }

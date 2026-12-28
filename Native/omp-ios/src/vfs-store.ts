@@ -648,6 +648,17 @@ class VfsStore {
 		if (typeof config.baseUrl === "string" && config.baseUrl) this.#bridgeBaseUrl = config.baseUrl.replace(/\/+$/, "");
 	}
 
+	getBridgeConfig(): { token: string; baseUrl: string } {
+		return {
+			token: this.#bridgeToken,
+			baseUrl: this.#bridgeBaseUrl,
+		};
+	}
+
+	resolvePath(input: unknown): string {
+		return this.#normalizePath(input);
+	}
+
 	setSyncFallback(fn: VfsSyncFallback | null): void {
 		this.#syncFallback = fn;
 	}
@@ -1218,6 +1229,21 @@ class VfsStore {
 
 	existsSync(p: unknown): boolean {
 		return this.#resolveNode(String(p), true) !== null;
+	}
+
+	peekStatSync(p: unknown): VfsStats | null {
+		const norm = this.#normalizePath(p);
+		if (this.#isTombstoned(norm)) return null;
+		const node = this.#nodes.get(norm);
+		return node ? new VfsStats(node) : null;
+	}
+
+	peekReadFileUtf8Sync(p: unknown): string | null {
+		const norm = this.#normalizePath(p);
+		if (this.#isTombstoned(norm)) return null;
+		const node = this.#nodes.get(norm);
+		if (!node || node.kind !== "file" || !node.contentLoaded) return null;
+		return textDecoder.decode(node.data);
 	}
 
 	statSync(p: unknown, opts?: { bigint?: boolean; throwIfNoEntry?: boolean }): VfsStats | VfsBigIntStats | undefined {
@@ -1801,6 +1827,10 @@ export function setVfsTransport(transport: VfsTransport | null): void {
 
 export function setVfsBridgeConfig(config: { token?: string; baseUrl?: string }): void {
 	vfsStore.setBridgeConfig(config);
+}
+
+export function getVfsBridgeConfig(): { token: string; baseUrl: string } {
+	return vfsStore.getBridgeConfig();
 }
 
 export function setVfsRootAliases(aliases: { ompConfigRoot?: string; worktreeRoot?: string }): void {

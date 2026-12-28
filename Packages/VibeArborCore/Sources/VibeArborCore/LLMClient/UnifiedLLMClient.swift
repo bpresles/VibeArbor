@@ -92,9 +92,38 @@ public struct LLMChatMessageInput: Sendable, Equatable {
     }
 }
 
+public struct LLMUsageSnapshot: Codable, Sendable, Equatable {
+    public let inputTokens: Int
+    public let outputTokens: Int
+    public let cacheReadTokens: Int
+    public let cacheWriteTokens: Int
+    public let reasoningTokens: Int
+    public let durationMs: Int?
+    public let ttftMs: Int?
+
+    public init(
+        inputTokens: Int = 0,
+        outputTokens: Int = 0,
+        cacheReadTokens: Int = 0,
+        cacheWriteTokens: Int = 0,
+        reasoningTokens: Int = 0,
+        durationMs: Int? = nil,
+        ttftMs: Int? = nil
+    ) {
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+        self.reasoningTokens = reasoningTokens
+        self.durationMs = durationMs
+        self.ttftMs = ttftMs
+    }
+}
+
 public enum LLMStreamEvent: Sendable, Equatable {
     case textDelta(String)
     case toolCall(LLMToolCall)
+    case usage(LLMUsageSnapshot)
     case completed(stopReason: String?)
 }
 
@@ -113,7 +142,10 @@ public struct UnifiedLLMClient: Sendable {
         model: String? = nil,
         systemPrompt: String? = nil,
         messages: [LLMChatMessageInput],
-        tools: [LLMToolDefinition] = []
+        tools: [LLMToolDefinition] = [],
+        maxTokens: Int? = nil,
+        temperature: Double? = nil,
+        reasoningEffort: String? = nil
     ) -> AsyncThrowingStream<LLMStreamEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
@@ -126,6 +158,8 @@ public struct UnifiedLLMClient: Sendable {
                     let resolvedModel = model?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
                         ? model!
                         : provider.defaultModel
+                    let clampedMaxTokens = maxTokens.map { min(max(1, $0), 200_000) }
+                    let normalizedReasoning = Self.normalizeReasoningEffort(reasoningEffort)
 
                     switch provider.kind {
                     case .anthropic:
@@ -136,6 +170,9 @@ public struct UnifiedLLMClient: Sendable {
                             systemPrompt: systemPrompt,
                             messages: messages,
                             tools: tools,
+                            maxTokens: clampedMaxTokens,
+                            temperature: temperature,
+                            reasoningEffort: normalizedReasoning,
                             continuation: continuation
                         )
 
@@ -147,6 +184,9 @@ public struct UnifiedLLMClient: Sendable {
                             systemPrompt: systemPrompt,
                             messages: messages,
                             tools: tools,
+                            maxTokens: clampedMaxTokens,
+                            temperature: temperature,
+                            reasoningEffort: normalizedReasoning,
                             continuation: continuation
                         )
 
@@ -158,6 +198,9 @@ public struct UnifiedLLMClient: Sendable {
                             systemPrompt: systemPrompt,
                             messages: messages,
                             tools: tools,
+                            maxTokens: clampedMaxTokens,
+                            temperature: temperature,
+                            reasoningEffort: normalizedReasoning,
                             continuation: continuation
                         )
                     }
@@ -198,6 +241,9 @@ public struct UnifiedLLMClient: Sendable {
         systemPrompt: String?,
         messages: [LLMChatMessageInput],
         tools: [LLMToolDefinition],
+        maxTokens: Int?,
+        temperature: Double?,
+        reasoningEffort: String?,
         continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation
     ) async throws {
         let endpoint = appendEndpointPath(baseURL: baseURL, suffix: "messages", ensurePrefix: "v1")
@@ -240,12 +286,23 @@ public struct UnifiedLLMClient: Sendable {
             }
         }
 
+        var resolvedMaxTokens = maxTokens ?? 4096
         var body: [String: Any] = [
             "model": model,
-            "max_tokens": 4096,
             "stream": true,
             "messages": anthropicMessages,
         ]
+        if let reasoningEffort, let budget = Self.thinkingBudget(for: reasoningEffort) {
+            resolvedMaxTokens = max(resolvedMaxTokens, budget + 1024)
+            body["thinking"] = [
+                "type": "enabled",
+                "budget_tokens": budget,
+            ]
+        } else if let temperature, temperature.isFinite {
+            body["temperature"] = min(max(0.0, temperature), 1.0)
+        }
+        body["max_tokens"] = resolvedMaxTokens
+
         if let systemPrompt, !systemPrompt.isEmpty {
             body["system"] = systemPrompt
         }
@@ -268,6 +325,22 @@ public struct UnifiedLLMClient: Sendable {
         var activeToolJSON = ""
         var pendingStopReason: String?
         var didEmitCompleted = false
+        var hasUsage = false
+        var inputTokens = 0
+        var outputTokens = 0
+        var cacheReadTokens = 0
+        var cacheWriteTokens = 0
+
+        func emitUsageIfAvailable() {
+            guard hasUsage else { return }
+            continuation.yield(.usage(LLMUsageSnapshot(
+                inputTokens: inputTokens,
+                outputTokens: outputTokens,
+                cacheReadTokens: cacheReadTokens,
+                cacheWriteTokens: cacheWriteTokens,
+                reasoningTokens: 0
+            )))
+        }
 
         for line in sseDataPayloads(from: data) {
             guard line != "[DONE]",
@@ -279,6 +352,17 @@ public struct UnifiedLLMClient: Sendable {
             }
 
             switch type {
+            case "message_start":
+                if let msg = obj["message"] as? [String: Any],
+                   let usage = msg["usage"] as? [String: Any]
+                {
+                    hasUsage = true
+                    if let val = Self.intValue(usage["input_tokens"]) { inputTokens = val }
+                    if let val = Self.intValue(usage["output_tokens"]) { outputTokens = val }
+                    if let val = Self.intValue(usage["cache_read_input_tokens"]) { cacheReadTokens = val }
+                    if let val = Self.intValue(usage["cache_creation_input_tokens"]) { cacheWriteTokens = val }
+                }
+
             case "content_block_start":
                 if let block = obj["content_block"] as? [String: Any],
                    (block["type"] as? String) == "tool_use"
@@ -320,10 +404,18 @@ public struct UnifiedLLMClient: Sendable {
                 if let stopReason = delta?["stop_reason"] as? String {
                     pendingStopReason = stopReason
                 }
+                if let usage = obj["usage"] as? [String: Any] {
+                    hasUsage = true
+                    if let val = Self.intValue(usage["input_tokens"]) { inputTokens = val }
+                    if let val = Self.intValue(usage["output_tokens"]) { outputTokens = val }
+                    if let val = Self.intValue(usage["cache_read_input_tokens"]) { cacheReadTokens = val }
+                    if let val = Self.intValue(usage["cache_creation_input_tokens"]) { cacheWriteTokens = val }
+                }
 
             case "message_stop":
                 if !didEmitCompleted {
                     didEmitCompleted = true
+                    emitUsageIfAvailable()
                     continuation.yield(.completed(stopReason: pendingStopReason ?? "stop"))
                 }
 
@@ -333,6 +425,7 @@ public struct UnifiedLLMClient: Sendable {
         }
 
         if !didEmitCompleted {
+            emitUsageIfAvailable()
             continuation.yield(.completed(stopReason: pendingStopReason))
         }
     }
@@ -346,6 +439,9 @@ public struct UnifiedLLMClient: Sendable {
         systemPrompt: String?,
         messages: [LLMChatMessageInput],
         tools: [LLMToolDefinition],
+        maxTokens: Int?,
+        temperature: Double?,
+        reasoningEffort: String?,
         continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation
     ) async throws {
         let endpoint = appendEndpointPath(baseURL: baseURL, suffix: "chat/completions", ensurePrefix: "v1")
@@ -391,8 +487,18 @@ public struct UnifiedLLMClient: Sendable {
         var body: [String: Any] = [
             "model": model,
             "stream": true,
+            "stream_options": ["include_usage": true],
             "messages": oaiMessages,
         ]
+        if let maxTokens {
+            body["max_tokens"] = maxTokens
+        }
+        if let temperature, temperature.isFinite {
+            body["temperature"] = min(max(0.0, temperature), 2.0)
+        }
+        if let reasoningEffort {
+            body["reasoning_effort"] = reasoningEffort
+        }
         if !tools.isEmpty {
             body["tools"] = tools.map { tool in
                 [
@@ -407,11 +513,28 @@ public struct UnifiedLLMClient: Sendable {
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await transport.send(request)
+        var (data, response) = try await transport.send(request)
+        if response.statusCode == 400 {
+            let rawBody = String(data: data, encoding: .utf8) ?? ""
+            let extracted = ForgeJSONCoding.extractErrorMessage(from: data)
+            if rawBody.localizedCaseInsensitiveContains("stream_options")
+                || extracted.localizedCaseInsensitiveContains("stream_options")
+            {
+                body.removeValue(forKey: "stream_options")
+                request.httpBody = try JSONSerialization.data(withJSONObject: body)
+                (data, response) = try await transport.send(request)
+            }
+        }
         try ensureHTTPSuccess(response: response, data: data, apiKey: apiKey)
 
         var pendingToolCalls: [Int: (id: String, name: String, arguments: String)] = [:]
         var emittedDone = false
+        var lastFinishReason: String?
+        var hasUsage = false
+        var inputTokens = 0
+        var outputTokens = 0
+        var cacheReadTokens = 0
+        var reasoningTokens = 0
 
         func flushPendingToolCalls() {
             for index in pendingToolCalls.keys.sorted() {
@@ -428,19 +551,51 @@ public struct UnifiedLLMClient: Sendable {
             pendingToolCalls.removeAll()
         }
 
+        func emitUsageIfAvailable() {
+            guard hasUsage else { return }
+            continuation.yield(.usage(LLMUsageSnapshot(
+                inputTokens: inputTokens,
+                outputTokens: outputTokens,
+                cacheReadTokens: cacheReadTokens,
+                cacheWriteTokens: 0,
+                reasoningTokens: reasoningTokens
+            )))
+        }
+
         for payload in sseDataPayloads(from: data) {
             if payload == "[DONE]" {
                 flushPendingToolCalls()
                 if !emittedDone {
                     emittedDone = true
-                    continuation.yield(.completed(stopReason: "stop"))
+                    emitUsageIfAvailable()
+                    continuation.yield(.completed(stopReason: lastFinishReason ?? "stop"))
                 }
                 break
             }
 
             guard let jsonData = payload.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
-                  let choices = obj["choices"] as? [[String: Any]],
+                  let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any]
+            else {
+                continue
+            }
+
+            if let usage = obj["usage"] as? [String: Any] {
+                hasUsage = true
+                if let val = Self.intValue(usage["prompt_tokens"]) { inputTokens = val }
+                if let val = Self.intValue(usage["completion_tokens"]) { outputTokens = val }
+                if let promptDetails = usage["prompt_tokens_details"] as? [String: Any],
+                   let cached = Self.intValue(promptDetails["cached_tokens"])
+                {
+                    cacheReadTokens = cached
+                }
+                if let completionDetails = usage["completion_tokens_details"] as? [String: Any],
+                   let reasoning = Self.intValue(completionDetails["reasoning_tokens"])
+                {
+                    reasoningTokens = reasoning
+                }
+            }
+
+            guard let choices = obj["choices"] as? [[String: Any]],
                   let first = choices.first
             else {
                 continue
@@ -472,14 +627,14 @@ public struct UnifiedLLMClient: Sendable {
 
             if let finishReason = first["finish_reason"] as? String, !finishReason.isEmpty {
                 flushPendingToolCalls()
-                emittedDone = true
-                continuation.yield(.completed(stopReason: finishReason))
+                lastFinishReason = finishReason
             }
         }
 
         flushPendingToolCalls()
         if !emittedDone {
-            continuation.yield(.completed(stopReason: nil))
+            emitUsageIfAvailable()
+            continuation.yield(.completed(stopReason: lastFinishReason))
         }
     }
 
@@ -492,6 +647,9 @@ public struct UnifiedLLMClient: Sendable {
         systemPrompt: String?,
         messages: [LLMChatMessageInput],
         tools: [LLMToolDefinition],
+        maxTokens: Int?,
+        temperature: Double?,
+        reasoningEffort: String?,
         continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation
     ) async throws {
         let modelURL = appendEndpointPath(baseURL: baseURL, suffix: "models/\(model):streamGenerateContent", ensurePrefix: "v1beta")
@@ -549,6 +707,19 @@ public struct UnifiedLLMClient: Sendable {
         if let systemPrompt, !systemPrompt.isEmpty {
             body["systemInstruction"] = ["parts": [["text": systemPrompt]]]
         }
+        var generationConfig: [String: Any] = [:]
+        if let maxTokens {
+            generationConfig["maxOutputTokens"] = maxTokens
+        }
+        if let temperature, temperature.isFinite {
+            generationConfig["temperature"] = min(max(0.0, temperature), 2.0)
+        }
+        if let reasoningEffort, let budget = Self.thinkingBudget(for: reasoningEffort) {
+            generationConfig["thinkingConfig"] = ["thinkingBudget": budget]
+        }
+        if !generationConfig.isEmpty {
+            body["generationConfig"] = generationConfig
+        }
         if !tools.isEmpty {
             body["tools"] = [[
                 "functionDeclarations": tools.map { tool in
@@ -566,11 +737,29 @@ public struct UnifiedLLMClient: Sendable {
         try ensureHTTPSuccess(response: response, data: data, apiKey: apiKey)
 
         var lastFinishReason: String?
+        var hasUsage = false
+        var inputTokens = 0
+        var outputTokens = 0
+        var cacheReadTokens = 0
+        var reasoningTokens = 0
+
         for payload in sseDataPayloads(from: data) {
             guard payload != "[DONE]",
                   let jsonData = payload.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
-                  let candidates = obj["candidates"] as? [[String: Any]],
+                  let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any]
+            else {
+                continue
+            }
+
+            if let usage = obj["usageMetadata"] as? [String: Any] {
+                hasUsage = true
+                if let val = Self.intValue(usage["promptTokenCount"]) { inputTokens = val }
+                if let val = Self.intValue(usage["candidatesTokenCount"]) { outputTokens = val }
+                if let val = Self.intValue(usage["cachedContentTokenCount"]) { cacheReadTokens = val }
+                if let val = Self.intValue(usage["thoughtsTokenCount"]) { reasoningTokens = val }
+            }
+
+            guard let candidates = obj["candidates"] as? [[String: Any]],
                   let first = candidates.first
             else {
                 continue
@@ -600,7 +789,53 @@ public struct UnifiedLLMClient: Sendable {
                 lastFinishReason = finishReason
             }
         }
+        if hasUsage {
+            continuation.yield(.usage(LLMUsageSnapshot(
+                inputTokens: inputTokens,
+                outputTokens: outputTokens,
+                cacheReadTokens: cacheReadTokens,
+                cacheWriteTokens: 0,
+                reasoningTokens: reasoningTokens
+            )))
+        }
         continuation.yield(.completed(stopReason: lastFinishReason))
+    }
+
+    private static func intValue(_ raw: Any?) -> Int? {
+        if let intVal = raw as? Int {
+            return intVal
+        }
+        if let number = raw as? NSNumber {
+            return number.intValue
+        }
+        return nil
+    }
+
+    private static func normalizeReasoningEffort(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty,
+              trimmed != "none",
+              trimmed != "off"
+        else {
+            return nil
+        }
+        switch trimmed {
+        case "minimal", "low", "medium", "high", "xhigh":
+            return trimmed
+        default:
+            return nil
+        }
+    }
+
+    private static func thinkingBudget(for effort: String) -> Int? {
+        switch effort {
+        case "minimal": return 1024
+        case "low": return 2048
+        case "medium": return 8192
+        case "high": return 16384
+        case "xhigh": return 24576
+        default: return nil
+        }
     }
 
     // MARK: - Helpers

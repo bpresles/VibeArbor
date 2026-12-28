@@ -678,7 +678,7 @@ public final class ACPOrchestrator {
                     case let .toolCall(call):
                         receivedToolCalls.append(call)
 
-                    case .completed:
+                    case .usage, .completed:
                         break
                     }
                 }

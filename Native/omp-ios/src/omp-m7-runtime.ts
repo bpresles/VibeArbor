@@ -1,11 +1,48 @@
 import * as bunStubs from "../shims/bun-stubs";
 import { AgentStorage } from "../shims/agent-storage-shim";
 import { HistoryStorage } from "../shims/history-storage-shim";
+import {
+	BridgeMcpHostAccess,
+	BridgeTunnel,
+	STDIO_UNAVAILABLE_ERROR,
+	createMcpHostAccess,
+	holdSharedMcp,
+	mcpHostAccess,
+} from "../shims/mcp-host-access-shim";
+import {
+	ModelRegistryShim,
+	NATIVE_KEYCHAIN_SENTINEL,
+	modelRegistryShim,
+	type SanitizedHostProvider,
+} from "../shims/model-registry-shim";
 import { flushOmpStores, hydrateOmpKV, setOmpStoreTransport, type OmpKVHydratePayload } from "../shims/omp-kv-hydration";
+import * as vcsShim from "../shims/pi-natives-vcs-shim";
+import {
+	getVcsSnapshot,
+	refreshVcsSnapshot,
+	resetVcsForTest,
+	setVcsBridge,
+	setVcsSyncFallback,
+	updateVcsSnapshot,
+} from "../shims/pi-natives-vcs-shim";
 import * as SessionIndexMod from "../shims/session-index-shim";
+import {
+	HostBridge,
+	getDefaultHostBridge,
+	setDefaultHostBridge,
+	type AgentsResult,
+	type HostProviderEntry,
+	type HostTransport,
+	type OmpVcsSnapshot,
+	type PermissionDecision,
+	type ProvidersSyncPayload,
+	type StreamUsageEvent,
+	type VcsGitResult,
+} from "./host-bridge";
 import {
 	applyExternalChange,
 	flushVfsWrites,
+	getVfsBridgeConfig,
 	handleVfsResult,
 	hydrateVfs,
 	resetVfsForTest,
@@ -95,6 +132,13 @@ function handleHostMessage(payload: Record<string, unknown>): void {
 		if (payload.ompKV && typeof payload.ompKV === "object") {
 			hydrateOmpKV(payload.ompKV as OmpKVHydratePayload);
 		}
+		if (payload.providers && typeof payload.providers === "object") {
+			modelRegistryShim.syncProviders(payload.providers as ProvidersSyncPayload);
+		}
+		if (payload.vcs && typeof payload.vcs === "object") {
+			updateVcsSnapshot(payload.vcs as OmpVcsSnapshot);
+		}
+		getDefaultHostBridge().receive(payload);
 		return;
 	}
 
@@ -128,7 +172,11 @@ function handleHostMessage(payload: Record<string, unknown>): void {
 		return;
 	}
 
-	prevHostReceive?.(payload);
+	if (prevHostReceive) {
+		prevHostReceive(payload);
+	} else {
+		getDefaultHostBridge().receive(payload);
+	}
 }
 
 g.__vaOmpReceive = handleHostMessage;
@@ -140,21 +188,39 @@ export {
 	AgentSession,
 	AgentStorage,
 	BUILTIN_SLASH_COMMANDS,
+	BridgeMcpHostAccess,
+	BridgeTunnel,
 	HistoryStorage,
+	HostBridge,
 	MCPManager,
+	ModelRegistryShim,
+	NATIVE_KEYCHAIN_SENTINEL,
 	OmpAgentRuntime,
+	STDIO_UNAVAILABLE_ERROR,
 	SessionManager,
 	Settings,
 	applyExternalChange,
+	createMcpHostAccess,
 	flushOmpStores,
 	flushVfsWrites,
+	getDefaultHostBridge,
+	getVcsSnapshot,
+	getVfsBridgeConfig,
 	handleHostMessage,
 	handleVfsResult,
+	holdSharedMcp,
 	hydrateOmpKV,
 	hydrateVfs,
 	loadSkills,
+	mcpHostAccess,
+	modelRegistryShim,
+	refreshVcsSnapshot,
+	resetVcsForTest,
 	resetVfsForTest,
+	setDefaultHostBridge,
 	setOmpStoreTransport,
+	setVcsBridge,
+	setVcsSyncFallback,
 	setVfsBridgeConfig,
 	setVfsErrorHandler,
 	setVfsRootAliases,
@@ -162,7 +228,18 @@ export {
 	setVfsTransport,
 	settings,
 	statusLineHost,
+	updateVcsSnapshot,
+	vcsShim,
 	vfsStore,
+	type AgentsResult,
+	type HostProviderEntry,
+	type HostTransport,
+	type OmpVcsSnapshot,
+	type PermissionDecision,
+	type ProvidersSyncPayload,
+	type SanitizedHostProvider,
+	type StreamUsageEvent,
+	type VcsGitResult,
 	type VfsErrorEvent,
 	type VfsErrorHandler,
 };
@@ -180,4 +257,20 @@ if (typeof g.window !== "undefined") {
 		hydrateOmpKV,
 		flushOmpStores,
 	};
+	if (g.__vaOmp && typeof g.__vaOmp === "object") {
+		Object.assign(g.__vaOmp, {
+			modelRegistryShim,
+			getProviders: () => modelRegistryShim.getProviders(),
+			selectModel: (providerId: string, modelId: string) => modelRegistryShim.selectModel(providerId, modelId),
+			getVcsSnapshot,
+			refreshVcsSnapshot,
+			resolvePermission: (permissionId: string, decision: PermissionDecision) =>
+				getDefaultHostBridge().resolvePermission(permissionId, decision),
+			agentsList: (params?: Record<string, unknown>) => getDefaultHostBridge().agentsList(params),
+			agentsSpawn: (params: Record<string, unknown>) => getDefaultHostBridge().agentsSpawn(params),
+			agentsSend: (params: Record<string, unknown>) => getDefaultHostBridge().agentsSend(params),
+			agentsClose: (params: Record<string, unknown>) => getDefaultHostBridge().agentsClose(params),
+			agentsSnapshot: (params?: Record<string, unknown>) => getDefaultHostBridge().agentsSnapshot(params),
+		});
+	}
 }

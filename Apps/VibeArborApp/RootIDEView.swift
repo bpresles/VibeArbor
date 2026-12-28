@@ -207,6 +207,21 @@ struct RootIDEView: View {
                 await ompHost.setTheme(dark: newScheme == .dark)
             }
         }
+        .onChange(of: ompHost.isReady) { _, ready in
+            guard ready else { return }
+            Task {
+                await syncOmpProviders()
+                let root = currentOmpWorktreeRoot()
+                if let snap = await ompHost.vcsSnapshotCache.refresh(worktreeRoot: root) {
+                    await ompHost.pushVcsSnapshot(snap)
+                }
+            }
+        }
+        .onChange(of: selectedProviderID) { _, _ in
+            Task {
+                await syncOmpProviders()
+            }
+        }
         #endif
         .background {
             keyboardShortcutsView
@@ -280,6 +295,14 @@ struct RootIDEView: View {
         }
         .onChange(of: selectedWorkspacePath) { _, newPath in
             reloadDetectedPorts(for: newPath)
+            #if os(iOS)
+            Task {
+                await ompHost.rehydrateWorkspace(worktreeRoot: newPath)
+                if let snap = await ompHost.vcsSnapshotCache.refresh(worktreeRoot: newPath) {
+                    await ompHost.pushVcsSnapshot(snap)
+                }
+            }
+            #endif
         }
         .onChange(of: bunWorkerHost.boundServerPort) { _, newPort in
             Task {
@@ -1135,7 +1158,62 @@ struct RootIDEView: View {
         if selectedProviderID == nil || !llmProviders.contains(where: { $0.id == selectedProviderID }) {
             selectedProviderID = llmProviders.first?.id
         }
+        #if os(iOS)
+        if ompHost.isReady {
+            Task {
+                await syncOmpProviders()
+            }
+        }
+        #endif
     }
+
+    #if os(iOS)
+    private func syncOmpProviders() async {
+        let descriptors: [[String: Any]] = llmProviders.map { provider in
+            let apiKey = (try? llmProviderStore.loadAPIKey(for: provider))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasKey = (apiKey?.isEmpty == false)
+            return [
+                "id": provider.id.uuidString,
+                "kind": provider.kind.rawValue,
+                "displayName": provider.displayName,
+                "baseURL": provider.baseURL,
+                "defaultModel": provider.defaultModel,
+                "models": Self.curatedModels(for: provider),
+                "isLANEndpoint": provider.isLANEndpoint,
+                "hasKey": hasKey,
+            ]
+        }
+        await ompHost.syncProviders(descriptors, selectedProviderID: selectedProviderID?.uuidString)
+    }
+
+    private nonisolated static func curatedModels(for provider: LLMProviderConfig) -> [String] {
+        let base: [String]
+        switch provider.kind {
+        case .anthropic:
+            base = ["claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"]
+        case .openAI:
+            base = ["gpt-5", "gpt-5-mini", "o4-mini", "gpt-4.1"]
+        case .googleGemini:
+            base = ["gemini-2.5-pro", "gemini-2.5-flash"]
+        case .openRouter:
+            base = ["anthropic/claude-sonnet-4.5", "openai/gpt-5", "google/gemini-2.5-pro"]
+        case .mistral:
+            base = ["codestral-latest", "mistral-large-latest"]
+        case .customOpenAILAN:
+            base = [provider.defaultModel]
+        }
+        var models: [String] = []
+        let trimmedDefault = provider.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedDefault.isEmpty {
+            models.append(trimmedDefault)
+        }
+        for model in base where !models.contains(model) {
+            models.append(model)
+        }
+        return models
+    }
+    #endif
 
     private func bootstrapWorkspaceShell() async {
         let layout = try? appGroupContainer.prepareDirectoryLayout()
@@ -1451,11 +1529,281 @@ struct RootIDEView: View {
                 )
             }
         }
+        ompHost.currentWorktreeRootProvider = {
+            self.currentOmpWorktreeRoot()
+        }
+        ompHost.canMutateWorktreeProvider = { [entitlementGate] in
+            entitlementGate.canMutate && entitlementGate.canExecute
+        }
         ompHost.workspaceFileListProvider = { worktreeRoot in
             let validatedRoot = await MainActor.run {
                 self.resolveOmpToolWorktreeRoot(worktreeRoot)
             }
             return await Self.listWorkspaceRelativeFiles(at: validatedRoot)
+        }
+
+        let mcpClient = OmpMCPClient(
+            keychain: keychainStore,
+            canExecute: { [entitlementGate] in
+                await MainActor.run { entitlementGate.canExecute }
+            }
+        )
+        ompHost.mcpClient = mcpClient
+        ompHost.mcpPermissionChecker = { [entitlementGate, permissionPolicy, weak orchestrator] serverID, toolName, argumentsJSON in
+            let canExec = await MainActor.run { entitlementGate.canExecute }
+            guard canExec else { return false }
+            let worktreeRoot = await MainActor.run {
+                self.currentOmpWorktreeRoot()
+            }
+            let action = ACPActionDescriptor(
+                toolKind: .webFetch,
+                commandLine: "\(serverID)::\(toolName)",
+                host: serverID
+            )
+            let evaluation = permissionPolicy.evaluate(action, worktreeRoot: worktreeRoot)
+            switch evaluation.decision {
+            case .autoApprove:
+                return true
+            case .deny:
+                return false
+            case let .requireUserConfirmation(reason):
+                guard let orchestrator else { return false }
+                let decision = await orchestrator.requestExternalPermission(
+                    toolCallID: "mcp-\(UUID().uuidString)",
+                    toolName: "mcp.\(serverID).\(toolName)",
+                    argumentsJSON: argumentsJSON,
+                    reason: reason,
+                    recheckAutoApproved: {
+                        permissionPolicy.evaluate(action, worktreeRoot: worktreeRoot).decision == .autoApprove
+                    },
+                    onDecision: { response in
+                        if response == .approveForWorktree {
+                            permissionPolicy.recordApproval(
+                                for: .webFetch,
+                                response: .approveForWorktree,
+                                worktreeRoot: worktreeRoot
+                            )
+                        }
+                    }
+                )
+                return decision != .deny
+            }
+        }
+
+        ompHost.vcsSnapshotCache.loader = { [nativeGit, gitWorkerHost, entitlementGate] requestedRoot in
+            let validatedRoot = await MainActor.run {
+                self.resolveOmpToolWorktreeRoot(requestedRoot)
+            }
+            return await Self.loadOmpVcsSnapshot(
+                worktreeRoot: validatedRoot,
+                nativeGit: nativeGit,
+                gitWorkerHost: gitWorkerHost,
+                entitlementGate: entitlementGate
+            )
+        }
+
+        ompHost.vcsGitExecHandler = { [gitWorkerHost, sshKeyManager, entitlementGate] requestedRoot, argv in
+            let canExecute = await MainActor.run { entitlementGate.canExecute }
+            guard canExecute else {
+                return (1, "", Self.readOnlyExecuteMessage)
+            }
+            guard !argv.isEmpty else {
+                return (2, "", "git argv cannot be empty.\n")
+            }
+            let worktreeRoot = await MainActor.run {
+                self.resolveOmpToolWorktreeRoot(requestedRoot)
+            }
+            let requiresNetworkCredentials = Self.isGitNetworkCommand(argv)
+            let preferredKey: SSHKeyMetadata?
+            let pem: String?
+            if requiresNetworkCredentials {
+                let keys = (try? sshKeyManager.listKeys()) ?? []
+                preferredKey = keys.first
+                pem = preferredKey.flatMap { try? sshKeyManager.loadPrivateKeyPEM(for: $0.id) }
+            } else {
+                preferredKey = nil
+                pem = nil
+            }
+            do {
+                let output = try await gitWorkerHost.runGitCLI(
+                    argv: argv,
+                    cwd: worktreeRoot,
+                    sshPrivateKeyPEM: pem,
+                    sshPublicKey: preferredKey?.publicKeyOpenSSH
+                )
+                return (output.exitCode, output.stdout, output.stderr)
+            } catch {
+                return (1, "", "Git worker error: \(error.localizedDescription)\n")
+            }
+        }
+
+        ompHost.agentsHandler = { [coordinator, database, entitlementGate, appGroupContainer] action, payload in
+            let workspaceIDRaw = (payload["workspaceId"] as? String) ?? (payload["workspaceID"] as? String)
+            let tag = payload["tag"] as? String
+            let nameRaw = (payload["name"] as? String) ?? (payload["workspaceName"] as? String)
+            let branchRaw = payload["branch"] as? String
+            let presetRaw = (payload["agentPresetId"] as? String)
+                ?? (payload["agentPresetID"] as? String)
+                ?? (payload["preset"] as? String)
+            let kindRaw = payload["kind"] as? String
+            let promptRaw = (payload["prompt"] as? String) ?? (payload["message"] as? String)
+            let tags = payload["tags"] as? [String]
+            let sessionIDRaw = (payload["sessionId"] as? String)
+                ?? (payload["sessionID"] as? String)
+                ?? (payload["id"] as? String)
+            let modeRaw = payload["mode"] as? String
+
+            switch action {
+            case "list":
+                let workspaceUUID = workspaceIDRaw.flatMap(UUID.init(uuidString:))
+                let sessions = await coordinator.listSessions(workspaceID: workspaceUUID, tag: tag)
+                let serialized = Self.encodeJSONObjectForJS(sessions) ?? []
+                return (ok: true, error: nil, data: ["sessions": serialized])
+
+            case "snapshot":
+                let snap = await coordinator.snapshot()
+                let serialized = Self.encodeJSONObjectForJS(snap)
+                return (ok: true, error: nil, data: serialized)
+
+            case "spawn":
+                let allowed = await MainActor.run { entitlementGate.canExecute && entitlementGate.canMutate }
+                guard allowed else {
+                    return (ok: false, error: Self.readOnlyExecuteMessage, data: nil)
+                }
+                let prompt = (promptRaw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !prompt.isEmpty else {
+                    return (ok: false, error: "agents.spawn requires a non-empty prompt.", data: nil)
+                }
+                let name = (nameRaw?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                    ? nameRaw!.trimmingCharacters(in: .whitespacesAndNewlines)
+                    : "agent-\(UUID().uuidString.prefix(6).lowercased())"
+                let branch = (branchRaw?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                    ? branchRaw!.trimmingCharacters(in: .whitespacesAndNewlines)
+                    : "feat/\(name)"
+                let preset = (presetRaw?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                    ? presetRaw!.trimmingCharacters(in: .whitespacesAndNewlines)
+                    : "omp"
+                let kind = kindRaw.flatMap(OrchestrationWorkerKind.init(rawValue:)) ?? .chat
+
+                let validatedWorktreePath: String?
+                if let rawWorktreeValue = payload["worktreePath"], !(rawWorktreeValue is NSNull) {
+                    guard let rawWorktreeString = rawWorktreeValue as? String,
+                          let sandboxedPath = Self.validateSpawnWorktreePath(
+                              rawWorktreeString,
+                              appGroupContainer: appGroupContainer
+                          )
+                    else {
+                        return (ok: false, error: "Worktree path escapes VibeArbor sandbox.", data: nil)
+                    }
+                    validatedWorktreePath = sandboxedPath
+                } else {
+                    validatedWorktreePath = nil
+                }
+
+                do {
+                    let projectID: UUID
+                    if let database {
+                        if let existing = try await database.listProjects().first {
+                            projectID = existing.id
+                        } else {
+                            let fallbackPath = await MainActor.run { self.currentOmpWorktreeRoot() }
+                            let project = ProjectRecord(
+                                name: URL(fileURLWithPath: fallbackPath).lastPathComponent,
+                                rootPath: fallbackPath,
+                                forgeKind: "local"
+                            )
+                            try await database.upsertProject(project)
+                            projectID = project.id
+                        }
+                    } else {
+                        projectID = UUID()
+                    }
+                    let summary = try await coordinator.createWorkspaceAndAgent(
+                        projectID: projectID,
+                        name: name,
+                        branch: branch,
+                        tags: tags ?? [preset],
+                        agentPresetID: preset,
+                        kind: kind,
+                        prompt: prompt,
+                        worktreePath: validatedWorktreePath
+                    )
+                    return (ok: true, error: nil, data: Self.encodeJSONObjectForJS(summary))
+                } catch {
+                    return (ok: false, error: error.localizedDescription, data: nil)
+                }
+
+            case "send":
+                let allowed = await MainActor.run { entitlementGate.canExecute && entitlementGate.canMutate }
+                guard allowed else {
+                    return (ok: false, error: Self.readOnlyExecuteMessage, data: nil)
+                }
+                guard let sessionIDRaw, let sessionID = UUID(uuidString: sessionIDRaw) else {
+                    return (ok: false, error: "agents.send requires a valid sessionId.", data: nil)
+                }
+                let prompt = (promptRaw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !prompt.isEmpty else {
+                    return (ok: false, error: "agents.send requires a non-empty prompt.", data: nil)
+                }
+                let mode = modeRaw.flatMap(OrchestrationSendMode.init(rawValue:)) ?? .steer
+                do {
+                    let result = try await coordinator.sendToSession(id: sessionID, prompt: prompt, mode: mode)
+                    let payloadOut: [String: Any] = [
+                        "queued": result.queued,
+                        "steered": result.steered,
+                        "summary": Self.encodeJSONObjectForJS(result.summary) ?? [:],
+                    ]
+                    return (ok: true, error: nil, data: payloadOut)
+                } catch {
+                    return (ok: false, error: error.localizedDescription, data: nil)
+                }
+
+            case "close":
+                let allowed = await MainActor.run { entitlementGate.canExecute && entitlementGate.canMutate }
+                guard allowed else {
+                    return (ok: false, error: Self.readOnlyExecuteMessage, data: nil)
+                }
+                guard let sessionIDRaw, let sessionID = UUID(uuidString: sessionIDRaw) else {
+                    return (ok: false, error: "agents.close requires a valid sessionId.", data: nil)
+                }
+                guard let closed = await coordinator.closeSession(id: sessionID) else {
+                    return (ok: false, error: "Session '\(sessionID.uuidString)' not found.", data: nil)
+                }
+                return (ok: true, error: nil, data: Self.encodeJSONObjectForJS(closed))
+
+            default:
+                return (ok: false, error: "Unknown agents action '\(action)'.", data: nil)
+            }
+        }
+
+        ompHost.onModelChanged = { providerID, _ in
+            if let uuid = UUID(uuidString: providerID),
+               llmProviders.contains(where: { $0.id == uuid })
+            {
+                selectedProviderID = uuid
+            } else if let matched = llmProviders.first(where: { $0.kind.rawValue == providerID }) {
+                selectedProviderID = matched.id
+            }
+        }
+        ompHost.onPermissionResolved = { [liveOrchestratorBox] permissionID, decision in
+            let cleanID = permissionID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanID.isEmpty,
+                  let pendingID = liveOrchestratorBox.current.pendingPermission?.id,
+                  let requestedID = UUID(uuidString: cleanID),
+                  pendingID == requestedID
+            else {
+                return
+            }
+            let response: ACPPermissionResponse
+            switch decision {
+            case "allowOnce":
+                response = .approveOnce
+            case "allowSession":
+                response = .approveForWorktree
+            default:
+                response = .deny
+            }
+            liveOrchestratorBox.current.respondToPermission(response)
         }
         ompHost.onTUIOutput = { [tuiRoutingSink] ansi in
             tuiRoutingSink.emitOutput(ansi)
@@ -1495,9 +1843,135 @@ struct RootIDEView: View {
         }
         #if os(iOS)
         acpOrchestrator.attachOmpHost(ompHost)
+        let orchestratorAgentEventHandler = ompHost.onAgentEvent
+        ompHost.onAgentEvent = { [weak ompHost] event in
+            orchestratorAgentEventHandler?(event)
+            if (event["eventType"] as? String) == "tool_end" {
+                let toolName = (event["toolName"] as? String ?? "").lowercased()
+                let isMutating = ["write", "edit", "hashline", "patch", "rm", "mv", "bash", "shell", "run", "git"]
+                    .contains(where: { toolName.contains($0) })
+                if isMutating, let ompHost {
+                    let root = self.currentOmpWorktreeRoot()
+                    Task {
+                        if let snap = await ompHost.vcsSnapshotCache.refresh(worktreeRoot: root) {
+                            await ompHost.pushVcsSnapshot(snap)
+                        }
+                    }
+                }
+            }
+        }
+        if ompHost.isReady {
+            await syncOmpProviders()
+        }
+        if let initialSnapshot = await ompHost.vcsSnapshotCache.refresh(worktreeRoot: currentOmpWorktreeRoot()) {
+            await ompHost.pushVcsSnapshot(initialSnapshot)
+        }
         #endif
         liveOrchestratorBox.current = acpOrchestrator
     }
+
+    #if os(iOS)
+    private nonisolated static func validateSpawnWorktreePath(
+        _ rawPath: String,
+        appGroupContainer: AppGroupContainer
+    ) -> String? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") else {
+            return nil
+        }
+        let layout = appGroupContainer.layoutURLs()
+        let containment = OmpPathContainment(
+            ompConfigRoot: layout.internalRoot.appendingPathComponent("omp", isDirectory: true),
+            allowedWorktreeRoots: [layout.repos, layout.worktrees],
+            protectedDBURL: layout.db
+        )
+        return containment.canonicalizeAllowedWorktreeRoot(trimmed)?.path
+    }
+
+    private nonisolated static func encodeJSONObjectForJS<T: Encodable>(_ value: T) -> Any? {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(value) else {
+            return nil
+        }
+        return try? JSONSerialization.jsonObject(with: data)
+    }
+
+    private nonisolated static func loadOmpVcsSnapshot(
+        worktreeRoot: String,
+        nativeGit: NativeGitService,
+        gitWorkerHost: GitWorkerHost,
+        entitlementGate: EntitlementGate
+    ) async -> OmpVcsSnapshot? {
+        guard case let .success(status) = nativeGit.status(repoPath: worktreeRoot) else {
+            return nil
+        }
+
+        let worktrees: [OmpVcsWorktree]
+        switch nativeGit.worktreeList(repoPath: worktreeRoot) {
+        case let .success(items) where !items.isEmpty:
+            worktrees = items.map { wt in
+                OmpVcsWorktree(
+                    path: wt.path,
+                    branch: wt.branch,
+                    headSha: wt.headOID.map { String($0.prefix(7)) },
+                    isMain: wt.isMain
+                )
+            }
+        default:
+            worktrees = [
+                OmpVcsWorktree(
+                    path: worktreeRoot,
+                    branch: status.branch.isEmpty ? nil : status.branch,
+                    headSha: status.headOID.map { String($0.prefix(7)) },
+                    isMain: true
+                ),
+            ]
+        }
+
+        let repoRoot = worktrees.first(where: \.isMain)?.path ?? worktreeRoot
+        let stagedCount = status.changes.filter(\.staged).count
+        let dirtyCount = status.changes.filter { !$0.staged }.count
+        let headShortSha = status.headOID.map { String($0.prefix(7)) }
+        let branch: String? = status.branch.isEmpty ? nil : status.branch
+
+        var ahead = 0
+        var behind = 0
+        let canQueryUpstream = await MainActor.run {
+            entitlementGate.canExecute && {
+                if case .running = gitWorkerHost.state { return true }
+                return false
+            }()
+        }
+        if canQueryUpstream,
+           let revList = try? await gitWorkerHost.runGitCLI(
+               argv: ["rev-list", "--left-right", "--count", "@{upstream}...HEAD"],
+               cwd: worktreeRoot
+           ),
+           revList.exitCode == 0
+        {
+            let parts = revList.stdout
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .split(whereSeparator: \.isWhitespace)
+            if parts.count == 2 {
+                behind = Int(parts[0]) ?? 0
+                ahead = Int(parts[1]) ?? 0
+            }
+        }
+
+        return OmpVcsSnapshot(
+            repoRoot: repoRoot,
+            branch: branch,
+            headShortSha: headShortSha,
+            dirtyCount: dirtyCount,
+            stagedCount: stagedCount,
+            ahead: ahead,
+            behind: behind,
+            worktrees: worktrees,
+            updatedAtMs: Date().timeIntervalSince1970 * 1000.0
+        )
+    }
+    #endif
 
     private func currentOmpWorktreeRoot() -> String {
         if !selectedWorkspacePath.isEmpty {
@@ -3236,6 +3710,11 @@ struct RootIDEView: View {
         await MainActor.run {
             orchestrationSnapshot = snap
         }
+        #if os(iOS)
+        if let serialized = Self.encodeJSONObjectForJS(snap) {
+            await ompHost.pushAgentsChanged(serialized)
+        }
+        #endif
         totalJetsamExits = await telemetryStore.totalJetsamExits()
         latestTelemetryReport = await telemetryStore.latestReport()
 

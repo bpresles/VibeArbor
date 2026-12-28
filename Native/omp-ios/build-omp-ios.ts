@@ -67,7 +67,7 @@ const WORKSPACE_MAP: Array<[string, string]> = [
 	["@oh-my-pi/pi-natives/sqlite-locks", path.join(VENDOR_ROOT, "packages/natives/native/sqlite-locks.browser.js")],
 	[
 		"@oh-my-pi/pi-natives/vcs",
-		IS_M7 ? path.join(STUBS_DIR, "pi-natives-vcs.ts") : path.join(VENDOR_ROOT, "packages/natives/native/vcs.browser.js"),
+		IS_M7 ? path.join(SHIMS_DIR, "pi-natives-vcs-shim.ts") : path.join(VENDOR_ROOT, "packages/natives/native/vcs.browser.js"),
 	],
 	["@oh-my-pi/pi-natives/clipboard", path.join(VENDOR_ROOT, "packages/natives/native/clipboard.browser.js")],
 	["@oh-my-pi/pi-natives/desktop", path.join(VENDOR_ROOT, "packages/natives/native/desktop.browser.js")],
@@ -124,7 +124,10 @@ function matchCodingAgentStub(relPosix: string): string | "KEEP_REAL" | null {
 		return path.join(STUBS_DIR, "web-search-stub.ts");
 	}
 
-	// MCP host stubs
+	// MCP host bridge shim & stubs
+	if (clean === "mcp/host/access") {
+		return path.join(SHIMS_DIR, "mcp-host-access-shim.ts");
+	}
 	if (clean === "mcp/host/local" || clean === "mcp/host/store") {
 		return path.join(STUBS_DIR, "mcp-host-stub.ts");
 	}
