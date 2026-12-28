@@ -44,7 +44,13 @@ export type PythonResult = Record<string, unknown>;
 export const PYTHON_KERNEL_CANCEL_BUDGET_MS = 1000;
 export function getCachedPythonKernelAvailability(): boolean { return false; }
 export async function checkPythonKernelAvailability(): Promise<boolean> { return false; }
-export class PythonMemoryGuard { start() {} stop() {} dispose() {} }
+export class PythonMemoryGuard {
+	start() {}
+	stop() {}
+	dispose() {}
+	async onTurnEnd(): Promise<void> {}
+	takeNotice(): null { return null; }
+}
 export async function ensureManagedVenv(): Promise<never> { throw new Error("eval/py/venv is disabled on iPadOS"); }
 export async function stageRunnerScript(): Promise<string> { return ""; }
 export function defaultEvalSessionId(): string { return "eval-disabled"; }
@@ -60,7 +66,14 @@ export const jsBackend = { available: false };
 export const pythonBackend = { available: false };
 
 // ── disasm / ghidra / ida / binja / dap ──
-export const cfgDisasmBackend = { get: (): undefined => undefined, sources: [] as unknown[] };
+const noopSetting = (id: string) => ({
+	id,
+	default: undefined,
+	get: (): undefined => undefined,
+	listen: () => () => {},
+	sources: [] as unknown[],
+});
+export const cfgDisasmBackend = noopSetting("disassembler.backend");
 export const DISASM_BACKEND_IDS = [] as const;
 export type DisasmBackendId = string;
 export function databaseOwner(): null { return null; }
@@ -76,8 +89,8 @@ export function releaseDsmReferences(): void {}
 export const DSM_REFERENCES = new Set<string>();
 export type DsmReferenceOwner = Record<string, unknown>;
 export function ghidraHostSupported(): boolean { return false; }
-export const cfgIdaInstall = { get: (): undefined => undefined, sources: [] as unknown[] };
-export const cfgBinjaInstall = { get: (): undefined => undefined, sources: [] as unknown[] };
+export const cfgIdaInstall = noopSetting("ida.install");
+export const cfgBinjaInstall = noopSetting("binja.install");
 export class DapClient { async dispose(): Promise<void> {} }
 
 // ── lsp/* ──
@@ -103,12 +116,23 @@ export const FileChangeType = { Created: 1, Changed: 2, Deleted: 3 };
 export class LspManager { async dispose() {} getTools() { return []; } }
 
 // ── collab/* ──
-export const COLLAB_GUEST_ALLOWED_COMMANDS = new Set<string>();
+export const COLLAB_GUEST_ALLOWED_COMMANDS: Readonly<Record<string, true>> = {};
 export const COLLAB_REGISTRY_VERSION = 1;
-export class CollabController { dispose() {} }
-export class CollabGuestLink { close() {} }
+export class CollabController {
+	host: undefined = undefined;
+	autoStart(): void {}
+	async stop(): Promise<void> {}
+	async shutdown(): Promise<void> {}
+	dispose(): void {}
+}
+export class CollabGuestLink {
+	readOnly = false;
+	hubRemote = undefined;
+	async leave(): Promise<void> {}
+	close(): void {}
+}
 export class CollabLinkError extends Error {}
-export function listCollabHosts(): unknown[] { return []; }
+export function listCollabHosts(): Promise<unknown[]> { return Promise.resolve([]); }
 export function resolveCollabHostLink(): null { return null; }
 export function isCollabGuest(): boolean { return false; }
 
@@ -151,9 +175,17 @@ export function readStoredUnits(): unknown[] { return []; }
 export function openDaemonTouch(): null { return null; }
 
 // ── stt / tts ──
-export class SttController { dispose() {} }
+export type SttState = "idle" | "starting" | "recording" | "transcribing";
+export type SttCallbacks = Record<string, unknown>;
+export type DictationTarget = Record<string, unknown>;
+export class SttController {
+	state: SttState = "idle";
+	dispose(): void {}
+}
 export const STTController = SttController;
-export class MicCursor {}
+export class MicCursor {
+	dispose(): void {}
+}
 export function isDictationAvailable(): boolean { return false; }
 export async function downloadSttModel(): Promise<void> {}
 export function isSttModelCached(): boolean { return false; }
@@ -168,11 +200,26 @@ export function isTtsModelCached(): boolean { return false; }
 export const TTS_LOCAL_MODELS: unknown[] = [];
 export const sessionShellSpeech = null;
 export class SpeakableStream {}
-export class SpeechEnhancer {}
+export class SpeechEnhancer {
+	constructor(_options?: unknown) {}
+}
 export class StreamingAudioPlayer { stop() {} }
 export const ttsClient = null;
 export async function shutdownTtsClient(): Promise<void> {}
-export const vocalizer = null;
+export const vocalizer = {
+	setModelSource(): void {},
+	setEnhancer(): void {},
+	enforceProviderPolicy(): void {},
+	clear(): void {},
+	pushDelta(): void {},
+	flush(): void {},
+	speak(): void {},
+	isSpeaking(): boolean { return false; },
+	idle(): boolean { return true; },
+	suspend(): () => void { return () => {}; },
+	duck(): void {},
+	unduck(): void {},
+};
 export function resolveLocalSpeechModelId(): string { return ""; }
 export function encodeWav(): Uint8Array { return new Uint8Array(0); }
 

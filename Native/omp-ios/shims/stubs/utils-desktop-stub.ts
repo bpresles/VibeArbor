@@ -46,9 +46,31 @@ export async function executeVideoRead(): Promise<never> { throw new VideoError(
 
 export async function getOrCreateSnapshot(): Promise<null> { return null; }
 
-export class CwdLookupMemo {
-	get(): undefined { return undefined; }
-	set(): void {}
+export class CwdLookupMemo<T = unknown> {
+	readonly #loader?: (cwd: string, signal?: AbortSignal) => Promise<T>;
+	readonly #cache = new Map<string, Promise<T>>();
+	constructor(loader?: (cwd: string, signal?: AbortSignal) => Promise<T>) {
+		this.#loader = loader;
+	}
+	get(cwd: string, signal?: AbortSignal): Promise<T> {
+		if (!this.#loader) return Promise.reject(new Error("CwdLookupMemo unavailable"));
+		let cached = this.#cache.get(cwd);
+		if (!cached) {
+			cached = this.#loader(cwd, signal).catch(err => {
+				this.#cache.delete(cwd);
+				throw err;
+			});
+			this.#cache.set(cwd, cached);
+		}
+		return cached;
+	}
+	set(cwd: string, value: Promise<T>): void {
+		this.#cache.set(cwd, value);
+	}
+	invalidate(cwd?: string): void {
+		if (cwd === undefined) this.#cache.clear();
+		else this.#cache.delete(cwd);
+	}
 }
 export interface ForgeCliResult { exitCode: number; stdout: string; stderr: string; }
 export interface ForgeCliSpec { [key: string]: unknown; }

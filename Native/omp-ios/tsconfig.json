@@ -10,5 +10,5 @@
     "resolveJsonModule": true,
     "allowImportingTsExtensions": true
   },
-  "include": ["src/**/*.ts", "shims/**/*.ts", "build-omp-ios.ts", "test-bundle.ts", "test-bundle-m7.ts"]
+  "include": ["src/**/*.ts", "shims/**/*.ts", "build-omp-ios.ts", "test-bundle.ts"]
 }

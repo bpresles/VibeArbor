@@ -1,12 +1,203 @@
+import * as path from "node:path";
+import * as bunStubs from "../shims/bun-stubs";
+import { AgentStorage } from "../shims/agent-storage-shim";
+import { HistoryStorage } from "../shims/history-storage-shim";
+import {
+	BridgeMcpHostAccess,
+	BridgeTunnel,
+	STDIO_UNAVAILABLE_ERROR,
+	createMcpHostAccess,
+	holdSharedMcp,
+	mcpHostAccess,
+} from "../shims/mcp-host-access-shim";
+import {
+	ModelRegistryShim,
+	NATIVE_KEYCHAIN_SENTINEL,
+	modelRegistryShim,
+	type SanitizedHostProvider,
+} from "../shims/model-registry-shim";
+import { flushOmpStores, hydrateOmpKV, setOmpStoreTransport, type OmpKVHydratePayload } from "../shims/omp-kv-hydration";
+import * as vcsShim from "../shims/pi-natives-vcs-shim";
+import {
+	getVcsSnapshot,
+	refreshVcsSnapshot,
+	resetVcsForTest,
+	setVcsBridge,
+	setVcsSyncFallback,
+	updateVcsSnapshot,
+} from "../shims/pi-natives-vcs-shim";
+import * as SessionIndexMod from "../shims/session-index-shim";
+import {
+	HostBridge,
+	getDefaultHostBridge,
+	setDefaultHostBridge,
+	type AgentsResult,
+	type HostProviderEntry,
+	type HostTransport,
+	type OmpVcsSnapshot,
+	type PermissionDecision,
+	type ProvidersSyncPayload,
+	type StreamUsageEvent,
+	type VcsGitResult,
+} from "./host-bridge";
+import { createInteractiveDriver, type InteractiveDriver } from "./interactive-driver";
+import {
+	applyExternalChange,
+	flushVfsWrites,
+	getVfsBridgeConfig,
+	handleVfsResult,
+	hydrateVfs,
+	resetVfsForTest,
+	setVfsBridgeConfig,
+	setVfsErrorHandler,
+	setVfsRootAliases,
+	setVfsSyncFallback,
+	setVfsTransport,
+	vfsStore,
+	type VfsErrorEvent,
+	type VfsErrorHandler,
+	type VfsExternalChangeEntry,
+	type VfsHydratePayload,
+} from "./vfs-store";
+
 import { Agent } from "@oh-my-pi/pi-agent-core/agent";
-import type { AgentEvent, AgentTool } from "@oh-my-pi/pi-agent-core/types";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core/types";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { diffWords, highlightCode, initWasm, isWasmLoaded, nativeAddonStatus, visibleWidth } from "@oh-my-pi/pi-natives/browser";
-import { HostBridge, setDefaultHostBridge, type HostTransport } from "./host-bridge";
-import { OmpTUISurface, type TUIEntry } from "./omp-tui-surface";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { diffWords, highlightCode, initWasm, isWasmLoaded, nativeAddonStatus, visibleWidth, warmHighlighter } from "@oh-my-pi/pi-natives/browser";
+import { jsx } from "@oh-my-pi/pi-tui";
+import { setProjectDir } from "@oh-my-pi/pi-utils";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import type { LoadedCustomCommand } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
+import type {
+	ExtensionApprovalAnswer,
+	ExtensionApprovalPrompt,
+	ExtensionUIContext,
+	ExtensionUIDialogOptions,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { loadSkills, type Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
+import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { AppFrame } from "@oh-my-pi/pi-coding-agent/modes/interactive/frame";
+import { cfgComposerShape } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { statusLineHost } from "@oh-my-pi/pi-coding-agent/modes/status-line-host";
+import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { BUILTIN_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import { ApprovalDialog } from "@oh-my-pi/pi-coding-agent/ui/overlays/panels/approval-dialog";
+import { setTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 
 const OMP_VERSION = "19.8.15";
 const DEFAULT_WASM_URL = "vibearbor-omp://local/pi_natives.wasm32-wasip1.wasm";
+
+// Upgrade globalThis.Bun so upstream modules using Bun.file / Bun.write / YAML / JSONC / CryptoHasher
+// transparently route through our 3-layer VFS and pure-JS crypto.
+const g = globalThis as any;
+if (g.Bun) {
+	g.Bun.file = bunStubs.file;
+	g.Bun.write = bunStubs.write;
+	if (!g.Bun.CryptoHasher?.hash) {
+		Object.assign(g.Bun, {
+			YAML: bunStubs.YAML,
+			JSONC: bunStubs.JSONC,
+			SHA256: bunStubs.SHA256,
+			SHA1: bunStubs.SHA1,
+			CryptoHasher: bunStubs.CryptoHasher,
+			hash: bunStubs.hash,
+			Glob: bunStubs.Glob,
+		});
+	}
+}
+
+export function handleHostMessage(payload: Record<string, unknown>): void {
+	if (!payload || typeof payload !== "object") return;
+	const type = payload.type;
+
+	if (type === "runtime.hydrate") {
+		const vfsPayload =
+			payload.vfs && typeof payload.vfs === "object" ? (payload.vfs as Record<string, unknown>) : null;
+		const bridgeToken =
+			typeof vfsPayload?.bridgeToken === "string"
+				? vfsPayload.bridgeToken
+				: typeof payload.bridgeToken === "string"
+					? payload.bridgeToken
+					: undefined;
+		const bridgeBaseUrl =
+			typeof vfsPayload?.bridgeBaseUrl === "string"
+				? vfsPayload.bridgeBaseUrl
+				: typeof payload.bridgeBaseUrl === "string"
+					? payload.bridgeBaseUrl
+					: undefined;
+		if (bridgeToken !== undefined || bridgeBaseUrl !== undefined) {
+			setVfsBridgeConfig({ token: bridgeToken, baseUrl: bridgeBaseUrl });
+		}
+		const ompConfigRoot =
+			typeof vfsPayload?.ompConfigRoot === "string"
+				? vfsPayload.ompConfigRoot
+				: typeof payload.ompConfigRoot === "string"
+					? payload.ompConfigRoot
+					: undefined;
+		const worktreeRoot =
+			typeof vfsPayload?.worktreeRoot === "string"
+				? vfsPayload.worktreeRoot
+				: typeof payload.worktreeRoot === "string"
+					? payload.worktreeRoot
+					: undefined;
+		if (ompConfigRoot !== undefined || worktreeRoot !== undefined) {
+			setVfsRootAliases({ ompConfigRoot, worktreeRoot });
+		}
+		if (vfsPayload) {
+			hydrateVfs(vfsPayload as VfsHydratePayload);
+		}
+		if (payload.ompKV && typeof payload.ompKV === "object") {
+			hydrateOmpKV(payload.ompKV as OmpKVHydratePayload);
+		}
+		if (payload.providers && typeof payload.providers === "object") {
+			modelRegistryShim.syncProviders(payload.providers as ProvidersSyncPayload);
+		}
+		if (payload.vcs && typeof payload.vcs === "object") {
+			updateVcsSnapshot(payload.vcs as OmpVcsSnapshot);
+		}
+		getDefaultHostBridge().receive(payload);
+		return;
+	}
+
+	if (type === "vfs.result") {
+		handleVfsResult(payload);
+		return;
+	}
+
+	if (type === "vfs.externalChange") {
+		const rawPath = typeof payload.path === "string" ? payload.path : "";
+		if (!rawPath) return;
+		let entry: VfsExternalChangeEntry = null;
+		if ("entry" in payload) {
+			entry = (payload.entry ?? null) as VfsExternalChangeEntry;
+		} else if (
+			"kind" in payload ||
+			"isDirectory" in payload ||
+			"isSymbolicLink" in payload ||
+			"deleted" in payload ||
+			"content" in payload ||
+			"contentBase64" in payload ||
+			"base64" in payload ||
+			"target" in payload ||
+			"size" in payload ||
+			"mtimeMs" in payload ||
+			"mode" in payload
+		) {
+			entry = payload as VfsExternalChangeEntry;
+		}
+		applyExternalChange(rawPath, entry);
+		return;
+	}
+
+	getDefaultHostBridge().receive(payload);
+}
+
+g.__vaOmpReceive = handleHostMessage;
 
 export interface RuntimeInitOptions {
 	wasmInput?: ArrayBuffer | Uint8Array | string;
@@ -14,21 +205,6 @@ export interface RuntimeInitOptions {
 	dark?: boolean;
 	columns?: number;
 	rows?: number;
-}
-
-function makeModel(providerId: string, modelId: string): Model {
-	return {
-		id: modelId || "default",
-		name: modelId || "default",
-		api: "openai-completions",
-		provider: providerId || "byok",
-		baseUrl: "",
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 128_000,
-		maxTokens: 8_192,
-	} as Model;
 }
 
 const TOOL_SPECS: Array<{ name: string; label: string; description: string; parameters: Record<string, unknown> }> = [
@@ -86,6 +262,35 @@ const TOOL_SPECS: Array<{ name: string; label: string; description: string; para
 	},
 ];
 
+const DESKTOP_ONLY_COMMANDS: Readonly<Record<string, string>> = {
+	ssh: "/ssh is unavailable on iPadOS (App Store sandbox — no outbound SSH subprocesses).",
+	live: "/live realtime voice mode is unavailable on iPadOS.",
+	browser: "/browser automation is unavailable on iPadOS (App Store sandbox).",
+	collab: "/collab session sharing is unavailable on iPadOS.",
+	restart: "/restart is unavailable on iPadOS; your session stays warm in place.",
+	computer: "/computer desktop automation is unavailable on iPadOS.",
+};
+
+function makeFallbackModel(providerId: string, modelId: string): Model {
+	const resolved = modelRegistryShim.findModel(providerId, modelId);
+	if (resolved) return resolved;
+	const catalog = getBundledModel(providerId, modelId);
+	if (catalog) return catalog as Model;
+	return {
+		id: modelId || "default",
+		name: modelId || "default",
+		api: "openai-completions",
+		provider: providerId || "byok",
+		baseUrl: "",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 128_000,
+		maxTokens: 8_192,
+		identity: { class: "unknown", family: modelId || "default" },
+	} as unknown as Model;
+}
+
 function extractAssistantText(message: any): string {
 	if (!message || !Array.isArray(message.content)) return "";
 	return message.content
@@ -94,86 +299,261 @@ function extractAssistantText(message: any): string {
 		.join("");
 }
 
+function extractAssistantThinking(message: any): string {
+	if (!message || !Array.isArray(message.content)) return "";
+	return message.content
+		.filter((b: any) => b?.type === "thinking" && typeof b.thinking === "string")
+		.map((b: any) => b.thinking)
+		.join("");
+}
+
+function setVfsProjectDir(dir: string): void {
+	const proc = (globalThis as any).process;
+	const origChdir = typeof proc?.chdir === "function" ? proc.chdir.bind(proc) : null;
+	if (origChdir) {
+		proc.chdir = (target: string) => {
+			if (target === dir || vfsStore.existsSync(target)) {
+				return;
+			}
+			return origChdir(target);
+		};
+	}
+	try {
+		setProjectDir(dir);
+	} finally {
+		if (origChdir) {
+			proc.chdir = origChdir;
+		}
+	}
+}
+
+function makePermissionUuid(): string {
+	return globalThis.crypto?.randomUUID?.() ?? `perm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function createModelRegistryAdapter(
+	shim: ModelRegistryShim,
+	adHocProviders: Set<string>,
+	getFallbackModel: () => Model,
+): ModelRegistry {
+	const noopUnsub = () => () => {};
+	const authStorage = {
+		credentials: {
+			onDisabled: noopUnsub,
+			onGeneration: noopUnsub,
+			onChange: noopUnsub,
+			has: (provider: string) => shim.isAuthenticated(provider) || adHocProviders.has(provider),
+			hasOAuth: () => false,
+			list: () => [],
+			isSealed: () => false,
+			remove: async () => {},
+			removeById: async () => false,
+			revalidate: async () => {},
+			reload: async () => {},
+			poll: async () => {},
+			snapshot: () => ({ credentials: [] }),
+		},
+		keys: {
+			setResolver: () => {},
+			describe: (provider: string) => (shim.isAuthenticated(provider) ? "iPadOS Keychain" : undefined),
+			get: async (provider: string) => shim.getApiKey(provider),
+			peek: (provider: string) => shim.getApiKey(provider),
+			set: async () => {},
+			delete: async () => {},
+			source: (provider: string) => (shim.isAuthenticated(provider) ? "keychain" : undefined),
+			has: (provider: string) => shim.isAuthenticated(provider) || adHocProviders.has(provider),
+			setRuntimeOverride: () => {},
+			clearRuntimeOverride: () => {},
+		},
+		oauth: {
+			identity: () => undefined,
+			accounts: () => [],
+			list: () => [],
+			login: async () => {
+				throw new Error("OAuth login is handled natively in VibeArbor Settings.");
+			},
+			logout: async () => {},
+			access: async () => undefined,
+		},
+		limits: {
+			rearmServiceTier: async () => {},
+			markServiceTierUnavailable: async () => false,
+			mark: () => {},
+			clear: () => {},
+		},
+		usage: {
+			observe: () => {},
+			reportingModelIds: () => [],
+			invalidate: async () => {},
+			providerFor: () => undefined,
+			report: async () => null,
+			ingestHeaders: () => {},
+		},
+		sessions: {
+			pin: async () => {},
+			permits: () => true,
+			restrict: () => {},
+			clear: () => {},
+		},
+		resets: {
+			redeem: async () => ({ ok: false }),
+			list: () => [],
+		},
+		blocks: {
+			list: () => [],
+		},
+		getApiKey: async (provider: string) => shim.getApiKey(provider),
+		reload: async () => {},
+	};
+
+	const withFallback = (models: Model[]): Model[] => {
+		if (models.length > 0) return models;
+		const fallback = getFallbackModel();
+		return [fallback];
+	};
+
+	return {
+		authStorage: authStorage as any,
+		getAvailable: () => withFallback(shim.getAvailableModels() as unknown as Model[]),
+		getAll: () => withFallback(shim.getAllModels() as unknown as Model[]),
+		find: (provider: string, modelId: string) => {
+			const found = shim.findModel(provider, modelId);
+			if (found) return found as unknown as Model;
+			const fallback = getFallbackModel();
+			if (fallback.provider === provider && fallback.id === modelId) return fallback;
+			return getBundledModel(provider, modelId) as unknown as Model | undefined;
+		},
+		getApiKey: async (model: Model) => {
+			const key = shim.getApiKey(model.provider);
+			if (key) return key;
+			if (shim.isAuthenticated(model.provider) || adHocProviders.has(model.provider)) {
+				return NATIVE_KEYCHAIN_SENTINEL;
+			}
+			return undefined;
+		},
+		getApiKeyForProvider: async (provider: string) => {
+			const key = shim.getApiKey(provider);
+			if (key) return key;
+			if (shim.isAuthenticated(provider) || adHocProviders.has(provider)) {
+				return NATIVE_KEYCHAIN_SENTINEL;
+			}
+			return undefined;
+		},
+		hasConfiguredAuth: (model: Model) => shim.isAuthenticated(model.provider) || adHocProviders.has(model.provider),
+		hasConcreteAuth: (provider: string) => shim.isAuthenticated(provider) || adHocProviders.has(provider),
+		isUsingSubscription: () => false,
+		isUsingOAuth: () => false,
+		refreshSelectedModelMetadata: async (model: Model) =>
+			(shim.findModel(model.provider, model.id) as unknown as Model | undefined) ?? model,
+		fitContextWindow: (model: Model) => model,
+		hasLazyRuntimeMetadata: () => false,
+		clearSuppressedSelector: () => {},
+		modelsConfigPath: () => "/workspace/.omp/agent/models.yml",
+		contextWindowTiers: () => [],
+		getDiscoverableProviders: () => shim.getProviders().map(p => p.id),
+		getProviderDiscoveryState: () => undefined,
+		refreshIfStale: async () => false,
+		onCatalogLanded: () => () => {},
+		catalogRevision: 1,
+		reapplyModelPolicies: async () => {},
+		refreshProvider: async () => {},
+		refreshDiscoverableProviders: async () => {},
+		awaitInitialBackgroundRefresh: async () => {},
+		drainConfigWarnings: () => [],
+		getError: () => undefined,
+		resolver: () => undefined,
+		getProviderBaseUrl: (provider: string) => shim.getProvider(provider)?.baseURL,
+		createStartupModelCacheHydrator: () => async () => {},
+	} as unknown as ModelRegistry;
+}
+
+interface PendingPermissionEntry {
+	permissionId: string;
+	reason: string;
+	resolve: (decision: PermissionDecision) => void;
+	dismissTui: () => void;
+}
+
 export class OmpAgentRuntime {
 	readonly bridge: HostBridge;
 	agent: Agent | null = null;
-	readonly tui: OmpTUISurface;
+	session: AgentSession | null = null;
+	sessionManager: SessionManager | null = null;
+	settings: Settings | null = null;
+	mcpManager: MCPManager | null = null;
+	skills: Skill[] = [];
+	mode: InteractiveMode | null = null;
+	frame: AppFrame | null = null;
+	driver: InteractiveDriver | null = null;
+
 	#providerId: string | null = null;
 	#modelId = "unconfigured";
 	#worktreeRoot = "/workspace";
+	#agentDir = "/workspace/.omp/agent";
+	#dark: boolean;
+	#columns: number;
+	#rows: number;
 	#wasmLoaded = false;
 	#wasmVersion: string | null = null;
 	#wasmError: string | null = null;
+	#tuiRunning = false;
+	#status = "idle";
+	#statusLineReady = false;
 	#activeAssistantEntryId: string | null = null;
+	#emittedUsageForActiveTurn = false;
 	#pendingTurnReply: { onText: (text: string) => void; onError: (error: string) => void } | null = null;
 	#seq = 0;
+	#initPromise: Promise<Record<string, unknown>> | null = null;
+	#eventBus = new EventBus();
+	#subagentEventBus = new EventBus();
+	#adHocProviders = new Set<string>();
+	#modelRegistryAdapter: ModelRegistry;
+	#pendingPermissions = new Map<string, PendingPermissionEntry>();
+	#permissionOrder: string[] = [];
+	#unsubs: Array<() => void> = [];
+	#workspaceFiles: string[] = [];
+	#toolUiContext: ExtensionUIContext | null = null;
+	#inPermissionPrompt = false;
+	#tuiTransition: Promise<void> = Promise.resolve();
+
+	/** Lightweight shim adapter preserving `runtime.tui.draft()` / `permissionText()` inspection. */
+	readonly tui = {
+		draft: (): string => this.mode?.composer.text() ?? "",
+		permissionText: (): string | null => {
+			const topId = this.#permissionOrder.at(-1);
+			return topId ? (this.#pendingPermissions.get(topId)?.reason ?? null) : null;
+		},
+	};
 
 	constructor(options: RuntimeInitOptions = {}) {
 		this.bridge = new HostBridge(options.transport);
-
-		this.tui = new OmpTUISurface(
-			{
-				onSubmit: (text) => {
-					this.bridge.post({ type: "tui.prompt", text });
-					void this.sendPrompt({ prompt: text, providerId: this.#providerId ?? "", modelId: this.#modelId, worktreeRoot: this.#worktreeRoot });
-				},
-				onCancel: () => this.cancel(),
-				onClear: () => this.clear(),
-				onExit: () => {
-					void this.stopTUI();
-					this.bridge.post({ type: "tui.exit" });
-				},
-				onPermissionReply: (decision) => {
-					this.tui.permissionText.set(null);
-					this.tui.renderNow();
-					this.bridge.post({ type: "tui.permission", decision });
-				},
-				onOutput: (ansi) => this.bridge.post({ type: "tui.output", data: ansi }),
-				onTitle: (title) => this.bridge.post({ type: "tui.title", title }),
-			},
-			options.dark ?? true,
-			options.columns ?? 100,
-			options.rows ?? 30,
+		this.#dark = options.dark ?? true;
+		this.#columns = options.columns ?? 100;
+		this.#rows = options.rows ?? 30;
+		this.#modelRegistryAdapter = createModelRegistryAdapter(
+			modelRegistryShim,
+			this.#adHocProviders,
+			() => this.#currentModel(),
 		);
 	}
 
-	#ensureAgent(): Agent {
-		if (this.agent) return this.agent;
-		const tools: AgentTool<any>[] = TOOL_SPECS.map(spec => ({
-			name: spec.name,
-			label: spec.label,
-			description: spec.description,
-			parameters: spec.parameters as any,
-			execute: async (toolCallId: string, params: unknown, signal?: AbortSignal) => {
-				const res = await this.bridge.callHostTool(spec.name, params, toolCallId, signal, this.#worktreeRoot);
-				const summary = res.diffPatch ? `${res.outputSummary}\n\n${res.diffPatch}` : res.outputSummary;
-				return {
-					content: [{ type: "text" as const, text: summary || (res.ok ? "ok" : "error") }],
-					details: { diffPatch: res.diffPatch, title: res.title ?? spec.name, ok: res.ok },
-				};
-			},
-		}));
-		const agent = new Agent({
-			streamFn: this.bridge.createHostStreamFn(() => this.#providerId),
-			initialState: {
-				model: makeModel("byok", this.#modelId),
-				tools,
-			},
-		});
-		agent.subscribe((event: AgentEvent) => {
-			try {
-				this.#onAgentEvent(event);
-			} catch (err) {
-				const msg = err instanceof Error ? err.message : String(err);
-				this.#pendingTurnReply?.onError(msg);
-				this.bridge.post({ type: "runtime.error", kind: "agentEvent", message: msg });
-			}
-		});
-		this.agent = agent;
-		return agent;
+	#currentModel(): Model {
+		const synced = modelRegistryShim.getSelectedModel();
+		if (synced && (this.#modelId === "unconfigured" || !this.#providerId)) {
+			this.#providerId = synced.provider;
+			this.#modelId = synced.id;
+			return synced as unknown as Model;
+		}
+		return makeFallbackModel(this.#providerId ?? "byok", this.#modelId);
 	}
 
 	async init(wasmInput?: ArrayBuffer | Uint8Array | string): Promise<Record<string, unknown>> {
+		if (this.#initPromise) return this.#initPromise;
+		this.#initPromise = this.#runInit(wasmInput);
+		return this.#initPromise;
+	}
+
+	async #runInit(wasmInput?: ArrayBuffer | Uint8Array | string): Promise<Record<string, unknown>> {
 		try {
 			let source: ArrayBuffer | Uint8Array;
 			if (wasmInput instanceof ArrayBuffer || wasmInput instanceof Uint8Array) {
@@ -194,7 +574,7 @@ export class OmpAgentRuntime {
 		}
 
 		try {
-			this.#ensureAgent();
+			await this.#ensureSession();
 		} catch (err) {
 			this.#wasmError = this.#wasmError ?? (err instanceof Error ? err.message : String(err));
 		}
@@ -204,16 +584,205 @@ export class OmpAgentRuntime {
 		return status;
 	}
 
+	async #ensureSession(): Promise<AgentSession> {
+		if (this.session) return this.session;
+
+		const aliases = vfsStore.getRootAliases();
+		if (aliases.worktreeRoot && aliases.worktreeRoot !== "/workspace") {
+			this.#worktreeRoot = aliases.worktreeRoot;
+		}
+		if (aliases.ompConfigRoot) {
+			this.#agentDir = path.posix.join(aliases.ompConfigRoot, "agent");
+		}
+		const sessionsDir = path.posix.join(this.#agentDir, "sessions");
+		vfsStore.mkdirSync(this.#worktreeRoot, { recursive: true });
+		vfsStore.mkdirSync(this.#agentDir, { recursive: true });
+		vfsStore.mkdirSync(sessionsDir, { recursive: true });
+		setVfsProjectDir(this.#worktreeRoot);
+
+		this.settings = await Settings.init({ cwd: this.#worktreeRoot, agentDir: this.#agentDir });
+		this.sessionManager = SessionManager.create(this.#worktreeRoot, sessionsDir);
+
+		const access = await mcpHostAccess();
+		this.mcpManager = new MCPManager(this.#worktreeRoot, undefined, undefined, access);
+
+		try {
+			const skillsRes = await loadSkills({
+				cwd: this.#worktreeRoot,
+				enableClaudeProject: true,
+				enablePiUser: true,
+				enablePiProject: true,
+				enableAgentsUser: true,
+				enableAgentsProject: true,
+			});
+			this.skills = skillsRes.skills;
+		} catch {
+			this.skills = [];
+		}
+
+		const tools: AgentTool<any>[] = TOOL_SPECS.map(spec => ({
+			name: spec.name,
+			label: spec.label,
+			description: spec.description,
+			parameters: spec.parameters as any,
+			execute: async (toolCallId: string, params: unknown, signal?: AbortSignal) => {
+				const res = await this.bridge.callHostTool(spec.name, params, toolCallId, signal, this.#worktreeRoot);
+				const summary = res.diffPatch ? `${res.outputSummary}\n\n${res.diffPatch}` : res.outputSummary;
+				return {
+					content: [{ type: "text" as const, text: summary || (res.ok ? "ok" : "error") }],
+					details: { diffPatch: res.diffPatch, title: res.title ?? spec.name, ok: res.ok },
+				};
+			},
+		}));
+
+		const initialModel = this.#currentModel();
+		this.agent = new Agent({
+			streamFn: this.bridge.createHostStreamFn(() => this.#providerId),
+			initialState: {
+				model: initialModel,
+				tools,
+			},
+		});
+
+		const customCommands = this.#buildCustomCommands();
+		const toolRegistry = new Map<string, AgentTool>(tools.map(t => [t.name, t]));
+		const session = new AgentSession({
+			agent: this.agent,
+			sessionManager: this.sessionManager,
+			settings: this.settings,
+			modelRegistry: this.#modelRegistryAdapter,
+			skills: this.skills,
+			skillsReloadable: true,
+			customCommands,
+			toolRegistry,
+			builtInToolNames: tools.map(t => t.name),
+			memoryEnabled: false,
+			interactivePrompts: true,
+			allowSessionModelFallback: true,
+			disableModelFallback: true,
+		});
+
+		this.#unsubs.push(
+			session.subscribe(event => {
+				try {
+					this.#onSessionEvent(event);
+				} catch (err) {
+					const msg = err instanceof Error ? err.message : String(err);
+					this.#pendingTurnReply?.onError(msg);
+					this.bridge.post({ type: "runtime.error", kind: "agentEvent", message: msg });
+				}
+			}),
+			this.bridge.onStreamUsage(ev => {
+				this.#emittedUsageForActiveTurn = true;
+				this.bridge.post({
+					type: "agent.event",
+					eventType: "usage_update",
+					usage: {
+						inputTokens: ev.usage.input,
+						outputTokens: ev.usage.output,
+						cacheReadTokens: ev.usage.cacheRead,
+						cacheWriteTokens: ev.usage.cacheWrite,
+						reasoningTokens: (ev.usage as any).reasoningTokens ?? 0,
+						costUsd: ev.usage.cost.total,
+						...(ev.durationMs !== undefined ? { durationMs: ev.durationMs } : {}),
+						...(ev.ttftMs !== undefined ? { ttftMs: ev.ttftMs } : {}),
+					},
+				});
+			}),
+			this.bridge.onVcsSnapshot(() => {
+				this.mode?.statusLine.refreshVcs();
+			}),
+			modelRegistryShim.onChange(() => {
+				const selected = modelRegistryShim.getSelectedModel();
+				if (selected && this.session) {
+					this.#providerId = selected.provider;
+					this.#modelId = selected.id;
+					void this.session.setModel(selected as unknown as Model).catch(() => {});
+				}
+			}),
+			this.sessionManager.onSessionNameChanged(() => {
+				const sid = this.sessionManager?.getSessionId() ?? null;
+				if (sid) {
+					const title = this.sessionManager?.getSessionName();
+					this.bridge.post({
+						type: "agent.event",
+						eventType: "session_changed",
+						sessionId: sid,
+						...(title ? { title } : {}),
+					});
+				}
+			}),
+			session.registerSessionChangeCallback(() => {
+				const sid = this.sessionManager?.getSessionId() ?? null;
+				if (sid) {
+					const title = this.sessionManager?.getSessionName();
+					this.bridge.post({
+						type: "agent.event",
+						eventType: "session_changed",
+						sessionId: sid,
+						...(title ? { title } : {}),
+					});
+				}
+			}),
+		);
+
+		this.#statusLineReady = typeof statusLineHost?.getSettings === "function";
+		this.session = session;
+		return session;
+	}
+
+	#buildCustomCommands(): LoadedCustomCommand[] {
+		const helpCommand: LoadedCustomCommand = {
+			path: "builtin:help",
+			source: "ios-runtime",
+			command: {
+				name: "help",
+				description: "Show available commands and keyboard shortcuts",
+				execute: async (_args, ctx) => {
+					const names = BUILTIN_SLASH_COMMANDS.map(c => `/${c.name}`).slice(0, 24).join("  ");
+					ctx.ui.notify(
+						`Commands: /help  /theme  /hotkeys  ${names}\nKeys: Enter send/steer · Tab complete · Ctrl+C cancel · Ctrl+D exit`,
+						"info",
+					);
+				},
+			},
+		};
+		const themeCommand: LoadedCustomCommand = {
+			path: "builtin:theme",
+			source: "ios-runtime",
+			command: {
+				name: "theme",
+				description: "Switch between dark and light theme",
+				execute: async (args, ctx) => {
+					const trimmed = args.join(" ").trim().toLowerCase();
+					const nextDark = trimmed === "dark" ? true : trimmed === "light" ? false : !this.#dark;
+					this.setTheme(nextDark);
+					ctx.ui.notify(`Theme switched to ${nextDark ? "dark" : "light"}.`, "info");
+				},
+			},
+		};
+		return [helpCommand, themeCommand];
+	}
+
 	status() {
+		const bundleBytes = typeof g.__vaOmpBundleBytes === "number" ? (g.__vaOmpBundleBytes as number) : undefined;
+		const slashCommandCount = BUILTIN_SLASH_COMMANDS.length + (this.session?.customCommands.length ?? 2) + (this.skills.length);
+		const mcpServerCount = this.mcpManager?.getConnectedServers().length ?? 0;
+		const sessionId = this.sessionManager?.getSessionId() ?? null;
 		return {
 			ompVersion: OMP_VERSION,
 			wasmLoaded: this.#wasmLoaded,
 			wasmVersion: this.#wasmVersion ?? OMP_VERSION,
 			wasmError: this.#wasmError,
-			tuiRunning: this.tui.isRunning,
+			tuiRunning: this.#tuiRunning,
 			modelId: this.#modelId,
 			worktreeRoot: this.#worktreeRoot,
-			status: this.tui.status(),
+			status: this.#status,
+			...(bundleBytes !== undefined ? { bundleBytes } : {}),
+			statusLineReady: this.#statusLineReady,
+			slashCommandCount,
+			mcpServerCount,
+			sessionId,
 		};
 	}
 
@@ -224,28 +793,38 @@ export class OmpAgentRuntime {
 		worktreeRoot?: string;
 		systemPrompt?: string;
 	}): Promise<{ text: string; error: string | null }> {
-		const agent = this.#ensureAgent();
-		if (args.providerId) this.#providerId = args.providerId;
-		if (args.modelId) this.#modelId = args.modelId;
-		if (args.worktreeRoot) this.#worktreeRoot = args.worktreeRoot;
-		this.tui.setMetadata(this.#modelId, this.#worktreeRoot);
-		agent.setModel(makeModel(this.#providerId ?? "byok", this.#modelId));
-		if (args.systemPrompt !== undefined) {
-			agent.setSystemPrompt(args.systemPrompt);
+		const session = await this.#ensureSession();
+		if (args.providerId) {
+			this.#providerId = args.providerId;
+			this.#adHocProviders.add(args.providerId);
 		}
+		if (args.modelId) this.#modelId = args.modelId;
+		if (args.worktreeRoot) {
+			this.#syncWorktreeRoot(args.worktreeRoot);
+		}
+
+		const nextModel = makeFallbackModel(this.#providerId ?? "byok", this.#modelId);
+		if (this.agent) {
+			this.agent.setModel(nextModel);
+			if (args.systemPrompt !== undefined) {
+				this.agent.setSystemPrompt(args.systemPrompt);
+			}
+		}
+		try {
+			await session.setModel(nextModel);
+		} catch {
+			// Fallback to direct agent model assignment if provider isn't registered yet.
+			this.agent?.setModel(nextModel);
+		}
+		this.mode?.statusLine.refresh();
 
 		const text = (args.prompt ?? "").trim();
 		if (!text) return { text: "", error: null };
 
-		if (agent.state.isStreaming) {
+		if (session.isStreaming) {
 			await this.steer(text);
 			return { text: "", error: null };
 		}
-
-		this.tui.entries.set([
-			...this.tui.entries(),
-			{ id: `u-${++this.#seq}`, kind: "user", text },
-		]);
 
 		let turnText = "";
 		let turnError: string | null = null;
@@ -259,9 +838,9 @@ export class OmpAgentRuntime {
 		};
 		this.#pendingTurnReply = capture;
 		try {
-			await agent.prompt(text);
-			if (!turnError && agent.state.error) {
-				turnError = agent.state.error;
+			await session.prompt(text);
+			if (!turnError && this.agent?.state.error) {
+				turnError = this.agent.state.error;
 			}
 		} catch (err) {
 			turnError = err instanceof Error ? err.message : String(err);
@@ -276,64 +855,587 @@ export class OmpAgentRuntime {
 	async steer(text: string): Promise<void> {
 		const trimmed = text.trim();
 		if (!trimmed) return;
-		this.#ensureAgent().steer({
-			role: "user",
-			content: [{ type: "text", text: trimmed }],
-			timestamp: Date.now(),
-		});
+		const session = await this.#ensureSession();
+		if (session.isStreaming) {
+			await session.steer(trimmed);
+		} else {
+			session.agent.steer({
+				role: "user",
+				content: [{ type: "text", text: trimmed }],
+				timestamp: Date.now(),
+			});
+		}
 		this.bridge.post({ type: "agent.event", eventType: "queued_steer", text: trimmed });
 	}
 
 	cancel(): void {
+		void this.session?.abort();
 		this.agent?.abort();
-		this.tui.permissionText.set(null);
-		this.tui.status.set("cancelled");
+		for (const permissionId of [...this.#permissionOrder]) {
+			this.resolvePermission(permissionId, "deny");
+		}
+		this.#status = "cancelled";
 		this.bridge.post({ type: "agent.event", eventType: "cancelled" });
 	}
 
-	clear(): void {
+	async clear(): Promise<void> {
+		await this.session?.abort().catch(() => {});
 		this.agent?.abort();
 		this.agent?.clearMessages();
 		this.#activeAssistantEntryId = null;
-		this.tui.permissionText.set(null);
-		this.tui.entries.set([]);
-		this.tui.status.set("idle");
+		for (const permissionId of [...this.#permissionOrder]) {
+			this.resolvePermission(permissionId, "deny");
+		}
+		try {
+			await this.session?.newSession();
+		} catch {
+			// Best-effort newSession if sessionManager reset fails.
+		}
+		this.mode?.clearTransientSessionUi({ sessionReplaced: true });
+		this.mode?.resetTranscript();
+		this.#status = "idle";
 		this.bridge.post({ type: "agent.event", eventType: "cleared" });
 	}
 
-	async startTUI(args: { columns?: number; rows?: number; dark?: boolean; modelId?: string; worktreeRoot?: string; files?: string[] } = {}): Promise<void> {
+	#syncWorktreeRoot(worktreeRoot: string): void {
+		if (!worktreeRoot) return;
+		this.#worktreeRoot = worktreeRoot;
+		vfsStore.mkdirSync(worktreeRoot, { recursive: true });
+		setVfsProjectDir(worktreeRoot);
+		this.sessionManager?.setCwdWithoutRelocation(worktreeRoot);
+		this.mcpManager?.setCwd(worktreeRoot);
+		this.mode?.statusLine.invalidateVcs();
+		this.mode?.statusLine.refreshVcs();
+		this.mode?.statusLine.refresh();
+	}
+
+	#enqueueTuiTransition<T>(fn: () => Promise<T>): Promise<T> {
+		const next = this.#tuiTransition.then(fn, fn);
+		this.#tuiTransition = next.then(
+			() => undefined,
+			() => undefined,
+		);
+		return next;
+	}
+
+	async startTUI(
+		args: { columns?: number; rows?: number; dark?: boolean; modelId?: string; worktreeRoot?: string; files?: string[] } = {},
+	): Promise<void> {
+		return this.#enqueueTuiTransition(() => this.#startTuiImpl(args));
+	}
+
+	async #startTuiImpl(
+		args: { columns?: number; rows?: number; dark?: boolean; modelId?: string; worktreeRoot?: string; files?: string[] } = {},
+	): Promise<void> {
+		const session = await this.#ensureSession();
+		if (typeof args.columns === "number") this.#columns = Math.max(20, Math.floor(args.columns));
+		if (typeof args.rows === "number") this.#rows = Math.max(6, Math.floor(args.rows));
+		if (typeof args.dark === "boolean") this.#dark = args.dark;
 		if (args.modelId) this.#modelId = args.modelId;
-		if (args.worktreeRoot) this.#worktreeRoot = args.worktreeRoot;
-		if (Array.isArray(args.files)) this.tui.setWorkspaceFiles(args.files);
-		this.tui.setMetadata(this.#modelId, this.#worktreeRoot);
-		this.bridge.post({ type: "workspace.listFiles", worktreeRoot: this.#worktreeRoot });
-		await this.tui.start(args.columns, args.rows, args.dark);
+		if (args.worktreeRoot) {
+			this.#syncWorktreeRoot(args.worktreeRoot);
+		} else {
+			const aliases = vfsStore.getRootAliases();
+			if (aliases.worktreeRoot && aliases.worktreeRoot !== this.#worktreeRoot) {
+				this.#syncWorktreeRoot(aliases.worktreeRoot);
+			}
+		}
+		if (Array.isArray(args.files)) {
+			this.setWorkspaceFiles(args.files);
+		}
+
+		if (this.#tuiRunning && this.mode && this.driver) {
+			this.driver.resize(this.#columns, this.#rows);
+			this.driver.setDark(this.#dark);
+			this.mode.statusLine.refreshVcs();
+			this.mode.statusLine.refresh();
+			if (args.worktreeRoot) {
+				void this.mode.refreshSlashCommandState(this.#worktreeRoot);
+			}
+			return;
+		}
+
+		const driver = createInteractiveDriver({
+			columns: this.#columns,
+			rows: this.#rows,
+			dark: this.#dark,
+			onOutput: ansi => this.bridge.post({ type: "tui.output", data: ansi }),
+			onTitle: title => this.bridge.post({ type: "tui.title", title }),
+		});
+
+		const frame = new AppFrame({
+			version: OMP_VERSION,
+			shape: this.settings ? cfgComposerShape.get(this.settings) : "rounded",
+			quiet: false,
+			intro: false,
+			terminal: {
+				native: false,
+				driver: driver.options,
+			},
+		});
+
+		const setToolUIContext = (uiContext: ExtensionUIContext, hasUI: boolean) => {
+			this.#wrapExtensionUiContext(uiContext, hasUI);
+		};
+
+		const mode = new InteractiveMode(
+			session,
+			OMP_VERSION,
+			setToolUIContext,
+			undefined,
+			this.mcpManager ?? undefined,
+			this.#eventBus,
+			frame,
+			this.#subagentEventBus,
+		);
+
+		this.#installModeOverrides(mode);
+
+		this.driver = driver;
+		this.frame = frame;
+		this.mode = mode;
+
+		try {
+			await mode.init({ suppressWelcomeIntro: true });
+			this.#installPostInitHooks(mode);
+			mode.statusLine.finishStartup();
+			mode.statusLine.refreshVcs();
+
+			if (session.messages.length > 0) {
+				await mode.renderInitialMessages();
+			}
+
+			this.#tuiRunning = true;
+			this.bridge.post({ type: "workspace.listFiles", worktreeRoot: this.#worktreeRoot });
+		} catch (err) {
+			this.#tuiRunning = false;
+			if (this.mode === mode) this.mode = null;
+			if (this.frame === frame) this.frame = null;
+			if (this.driver === driver) this.driver = null;
+			mode.stop();
+			try {
+				await mode.shell.stop();
+			} catch {
+				// Best-effort shell cleanup.
+			}
+			driver.dispose();
+			throw err;
+		}
 	}
 
-	setWorkspaceFiles(files: string[]): void {
-		if (Array.isArray(files)) this.tui.setWorkspaceFiles(files);
+	#installModeOverrides(mode: InteractiveMode): void {
+		mode.shutdown = async () => {
+			await this.stopTUI(true);
+		};
+		mode.requestShutdown = () => {
+			void this.stopTUI(true);
+		};
+		mode.restart = async () => {
+			mode.showWarning(DESKTOP_ONLY_COMMANDS.restart!);
+		};
+		mode.handleSSHCommand = async () => {
+			mode.showWarning(DESKTOP_ONLY_COMMANDS.ssh!);
+		};
+		mode.handleLiveCommand = async () => {
+			mode.showWarning(DESKTOP_ONLY_COMMANDS.live!);
+		};
+		mode.showGitUi = () => {
+			void this.#showGitReport(mode);
+		};
+		mode.showAgentsDashboard = () => {
+			void this.#showAgentsReport(mode);
+		};
+		const origShowHookConfirm = mode.showHookConfirm.bind(mode);
+		mode.showHookConfirm = (title, message, dialogOptions, extra) => {
+			if (this.#inPermissionPrompt) {
+				return origShowHookConfirm(title, message, dialogOptions, extra);
+			}
+			return this.#runDualConfirm(title, message, dialogOptions, opts =>
+				origShowHookConfirm(title, message, opts, extra),
+			);
+		};
 	}
 
-	async stopTUI(): Promise<void> {
-		await this.tui.stop();
+	#installPostInitHooks(mode: InteractiveMode): void {
+		const origSubmit = mode.composer.onSubmit;
+		mode.composer.onSubmit = async (text, richText) => {
+			const trimmed = text.trim();
+			if (trimmed.startsWith("/")) {
+				const body = trimmed.slice(1);
+				const sep = body.search(/[\s:]/);
+				const cmd = (sep === -1 ? body : body.slice(0, sep)).toLowerCase();
+				const argsStr = sep === -1 ? "" : body.slice(sep + 1).trim();
+
+				if (cmd in DESKTOP_ONLY_COMMANDS) {
+					mode.composer.setText("");
+					mode.showWarning(DESKTOP_ONLY_COMMANDS[cmd]!);
+					return;
+				}
+				if (cmd === "help") {
+					mode.composer.setText("");
+					const names = BUILTIN_SLASH_COMMANDS.map(c => `/${c.name}`).slice(0, 24).join("  ");
+					mode.showStatus(
+						`Commands: /help  /theme  /hotkeys  ${names}\nKeys: Enter send/steer · Tab complete · Ctrl+C cancel · Ctrl+D exit`,
+					);
+					return;
+				}
+				if (cmd === "theme") {
+					mode.composer.setText("");
+					const nextDark = argsStr.toLowerCase() === "dark" ? true : argsStr.toLowerCase() === "light" ? false : !this.#dark;
+					this.setTheme(nextDark);
+					mode.showStatus(`Theme switched to ${nextDark ? "dark" : "light"}.`);
+					return;
+				}
+				if (cmd === "stats") {
+					mode.composer.setText("");
+					const entries = this.sessionManager?.getEntries() ?? [];
+					const msgCount = this.session?.messages.length ?? 0;
+					const model = this.session?.model;
+					const sid = this.sessionManager?.getSessionId() ?? "none";
+					mode.showStatus(
+						`Session stats: session=${sid} · messages=${msgCount} · entries=${entries.length} · model=${model ? `${model.provider}/${model.id}` : this.#modelId} · root=${this.#worktreeRoot}`,
+					);
+					return;
+				}
+				if (cmd === "exit" || cmd === "quit") {
+					mode.composer.setText("");
+					await this.stopTUI(true);
+					return;
+				}
+			}
+			if (origSubmit) {
+				return origSubmit(text, richText);
+			}
+		};
+
+		mode.interceptInput(event => {
+			if (event.type !== "key" || event.key.kind === "release") return false;
+			if (this.#permissionOrder.length === 0) return false;
+			const activeId = this.#permissionOrder.at(-1);
+			if (!activeId) return false;
+			const keyId = event.key.id;
+			if (keyId === "shift+a") {
+				this.resolvePermission(activeId, "allowOnce");
+				return true;
+			}
+			if (keyId === "shift+s") {
+				this.resolvePermission(activeId, "allowSession");
+				return true;
+			}
+			if (keyId === "shift+d") {
+				this.resolvePermission(activeId, "deny");
+				return true;
+			}
+			return false;
+		});
 	}
 
-	sendTUIInput(data: string): void {
-		this.tui.feedRawInput(data);
+	async #showGitReport(mode: InteractiveMode): Promise<void> {
+		const snap = getVcsSnapshot(this.#worktreeRoot);
+		const repo = vcsShim.git(this.#worktreeRoot);
+		if (!snap && !repo) {
+			mode.showStatus("No git repository detected in current worktree.");
+			return;
+		}
+		const head = repo?.headSync();
+		const branch = snap?.branch ?? head?.branch ?? "detached";
+		const sha = snap?.headShortSha ?? head?.commit?.slice(0, 7) ?? "unborn";
+		const summary = repo ? await repo.statusSummary().catch(() => null) : null;
+		const staged = snap?.stagedCount ?? summary?.staged ?? 0;
+		const dirty = snap?.dirtyCount ?? summary?.unstaged ?? 0;
+		mode.showStatus(`Git: ${branch} (${sha}) · staged=${staged} dirty=${dirty} · root=${this.#worktreeRoot}`);
 	}
 
-	resizeTUI(columns: number, rows: number): void {
-		this.tui.resize(columns, rows);
+	async #showAgentsReport(mode: InteractiveMode): Promise<void> {
+		try {
+			const res = await this.bridge.agentsList({ worktreeRoot: this.#worktreeRoot });
+			const items = Array.isArray(res.data) ? res.data : [];
+			mode.showStatus(`Agents: ${items.length} active (${this.#worktreeRoot})`);
+		} catch (err) {
+			mode.showWarning(`Agents: ${err instanceof Error ? err.message : String(err)}`);
+		}
 	}
 
-	setTheme(dark: boolean): void {
-		this.tui.setDark(dark);
+	#runDualConfirm(
+		title: string,
+		message: string,
+		dialogOptions: ExtensionUIDialogOptions | undefined,
+		invokeTui: (opts?: ExtensionUIDialogOptions) => Promise<boolean>,
+	): Promise<boolean> {
+		const permissionId = makePermissionUuid();
+		const reason = message ? `${title}: ${message}` : title;
+		const controller = new AbortController();
+		const linked = dialogOptions?.signal
+			? AbortSignal.any([dialogOptions.signal, controller.signal])
+			: controller.signal;
+
+		return new Promise<boolean>(resolve => {
+			let settled = false;
+			const settle = (decision: PermissionDecision, fromTui: boolean) => {
+				if (settled) return;
+				settled = true;
+				this.#unregisterPermission(permissionId);
+				if (!fromTui) controller.abort();
+				this.#emitPermissionResolved(permissionId, decision, false);
+				resolve(decision !== "deny");
+			};
+
+			this.#registerPermission({
+				permissionId,
+				reason,
+				resolve: decision => settle(decision, false),
+				dismissTui: () => controller.abort(),
+			});
+
+			this.bridge.post({
+				type: "agent.event",
+				eventType: "permission_request",
+				permissionId,
+				toolName: title || "confirm",
+				reason,
+			});
+
+			this.#inPermissionPrompt = true;
+			let tuiPromise: Promise<boolean>;
+			try {
+				tuiPromise = invokeTui({ ...dialogOptions, signal: linked });
+			} finally {
+				this.#inPermissionPrompt = false;
+			}
+			tuiPromise.then(
+				ok => settle(ok ? "allowOnce" : "deny", true),
+				() => settle("deny", true),
+			);
+		});
+	}
+
+	#wrapExtensionUiContext(uiContext: ExtensionUIContext, _hasUI: boolean): void {
+		this.#toolUiContext = uiContext;
+		const origConfirm = uiContext.confirm.bind(uiContext);
+		const origApprove = uiContext.approve.bind(uiContext);
+
+		uiContext.confirm = (title: string, message: string, dialogOptions?: ExtensionUIDialogOptions) =>
+			this.#runDualConfirm(title, message, dialogOptions, opts => origConfirm(title, message, opts));
+
+		uiContext.approve = async (prompt: ExtensionApprovalPrompt, dialogOptions?: ExtensionUIDialogOptions) => {
+			const permissionId = makePermissionUuid();
+			const reason = prompt.compact || prompt.full;
+			const controller = new AbortController();
+			const linked = dialogOptions?.signal
+				? AbortSignal.any([dialogOptions.signal, controller.signal])
+				: controller.signal;
+
+			return new Promise<ExtensionApprovalAnswer>(resolve => {
+				let settled = false;
+				const settle = (decision: PermissionDecision, answer: ExtensionApprovalAnswer, fromTui: boolean) => {
+					if (settled) return;
+					settled = true;
+					this.#unregisterPermission(permissionId);
+					if (!fromTui) controller.abort();
+					this.#emitPermissionResolved(permissionId, decision, false);
+					resolve(answer);
+				};
+
+				this.#registerPermission({
+					permissionId,
+					reason,
+					resolve: decision => {
+						const answer: ExtensionApprovalAnswer =
+							decision === "allowSession" ? "session" : decision === "allowOnce" ? "once" : "deny";
+						settle(decision, answer, false);
+					},
+					dismissTui: () => controller.abort(),
+				});
+
+				this.bridge.post({
+					type: "agent.event",
+					eventType: "permission_request",
+					permissionId,
+					toolName: "approval",
+					reason,
+				});
+
+				origApprove(prompt, { ...dialogOptions, signal: linked }).then(
+					answer => {
+						const decision: PermissionDecision =
+							answer === "deny" ? "deny" : answer === "session" ? "allowSession" : "allowOnce";
+						settle(decision, answer, true);
+					},
+					() => settle("deny", "deny", true),
+				);
+			});
+		};
+	}
+
+	#registerPermission(entry: PendingPermissionEntry): void {
+		this.#pendingPermissions.set(entry.permissionId, entry);
+		this.#permissionOrder.push(entry.permissionId);
+		this.#status = "waitingPermission";
+	}
+
+	#unregisterPermission(permissionId: string): void {
+		this.#pendingPermissions.delete(permissionId);
+		this.#permissionOrder = this.#permissionOrder.filter(id => id !== permissionId);
+		if (this.#permissionOrder.length === 0) {
+			this.#status = this.session?.isStreaming ? "running" : "idle";
+		}
+	}
+
+	#emitPermissionResolved(
+		permissionId: string,
+		decision: PermissionDecision,
+		isSwiftOriginated = false,
+	): void {
+		if (isSwiftOriginated) {
+			this.bridge.post({ type: "tui.permission", decision, permissionId });
+		}
+		this.bridge.post({
+			type: "agent.event",
+			eventType: "permission_resolved",
+			permissionId,
+			decision,
+		});
+		this.bridge.resolvePermission(permissionId, decision);
+	}
+
+	resolvePermission(permissionId: string, decision: PermissionDecision): boolean {
+		const entry = this.#pendingPermissions.get(permissionId);
+		if (!entry) {
+			// Still notify bridge cleanly if Swift dismissed an ID tracked only on Swift's side.
+			this.bridge.resolvePermission(permissionId, decision);
+			return false;
+		}
+		entry.resolve(decision);
+		return true;
 	}
 
 	setPermissionState(text: string | null): void {
-		this.tui.permissionText.set(text);
-		this.tui.status.set(text ? "waitingPermission" : this.agent?.state.isStreaming ? "running" : "idle");
-		this.tui.renderNow();
+		if (!text) {
+			for (const id of [...this.#permissionOrder]) {
+				const entry = this.#pendingPermissions.get(id);
+				if (entry) {
+					this.#unregisterPermission(id);
+					entry.dismissTui();
+				}
+			}
+			this.#status = this.session?.isStreaming ? "running" : "idle";
+			return;
+		}
+
+		const permissionId = makePermissionUuid();
+		const dismissSlot = () => {
+			this.mode?.shell.dock.slot("approval").clear();
+		};
+		const settle = (decision: PermissionDecision) => {
+			if (!this.#pendingPermissions.has(permissionId)) return;
+			this.#unregisterPermission(permissionId);
+			dismissSlot();
+			this.#emitPermissionResolved(permissionId, decision, true);
+		};
+
+		this.#registerPermission({
+			permissionId,
+			reason: text,
+			resolve: decision => settle(decision),
+			dismissTui: dismissSlot,
+		});
+
+		if (this.mode) {
+			const slot = this.mode.shell.dock.slot("approval");
+			slot.set(() =>
+				jsx(ApprovalDialog, {
+					prompt: text,
+					options: { now: () => Date.now() - 1000 },
+					onApprove: choice => settle(choice.kind === "session" ? "allowSession" : "allowOnce"),
+					onDeny: () => settle("deny"),
+				}),
+			);
+		}
+
+		this.bridge.post({
+			type: "agent.event",
+			eventType: "permission_request",
+			permissionId,
+			toolName: "permission",
+			reason: text,
+		});
+	}
+
+	setWorkspaceFiles(files: string[]): void {
+		if (!Array.isArray(files)) return;
+		this.#workspaceFiles = files.slice(0, 500);
+		// Materialize file entries into VFS so upstream CombinedAutocompleteProvider's @file Tab completion resolves them.
+		const root = this.#worktreeRoot;
+		for (const rel of this.#workspaceFiles) {
+			const clean = String(rel ?? "").replace(/^\/+/, "");
+			if (!clean || clean.includes("..")) continue;
+			const abs = path.posix.join(root, clean);
+			if (!vfsStore.peekStatSync(abs)) {
+				const dir = path.posix.dirname(abs);
+				vfsStore.hydrate({ dirs: [dir], files: { [abs]: "" } });
+			}
+		}
+	}
+
+	async stopTUI(emitExit = false): Promise<void> {
+		return this.#enqueueTuiTransition(() => this.#stopTuiImpl(emitExit));
+	}
+
+	async #stopTuiImpl(emitExit = false): Promise<void> {
+		const wasActive =
+			this.#tuiRunning || this.mode !== null || this.frame !== null || this.driver !== null;
+		this.#tuiRunning = false;
+		const mode = this.mode;
+		const frame = this.frame;
+		const driver = this.driver;
+		this.mode = null;
+		this.frame = null;
+		this.driver = null;
+
+		await this.flushVfsWrites();
+
+		if (mode) {
+			mode.stop();
+			try {
+				await mode.shell.stop();
+			} catch {
+				// Best-effort shell stop.
+			}
+		} else if (frame) {
+			try {
+				await frame.shell.stop();
+			} catch {
+				// Best-effort frame shell stop.
+			}
+		}
+		if (driver) {
+			driver.dispose();
+		}
+		if (emitExit && wasActive) {
+			this.bridge.post({ type: "tui.exit" });
+		}
+	}
+
+	sendTUIInput(data: string): void {
+		if (!this.#tuiRunning || !this.driver) return;
+		this.driver.feedRawInput(data);
+		this.mode?.shell.host?.presentNow?.();
+	}
+
+	resizeTUI(columns: number, rows: number): void {
+		this.#columns = Math.max(20, Math.floor(columns));
+		this.#rows = Math.max(6, Math.floor(rows));
+		this.driver?.resize(this.#columns, this.#rows);
+	}
+
+	setTheme(dark: boolean): void {
+		this.#dark = dark;
+		this.driver?.setDark(dark);
+		void setTheme(dark ? "dark" : "light").catch(() => {});
+	}
+
+	async flushVfsWrites(): Promise<void> {
+		await Promise.all([flushVfsWrites(), flushOmpStores()]);
 	}
 
 	async smokeCheck(): Promise<Record<string, unknown>> {
@@ -361,24 +1463,26 @@ export class OmpAgentRuntime {
 			diffCount = Array.isArray(diffs) ? diffs.length : 0;
 		}
 
-		// Render one real TUI frame into an isolated capture buffer.
 		let capturedANSI = "";
-		const probe = new OmpTUISurface(
-			{
-				onSubmit: () => {},
-				onCancel: () => {},
-				onClear: () => {},
-				onExit: () => {},
-				onPermissionReply: () => {},
-				onOutput: chunk => { capturedANSI += chunk; },
+		const probeDriver = createInteractiveDriver({
+			columns: 80,
+			rows: 24,
+			dark: true,
+			onOutput: chunk => {
+				capturedANSI += chunk;
 			},
-			true,
-			80,
-			24,
-		);
-		await probe.start(80, 24, true);
-		await Promise.resolve();
-		await probe.stop();
+		});
+		const probeFrame = new AppFrame({
+			version: OMP_VERSION,
+			shape: "rounded",
+			quiet: false,
+			intro: false,
+			terminal: { native: false, driver: probeDriver.options },
+		});
+		await probeFrame.start({ resizeScrollback: "preserve" });
+		await new Promise(r => setTimeout(r, 20));
+		await probeFrame.shell.stop();
+		probeDriver.dispose();
 
 		return {
 			ompVersion: OMP_VERSION,
@@ -390,81 +1494,88 @@ export class OmpAgentRuntime {
 			diffCount,
 			tuiOutputBytes: capturedANSI.length,
 			tuiHasANSI: capturedANSI.includes("\x1b["),
-			tuiContainsBrand: capturedANSI.includes("oh-my-pi"),
+			tuiContainsBrand: capturedANSI.includes(OMP_VERSION) || capturedANSI.includes("oh-my-pi"),
 		};
 	}
 
-	#onAgentEvent(event: AgentEvent): void {
+	#onSessionEvent(event: AgentSessionEvent): void {
 		switch (event.type) {
 			case "agent_start":
-				this.tui.status.set("running");
+				this.#status = "running";
 				this.bridge.post({ type: "agent.event", eventType: "agent_start" });
 				break;
 			case "message_start":
 				if (event.message.role === "assistant") {
 					const id = `a-${++this.#seq}`;
 					this.#activeAssistantEntryId = id;
-					this.tui.entries.set([
-						...this.tui.entries(),
-						{ id, kind: "assistant", text: "", streaming: true },
-					]);
+					this.#emittedUsageForActiveTurn = false;
 					this.bridge.post({ type: "agent.event", eventType: "assistant_start", id });
 				}
 				break;
-			case "message_update":
-				if (event.assistantMessageEvent.type === "text_delta" && this.#activeAssistantEntryId) {
+			case "message_update": {
+				const id = this.#activeAssistantEntryId;
+				if (!id) break;
+				const ev = event.assistantMessageEvent;
+				if (ev.type === "text_delta") {
 					const text = extractAssistantText(event.message);
 					if (text) this.#pendingTurnReply?.onText(text);
-					const id = this.#activeAssistantEntryId;
-					this.tui.entries.set(
-						this.tui.entries().map((entry): TUIEntry =>
-							entry.id === id && entry.kind === "assistant"
-								? { ...entry, text, streaming: true }
-								: entry,
-						),
-					);
 					this.bridge.post({
 						type: "agent.event",
 						eventType: "text_delta",
 						id,
-						delta: event.assistantMessageEvent.delta,
+						delta: ev.delta,
 						text,
+					});
+				} else if (ev.type === "thinking_delta") {
+					const thinking = extractAssistantThinking(event.message);
+					this.bridge.post({
+						type: "agent.event",
+						eventType: "thinking_delta",
+						id,
+						delta: ev.delta,
+						thinking,
 					});
 				}
 				break;
+			}
 			case "message_end":
 				if (event.message.role === "assistant") {
 					const text = extractAssistantText(event.message);
 					const errMsg = (event.message as any).errorMessage;
 					if (text) this.#pendingTurnReply?.onText(text);
 					if (errMsg) this.#pendingTurnReply?.onError(String(errMsg));
+
+					const usage = (event.message as any).usage;
+					if (!this.#emittedUsageForActiveTurn && usage && (usage.totalTokens > 0 || usage.input > 0 || usage.output > 0)) {
+						this.bridge.post({
+							type: "agent.event",
+							eventType: "usage_update",
+							usage: {
+								inputTokens: usage.input ?? 0,
+								outputTokens: usage.output ?? 0,
+								cacheReadTokens: usage.cacheRead ?? 0,
+								cacheWriteTokens: usage.cacheWrite ?? 0,
+								reasoningTokens: usage.reasoningTokens ?? 0,
+								...(usage.cost?.total !== undefined ? { costUsd: usage.cost.total } : {}),
+							},
+						});
+					}
+
 					if (this.#activeAssistantEntryId) {
 						const id = this.#activeAssistantEntryId;
-						this.tui.entries.set(
-							this.tui.entries().map((entry): TUIEntry =>
-								entry.id === id && entry.kind === "assistant"
-									? { ...entry, text: text || (errMsg ? `Error: ${errMsg}` : ""), streaming: false }
-									: entry,
-							),
-						);
 						this.bridge.post({
 							type: "agent.event",
 							eventType: "assistant_end",
 							id,
 							text,
 							stopReason: (event.message as any).stopReason ?? "stop",
-							errorMessage: errMsg ?? null,
+							...(errMsg ? { errorMessage: String(errMsg) } : {}),
 						});
 						this.#activeAssistantEntryId = null;
 					}
 				}
 				break;
-			case "tool_execution_start": {
-				const id = `t-${event.toolCallId}`;
-				this.tui.entries.set([
-					...this.tui.entries(),
-					{ id, kind: "tool", name: event.toolName, status: "running", summary: JSON.stringify(event.args ?? {}).slice(0, 120) },
-				]);
+			case "tool_execution_start":
 				this.bridge.post({
 					type: "agent.event",
 					eventType: "tool_start",
@@ -473,32 +1584,38 @@ export class OmpAgentRuntime {
 					argsJSON: JSON.stringify(event.args ?? {}),
 				});
 				break;
-			}
 			case "tool_execution_end": {
-				const id = `t-${event.toolCallId}`;
 				const summary = event.result?.content?.[0]?.text ?? "";
 				const diffPatch = event.result?.details?.diffPatch;
 				const isError = Boolean(event.isError || event.result?.details?.ok === false);
-				this.tui.entries.set(
-					this.tui.entries().map((entry): TUIEntry =>
-						entry.id === id && entry.kind === "tool"
-							? { ...entry, status: isError ? "error" : "done", summary, diff: diffPatch }
-							: entry,
-					),
-				);
 				this.bridge.post({
 					type: "agent.event",
 					eventType: "tool_end",
 					toolCallId: event.toolCallId,
 					toolName: event.toolName,
 					summary,
-					diffPatch: diffPatch ?? null,
+					...(diffPatch !== undefined ? { diffPatch } : {}),
 					isError,
 				});
 				break;
 			}
+			case "model_changed": {
+				const model = this.session?.model ?? this.agent?.state.model;
+				if (model) {
+					this.#providerId = model.provider;
+					this.#modelId = model.id;
+					modelRegistryShim.setSelectedModelSilently(model.provider, model.id);
+					this.bridge.post({
+						type: "agent.event",
+						eventType: "model_changed",
+						providerId: model.provider,
+						modelId: model.id,
+					});
+				}
+				break;
+			}
 			case "agent_end":
-				this.tui.status.set("idle");
+				this.#status = this.#permissionOrder.length > 0 ? "waitingPermission" : "idle";
 				this.bridge.post({ type: "agent.event", eventType: "agent_end" });
 				break;
 		}
@@ -506,11 +1623,10 @@ export class OmpAgentRuntime {
 }
 
 function attachGlobalRuntime(): void {
-	const g = globalThis as any;
 	if (typeof g.window === "undefined") return;
 	const runtime = new OmpAgentRuntime();
 	setDefaultHostBridge(runtime.bridge);
-	g.__vaOmpReceive = (payload: Record<string, unknown>) => runtime.bridge.receive(payload);
+	g.__vaOmpReceive = handleHostMessage;
 	g.__vaOmp = {
 		status: () => runtime.status(),
 		sendPrompt: (args: any) => runtime.sendPrompt(args),
@@ -520,13 +1636,104 @@ function attachGlobalRuntime(): void {
 		startTUI: (args: any) => runtime.startTUI(args),
 		stopTUI: () => runtime.stopTUI(),
 		sendTUIInput: (data: string) => runtime.sendTUIInput(data),
+		getTUIDraft: () => runtime.tui.draft(),
 		resizeTUI: (cols: number, rows: number) => runtime.resizeTUI(cols, rows),
 		setTheme: (dark: boolean) => runtime.setTheme(dark),
 		setWorkspaceFiles: (files: string[]) => runtime.setWorkspaceFiles(files),
 		setPermissionState: (text: string | null) => runtime.setPermissionState(text),
+		resolvePermission: (permissionId: string, decision: PermissionDecision) =>
+			runtime.resolvePermission(permissionId, decision),
+		flushVfsWrites: () => runtime.flushVfsWrites(),
 		smokeCheck: () => runtime.smokeCheck(),
+		modelRegistryShim,
+		getProviders: () => modelRegistryShim.getProviders(),
+		selectModel: (providerId: string, modelId: string) => modelRegistryShim.selectModel(providerId, modelId),
+		getVcsSnapshot,
+		refreshVcsSnapshot,
+		agentsList: (params?: Record<string, unknown>) => runtime.bridge.agentsList(params),
+		agentsSpawn: (params: Record<string, unknown>) => runtime.bridge.agentsSpawn(params),
+		agentsSend: (params: Record<string, unknown>) => runtime.bridge.agentsSend(params),
+		agentsClose: (params: Record<string, unknown>) => runtime.bridge.agentsClose(params),
+		agentsSnapshot: (params?: Record<string, unknown>) => runtime.bridge.agentsSnapshot(params),
+	};
+	g.__vaOmpVfs = {
+		hydrateVfs,
+		applyExternalChange,
+		flushVfsWrites,
+		handleVfsResult,
+		handleHostMessage,
+		setVfsBridgeConfig,
+		setVfsErrorHandler,
+		setVfsRootAliases,
+		hydrateOmpKV,
+		flushOmpStores,
 	};
 	void runtime.init();
 }
 
 attachGlobalRuntime();
+
+export const StatusLineHost = statusLineHost;
+export const SessionIndex = SessionIndexMod.SessionIndex;
+
+export {
+	AgentSession,
+	AgentStorage,
+	AppFrame,
+	BUILTIN_SLASH_COMMANDS,
+	BridgeMcpHostAccess,
+	BridgeTunnel,
+	HistoryStorage,
+	HostBridge,
+	InteractiveMode,
+	MCPManager,
+	ModelRegistryShim,
+	NATIVE_KEYCHAIN_SENTINEL,
+	STDIO_UNAVAILABLE_ERROR,
+	SessionManager,
+	Settings,
+	applyExternalChange,
+	createInteractiveDriver,
+	createMcpHostAccess,
+	flushOmpStores,
+	flushVfsWrites,
+	getDefaultHostBridge,
+	getVcsSnapshot,
+	getVfsBridgeConfig,
+	handleVfsResult,
+	holdSharedMcp,
+	hydrateOmpKV,
+	hydrateVfs,
+	loadSkills,
+	mcpHostAccess,
+	modelRegistryShim,
+	refreshVcsSnapshot,
+	resetVcsForTest,
+	resetVfsForTest,
+	setDefaultHostBridge,
+	setOmpStoreTransport,
+	setVcsBridge,
+	setVcsSyncFallback,
+	setVfsBridgeConfig,
+	setVfsErrorHandler,
+	setVfsRootAliases,
+	setVfsSyncFallback,
+	setVfsTransport,
+	settings,
+	statusLineHost,
+	updateVcsSnapshot,
+	vcsShim,
+	vfsStore,
+	warmHighlighter,
+	type AgentsResult,
+	type HostProviderEntry,
+	type HostTransport,
+	type OmpVcsSnapshot,
+	type PermissionDecision,
+	type ProvidersSyncPayload,
+	type SanitizedHostProvider,
+	type StreamUsageEvent,
+	type VcsGitResult,
+	type VfsErrorEvent,
+	type VfsErrorHandler,
+};

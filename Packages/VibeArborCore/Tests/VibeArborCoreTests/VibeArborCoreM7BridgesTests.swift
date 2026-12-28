@@ -925,6 +925,264 @@ struct VibeArborCoreM7BridgesTests {
         #expect(await mockTransport.requestCount() == 1)
         #expect(await received.dataEvents().isEmpty)
     }
+
+    // MARK: - M7.3 OmpRuntimeStatus & ACPOrchestrator Sync
+
+    @Test("OmpRuntimeStatus decodes legacy M6 JSON and full M7 JSON with optional fields")
+    func ompRuntimeStatusM6AndM7Decoding() throws {
+        let legacyM6JSON = Data("""
+        {
+          "ompVersion": "19.8.15",
+          "wasmLoaded": true,
+          "wasmVersion": "19.8.15-wasi",
+          "wasmError": null,
+          "tuiRunning": false,
+          "modelId": "claude-sonnet-4-5",
+          "worktreeRoot": "/tmp/m6-repo",
+          "status": "idle"
+        }
+        """.utf8)
+
+        let decodedM6 = try JSONDecoder().decode(OmpRuntimeStatus.self, from: legacyM6JSON)
+        #expect(decodedM6.ompVersion == "19.8.15")
+        #expect(decodedM6.wasmLoaded == true)
+        #expect(decodedM6.modelId == "claude-sonnet-4-5")
+        #expect(decodedM6.worktreeRoot == "/tmp/m6-repo")
+        #expect(decodedM6.bundleBytes == nil)
+        #expect(decodedM6.statusLineReady == nil)
+        #expect(decodedM6.slashCommandCount == nil)
+        #expect(decodedM6.mcpServerCount == nil)
+        #expect(decodedM6.sessionId == nil)
+
+        let fullM7JSON = Data("""
+        {
+          "ompVersion": "19.8.15",
+          "wasmLoaded": true,
+          "wasmVersion": "19.8.15-wasi",
+          "wasmError": null,
+          "tuiRunning": true,
+          "modelId": "gpt-5",
+          "worktreeRoot": "/tmp/m7-repo",
+          "status": "running",
+          "bundleBytes": 4210560,
+          "statusLineReady": true,
+          "slashCommandCount": 18,
+          "mcpServerCount": 2,
+          "sessionId": "sess-m7-001"
+        }
+        """.utf8)
+
+        let decodedM7 = try JSONDecoder().decode(OmpRuntimeStatus.self, from: fullM7JSON)
+        #expect(decodedM7.bundleBytes == 4_210_560)
+        #expect(decodedM7.statusLineReady == true)
+        #expect(decodedM7.slashCommandCount == 18)
+        #expect(decodedM7.mcpServerCount == 2)
+        #expect(decodedM7.sessionId == "sess-m7-001")
+
+        let reencoded = try JSONEncoder().encode(decodedM7)
+        let roundTripped = try JSONDecoder().decode(OmpRuntimeStatus.self, from: reencoded)
+        #expect(roundTripped == decodedM7)
+    }
+
+    @Test("ACPOrchestrator.handleOmpAgentEvent handles thinking_delta, usage_update, model_changed, and session_changed")
+    @MainActor
+    func acpOrchestratorM7AgentEventsSync() {
+        let orchestrator = ACPOrchestrator()
+        var modelNotifications: [(String, String)] = []
+        orchestrator.onModelChanged = { providerID, modelID in
+            modelNotifications.append((providerID, modelID))
+        }
+
+        orchestrator.handleOmpAgentEvent(["eventType": "agent_start"])
+        orchestrator.handleOmpAgentEvent(["eventType": "assistant_start", "id": "a-m7-1"])
+
+        orchestrator.handleOmpAgentEvent([
+            "eventType": "thinking_delta",
+            "id": "a-m7-1",
+            "delta": "Step 1: ",
+        ])
+        #expect(orchestrator.lastThinkingText == "Step 1: ")
+
+        orchestrator.handleOmpAgentEvent([
+            "eventType": "thinking_delta",
+            "id": "a-m7-1",
+            "delta": "inspect files",
+            "thinking": "Step 1: inspect files",
+        ])
+        #expect(orchestrator.lastThinkingText == "Step 1: inspect files")
+        #expect(orchestrator.messages.last?.isStreaming == true)
+
+        orchestrator.handleOmpAgentEvent([
+            "eventType": "usage_update",
+            "usage": [
+                "inputTokens": 100,
+                "outputTokens": 40,
+                "cacheReadTokens": 25,
+                "cacheWriteTokens": 5,
+                "reasoningTokens": 12,
+                "costUsd": 0.0125,
+                "durationMs": 450,
+                "ttftMs": 95,
+            ] as [String: Any],
+        ])
+        #expect(orchestrator.lastUsage == LLMUsageSnapshot(
+            inputTokens: 100,
+            outputTokens: 40,
+            cacheReadTokens: 25,
+            cacheWriteTokens: 5,
+            reasoningTokens: 12,
+            durationMs: 450,
+            ttftMs: 95
+        ))
+        #expect(orchestrator.sessionTotalTokens == 170)
+        #expect(abs(orchestrator.sessionTotalCostUsd - 0.0125) < 0.000001)
+
+        orchestrator.handleOmpAgentEvent([
+            "eventType": "usage_update",
+            "usage": [
+                "inputTokens": 50,
+                "outputTokens": 20,
+                "cacheReadTokens": 0,
+                "cacheWriteTokens": 0,
+                "reasoningTokens": 0,
+                "costUsd": 0.0075,
+            ] as [String: Any],
+        ])
+        #expect(orchestrator.sessionTotalTokens == 240)
+        #expect(abs(orchestrator.sessionTotalCostUsd - 0.02) < 0.000001)
+
+        orchestrator.handleOmpAgentEvent([
+            "eventType": "model_changed",
+            "providerId": "anthropic",
+            "modelId": "claude-opus-4-1",
+        ])
+        #expect(orchestrator.activeOmpProviderID == "anthropic")
+        #expect(orchestrator.activeOmpModelID == "claude-opus-4-1")
+        #expect(modelNotifications.count == 1)
+        #expect(modelNotifications.first?.0 == "anthropic")
+        #expect(modelNotifications.first?.1 == "claude-opus-4-1")
+
+        orchestrator.handleOmpAgentEvent([
+            "eventType": "session_changed",
+            "sessionId": "sess-alpha",
+            "title": "Refactor bridges",
+        ])
+        #expect(orchestrator.activeOmpSessionID == "sess-alpha")
+        #expect(orchestrator.activeOmpSessionTitle == "Refactor bridges")
+
+        orchestrator.handleOmpAgentEvent([
+            "eventType": "session_changed",
+            "sessionId": "sess-beta",
+        ])
+        #expect(orchestrator.activeOmpSessionID == "sess-beta")
+        #expect(orchestrator.activeOmpSessionTitle == nil)
+
+        orchestrator.handleOmpAgentEvent(["eventType": "cleared"])
+        #expect(orchestrator.lastThinkingText.isEmpty)
+        #expect(orchestrator.lastUsage == nil)
+        #expect(orchestrator.sessionTotalTokens == 0)
+        #expect(orchestrator.sessionTotalCostUsd == 0)
+    }
+
+    @Test("ACPOrchestrator permission_request / permission_resolved deduplicates and honors permissionId matching")
+    @MainActor
+    func acpOrchestratorPermissionRequestAndResolvedDeduplication() async throws {
+        let orchestrator = ACPOrchestrator()
+        var externalDecisions: [(String, String)] = []
+        orchestrator.onExternalPermissionResponded = { permissionID, decision in
+            externalDecisions.append((permissionID, decision))
+        }
+
+        let permUUID = UUID()
+        let wrongUUID = UUID()
+
+        orchestrator.handleOmpAgentEvent(["eventType": "agent_start"])
+        orchestrator.handleOmpAgentEvent([
+            "eventType": "permission_request",
+            "permissionId": permUUID.uuidString,
+            "toolCallId": "tc-tui-1",
+            "toolName": "write",
+            "argumentsJSON": #"{"path":"Sources/App.swift","content":"// hi"}"#,
+            "reason": "Write file in worktree",
+        ])
+        #expect(orchestrator.state == .waitingPermission)
+        #expect(orchestrator.pendingPermission?.id == permUUID)
+        #expect(orchestrator.pendingPermission?.targetPath == "Sources/App.swift")
+        #expect(orchestrator.pendingPermission?.isDestructive == true)
+        #expect(orchestrator.activeExternalTUIPermissionID == permUUID.uuidString)
+
+        // Mismatched permissionId must be ignored without clearing the active banner.
+        orchestrator.handleOmpAgentEvent([
+            "eventType": "permission_resolved",
+            "permissionId": wrongUUID.uuidString,
+            "decision": "allowOnce",
+        ])
+        #expect(orchestrator.state == .waitingPermission)
+        #expect(orchestrator.pendingPermission?.id == permUUID)
+        #expect(orchestrator.activeExternalTUIPermissionID == permUUID.uuidString)
+
+        // Matching permissionId clears the banner and restores .running state.
+        orchestrator.handleOmpAgentEvent([
+            "eventType": "permission_resolved",
+            "permissionId": permUUID.uuidString,
+            "decision": "allowOnce",
+        ])
+        #expect(orchestrator.pendingPermission == nil)
+        #expect(orchestrator.activeExternalTUIPermissionID == nil)
+        #expect(orchestrator.state == .running)
+
+        // TUI-originated request resolved via ChatPaneView respondToPermission forwards decision to JS host.
+        let secondPermUUID = UUID()
+        orchestrator.handleOmpAgentEvent([
+            "eventType": "permission_request",
+            "permissionId": secondPermUUID.uuidString,
+            "toolName": "bash",
+            "argumentsJSON": #"{"command":"swift test"}"#,
+            "reason": "Run command",
+        ])
+        #expect(orchestrator.state == .waitingPermission)
+        #expect(orchestrator.pendingPermission?.id == secondPermUUID)
+
+        orchestrator.respondToPermission(.approveForWorktree)
+        #expect(orchestrator.pendingPermission == nil)
+        #expect(orchestrator.activeExternalTUIPermissionID == nil)
+        #expect(orchestrator.state == .running)
+        #expect(externalDecisions.count == 1)
+        #expect(externalDecisions.first?.0 == secondPermUUID.uuidString)
+        #expect(externalDecisions.first?.1 == "allowSession")
+
+        // Conflicting higher-priority Swift continuation must NOT be clobbered by TUI permission_request.
+        let swiftTask = Task { @MainActor in
+            await orchestrator.requestExternalPermission(
+                toolCallID: "tc-swift-1",
+                toolName: "edit",
+                argumentsJSON: #"{"path":"Package.swift"}"#,
+                reason: "Confirm Swift-originated edit"
+            )
+        }
+        for _ in 0..<50 {
+            if orchestrator.state == .waitingPermission && orchestrator.pendingPermission != nil { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let swiftPermID = try #require(orchestrator.pendingPermission?.id)
+        #expect(orchestrator.activeExternalTUIPermissionID == nil)
+
+        let collidingTUIID = UUID()
+        orchestrator.handleOmpAgentEvent([
+            "eventType": "permission_request",
+            "permissionId": collidingTUIID.uuidString,
+            "toolName": "write",
+            "argumentsJSON": #"{"path":"Other.swift"}"#,
+            "reason": "Colliding TUI request",
+        ])
+        #expect(orchestrator.pendingPermission?.id == swiftPermID)
+        #expect(orchestrator.activeExternalTUIPermissionID == nil)
+        #expect(orchestrator.state == .waitingPermission)
+
+        orchestrator.respondToPermission(.approveOnce)
+        #expect(await swiftTask.value == .approveOnce)
+        #expect(externalDecisions.count == 1)
+    }
 }
 
 // MARK: - Test Doubles

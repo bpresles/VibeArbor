@@ -153,6 +153,7 @@ export class ModelRegistryShim {
 	}
 
 	syncProviders(payload: ProvidersSyncPayload): void {
+		const prevSelectedProviderId = this.#selectedProviderId;
 		this.#providers.clear();
 		this.#modelsByProvider.clear();
 
@@ -185,7 +186,9 @@ export class ModelRegistryShim {
 			const p = this.#providers.get(this.#selectedProviderId);
 			const list = this.#modelsByProvider.get(this.#selectedProviderId) ?? [];
 			const keepCurrent =
-				this.#selectedModelId && list.some(m => m.id === this.#selectedModelId);
+				prevSelectedProviderId === this.#selectedProviderId &&
+				this.#selectedModelId &&
+				list.some(m => m.id === this.#selectedModelId);
 			if (!keepCurrent) {
 				this.#selectedModelId = p?.defaultModel || list[0]?.id || null;
 			}
@@ -310,6 +313,11 @@ export class ModelRegistryShim {
 		this.#bridge().emitModelChanged(providerId, modelId);
 		this.#emitChange();
 		return resolved;
+	}
+
+	setSelectedModelSilently(providerId: string, modelId: string): void {
+		this.#selectedProviderId = providerId;
+		this.#selectedModelId = modelId;
 	}
 
 	onChange(listener: () => void): () => void {

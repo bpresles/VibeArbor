@@ -10,6 +10,11 @@ public struct OmpRuntimeStatus: Codable, Sendable, Equatable {
     public let modelId: String
     public let worktreeRoot: String
     public let status: String
+    public let bundleBytes: Int?
+    public let statusLineReady: Bool?
+    public let slashCommandCount: Int?
+    public let mcpServerCount: Int?
+    public let sessionId: String?
 
     public init(
         ompVersion: String = "19.8.15",
@@ -19,7 +24,12 @@ public struct OmpRuntimeStatus: Codable, Sendable, Equatable {
         tuiRunning: Bool = false,
         modelId: String = "unconfigured",
         worktreeRoot: String = "/workspace",
-        status: String = "idle"
+        status: String = "idle",
+        bundleBytes: Int? = nil,
+        statusLineReady: Bool? = nil,
+        slashCommandCount: Int? = nil,
+        mcpServerCount: Int? = nil,
+        sessionId: String? = nil
     ) {
         self.ompVersion = ompVersion
         self.wasmLoaded = wasmLoaded
@@ -29,6 +39,11 @@ public struct OmpRuntimeStatus: Codable, Sendable, Equatable {
         self.modelId = modelId
         self.worktreeRoot = worktreeRoot
         self.status = status
+        self.bundleBytes = bundleBytes
+        self.statusLineReady = statusLineReady
+        self.slashCommandCount = slashCommandCount
+        self.mcpServerCount = mcpServerCount
+        self.sessionId = sessionId
     }
 
     public init(from decoder: Decoder) throws {
@@ -41,6 +56,11 @@ public struct OmpRuntimeStatus: Codable, Sendable, Equatable {
         self.modelId = try container.decodeIfPresent(String.self, forKey: .modelId) ?? "unconfigured"
         self.worktreeRoot = try container.decodeIfPresent(String.self, forKey: .worktreeRoot) ?? "/workspace"
         self.status = try container.decodeIfPresent(String.self, forKey: .status) ?? "idle"
+        self.bundleBytes = try container.decodeIfPresent(Int.self, forKey: .bundleBytes)
+        self.statusLineReady = try container.decodeIfPresent(Bool.self, forKey: .statusLineReady)
+        self.slashCommandCount = try container.decodeIfPresent(Int.self, forKey: .slashCommandCount)
+        self.mcpServerCount = try container.decodeIfPresent(Int.self, forKey: .mcpServerCount)
+        self.sessionId = try container.decodeIfPresent(String.self, forKey: .sessionId)
     }
 }
 

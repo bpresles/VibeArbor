@@ -4,17 +4,18 @@ import * as path from "node:path";
 const SCRIPT_DIR = import.meta.dir;
 const REPO_ROOT = path.resolve(SCRIPT_DIR, "../..");
 const VENDOR_ROOT = path.join(REPO_ROOT, "Native/vendor/oh-my-pi");
-const PROFILE = (process.env.OMP_IOS_PROFILE ?? "m6").toLowerCase();
-const IS_M7 = PROFILE === "m7";
-const OUT_DIR = path.join(REPO_ROOT, IS_M7 ? "Native/build/OmpRuntime-M7" : "Native/build/OmpRuntime");
-const BUNDLE_NAME = IS_M7 ? "omp-ios-m7.bundle.js" : "omp-ios.bundle.js";
-const ENTRYPOINT = path.join(SCRIPT_DIR, IS_M7 ? "src/omp-m7-runtime.ts" : "src/omp-runtime.ts");
+const PROFILE = (process.env.OMP_IOS_PROFILE ?? "m7").toLowerCase();
+const IS_M7 = true;
+const OUT_DIR = path.join(REPO_ROOT, "Native/build/OmpRuntime");
+const BUNDLE_NAME = "omp-ios.bundle.js";
+const ENTRYPOINT = path.join(SCRIPT_DIR, "src/omp-runtime.ts");
 const WASM_SRC = path.join(VENDOR_ROOT, "packages/natives/native/pi_natives.wasm32-wasip1.wasm");
 const SHIMS_DIR = path.join(SCRIPT_DIR, "shims");
 const STUBS_DIR = path.join(SHIMS_DIR, "stubs");
 const CODING_AGENT_SRC = path.join(VENDOR_ROOT, "packages/coding-agent/src");
 const AI_SRC = path.join(VENDOR_ROOT, "packages/ai/src");
 const CATALOG_SRC = path.join(VENDOR_ROOT, "packages/catalog/src");
+const TUI_SRC = path.join(VENDOR_ROOT, "packages/tui/src");
 
 const BUILTIN_SHIMS: Record<string, string> = {
 	"node:util/types": "node-util-types.ts",
@@ -410,7 +411,7 @@ const resolvePlugin: Bun.BunPlugin = {
 					return { path: path.join(STUBS_DIR, "third-party-notices.txt") };
 				}
 				if (args.path.endsWith("/CHANGELOG.md") || args.path === "CHANGELOG.md") {
-					return { path: path.join(STUBS_DIR, "empty-changelog.md") };
+					return { path: path.join(STUBS_DIR, "empty-changelog.md"), namespace: "omp-empty-text" };
 				}
 				if (!args.importer) return undefined;
 				const importerClean = args.importer.replaceAll("\\", "/");
@@ -448,9 +449,23 @@ const resolvePlugin: Bun.BunPlugin = {
 					return undefined;
 				}
 
+				const tuiRoot = TUI_SRC.replaceAll("\\", "/");
+				if (importerClean.startsWith(`${tuiRoot}/`)) {
+					const rel = path.relative(TUI_SRC, resolvedAbs).replaceAll("\\", "/").replace(/\.(tsx?|jsx?)$/, "");
+					if (rel === "diag/loop-watchdog" || rel === "diag/loop-sampler") {
+						return { path: path.join(STUBS_DIR, "loop-watchdog-stub.ts") };
+					}
+					return undefined;
+				}
+
 				return undefined;
 			});
 		}
+
+		build.onLoad({ filter: /.*/, namespace: "omp-empty-text" }, () => ({
+			contents: "",
+			loader: "text",
+		}));
 
 		// Force .browser.js siblings inside packages/natives/native/ & workspace resolution
 		build.onResolve({ filter: /^@oh-my-pi\// }, async args => {
@@ -469,6 +484,12 @@ const resolvePlugin: Bun.BunPlugin = {
 				const rest = args.path.slice("@oh-my-pi/pi-catalog/".length);
 				const stub = matchCatalogStub(rest);
 				if (stub) return { path: stub };
+			}
+			if (IS_M7 && args.path.startsWith("@oh-my-pi/pi-tui/")) {
+				const rest = args.path.slice("@oh-my-pi/pi-tui/".length).replace(/\.(tsx?|jsx?)$/, "");
+				if (rest === "diag/loop-watchdog" || rest === "diag/loop-sampler") {
+					return { path: path.join(STUBS_DIR, "loop-watchdog-stub.ts") };
+				}
 			}
 			if (IS_M7 && args.path.startsWith("@oh-my-pi/pi-coding-agent/")) {
 				const rest = args.path.slice("@oh-my-pi/pi-coding-agent/".length);
@@ -559,10 +580,13 @@ const RUNTIME_BANNER = `(() => {
     g.addEventListener("unhandledrejection", e => postErr("unhandledrejection", e.reason));
   }
   if (!g.process) {
+    let vfsCwd = "/workspace";
     g.process = {
       env: {}, argv: ["omp"], execArgv: [], platform: "ios", arch: "arm64", pid: 1,
       version: "v22.0.0", versions: { node: "22.0.0", bun: "1.5.0" },
-      cwd: () => "/workspace", nextTick: fn => queueMicrotask(fn),
+      cwd: () => vfsCwd, chdir: d => { vfsCwd = String(d || "/workspace"); }, nextTick: fn => queueMicrotask(fn),
+      cpuUsage: () => ({ user: 0, system: 0 }),
+      memoryUsage: () => ({ rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 }),
       stdout: { isTTY: true, columns: 80, rows: 24, write() { return true; } },
       stderr: { isTTY: true, columns: 80, rows: 24, write() { return true; } },
       stdin: { isTTY: true },
@@ -661,6 +685,65 @@ const RUNTIME_BANNER = `(() => {
       }
     }
     g.Buffer = B;
+  }
+  if (typeof g.SharedArrayBuffer === "undefined") {
+    function SharedArrayBuffer(length = 0) {
+      return new ArrayBuffer(length);
+    }
+    const byteLenDesc = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength");
+    if (byteLenDesc) Object.defineProperty(SharedArrayBuffer.prototype, "byteLength", byteLenDesc);
+    g.SharedArrayBuffer = SharedArrayBuffer;
+  }
+  if (!Symbol.dispose) {
+    Object.defineProperty(Symbol, "dispose", { value: Symbol.for("Symbol.dispose") });
+  }
+  if (!Symbol.asyncDispose) {
+    Object.defineProperty(Symbol, "asyncDispose", { value: Symbol.for("Symbol.asyncDispose") });
+  }
+  if (typeof g.window !== "undefined" && !g.__vaTimersWrapped) {
+    g.__vaTimersWrapped = true;
+    const origSetTimeout = g.setTimeout.bind(g);
+    const origClearTimeout = g.clearTimeout.bind(g);
+    const origSetInterval = g.setInterval.bind(g);
+    const origClearInterval = g.clearInterval.bind(g);
+    const makeHandle = (id, reschedule) => ({
+      _id: id,
+      _ref: true,
+      ref() { this._ref = true; return this; },
+      unref() { this._ref = false; return this; },
+      hasRef() { return this._ref; },
+      refresh() { reschedule(this); return this; },
+      [Symbol.toPrimitive]() { return this._id; },
+      valueOf() { return this._id; },
+    });
+    g.setTimeout = (fn, ms, ...args) => {
+      const reschedule = h => {
+        if (h._id !== undefined) origClearTimeout(h._id);
+        h._id = origSetTimeout(fn, ms, ...args);
+      };
+      return makeHandle(origSetTimeout(fn, ms, ...args), reschedule);
+    };
+    g.clearTimeout = t => {
+      if (t == null) return;
+      origClearTimeout(typeof t === "object" ? t._id : t);
+    };
+    g.setInterval = (fn, ms, ...args) => {
+      const reschedule = h => {
+        if (h._id !== undefined) origClearInterval(h._id);
+        h._id = origSetInterval(fn, ms, ...args);
+      };
+      return makeHandle(origSetInterval(fn, ms, ...args), reschedule);
+    };
+    g.clearInterval = t => {
+      if (t == null) return;
+      origClearInterval(typeof t === "object" ? t._id : t);
+    };
+    if (typeof g.setImmediate !== "function") {
+      g.setImmediate = (fn, ...args) => g.setTimeout(fn, 0, ...args);
+    }
+    if (typeof g.clearImmediate !== "function") {
+      g.clearImmediate = t => g.clearTimeout(t);
+    }
   }
 })();`;
 

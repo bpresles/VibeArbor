@@ -31,8 +31,8 @@ export function heapStats(): Record<string, unknown> {
 }
 export function jscDescribe(): string { return ""; }
 export function startRemoteDebugger(): void {}
-export function profile() { return null; }
-export function samplingProfilerStackTraces() { return []; }
+export function profile(fn?: () => unknown) { if (typeof fn === "function") { try { return fn(); } catch { return null; } } return null; }
+export function samplingProfilerStackTraces() { return { traces: [] }; }
 export function startSamplingProfiler() {}
 export function estimateShallowMemoryUsageOf() { return 0; }
 

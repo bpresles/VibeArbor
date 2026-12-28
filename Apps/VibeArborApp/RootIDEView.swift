@@ -1,6 +1,9 @@
 import Foundation
 import OSLog
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 import VibeArborContracts
 import VibeArborCore
 import VibeArborUI
@@ -110,6 +113,8 @@ struct RootIDEView: View {
     @State private var entitlementExpiryTask: Task<Void, Never>?
     @State private var llmProviders: [LLMProviderConfig] = []
     @State private var selectedProviderID: UUID?
+    @State private var activeModelID: String?
+    @State private var pendingOmpSyncedProviderID: UUID?
     @State private var isShowingPaywallSheet: Bool = false
     @State private var isShowingCommandPalette: Bool = false
     @State private var isExportingWorkspace: Bool = false
@@ -217,7 +222,18 @@ struct RootIDEView: View {
                 }
             }
         }
-        .onChange(of: selectedProviderID) { _, _ in
+        .onChange(of: selectedProviderID) { _, newProviderID in
+            if let newProviderID, newProviderID == pendingOmpSyncedProviderID {
+                pendingOmpSyncedProviderID = nil
+                return
+            }
+            if let newProviderID,
+               let provider = llmProviders.first(where: { $0.id == newProviderID })
+            {
+                activeModelID = provider.defaultModel
+            } else {
+                activeModelID = nil
+            }
             Task {
                 await syncOmpProviders()
             }
@@ -264,6 +280,33 @@ struct RootIDEView: View {
             switch newPhase {
             case .background:
                 backgroundRunGuardian.handleSceneDidEnterBackground()
+                #if os(iOS)
+                Task { @MainActor in
+                    @MainActor
+                    final class BackgroundTaskHolder {
+                        var identifier: UIBackgroundTaskIdentifier = .invalid
+                    }
+
+                    let taskHolder = BackgroundTaskHolder()
+                    taskHolder.identifier = UIApplication.shared.beginBackgroundTask(
+                        withName: "VibeArbor.FlushOmpVFS"
+                    ) {
+                        Task { @MainActor in
+                            let expiredID = taskHolder.identifier
+                            taskHolder.identifier = .invalid
+                            if expiredID != .invalid {
+                                UIApplication.shared.endBackgroundTask(expiredID)
+                            }
+                        }
+                    }
+                    await ompHost.flushVfsWrites()
+                    let completedID = taskHolder.identifier
+                    taskHolder.identifier = .invalid
+                    if completedID != .invalid {
+                        UIApplication.shared.endBackgroundTask(completedID)
+                    }
+                }
+                #endif
             case .active:
                 backgroundRunGuardian.handleSceneDidBecomeActive()
                 Task {
@@ -1158,6 +1201,11 @@ struct RootIDEView: View {
         if selectedProviderID == nil || !llmProviders.contains(where: { $0.id == selectedProviderID }) {
             selectedProviderID = llmProviders.first?.id
         }
+        if activeModelID == nil,
+           let provider = llmProviders.first(where: { $0.id == selectedProviderID })
+        {
+            activeModelID = provider.defaultModel
+        }
         #if os(iOS)
         if ompHost.isReady {
             Task {
@@ -1165,6 +1213,30 @@ struct RootIDEView: View {
             }
         }
         #endif
+    }
+
+    private func applyOmpModelSelection(providerID: String, modelID: String) {
+        let cleanProviderID = providerID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanModelID = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        var matchedProvider: LLMProviderConfig?
+        if let uuid = UUID(uuidString: cleanProviderID),
+           let provider = llmProviders.first(where: { $0.id == uuid })
+        {
+            matchedProvider = provider
+        } else if let provider = llmProviders.first(where: { $0.kind.rawValue == cleanProviderID }) {
+            matchedProvider = provider
+        }
+        if let matchedProvider, selectedProviderID != matchedProvider.id {
+            pendingOmpSyncedProviderID = matchedProvider.id
+            selectedProviderID = matchedProvider.id
+        }
+        if !cleanModelID.isEmpty {
+            activeModelID = cleanModelID
+        } else if let matchedProvider {
+            activeModelID = matchedProvider.defaultModel
+        } else if let current = llmProviders.first(where: { $0.id == selectedProviderID }) {
+            activeModelID = current.defaultModel
+        }
     }
 
     #if os(iOS)
@@ -1366,6 +1438,7 @@ struct RootIDEView: View {
                 let apiKey = provider.flatMap { try? llmProviderStore.loadAPIKey(for: $0) }
                 return (provider, apiKey)
             },
+            activeModelResolver: { activeModelID },
             canExecute: canExecute
         )
         #else
@@ -1378,6 +1451,7 @@ struct RootIDEView: View {
                 let apiKey = provider.flatMap { try? llmProviderStore.loadAPIKey(for: $0) }
                 return (provider, apiKey)
             },
+            activeModelResolver: { activeModelID },
             canExecute: canExecute
         )
         #endif
@@ -1776,22 +1850,18 @@ struct RootIDEView: View {
             }
         }
 
-        ompHost.onModelChanged = { providerID, _ in
-            if let uuid = UUID(uuidString: providerID),
-               llmProviders.contains(where: { $0.id == uuid })
-            {
-                selectedProviderID = uuid
-            } else if let matched = llmProviders.first(where: { $0.kind.rawValue == providerID }) {
-                selectedProviderID = matched.id
-            }
+        ompHost.onModelChanged = { providerID, modelID in
+            applyOmpModelSelection(providerID: providerID, modelID: modelID)
         }
         ompHost.onPermissionResolved = { [liveOrchestratorBox] permissionID, decision in
             let cleanID = permissionID.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleanID.isEmpty,
-                  let pendingID = liveOrchestratorBox.current.pendingPermission?.id,
-                  let requestedID = UUID(uuidString: cleanID),
-                  pendingID == requestedID
-            else {
+            let orchestrator = liveOrchestratorBox.current
+            guard !cleanID.isEmpty, let pending = orchestrator.pendingPermission else {
+                return
+            }
+            let matchesExternalID = orchestrator.activeExternalTUIPermissionID == cleanID
+            let matchesPendingUUID = UUID(uuidString: cleanID) == pending.id
+            guard matchesExternalID || matchesPendingUUID else {
                 return
             }
             let response: ACPPermissionResponse
@@ -1803,7 +1873,7 @@ struct RootIDEView: View {
             default:
                 response = .deny
             }
-            liveOrchestratorBox.current.respondToPermission(response)
+            orchestrator.respondToPermission(response)
         }
         ompHost.onTUIOutput = { [tuiRoutingSink] ansi in
             tuiRoutingSink.emitOutput(ansi)
@@ -1816,6 +1886,10 @@ struct RootIDEView: View {
             tuiRoutingSink.emitAllTerminated()
         }
         ompHost.onTUIPermissionReply = { [liveOrchestratorBox] decision in
+            let orchestrator = liveOrchestratorBox.current
+            guard orchestrator.activeExternalTUIPermissionID == nil else {
+                return
+            }
             let response: ACPPermissionResponse
             switch decision {
             case "allowOnce":
@@ -1825,7 +1899,7 @@ struct RootIDEView: View {
             default:
                 response = .deny
             }
-            liveOrchestratorBox.current.respondToPermission(response)
+            orchestrator.respondToPermission(response)
         }
         #endif
 
@@ -1842,6 +1916,15 @@ struct RootIDEView: View {
             )
         }
         #if os(iOS)
+        acpOrchestrator.onModelChanged = { providerID, modelID in
+            applyOmpModelSelection(providerID: providerID, modelID: modelID)
+        }
+        acpOrchestrator.onExternalPermissionResponded = { [weak ompHost] permissionID, decision in
+            guard let ompHost, ompHost.isReady else { return }
+            Task { @MainActor in
+                await ompHost.resolvePermission(permissionID: permissionID, decision: decision)
+            }
+        }
         acpOrchestrator.attachOmpHost(ompHost)
         let orchestratorAgentEventHandler = ompHost.onAgentEvent
         ompHost.onAgentEvent = { [weak ompHost] event in
@@ -2048,8 +2131,8 @@ struct RootIDEView: View {
                 let worktreeRoot = currentOmpWorktreeRoot()
                 let files = await Self.listWorkspaceRelativeFiles(at: worktreeRoot)
                 let provider = llmProviders.first { $0.id == selectedProviderID } ?? llmProviders.first
-                let modelID = provider?.defaultModel ?? "unconfigured"
-                await ompHost.startTUI(
+                let modelID = activeModelID ?? provider?.defaultModel ?? "unconfigured"
+                let started = await ompHost.startTUI(
                     columns: cols,
                     rows: rows,
                     dark: dark,
@@ -2057,6 +2140,10 @@ struct RootIDEView: View {
                     worktreeRoot: worktreeRoot,
                     files: files
                 )
+                if !started {
+                    _ = tuiRoutingSink.unregister(isDedicated: isDedicatedTUI, token: token)
+                    return false
+                }
                 return true
             },
             sendRawInput: { data in
@@ -5212,6 +5299,7 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
     let ompHost: OmpWebKitHost
     #endif
     let providerResolver: @MainActor @Sendable () -> (LLMProviderConfig?, String?)
+    let activeModelResolver: @MainActor @Sendable () -> String?
     let canExecute: @Sendable () async -> Bool
 
     func executeExternalCommand(
@@ -5281,6 +5369,8 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
                     return (1, "", "No LLM provider configured. Add one in Settings → LLM Providers.\n")
                 }
                 #if os(iOS)
+                let resolvedActiveModelID = await activeModelResolver()
+                let modelID = resolvedActiveModelID ?? provider.defaultModel
                 let isReady = await MainActor.run { ompHost.isReady }
                 if !isReady {
                     _ = await ompHost.waitUntilReady(timeoutSeconds: 15)
@@ -5289,7 +5379,7 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
                     let reply = try await ompHost.sendPrompt(
                         prompt: prompt,
                         providerID: provider.id.uuidString,
-                        modelID: provider.defaultModel,
+                        modelID: modelID,
                         worktreeRoot: cwd,
                         systemPrompt: nil
                     )

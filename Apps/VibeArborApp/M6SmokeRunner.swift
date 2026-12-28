@@ -93,8 +93,25 @@ enum M6SmokeRunner {
                 throw SmokeError.failed("Agent Terminal TUI did not reach tuiRunning=true within 3s")
             }
 
+            await context.ompHost.sendTUIInput("hello")
+            var draftMatched = false
+            var lastDraft = ""
+            for _ in 0..<15 {
+                let draft = await context.ompHost.tuiDraftText()
+                lastDraft = draft
+                if draft == "hello" {
+                    draftMatched = true
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            await context.ompHost.sendTUIInput("\u{7F}\u{7F}\u{7F}\u{7F}\u{7F}")
+            guard draftMatched else {
+                throw SmokeError.failed("Agent Terminal TUI did not receive keystroke input (expected 'hello', got '\(lastDraft)')")
+            }
+
             context.setActiveSmokeStatus("M6_SMOKE_ALL_PASS")
-            logger.notice("Check 6/6 OK: Agent Terminal TUI mounted (tuiRunning=true)")
+            logger.notice("Check 6/6 OK: Agent Terminal TUI mounted (tuiRunning=true) and live keystroke input verified")
             logger.notice("M6_SMOKE_ALL_PASS")
         } catch {
             let message = "M6_SMOKE_FAIL: \(error.localizedDescription)"

@@ -4,116 +4,728 @@ import * as path from "node:path";
 const REPO_ROOT = path.resolve(import.meta.dir, "../..");
 const OUT_DIR = path.join(REPO_ROOT, "Native/build/OmpRuntime");
 const BUNDLE_PATH = path.join(OUT_DIR, "omp-ios.bundle.js");
+const INDEX_PATH = path.join(OUT_DIR, "index.html");
 const WASM_PATH = path.join(OUT_DIR, "pi_natives.wasm32-wasip1.wasm");
 
-// 1. Confirm static artifacts exist.
+const MAX_BUNDLE_BYTES = 12 * 1024 * 1024;
+const stripAnsi = (s: string) =>
+	s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
+
+// 1. Confirm static artifacts, index.html, and bundle size (< 12 MiB).
 const bundleFile = Bun.file(BUNDLE_PATH);
+const indexFile = Bun.file(INDEX_PATH);
 const wasmFile = Bun.file(WASM_PATH);
 assert.ok(await bundleFile.exists(), `Missing bundle at ${BUNDLE_PATH}`);
+assert.ok(await indexFile.exists(), `Missing index.html at ${INDEX_PATH}`);
 assert.ok(await wasmFile.exists(), `Missing wasm at ${WASM_PATH}`);
+const indexHtml = await indexFile.text();
+assert.ok(indexHtml.includes("omp-ios.bundle.js"), "index.html must reference omp-ios.bundle.js");
+assert.ok(bundleFile.size < MAX_BUNDLE_BYTES, `Bundle exceeds 12 MiB: ${bundleFile.size} bytes`);
 const wasmBytes = new Uint8Array(await wasmFile.arrayBuffer());
 assert.ok(wasmBytes.byteLength > 100_000, `Unexpected tiny wasm: ${wasmBytes.byteLength}`);
-console.log(`[1/4] Artifacts OK (bundle=${(bundleFile.size / 1024).toFixed(1)} KiB, wasm=${(wasmBytes.byteLength / 1024 / 1024).toFixed(2)} MiB)`);
-
-// 2. Load the compiled runtime bundle in a headless mocked browser env (no global window auto-init).
-const events: Array<Record<string, unknown>> = [];
-let tuiANSI = "";
-let tuiExited = false;
+console.log(
+	`[1/5] Artifacts OK (bundle=${(bundleFile.size / 1024).toFixed(1)} KiB / ${(bundleFile.size / 1024 / 1024).toFixed(2)} MiB, wasm=${(wasmBytes.byteLength / 1024 / 1024).toFixed(2)} MiB)`,
+);
 
 const mod = await import(BUNDLE_PATH);
-const { OmpAgentRuntime } = mod;
-assert.equal(typeof OmpAgentRuntime, "function", "Expected OmpAgentRuntime export from omp-ios.bundle.js");
+const {
+	AgentSession,
+	AgentStorage,
+	AppFrame,
+	BUILTIN_SLASH_COMMANDS,
+	HistoryStorage,
+	HostBridge,
+	InteractiveMode,
+	MCPManager,
+	NATIVE_KEYCHAIN_SENTINEL,
+	OmpAgentRuntime,
+	STDIO_UNAVAILABLE_ERROR,
+	SessionIndex,
+	SessionManager,
+	Settings,
+	StatusLineHost,
+	applyExternalChange,
+	createInteractiveDriver,
+	createMcpHostAccess,
+	flushOmpStores,
+	flushVfsWrites,
+	getDefaultHostBridge,
+	getVcsSnapshot,
+	handleHostMessage,
+	hydrateOmpKV,
+	hydrateVfs,
+	loadSkills,
+	mcpHostAccess,
+	modelRegistryShim,
+	refreshVcsSnapshot,
+	resetVcsForTest,
+	resetVfsForTest,
+	setDefaultHostBridge,
+	setOmpStoreTransport,
+	setVfsBridgeConfig,
+	setVfsErrorHandler,
+	setVfsRootAliases,
+	setVfsSyncFallback,
+	setVfsTransport,
+	statusLineHost,
+	vcsShim,
+	vfsStore,
+	warmHighlighter,
+} = mod;
 
-const runtime = new OmpAgentRuntime({
-	dark: true,
-	columns: 80,
-	rows: 24,
-	transport: (msg: Record<string, unknown>) => {
-		events.push(msg);
-		if (msg.type === "tui.output") tuiANSI += String(msg.data ?? "");
-		if (msg.type === "tui.exit") tuiExited = true;
-		if (msg.type === "llm.streamStart") {
-			const streamId = String(msg.streamId);
-			const msgs = (msg.messages as Array<{ role: string }>) ?? [];
-			const hasToolResult = msgs.some(m => m.role === "tool");
-			queueMicrotask(() => {
-				if (!hasToolResult) {
-					runtime.bridge.receive({
-						type: "llm.streamToolCall",
-						streamId,
-						toolCallId: "tc-smoke-1",
-						name: "read",
-						argumentsJSON: JSON.stringify({ path: "README.md" }),
-					});
-					runtime.bridge.receive({ type: "llm.streamDone", streamId });
-				} else {
-					runtime.bridge.receive({ type: "llm.streamDelta", streamId, delta: "Hello from real oh-my-pi Agent!" });
-					runtime.bridge.receive({ type: "llm.streamDone", streamId });
-				}
-			});
-		}
-		if (msg.type === "tool.execute") {
-			const requestId = String(msg.requestId);
-			queueMicrotask(() => {
-				runtime.bridge.receive({
-					type: "tool.result",
-					requestId,
-					ok: true,
-					outputSummary: "# Mock README",
-					isError: false,
-				});
-			});
-		}
-	},
-});
+assert.equal(typeof warmHighlighter, "function", "Expected warmHighlighter export");
+assert.equal(await warmHighlighter(), undefined, "warmHighlighter() must resolve to undefined without loading grammars");
 
-const status = await runtime.init(wasmBytes);
-assert.equal(status.ompVersion, "19.8.15");
-assert.equal(status.wasmLoaded, true, `WASM failed to load: ${status.wasmError}`);
-console.log(`[2/4] WASM loaded OK (version=${status.wasmVersion})`);
+assert.equal(typeof OmpAgentRuntime, "function", "Expected OmpAgentRuntime export");
+assert.equal(typeof InteractiveMode, "function", "Expected InteractiveMode export");
+assert.equal(typeof AppFrame, "function", "Expected AppFrame export");
+assert.equal(typeof createInteractiveDriver, "function", "Expected createInteractiveDriver export");
+assert.equal(typeof SessionManager, "function", "Expected SessionManager export");
+assert.equal(typeof Settings, "function", "Expected Settings export");
+assert.equal(typeof AgentStorage, "function", "Expected AgentStorage export");
+assert.equal(typeof HistoryStorage, "function", "Expected HistoryStorage export");
+assert.equal(typeof SessionIndex?.recordSessionTitle, "function", "Expected SessionIndex export");
+assert.equal(typeof AgentSession, "function", "Expected AgentSession export");
+assert.equal(typeof StatusLineHost?.getSettings, "function", "Expected StatusLineHost export");
+assert.equal(typeof statusLineHost?.getSettings, "function", "Expected statusLineHost export");
+assert.ok(Array.isArray(BUILTIN_SLASH_COMMANDS) && BUILTIN_SLASH_COMMANDS.length > 0, "Expected BUILTIN_SLASH_COMMANDS");
+assert.equal(typeof MCPManager, "function", "Expected MCPManager export");
+assert.equal(typeof loadSkills, "function", "Expected loadSkills export");
 
-// 3. Smoke-check real pi_natives.wasm + TermBackend/SwiftTermDriver ANSI output.
-const smoke = await runtime.smokeCheck();
-assert.equal(smoke.wasmTarget, "wasm32-wasip1");
-assert.ok((smoke.visibleWidth as number) > 0, "visibleWidth should be > 0");
-assert.equal(smoke.highlightHasANSI, true, "highlightCode should emit ANSI");
-assert.ok((smoke.diffCount as number) > 0, "diffWords should return diff entries");
-assert.equal(smoke.tuiHasANSI, true, "TermBackend should emit ANSI");
-assert.equal(smoke.tuiContainsBrand, true, "TUI frame should contain oh-my-pi");
-console.log(`[3/4] pi_natives.wasm & TermBackend smoke OK (width=${smoke.visibleWidth}, hlLen=${smoke.highlightLength}, diff=${smoke.diffCount}, tuiBytes=${smoke.tuiOutputBytes})`);
+// 2. WASM loaded (19.8.15) + smokeCheck() ANSI/diff/highlight/brand.
+{
+	const probeEvents: Array<Record<string, unknown>> = [];
+	const probeRuntime = new OmpAgentRuntime({
+		dark: true,
+		columns: 80,
+		rows: 24,
+		transport: (msg: Record<string, unknown>) => probeEvents.push(msg),
+	});
+	const status = await probeRuntime.init(wasmBytes);
+	assert.equal(status.ompVersion, "19.8.15");
+	assert.equal(status.wasmLoaded, true, `WASM failed to load: ${status.wasmError}`);
+	assert.equal(status.statusLineReady, true);
+	assert.ok((status.slashCommandCount as number) >= BUILTIN_SLASH_COMMANDS.length);
+	assert.equal(typeof status.mcpServerCount, "number");
+	assert.ok(typeof status.sessionId === "string" && status.sessionId.length > 0);
+	assert.ok(
+		probeEvents.some(e => e.type === "runtime.ready" && e.statusLineReady === true),
+		"Expected runtime.ready with statusLineReady=true",
+	);
 
-// 4. Full upstream Agent prompt + tool-call + streamed response + live TUI /help + Ctrl+D exit.
-await runtime.startTUI({ columns: 80, rows: 24, dark: true, modelId: "mock/model", worktreeRoot: "/workspace/demo" });
-await runtime.sendPrompt({ prompt: "Read README", providerId: "mock", modelId: "mock/model", worktreeRoot: "/workspace/demo" });
-assert.ok(events.some(e => e.type === "agent.event" && e.eventType === "tool_start"), "Expected tool_start event");
-assert.ok(events.some(e => e.type === "agent.event" && e.eventType === "tool_end"), "Expected tool_end event");
-assert.ok(events.some(e => e.type === "agent.event" && e.eventType === "text_delta" && String(e.text).includes("Hello from real oh-my-pi")), "Expected streamed assistant text");
-
-runtime.setWorkspaceFiles(["README.md", "src/index.ts", "src/app.ts"]);
-runtime.sendTUIInput("/he\t\r");
-await new Promise(r => setTimeout(r, 40));
-assert.ok(tuiANSI.includes("Commands:"), "Expected Tab-completed /help command to display help");
-runtime.sendTUIInput("@src/i\t");
-await new Promise(r => setTimeout(r, 20));
-assert.equal(runtime.tui.draft(), "@src/index.ts", "Expected @file Tab completion in TUI editor");
-runtime.sendTUIInput("\x15"); // Ctrl+U clear line
-
-// Verify uppercase Shift+S / Shift+A / Shift+D permission shortcuts.
-const permDecisions: string[] = [];
-for (const [key, expected] of [["S", "allowSession"], ["A", "allowOnce"], ["D", "deny"]] as const) {
-	events.length = 0;
-	runtime.setPermissionState("bash: confirm");
-	runtime.sendTUIInput(key);
-	await new Promise(r => setTimeout(r, 20));
-	const reply = events.find(e => e.type === "tui.permission");
-	assert.equal(reply?.decision, expected, `Expected uppercase '${key}' to emit '${expected}', got ${JSON.stringify(reply)}`);
-	assert.equal(runtime.tui.permissionText(), null, `Expected permissionText cleared after '${key}'`);
-	permDecisions.push(String(reply?.decision));
+	const smoke = await probeRuntime.smokeCheck();
+	assert.equal(await warmHighlighter(), undefined, "warmHighlighter() must remain a no-op after WASM init");
+	assert.equal(smoke.wasmTarget, "wasm32-wasip1");
+	assert.ok((smoke.visibleWidth as number) > 0, "visibleWidth should be > 0");
+	assert.equal(smoke.highlightHasANSI, true, "highlightCode should emit ANSI");
+	assert.ok((smoke.diffCount as number) > 0, "diffWords should return diff entries");
+	assert.equal(smoke.tuiHasANSI, true, "AppFrame should emit ANSI");
+	assert.equal(smoke.tuiContainsBrand, true, "TUI frame should contain brand/version");
+	console.log(
+		`[2/5] WASM + smokeCheck OK (version=${status.wasmVersion}, slashCommands=${status.slashCommandCount}, tuiBytes=${smoke.tuiOutputBytes})`,
+	);
 }
 
-runtime.sendTUIInput("\x04"); // Ctrl+D
-await new Promise(r => setTimeout(r, 40));
-assert.equal(tuiExited, true, "Expected Ctrl+D to exit TUI");
-assert.ok(tuiANSI.includes("oh-my-pi"), "Expected TUI output to include oh-my-pi");
-console.log(`[4/4] Agent tool loop + TUI /he<Tab> + @file<Tab> + Shift+S/A/D (${permDecisions.join(",")}) + Ctrl+D exit OK (ansiBytes=${tuiANSI.length})`);
+// 3. VFS hydration (exact Swift payload shapes, root aliasing, Layer 2 .json read, FD table, renameSync, EACCES invalidation)
+//    + flat ompKV hydration & numeric history sort + SessionIndex dedup + SessionManager JSONL round-trip.
+{
+	resetVfsForTest();
+	SessionIndex.resetSessionIndexForTest();
+	const vfsRpcs: Array<Record<string, unknown>> = [];
+	const kvRpcs: Array<Record<string, unknown>> = [];
+	setVfsTransport((msg: Record<string, unknown>) => vfsRpcs.push(msg));
+	setOmpStoreTransport((msg: Record<string, unknown>) => kvRpcs.push(msg));
+
+	hydrateVfs({
+		dirs: ["/workspace/project", "/workspace/sessions"],
+		files: { "/workspace/project/README.md": "# VibeArbor M7\n" },
+	});
+	assert.equal(vfsStore.readFileSync("/workspace/project/README.md", "utf8"), "# VibeArbor M7\n");
+
+	applyExternalChange("/workspace/project/ext.txt", { kind: "file", content: "external" });
+	assert.equal(vfsStore.readFileSync("/workspace/project/ext.txt", "utf8"), "external");
+	assert.equal(vfsRpcs.length, 0, "applyExternalChange must not emit write-through RPCs");
+	applyExternalChange("/workspace/project/ext.txt", null);
+	assert.equal(vfsStore.existsSync("/workspace/project/ext.txt"), false);
+
+	// Virtual FD table + coalesced write-through
+	vfsStore.mkdirSync("/workspace/project/logs", { recursive: true });
+	const fd = vfsStore.openSync("/workspace/project/logs/app.log", "w+");
+	const enc = new TextEncoder();
+	const dec = new TextDecoder();
+	assert.equal(vfsStore.writeSync(fd, enc.encode("line1\n")), 6);
+	assert.equal(vfsStore.writeSync(fd, "line2\n"), 6);
+	assert.equal(vfsStore.fstatSync(fd).size, 12);
+	assert.equal(vfsStore.fstatSync(fd, { bigint: true }).size, 12n);
+	const readBuf = new Uint8Array(12);
+	assert.equal(vfsStore.readSync(fd, readBuf, 0, 12, 0), 12);
+	assert.equal(dec.decode(readBuf), "line1\nline2\n");
+	vfsStore.fsyncSync(fd);
+	vfsStore.closeSync(fd);
+	await flushVfsWrites();
+	assert.ok(vfsRpcs.some(r => r.type === "vfs.mkdir" && r.path === "/workspace/project/logs"));
+	assert.ok(vfsRpcs.some(r => r.path === "/workspace/project/logs/app.log"));
+
+	// SessionManager JSONL round-trip via VFS
+	vfsRpcs.length = 0;
+	const sm1 = SessionManager.create("/workspace/project", "/workspace/sessions");
+	sm1.appendMessage({ role: "user", content: [{ type: "text", text: "Hello M7 VFS!" }], timestamp: Date.now() });
+	sm1.appendMessage({
+		role: "assistant",
+		content: [{ type: "text", text: "Hi from real SessionManager!" }],
+		api: "openai-completions",
+		provider: "mock",
+		model: "mock/model",
+		usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		stopReason: "stop",
+		timestamp: Date.now(),
+	});
+	await sm1.setSessionName("M7 Proof Session");
+	await sm1.flush();
+	await flushVfsWrites();
+	const sessionFile = sm1.getSessionFile();
+	assert.ok(sessionFile && vfsStore.existsSync(sessionFile));
+	const sm2 = await SessionManager.open(sessionFile, "/workspace/sessions");
+	assert.equal(sm2.getSessionId(), sm1.getSessionId());
+	assert.equal(sm2.getSessionName(), "M7 Proof Session");
+
+	// Exact Swift payload shapes, Layer 2 XHR JSON read, root aliasing, EACCES invalidation, flat ompKV & numeric history sort
+	resetVfsForTest();
+	SessionIndex.resetSessionIndexForTest();
+	vfsRpcs.length = 0;
+	kvRpcs.length = 0;
+
+	const prevXHR = (globalThis as any).XMLHttpRequest;
+	const xhrCalls: Array<{ op: string; path: string; token: string }> = [];
+	const toB64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
+	const fromB64Url = (s: string) => {
+		const pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));
+		return Buffer.from(s.replace(/-/g, "+").replace(/_/g, "/") + pad, "base64").toString("utf8");
+	};
+	const futureSec = Math.floor(Date.now() / 1000) + 3600;
+	const realWorktree = "/var/mobile/Containers/Shared/AppGroup/app/worktrees/demo";
+	const realOmpRoot = "/var/mobile/Containers/Shared/AppGroup/app/omp";
+	const cfgYaml = "theme: dark\n";
+	const readmeText = "# Swift Hydrated\n";
+	const jsonPayload = '{"key":"value","nested":[1,2,3]}';
+
+	(globalThis as any).XMLHttpRequest = class MockSwiftBridgeXHR {
+		#headers = new Map<string, string>();
+		#url = "";
+		status = 404;
+		responseText = "";
+		open(_m: string, url: string) { this.#url = url; }
+		setRequestHeader(k: string, v: string) { this.#headers.set(k.toLowerCase(), v); }
+		send() {
+			const op = this.#url.split("/").pop() ?? "";
+			const p = fromB64Url(this.#headers.get("x-va-vfs-path") ?? "");
+			const token = this.#headers.get("x-va-bridge-token") ?? "";
+			xhrCalls.push({ op, path: p, token });
+			if (op === "stat" && p === `${realWorktree}/package.json`) {
+				this.status = 200;
+				this.responseText = JSON.stringify({ isFile: true, isDirectory: false, isSymbolicLink: false, size: jsonPayload.length, mode: 0o100644, mtimeMs: 5000 });
+				return;
+			}
+			if (op === "read" && p === `${realWorktree}/package.json`) {
+				this.status = 200;
+				this.responseText = JSON.stringify({ found: true, kind: "file", contentBase64: toB64(jsonPayload), size: jsonPayload.length, mtimeMs: 5000, mode: 0o644 });
+				return;
+			}
+			this.status = 404;
+			this.responseText = JSON.stringify({ code: "ENOENT", error: "Not found" });
+		}
+	};
+
+	setVfsBridgeConfig({ token: "" });
+	assert.equal(vfsStore.existsSync("/workspace/unauthenticated.txt"), false);
+	assert.equal(xhrCalls.length, 0, "Empty bridgeToken must cause zero Layer 2 XHR calls");
+
+	handleHostMessage({
+		type: "runtime.hydrate",
+		vfs: {
+			ompConfigRoot: realOmpRoot,
+			worktreeRoot: realWorktree,
+			bridgeToken: "swift-csprng-token-123",
+			entries: [
+				{ path: realOmpRoot, relativePath: "", rootKind: "ompConfig", isDirectory: true, size: 0, mtimeMs: 1000 },
+				{ path: `${realOmpRoot}/agent`, relativePath: "agent", rootKind: "ompConfig", isDirectory: true, size: 0, mtimeMs: 1000 },
+				{ path: `${realOmpRoot}/agent/config.yml`, relativePath: "agent/config.yml", rootKind: "ompConfig", isDirectory: false, size: cfgYaml.length, mtimeMs: 1000, contentBase64: toB64(cfgYaml) },
+				{ path: realWorktree, relativePath: "", rootKind: "worktree", isDirectory: true, size: 0, mtimeMs: 1000 },
+				{ path: `${realWorktree}/README.md`, relativePath: "README.md", rootKind: "worktree", isDirectory: false, size: readmeText.length, mtimeMs: 1000, contentBase64: toB64(readmeText) },
+			],
+		},
+		ompKV: {
+			agent: { "modelUsage:mock/b": "100", "cache:ck1": JSON.stringify({ value: "cv1", expiresAtSec: futureSec }) },
+			history: {
+				"entry:10": JSON.stringify({ id: 10, prompt: "tenth prompt", created_at: 2000, useCount: 1 }),
+				"entry:2": JSON.stringify({ id: 2, prompt: "second prompt", created_at: 1500, useCount: 1 }),
+			},
+			sessionIndex: {
+				"title:s1": "\"Name\"",
+				"recap:s1:1": JSON.stringify({ sessionId: "s1", cwd: realWorktree, recap: "Initial recap", createdAt: 100 }),
+				"recap:s1:dup": JSON.stringify({ sessionId: "s1", cwd: realWorktree, recap: "Initial recap", createdAt: 100 }),
+			},
+		},
+	});
+
+	assert.equal(vfsStore.readFileSync("/workspace/.omp/agent/config.yml", "utf8"), cfgYaml);
+	assert.equal(vfsStore.readFileSync("/workspace/README.md", "utf8"), readmeText);
+
+	const agentStorage = await AgentStorage.open();
+	assert.equal(agentStorage.getCache("ck1"), "cv1");
+	const history = HistoryStorage.open();
+	assert.deepEqual(history.getRecent(10).map((e: any) => e.id), [10, 2]);
+	assert.equal(SessionIndex.lookupSessionTitle("s1"), "Name");
+	assert.equal(SessionIndex.listSessionRecaps({ sessionIds: ["s1"] }).length, 1);
+
+	// Layer 2 .json read
+	xhrCalls.length = 0;
+	const stJson = vfsStore.statSync("/workspace/package.json")!;
+	assert.equal(stJson.size, jsonPayload.length);
+	assert.equal(vfsStore.readFileSync("/workspace/package.json", "utf8"), jsonPayload);
+	assert.deepEqual(xhrCalls.map(c => c.op), ["stat", "read"]);
+
+	// EACCES invalidation
+	const vfsErrors: Array<Record<string, unknown>> = [];
+	setVfsErrorHandler((err: any) => vfsErrors.push(err));
+	vfsRpcs.length = 0;
+	vfsStore.writeFileSync("/workspace/.env", "SECRET=1");
+	await flushVfsWrites();
+	const envReq = vfsRpcs.find(r => r.type === "vfs.write" && r.path === `${realWorktree}/.env`);
+	assert.ok(envReq?.requestId);
+	handleHostMessage({ type: "vfs.result", requestId: envReq!.requestId, ok: false, code: "EACCES", denied: true, error: "Denied" });
+	assert.equal(vfsErrors.length, 1);
+	assert.equal(vfsStore.existsSync("/workspace/.env"), false);
+	setVfsErrorHandler(null);
+
+	// renameSync self-descendant guard + open FD path update
+	vfsStore.mkdirSync("/workspace/a/sub", { recursive: true });
+	vfsStore.writeFileSync("/workspace/a/sub/f.txt", "hello");
+	assert.throws(() => vfsStore.renameSync("/workspace/a", "/workspace/a/b"), (err: any) => err?.code === "EINVAL");
+	const openInA = vfsStore.openSync("/workspace/a/sub/f.txt", "a+");
+	vfsStore.renameSync("/workspace/a", "/workspace/target");
+	vfsRpcs.length = 0;
+	vfsStore.writeFileSync(openInA, "-world");
+	assert.equal(vfsStore.readFileSync(openInA, "utf8"), "hello-world");
+	await flushVfsWrites();
+	assert.ok(vfsRpcs.some(r => r.path === `${realWorktree}/target/sub/f.txt`));
+	vfsStore.closeSync(openInA);
+
+	(globalThis as any).XMLHttpRequest = prevXHR;
+	setVfsTransport(null);
+	setOmpStoreTransport(null);
+	console.log("[3/5] VFS Layer 1/2/3 + aliasing + FD/rename + EACCES + flat ompKV + SessionIndex dedup OK");
+}
+
+// 4. llm.streamUsage (real costUsd > 0 via model-registry-shim), mcp-host-access-shim, pi-natives-vcs-shim, providers.sync, agents.* RPC.
+{
+	resetVfsForTest();
+	resetVcsForTest();
+	modelRegistryShim.resetForTest();
+
+	const bridgeMessages: Array<Record<string, unknown>> = [];
+	const bridge = getDefaultHostBridge();
+	bridge.setTransport((msg: Record<string, unknown>) => bridgeMessages.push(msg));
+
+	// providers.sync with googleGemini + anthropic
+	handleHostMessage({
+		type: "providers.sync",
+		providers: [
+			{
+				id: "anthropic-main",
+				kind: "anthropic",
+				displayName: "Anthropic",
+				baseURL: "https://api.anthropic.com",
+				defaultModel: "claude-sonnet-4-5",
+				models: ["claude-sonnet-4-5", "claude-opus-4-5"],
+				isLANEndpoint: false,
+				hasKey: true,
+			},
+			{
+				id: "google-main",
+				kind: "googleGemini",
+				displayName: "Google Gemini",
+				baseURL: "https://generativelanguage.googleapis.com/v1beta",
+				defaultModel: "gemini-2.5-flash",
+				models: ["gemini-2.5-flash"],
+				isLANEndpoint: false,
+				hasKey: true,
+			},
+		],
+		selectedProviderId: "anthropic-main",
+	});
+	assert.equal(modelRegistryShim.getApiKey("anthropic-main"), NATIVE_KEYCHAIN_SENTINEL);
+	const gemini = modelRegistryShim.findModel("google-main", "gemini-2.5-flash");
+	assert.equal(gemini?.api, "google-generative-ai");
+
+	const selected = modelRegistryShim.getSelectedModel()!;
+	assert.ok((selected.cost?.input ?? 0) > 0, "Expected catalog pricing for claude-sonnet-4-5");
+	const streamFn = bridge.createHostStreamFn(() => "anthropic-main");
+	const stream = streamFn(
+		selected as any,
+		{ systemPrompt: "Be concise.", messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] } as any,
+		{ maxTokens: 1024 } as any,
+	);
+	const startMsg = bridgeMessages.find(m => m.type === "llm.streamStart")!;
+	const streamId = String(startMsg.streamId);
+	handleHostMessage({ type: "llm.streamDelta", streamId, delta: "Hi!" });
+	handleHostMessage({
+		type: "llm.streamUsage",
+		streamId,
+		usage: { inputTokens: 1000, outputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 40, durationMs: 300, ttftMs: 50 },
+	});
+	handleHostMessage({ type: "llm.streamDone", streamId });
+	const assistantMsg = await stream.result();
+	assert.ok(assistantMsg.usage.cost.total > 0, `Expected costUsd > 0, got ${assistantMsg.usage.cost.total}`);
+
+	// mcp-host-access-shim: stdio rejection + omp/* interception + HTTP NDJSON round-trip
+	const mcpAccess = await mcpHostAccess();
+	await assert.rejects(
+		() => mcpAccess.resolve({ transport: "stdio", command: "npx", args: [], cwd: "/workspace", env: {}, spawnEnv: {}, timeoutMs: 1000 }),
+		(err: any) => err?.message === STDIO_UNAVAILABLE_ERROR,
+	);
+	bridgeMessages.length = 0;
+	const remoteSpec = { transport: "http" as const, url: "https://mcp.example.com/rpc", timeoutMs: 5000 };
+	const resPromise = mcpAccess.resolve(remoteSpec);
+	const resReq = bridgeMessages.find(m => m.type === "mcp.resolve")!;
+	handleHostMessage({ type: "mcp.resolved", requestId: resReq.requestId, ok: true, transport: "http" });
+	assert.equal((await resPromise).era, "modern");
+
+	const attPromise = mcpAccess.attach({ spec: remoteSpec, era: "modern", name: "http-mcp", instance: "1", idleMs: 0 });
+	const attReq = bridgeMessages.find(m => m.type === "mcp.attach")!;
+	handleHostMessage({ type: "mcp.attached", requestId: attReq.requestId, tunnelId: attReq.tunnelId, ok: true });
+	const att = await attPromise;
+	const chunks: string[] = [];
+	const dec = new TextDecoder();
+	att.tunnel.start(c => chunks.push(dec.decode(c)), () => {});
+	const sendBefore = bridgeMessages.filter(m => m.type === "mcp.send").length;
+	att.tunnel.send('{"jsonrpc":"2.0","method":"omp/roots","params":{}}\n');
+	assert.equal(bridgeMessages.filter(m => m.type === "mcp.send").length, sendBefore, "omp/* must be intercepted locally");
+	att.tunnel.send('{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n');
+	assert.equal(bridgeMessages.filter(m => m.type === "mcp.send").length, sendBefore + 1);
+	handleHostMessage({ type: "mcp.data", tunnelId: attReq.tunnelId, data: '{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}' });
+	assert.equal(chunks[0], '{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}\n');
+	att.release();
+
+	// pi-natives-vcs-shim: .git/HEAD, snapshot cache, runPostCheckoutHook no-op
+	hydrateVfs({
+		dirs: ["/workspace/vcs-repo/.git/refs/heads"],
+		files: {
+			"/workspace/vcs-repo/.git/HEAD": "ref: refs/heads/feat/m7-3a\n",
+			"/workspace/vcs-repo/.git/refs/heads/feat/m7-3a": "deadbeef1234567890deadbeef1234567890abcd\n",
+		},
+	});
+	const repo = vcsShim.git("/workspace/vcs-repo")!;
+	assert.equal(repo.headSync().kind, "ref");
+	assert.equal(repo.headSync().branch, "feat/m7-3a");
+	const hook = await vcsShim.runPostCheckoutHook("/workspace/vcs-repo", "deadbeef");
+	assert.equal(hook.exitCode, 1);
+
+	// agents.* RPC
+	const listP = bridge.agentsList({ worktreeRoot: "/workspace/vcs-repo" });
+	const listReq = bridgeMessages.find(m => m.type === "agents.list")!;
+	handleHostMessage({ type: "agents.result", requestId: listReq.requestId, ok: true, data: [{ id: "a1" }] });
+	assert.equal((await listP).ok, true);
+
+	// Switching providers with a shared model ID must pick the new provider's defaultModel.
+	modelRegistryShim.resetForTest();
+	const sharedProviders = [
+		{
+			id: "provider-a",
+			kind: "openai",
+			displayName: "Provider A",
+			baseURL: "https://a.example.com/v1",
+			defaultModel: "shared-model",
+			models: ["shared-model", "a-only"],
+			isLANEndpoint: false,
+			hasKey: true,
+		},
+		{
+			id: "provider-b",
+			kind: "openai",
+			displayName: "Provider B",
+			baseURL: "https://b.example.com/v1",
+			defaultModel: "b-default",
+			models: ["shared-model", "b-default"],
+			isLANEndpoint: false,
+			hasKey: true,
+		},
+	];
+	handleHostMessage({
+		type: "providers.sync",
+		providers: sharedProviders,
+		selectedProviderId: "provider-a",
+	});
+	assert.equal(modelRegistryShim.getSelectedProviderId(), "provider-a");
+	assert.equal(modelRegistryShim.getSelectedModelId(), "shared-model");
+
+	handleHostMessage({
+		type: "providers.sync",
+		providers: sharedProviders,
+		selectedProviderId: "provider-b",
+	});
+	assert.equal(modelRegistryShim.getSelectedProviderId(), "provider-b");
+	assert.equal(
+		modelRegistryShim.getSelectedModelId(),
+		"b-default",
+		"Switching providers must pick the new provider's defaultModel even if both share a model ID",
+	);
+
+	let silentListenerFired = false;
+	const unsubSilent = modelRegistryShim.onChange(() => {
+		silentListenerFired = true;
+	});
+	const beforeModelChangedCount = bridgeMessages.filter(m => m.type === "model.changed").length;
+	modelRegistryShim.setSelectedModelSilently("provider-b", "shared-model");
+	assert.equal(modelRegistryShim.getSelectedModelId(), "shared-model");
+	assert.equal(silentListenerFired, false, "setSelectedModelSilently must not fire onChange listeners");
+	assert.equal(
+		bridgeMessages.filter(m => m.type === "model.changed").length,
+		beforeModelChangedCount,
+		"setSelectedModelSilently must not emit model.changed",
+	);
+	unsubSilent();
+
+	console.log("[4/5] llm.streamUsage (costUsd>0) + mcp-host-access-shim + pi-natives-vcs-shim + providers.sync + agents.* OK");
+}
+
+// 5. Full upstream InteractiveMode + AppFrame mounted on interactive-driver.ts:
+//    statusline (model + branch/dirty + tokens), sendPrompt tool loop + usage_update + thinking_delta,
+//    slash commands, @file Tab completion, dual-surface resolvePermission + Shift+A/S/D, Ctrl+D / /exit preserving AgentSession!
+{
+	resetVfsForTest();
+	resetVcsForTest();
+	modelRegistryShim.resetForTest();
+
+	const events: Array<Record<string, unknown>> = [];
+	let tuiANSI = "";
+	let tuiExited = false;
+
+	const runtime = new OmpAgentRuntime({
+		dark: true,
+		columns: 120,
+		rows: 36,
+		transport: (msg: Record<string, unknown>) => {
+			events.push(msg);
+			if (msg.type === "tui.output") tuiANSI += String(msg.data ?? "");
+			if (msg.type === "tui.exit") tuiExited = true;
+			if (msg.type === "llm.streamStart") {
+				const streamId = String(msg.streamId);
+				const msgs = (msg.messages as Array<{ role: string }>) ?? [];
+				const hasToolResult = msgs.some(m => m.role === "tool");
+				queueMicrotask(() => {
+					if (!hasToolResult) {
+						handleHostMessage({
+							type: "llm.streamToolCall",
+							streamId,
+							toolCallId: "tc-m7-1",
+							name: "read",
+							argumentsJSON: JSON.stringify({ path: "README.md" }),
+						});
+						handleHostMessage({ type: "llm.streamDone", streamId });
+					} else {
+						handleHostMessage({ type: "llm.streamDelta", streamId, delta: "Hello from real oh-my-pi InteractiveMode!" });
+						handleHostMessage({
+							type: "llm.streamUsage",
+							streamId,
+							usage: { inputTokens: 1200, outputTokens: 300, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 50, durationMs: 250, ttftMs: 40 },
+						});
+						handleHostMessage({ type: "llm.streamDone", streamId });
+					}
+				});
+			}
+			if (msg.type === "tool.execute") {
+				const requestId = String(msg.requestId);
+				queueMicrotask(() => {
+					handleHostMessage({
+						type: "tool.result",
+						requestId,
+						ok: true,
+						outputSummary: "# Mock README",
+						isError: false,
+					});
+				});
+			}
+		},
+	});
+	setDefaultHostBridge(runtime.bridge);
+
+	await runtime.init(wasmBytes);
+
+	hydrateVfs({
+		dirs: ["/workspace/demo/.git/refs/heads", "/workspace/demo/src"],
+		files: {
+			"/workspace/demo/.git/HEAD": "ref: refs/heads/feat/m7-3a\n",
+			"/workspace/demo/.git/refs/heads/feat/m7-3a": "deadbeef1234567890deadbeef1234567890abcd\n",
+			"/workspace/demo/README.md": "# Demo\n",
+			"/workspace/demo/src/index.ts": "export const x = 1;\n",
+			"/workspace/demo/src/app.ts": "export const app = true;\n",
+		},
+	});
+	handleHostMessage({
+		type: "vcs.snapshot",
+		snapshot: {
+			repoRoot: "/workspace/demo",
+			branch: "feat/m7-3a",
+			headShortSha: "deadbee",
+			dirtyCount: 3,
+			stagedCount: 1,
+			ahead: 0,
+			behind: 0,
+			worktrees: [],
+			updatedAtMs: Date.now(),
+		},
+	});
+	handleHostMessage({
+		type: "providers.sync",
+		providers: [
+			{
+				id: "anthropic-main",
+				kind: "anthropic",
+				displayName: "Anthropic",
+				baseURL: "https://api.anthropic.com",
+				defaultModel: "claude-sonnet-4-5",
+				models: ["claude-sonnet-4-5", "claude-opus-4-5"],
+				isLANEndpoint: false,
+				hasKey: true,
+			},
+		],
+		selectedProviderId: "anthropic-main",
+	});
+
+	await runtime.startTUI({
+		columns: 120,
+		rows: 36,
+		dark: true,
+		worktreeRoot: "/workspace/demo",
+	});
+	await new Promise(r => setTimeout(r, 150));
+	runtime.mode?.shell.host?.presentNow?.();
+	await new Promise(r => setTimeout(r, 20));
+
+	const initialPlain = stripAnsi(tuiANSI);
+	assert.ok(initialPlain.includes("Sonnet 4.5"), "Statusline should render model name");
+	assert.ok(initialPlain.includes("feat/m7-3a"), "Statusline should render git branch");
+	assert.ok(initialPlain.includes("*3") && initialPlain.includes("+1"), "Statusline should render dirty/staged counts");
+	assert.ok(initialPlain.includes("200K") || initialPlain.includes("0%"), "Statusline should render context tokens");
+
+	// AgentSession prompt -> tool loop -> real costUsd usage_update
+	const promptRes = await runtime.sendPrompt({
+		prompt: "Read README",
+		providerId: "anthropic-main",
+		modelId: "claude-sonnet-4-5",
+		worktreeRoot: "/workspace/demo",
+	});
+	assert.equal(promptRes.error, null);
+	assert.ok(promptRes.text.includes("Hello from real oh-my-pi InteractiveMode!"));
+	assert.ok(events.some(e => e.type === "agent.event" && e.eventType === "tool_start"), "Expected tool_start event");
+	assert.ok(events.some(e => e.type === "agent.event" && e.eventType === "tool_end"), "Expected tool_end event");
+	const usageEv = events.find(e => e.type === "agent.event" && e.eventType === "usage_update") as any;
+	assert.ok(usageEv && usageEv.usage?.costUsd > 0, `Expected usage_update with costUsd > 0, got ${JSON.stringify(usageEv)}`);
+	assert.ok(events.some(e => e.type === "agent.event" && e.eventType === "model_changed"), "Expected model_changed event");
+
+	// @file Tab completion in real InteractiveMode Composer
+	runtime.sendTUIInput("@src/i");
+	await new Promise(r => setTimeout(r, 80));
+	runtime.sendTUIInput("\t");
+	await new Promise(r => setTimeout(r, 80));
+	assert.ok(runtime.tui.draft().startsWith("@src/index.ts"), `Expected @src/index.ts completion, got ${JSON.stringify(runtime.tui.draft())}`);
+	runtime.sendTUIInput("\x15");
+
+	// Verify slash commands & iPadOS unavailable notices
+	const runSlash = async (cmd: string): Promise<string> => {
+		const before = tuiANSI.length;
+		runtime.sendTUIInput(`${cmd}\r`);
+		await new Promise(r => setTimeout(r, 90));
+		const diff = stripAnsi(tuiANSI.slice(before)).replace(/\s+/g, " ").trim();
+		if (runtime.mode?.shell.overlays.open()) {
+			runtime.sendTUIInput("\x1b");
+			await new Promise(r => setTimeout(r, 50));
+		}
+		return diff;
+	};
+
+	const helpOut = await runSlash("/help");
+	assert.ok(helpOut.includes("Commands:"), `Expected /help output, got: ${helpOut}`);
+	await runSlash("/usage");
+	await runSlash("/context");
+	const statsOut = await runSlash("/stats");
+	assert.ok(statsOut.includes("Session stats:"), `Expected /stats output, got: ${statsOut}`);
+	await runSlash("/model");
+	await runSlash("/effort");
+	await runSlash("/mcp");
+	await runSlash("/agents");
+	await runSlash("/skills");
+	const gitOut = await runSlash("/git");
+	assert.ok(gitOut.includes("feat/m7-3a"), `Expected /git output with branch, got: ${gitOut}`);
+	await runSlash("/compact");
+	const themeOut = await runSlash("/theme");
+	assert.ok(themeOut.includes("Theme switched"), `Expected /theme output, got: ${themeOut}`);
+	const sshOut = await runSlash("/ssh");
+	assert.ok(sshOut.includes("unavailable on iPadOS"), `Expected iPadOS unavailable notice for /ssh, got: ${sshOut}`);
+
+	// Dual-surface permission sync: Swift resolvePermission AND Shift+A/S/D shortcuts
+	events.length = 0;
+	const uiConfirmPromise = runtime.mode!.showHookConfirm("Run bash", "Allow npm test?");
+	await new Promise(r => setTimeout(r, 40));
+	const permReq = events.find(e => e.type === "agent.event" && e.eventType === "permission_request") as any;
+	assert.ok(permReq?.permissionId, "Expected permission_request with UUID permissionId");
+	assert.equal(runtime.resolvePermission(permReq.permissionId, "allowOnce"), true);
+	assert.equal(await uiConfirmPromise, true);
+	assert.ok(
+		events.some(e => e.type === "agent.event" && e.eventType === "permission_resolved" && e.permissionId === permReq.permissionId && e.decision === "allowOnce"),
+		"Expected permission_resolved event",
+	);
+	assert.equal(
+		events.some(e => e.type === "tui.permission"),
+		false,
+		"#runDualConfirm (TUI-originated permission) must NOT emit unscoped tui.permission",
+	);
+
+	// Verify Shift+S / Shift+A / Shift+D permission shortcuts on ApprovalDialog
+	for (const [key, expected] of [["S", "allowSession"], ["A", "allowOnce"], ["D", "deny"]] as const) {
+		events.length = 0;
+		runtime.setPermissionState("bash: confirm");
+		runtime.sendTUIInput(key);
+		await new Promise(r => setTimeout(r, 30));
+		const reply = events.find(e => e.type === "tui.permission");
+		assert.equal(reply?.decision, expected, `Expected '${key}' -> '${expected}'`);
+		assert.ok(typeof reply?.permissionId === "string" && reply.permissionId.length > 0, "Swift-originated tui.permission must include permissionId");
+		assert.equal(runtime.tui.permissionText(), null);
+	}
+
+	// Graceful exit via Ctrl+D preserves AgentSession + flushes VFS writes + allows TUI reopen
+	const sessionBeforeExit = runtime.session;
+	runtime.sendTUIInput("\x04");
+	await new Promise(r => setTimeout(r, 120));
+	assert.equal(tuiExited, true, "Expected Ctrl+D to emit tui.exit");
+	assert.equal(runtime.status().tuiRunning, false);
+	assert.equal(runtime.session, sessionBeforeExit, "Ctrl+D must keep AgentSession warm");
+	assert.equal(runtime.session!.isDisposed, false, "AgentSession must NOT be disposed on Ctrl+D");
+
+	// Reopen TUI on the warm session and exit via /exit
+	tuiExited = false;
+	await runtime.startTUI({ columns: 100, rows: 30, dark: true, worktreeRoot: "/workspace/demo" });
+	await new Promise(r => setTimeout(r, 80));
+	assert.equal(runtime.status().tuiRunning, true);
+	runtime.sendTUIInput("/exit\r");
+	await new Promise(r => setTimeout(r, 120));
+	assert.equal(tuiExited, true, "Expected /exit to emit tui.exit");
+	assert.equal(runtime.session!.isDisposed, false, "AgentSession must NOT be disposed on /exit");
+
+	// Concurrent stopTUI(true) calls must serialize cleanly and emit tui.exit once
+	await runtime.startTUI({ columns: 100, rows: 30, dark: true, worktreeRoot: "/workspace/demo" });
+	await new Promise(r => setTimeout(r, 80));
+	events.length = 0;
+	await Promise.all([runtime.stopTUI(true), runtime.stopTUI(true)]);
+	assert.equal(events.filter(e => e.type === "tui.exit").length, 1, "Concurrent stopTUI(true) must emit tui.exit only once");
+	assert.equal(runtime.status().tuiRunning, false);
+	await runtime.flushVfsWrites();
+
+	console.log(
+		`[5/5] InteractiveMode + AppFrame + statusline + slash commands + @file<Tab> + dual-surface permissions + Ctrl+D/exit OK (ansiBytes=${tuiANSI.length})`,
+	);
+}
+
+console.log(`OMP_BUNDLE_SIZE_BYTES=${bundleFile.size}`);
 console.log("OMP_IOS_BUNDLE_TEST_PASS");

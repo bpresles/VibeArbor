@@ -39,6 +39,18 @@ public final class ACPOrchestrator {
     public var mode: AgentInteractionMode = .chatACP
     public private(set) var lastErrorMessage: String?
     public var useOmpHost: Bool = true
+    public private(set) var lastThinkingText: String = ""
+    public private(set) var lastUsage: LLMUsageSnapshot?
+    public private(set) var sessionTotalTokens: Int = 0
+    public private(set) var sessionTotalCostUsd: Double = 0
+    public private(set) var activeOmpProviderID: String?
+    public private(set) var activeOmpModelID: String?
+    public private(set) var activeOmpSessionID: String?
+    public private(set) var activeOmpSessionTitle: String?
+    public private(set) var activeExternalTUIPermissionID: String?
+
+    @ObservationIgnored public var onModelChanged: (@MainActor (_ providerID: String, _ modelID: String) -> Void)?
+    @ObservationIgnored public var onExternalPermissionResponded: (@MainActor (_ permissionID: String, _ decision: String) -> Void)?
 
     public let permissionPolicy: ACPPermissionPolicy
     private let llmClient: UnifiedLLMClient
@@ -49,10 +61,10 @@ public final class ACPOrchestrator {
     private let externalPermissionQueue = ExternalPermissionQueueBox()
     private var activeTurnTask: Task<Void, Never>?
     private var turnGeneration: UInt64 = 0
+    private var ompActiveAssistantMessageID: UUID?
 
     #if os(iOS)
     private weak var ompHost: OmpWebKitHost?
-    private var ompActiveAssistantMessageID: UUID?
     #endif
 
     deinit {
@@ -95,6 +107,7 @@ public final class ACPOrchestrator {
             self?.handleOmpAgentEvent(event)
         }
     }
+    #endif
 
     /// Applies structured `agent.event` notifications emitted by `OmpAgentRuntime`.
     public func handleOmpAgentEvent(_ event: [String: Any]) {
@@ -108,6 +121,7 @@ public final class ACPOrchestrator {
 
         case "assistant_start":
             finalizeStreamingMessages()
+            lastThinkingText = ""
             let messageID = UUID()
             ompActiveAssistantMessageID = messageID
             messages.append(
@@ -119,6 +133,11 @@ public final class ACPOrchestrator {
                     isStreaming: true
                 )
             )
+
+        case "thinking_delta":
+            let delta = event["delta"] as? String ?? ""
+            let fullThinking = event["thinking"] as? String
+            lastThinkingText = fullThinking ?? (lastThinkingText + delta)
 
         case "text_delta":
             let delta = event["delta"] as? String ?? ""
@@ -278,6 +297,111 @@ public final class ACPOrchestrator {
                 queuedPrompts.append(text)
             }
 
+        case "usage_update":
+            guard let usage = event["usage"] as? [String: Any] else { break }
+            let inputTokens = Self.intValue(usage, key: "inputTokens") ?? 0
+            let outputTokens = Self.intValue(usage, key: "outputTokens") ?? 0
+            let cacheReadTokens = Self.intValue(usage, key: "cacheReadTokens") ?? 0
+            let cacheWriteTokens = Self.intValue(usage, key: "cacheWriteTokens") ?? 0
+            let reasoningTokens = Self.intValue(usage, key: "reasoningTokens") ?? 0
+            let durationMs = Self.intValue(usage, key: "durationMs")
+            let ttftMs = Self.intValue(usage, key: "ttftMs")
+            let costUsd = Self.doubleValue(usage, key: "costUsd") ?? 0
+
+            lastUsage = LLMUsageSnapshot(
+                inputTokens: inputTokens,
+                outputTokens: outputTokens,
+                cacheReadTokens: cacheReadTokens,
+                cacheWriteTokens: cacheWriteTokens,
+                reasoningTokens: reasoningTokens,
+                durationMs: durationMs,
+                ttftMs: ttftMs
+            )
+            sessionTotalTokens += max(0, inputTokens) + max(0, outputTokens) + max(0, cacheReadTokens) + max(0, cacheWriteTokens)
+            sessionTotalCostUsd += max(0, costUsd)
+
+        case "model_changed":
+            let providerID = (event["providerId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let modelID = (event["modelId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !providerID.isEmpty {
+                activeOmpProviderID = providerID
+            }
+            if !modelID.isEmpty {
+                activeOmpModelID = modelID
+            }
+            if !providerID.isEmpty || !modelID.isEmpty {
+                onModelChanged?(providerID, modelID)
+            }
+
+        case "session_changed":
+            let newSessionID = (event["sessionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sessionChanged = (newSessionID != nil && newSessionID?.isEmpty == false && newSessionID != activeOmpSessionID)
+            if let newSessionID, !newSessionID.isEmpty {
+                activeOmpSessionID = newSessionID
+            }
+            if let title = event["title"] as? String {
+                let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                activeOmpSessionTitle = trimmed.isEmpty ? nil : trimmed
+            } else if sessionChanged || event.keys.contains("title") {
+                activeOmpSessionTitle = nil
+            }
+
+        case "permission_request":
+            let rawPermissionID = (event["permissionId"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !rawPermissionID.isEmpty else { break }
+            // Never clobber a higher-priority active Swift permission continuation.
+            if permissionBox.hasPendingContinuation || (pendingPermission != nil && activeExternalTUIPermissionID == nil) {
+                break
+            }
+            if activeExternalTUIPermissionID == rawPermissionID, pendingPermission != nil {
+                break
+            }
+
+            let toolName = event["toolName"] as? String ?? "tool"
+            let argsJSON = event["argumentsJSON"] as? String ?? "{}"
+            let reason = event["reason"] as? String ?? "Permission required"
+            let toolKind = Self.inferToolKind(from: toolName)
+            let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as? [String: Any]) ?? [:]
+            let targetPath = (args["path"] as? String)
+                ?? (args["relativePath"] as? String)
+                ?? (args["file"] as? String)
+            let isDestructive = toolKind == .writeFile
+                || toolKind == .editFileHashline
+                || toolKind == .runShell
+                || toolKind == .gitCommand
+                || toolKind == .bunCommand
+
+            activeExternalTUIPermissionID = rawPermissionID
+            pendingPermission = ACPPermissionRequest(
+                id: UUID(uuidString: rawPermissionID) ?? UUID(),
+                sessionID: sessionID,
+                toolKind: toolKind,
+                summary: "\(toolName): \(reason)",
+                detail: argsJSON,
+                targetPath: targetPath,
+                isDestructive: isDestructive
+            )
+            state = .waitingPermission
+
+        case "permission_resolved":
+            let rawPermissionID = (event["permissionId"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !rawPermissionID.isEmpty, let pending = pendingPermission else { break }
+            let matchesExternalID = activeExternalTUIPermissionID == rawPermissionID
+            let matchesRequestUUID = UUID(uuidString: rawPermissionID) == pending.id
+            guard matchesExternalID || matchesRequestUUID else { break }
+
+            pendingPermission = nil
+            activeExternalTUIPermissionID = nil
+            if permissionBox.hasPendingContinuation {
+                let decision = event["decision"] as? String ?? "deny"
+                permissionBox.resumeIfPending(with: Self.permissionResponse(from: decision))
+            }
+            if state == .waitingPermission {
+                state = .running
+            }
+
         case "cancelled":
             turnGeneration &+= 1
             activeTurnTask?.cancel()
@@ -285,6 +409,7 @@ public final class ACPOrchestrator {
             externalPermissionQueue.cancelQueuedWaiters()
             permissionBox.resumeIfPending(with: .deny)
             pendingPermission = nil
+            activeExternalTUIPermissionID = nil
             ompActiveAssistantMessageID = nil
             finalizeStreamingMessages()
             queuedPrompts.removeAll()
@@ -297,7 +422,12 @@ public final class ACPOrchestrator {
             externalPermissionQueue.cancelQueuedWaiters()
             permissionBox.resumeIfPending(with: .deny)
             pendingPermission = nil
+            activeExternalTUIPermissionID = nil
             ompActiveAssistantMessageID = nil
+            lastThinkingText = ""
+            lastUsage = nil
+            sessionTotalTokens = 0
+            sessionTotalCostUsd = 0
             messages.removeAll()
             queuedPrompts.removeAll()
             lastErrorMessage = nil
@@ -313,7 +443,6 @@ public final class ACPOrchestrator {
             break
         }
     }
-    #endif
 
     /// Sends a prompt or queues it as a mid-turn steer if an agent turn is already active.
     public func sendPrompt(
@@ -344,10 +473,18 @@ public final class ACPOrchestrator {
             activeTurnTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 do {
+                    let resolvedModelID: String
+                    if let activeModel = activeOmpModelID, !activeModel.isEmpty,
+                       (activeOmpProviderID == nil || activeOmpProviderID == provider.id.uuidString || activeOmpProviderID == provider.kind.rawValue)
+                    {
+                        resolvedModelID = activeModel
+                    } else {
+                        resolvedModelID = provider.defaultModel
+                    }
                     try await host.sendPrompt(
                         prompt: trimmed,
                         providerID: provider.id.uuidString,
-                        modelID: provider.defaultModel,
+                        modelID: resolvedModelID,
                         worktreeRoot: worktreeRoot,
                         systemPrompt: systemPrompt
                     )
@@ -506,8 +643,38 @@ public final class ACPOrchestrator {
 
     /// Resolves a suspended `.waitingPermission` prompt.
     public func respondToPermission(_ response: ACPPermissionResponse) {
+        let matchingExternalID: String?
+        if let externalID = activeExternalTUIPermissionID,
+           let pending = pendingPermission,
+           (UUID(uuidString: externalID) == nil || UUID(uuidString: externalID) == pending.id)
+        {
+            matchingExternalID = externalID
+        } else {
+            matchingExternalID = nil
+        }
+
+        let hadPendingSwiftContinuation = permissionBox.hasPendingContinuation
         pendingPermission = nil
+        activeExternalTUIPermissionID = nil
         permissionBox.resumeIfPending(with: response)
+        if !hadPendingSwiftContinuation && matchingExternalID != nil && state == .waitingPermission {
+            state = .running
+        }
+
+        if let matchingExternalID {
+            let decision = Self.ompDecisionString(from: response)
+            if let onExternalPermissionResponded {
+                onExternalPermissionResponded(matchingExternalID, decision)
+            } else {
+                #if os(iOS)
+                if let host = ompHost, host.isReady {
+                    Task { @MainActor in
+                        await host.resolvePermission(permissionID: matchingExternalID, decision: decision)
+                    }
+                }
+                #endif
+            }
+        }
         #if os(iOS)
         if let host = ompHost, host.isReady {
             Task { @MainActor in
@@ -534,6 +701,10 @@ public final class ACPOrchestrator {
         cancelLocalTurnState()
         messages.removeAll()
         lastErrorMessage = nil
+        lastThinkingText = ""
+        lastUsage = nil
+        sessionTotalTokens = 0
+        sessionTotalCostUsd = 0
         state = .idle
         #if os(iOS)
         if useOmpHost, let host = ompHost, host.isReady {
@@ -552,10 +723,11 @@ public final class ACPOrchestrator {
         externalPermissionQueue.cancelQueuedWaiters()
         permissionBox.resumeIfPending(with: .deny)
         pendingPermission = nil
+        activeExternalTUIPermissionID = nil
         queuedPrompts.removeAll()
         finalizeStreamingMessages()
-        #if os(iOS)
         ompActiveAssistantMessageID = nil
+        #if os(iOS)
         if let host = ompHost, host.isReady {
             Task { @MainActor in
                 await host.setPermissionState(nil)
@@ -911,6 +1083,51 @@ public final class ACPOrchestrator {
         if lower.contains("subagent") || lower.contains("spawn") { return .spawnSubAgent }
         return .runShell
     }
+
+    private nonisolated static func intValue(_ dict: [String: Any], key: String) -> Int? {
+        if let intVal = dict[key] as? Int {
+            return intVal
+        }
+        if let numVal = dict[key] as? NSNumber {
+            return numVal.intValue
+        }
+        return nil
+    }
+
+    private nonisolated static func doubleValue(_ dict: [String: Any], key: String) -> Double? {
+        if let doubleVal = dict[key] as? Double {
+            return doubleVal
+        }
+        if let intVal = dict[key] as? Int {
+            return Double(intVal)
+        }
+        if let numVal = dict[key] as? NSNumber {
+            return numVal.doubleValue
+        }
+        return nil
+    }
+
+    private nonisolated static func ompDecisionString(from response: ACPPermissionResponse) -> String {
+        switch response {
+        case .approveOnce:
+            return "allowOnce"
+        case .approveForWorktree:
+            return "allowSession"
+        case .deny:
+            return "deny"
+        }
+    }
+
+    private nonisolated static func permissionResponse(from decision: String) -> ACPPermissionResponse {
+        switch decision {
+        case "allowOnce":
+            return .approveOnce
+        case "allowSession":
+            return .approveForWorktree
+        default:
+            return .deny
+        }
+    }
 }
 
 private final class ExternalPermissionQueueBox: @unchecked Sendable {
@@ -960,6 +1177,10 @@ private final class ExternalPermissionQueueBox: @unchecked Sendable {
 private final class PermissionContinuationBox: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<ACPPermissionResponse, Never>?
+
+    var hasPendingContinuation: Bool {
+        lock.withLock { continuation != nil }
+    }
 
     func store(_ continuation: CheckedContinuation<ACPPermissionResponse, Never>) {
         let stale = lock.withLock { () -> CheckedContinuation<ACPPermissionResponse, Never>? in

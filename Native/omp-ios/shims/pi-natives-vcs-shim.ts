@@ -346,7 +346,7 @@ function readHeadState(info: VcsGitRepoInfo, snapshot: OmpVcsSnapshot | null): V
 			const branch = refName.startsWith("refs/heads/") ? refName.slice("refs/heads/".length) : undefined;
 			const commit = resolveRefShaFromVfs(info, refName) ?? snapshot?.headShortSha ?? undefined;
 			return {
-				kind: branch ? "branch" : "symbolic",
+				kind: "ref",
 				refName,
 				...(branch ? { branch } : {}),
 				...(commit ? { commit } : {}),
@@ -359,7 +359,7 @@ function readHeadState(info: VcsGitRepoInfo, snapshot: OmpVcsSnapshot | null): V
 	if (snapshot) {
 		if (snapshot.branch) {
 			return {
-				kind: "branch",
+				kind: "ref",
 				refName: `refs/heads/${snapshot.branch}`,
 				branch: snapshot.branch,
 				...(snapshot.headShortSha ? { commit: snapshot.headShortSha } : {}),
@@ -515,12 +515,21 @@ export class BridgeVcsGitRepo {
 	}
 
 	async defaultBranch(signal?: AbortSignal | null): Promise<string | undefined> {
-		const res = await this.#exec(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], signal ?? undefined);
-		if (res.exitCode === 0) {
-			const out = res.stdout.trim();
-			return out.startsWith("origin/") ? out.slice("origin/".length) : out || undefined;
+		const originHead = tryReadVfsText(joinPosix(this.#info.commonDir, "refs/remotes/origin/HEAD"))?.trim();
+		if (originHead?.startsWith("ref: refs/remotes/origin/")) {
+			return originHead.slice("ref: refs/remotes/origin/".length) || undefined;
 		}
-		return undefined;
+		const execPromise = this.#exec(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], signal ?? undefined)
+			.then(res => {
+				if (res.exitCode !== 0) return undefined;
+				const out = res.stdout.trim();
+				return out.startsWith("origin/") ? out.slice("origin/".length) : out || undefined;
+			})
+			.catch(() => undefined);
+		const timeoutPromise = new Promise<string | undefined>(resolve => {
+			setTimeout(() => resolve("main"), 50);
+		});
+		return Promise.race([execPromise, timeoutPromise]);
 	}
 
 	async resolveRef(name: string, signal?: AbortSignal | null): Promise<string | undefined> {

@@ -2,6 +2,7 @@
 import CoreFoundation
 import Foundation
 import Observation
+import OSLog
 import SwiftUI
 import UIKit
 import VibeArborContracts
@@ -63,6 +64,7 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
 
     private static let entryURL = URL(string: "vibearbor-omp://local/index.html")!
     private static let messageHandlerName = "vaOmp"
+    private static let logger = Logger(subsystem: "app.vibearbor.ios", category: "omp-host")
 
     public init(
         llmClient: UnifiedLLMClient = UnifiedLLMClient(),
@@ -241,6 +243,7 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
     }
 
     /// Starts the ANSI TUI surface inside `OmpAgentRuntime`.
+    @discardableResult
     public func startTUI(
         columns: Int,
         rows: Int,
@@ -248,7 +251,7 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
         modelID: String,
         worktreeRoot: String,
         files: [String]
-    ) async {
+    ) async -> Bool {
         let args: [String: Any] = [
             "columns": columns,
             "rows": rows,
@@ -257,12 +260,43 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
             "worktreeRoot": worktreeRoot,
             "files": files,
         ]
-        _ = try? await webView.callAsyncJavaScript(
-            "return await window.__vaOmp?.startTUI(args)",
-            arguments: ["args": args],
-            in: nil,
-            contentWorld: .page
-        )
+        do {
+            let result = try await webView.callAsyncJavaScript(
+                """
+                try {
+                    if (!window.__vaOmp?.startTUI) {
+                        return { ok: false, error: "window.__vaOmp.startTUI is unavailable" };
+                    }
+                    await window.__vaOmp.startTUI(args);
+                    return { ok: true };
+                } catch (err) {
+                    const detail = err && typeof err === "object"
+                        ? String(err.stack || err.message || err)
+                        : String(err);
+                    return { ok: false, error: detail };
+                }
+                """,
+                arguments: ["args": args],
+                in: nil,
+                contentWorld: .page
+            )
+            if let dict = result as? [String: Any] {
+                if dict["ok"] as? Bool == true {
+                    return true
+                }
+                let detail = dict["error"] as? String ?? "Unknown JS error"
+                lastError = detail
+                Self.logger.error("startTUI JS error: \(detail, privacy: .public)")
+                return false
+            }
+            lastError = "Unexpected startTUI return payload"
+            Self.logger.error("startTUI returned unexpected payload")
+            return false
+        } catch {
+            lastError = error.localizedDescription
+            Self.logger.error("startTUI failed: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
     }
 
     /// Stops the active ANSI TUI surface.
@@ -283,6 +317,17 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
             in: nil,
             contentWorld: .page
         )
+    }
+
+    /// Reads the current composer draft text from the live `oh-my-pi` TUI.
+    public func tuiDraftText() async -> String {
+        let result = try? await webView.callAsyncJavaScript(
+            "return window.__vaOmp?.getTUIDraft?.() ?? ''",
+            arguments: [:],
+            in: nil,
+            contentWorld: .page
+        )
+        return result as? String ?? ""
     }
 
     /// Resizes the TUI viewport grid.
@@ -321,6 +366,19 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
         _ = try? await webView.callAsyncJavaScript(
             "window.__vaOmp?.setPermissionState(text)",
             arguments: ["text": argValue],
+            in: nil,
+            contentWorld: .page
+        )
+    }
+
+    /// Resolves a TUI-originated permission request in the JS runtime (`allowOnce`, `allowSession`, or `deny`).
+    public func resolvePermission(permissionID: String, decision: String) async {
+        _ = try? await webView.callAsyncJavaScript(
+            "window.__vaOmp?.resolvePermission(permissionId, decision)",
+            arguments: [
+                "permissionId": permissionID,
+                "decision": decision,
+            ],
             in: nil,
             contentWorld: .page
         )
@@ -381,8 +439,16 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
         ])
     }
 
-    /// Suspends until all in-flight native VFS and `ompStore` write tasks complete (or are reset on termination).
+    /// Flushes any microtask-coalesced JS VFS and `ompStore` writes, then suspends until all in-flight native write tasks complete (or are reset on termination).
     public func flushVfsWrites() async {
+        if isReady {
+            _ = try? await webView.callAsyncJavaScript(
+                "return await window.__vaOmp?.flushVfsWrites()",
+                arguments: [:],
+                in: nil,
+                contentWorld: .page
+            )
+        }
         if !lifecycleBox.hasPendingVfsTasks() {
             return
         }
