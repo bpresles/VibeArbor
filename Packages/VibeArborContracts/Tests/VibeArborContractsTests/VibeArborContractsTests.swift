@@ -253,4 +253,117 @@ struct VibeArborContractsTests {
         let shellData = try JSONEncoder().encode(shellResult)
         #expect(try JSONDecoder().decode(ShellExecutionResult.self, from: shellData) == shellResult)
     }
+
+    @Test("ACPContracts Codable round-trips, JSON-RPC 2.0 frame, and AgentWorkerXPCProtocol interface")
+    func acpContractsAndXPCInterface() throws {
+        let now = Date(timeIntervalSince1970: 1_766_930_000)
+
+        #expect(AgentInteractionMode.allCases == [.chatACP, .terminalTUI])
+        #expect(AgentSessionState.allCases == [.queued, .idle, .running, .waitingPermission, .failed, .cancelled])
+        #expect(ACPPermissionResponse.allCases == [.approveOnce, .approveForWorktree, .deny])
+        #expect(ACPMessageRole.allCases == [.user, .assistant, .tool, .system])
+
+        let request = ACPPermissionRequest(
+            id: UUID(),
+            sessionID: "sess-1",
+            toolKind: .gitCommand,
+            summary: "Run git push --force",
+            detail: "git push --force origin feat/m2",
+            targetPath: "/var/worktrees/feat-m2",
+            isDestructive: true,
+            createdAt: now
+        )
+        let reqData = try JSONEncoder().encode(request)
+        #expect(try JSONDecoder().decode(ACPPermissionRequest.self, from: reqData) == request)
+
+        let toolCall = ACPToolCallRecord(
+            id: "tc-1",
+            toolKind: .editFileHashline,
+            title: "Edit App.swift",
+            inputSummary: "lines 10-14",
+            outputSummary: "Applied 1 edit",
+            diffPatch: "@@ -10 +10 @@\n-old\n+new\n",
+            status: "completed"
+        )
+        let message = ACPChatMessage(
+            id: UUID(),
+            role: .assistant,
+            content: "Updated App.swift.",
+            toolCalls: [toolCall],
+            timestamp: now,
+            isStreaming: false
+        )
+        let msgData = try JSONEncoder().encode(message)
+        #expect(try JSONDecoder().decode(ACPChatMessage.self, from: msgData) == message)
+
+        let requestFrame = ACPJSONRPCFrame(
+            id: "rpc-1",
+            method: "session/request_permission",
+            paramsJSON: #"{"tool":"git_push"}"#
+        )
+        #expect(requestFrame.jsonrpc == "2.0")
+        let reqFrameData = try JSONEncoder().encode(requestFrame)
+        #expect(try JSONDecoder().decode(ACPJSONRPCFrame.self, from: reqFrameData) == requestFrame)
+
+        let errorFrame = ACPJSONRPCFrame(
+            id: "rpc-2",
+            errorCode: -32602,
+            errorMessage: "Invalid params"
+        )
+        let errFrameData = try JSONEncoder().encode(errorFrame)
+        #expect(try JSONDecoder().decode(ACPJSONRPCFrame.self, from: errFrameData) == errorFrame)
+
+        let interface = makeAgentWorkerXPCInterface()
+        #expect(protocol_isEqual(interface.protocol, AgentWorkerXPCProtocol.self))
+        #expect(NSStringFromProtocol(interface.protocol) == "VAAgentWorkerXPCProtocol")
+    }
+
+    @Test("LLMProviderContracts presets exclude on-device local LLMs and round-trip via Codable")
+    func llmProviderContractsAndPresets() throws {
+        let kinds = LLMProviderKind.allCases
+        #expect(kinds.count == 6)
+        #expect(!kinds.contains { $0.rawValue.localizedCaseInsensitiveContains("ondevice") || $0.rawValue.localizedCaseInsensitiveContains("mlx") || $0.rawValue.localizedCaseInsensitiveContains("coreml") })
+
+        let presets = LLMProviderConfig.presetConfigs()
+        #expect(presets.count == kinds.count)
+        for preset in presets {
+            #expect(preset.baseURL == preset.kind.defaultBaseURL)
+            #expect(preset.defaultModel == preset.kind.defaultModel)
+            #expect(preset.isLANEndpoint == (preset.kind == .customOpenAILAN))
+            #expect(preset.allowPlaintextLAN == false)
+        }
+
+        let data = try JSONEncoder().encode(presets)
+        #expect(try JSONDecoder().decode([LLMProviderConfig].self, from: data) == presets)
+    }
+
+    @Test("WASIContracts Codable round-trips")
+    func wasiContractsRoundTrip() throws {
+        let request = WASIExecutionRequest(
+            moduleName: "esbuild-wasm",
+            wasmBase64: "AGFzbQEAAAA=",
+            args: ["--version"],
+            env: ["NODE_ENV": "production"]
+        )
+        let reqData = try JSONEncoder().encode(request)
+        #expect(try JSONDecoder().decode(WASIExecutionRequest.self, from: reqData) == request)
+
+        let result = WASIExecutionResult(
+            exitCode: 0,
+            stdout: "0.25.0\n",
+            stderr: "",
+            durationMs: 12.5
+        )
+        let resData = try JSONEncoder().encode(result)
+        #expect(try JSONDecoder().decode(WASIExecutionResult.self, from: resData) == result)
+
+        let rewrite = BunShimRewrite(
+            originalPackage: "esbuild",
+            replacementPackage: "esbuild-wasm",
+            reason: "Avoid native binary execution on iPadOS",
+            usesWASIHost: true
+        )
+        let rewriteData = try JSONEncoder().encode(rewrite)
+        #expect(try JSONDecoder().decode(BunShimRewrite.self, from: rewriteData) == rewrite)
+    }
 }

@@ -1,0 +1,4 @@
+module VibeArborOmpFFI {
+    header "vibearbor_omp_ffi.h"
+    export *
+}

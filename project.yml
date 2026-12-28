@@ -82,6 +82,10 @@ targets:
         embed: true
         codeSign: true
         link: false
+      - target: AgentRuntimeWorker
+        embed: true
+        codeSign: true
+        link: false
 
   BunRuntimeWorker:
     type: extensionkit-extension
@@ -109,7 +113,10 @@ targets:
           EXPresentsUserInterface: false
     dependencies:
       - package: VibeArborContracts
+      - package: VibeArborCore
       - sdk: ExtensionFoundation.framework
+      - sdk: JavaScriptCore.framework
+      - sdk: libsqlite3.tbd
       - framework: Native/build/VibeArborRuntime.xcframework
         embed: false
 
@@ -147,6 +154,36 @@ targets:
       - sdk: Security.framework
       - sdk: CoreFoundation.framework
 
+  AgentRuntimeWorker:
+    type: extensionkit-extension
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - Apps/Extensions/AgentRuntimeWorker
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(PRODUCT_BUNDLE_IDENTIFIER_PREFIX).agent-worker
+        CODE_SIGN_ENTITLEMENTS: Config/WorkerExtension.entitlements
+        TARGETED_DEVICE_FAMILY: "2"
+        SWIFT_VERSION: "6.0"
+        SWIFT_APPROACHABLE_CONCURRENCY: "YES"
+        SKIP_INSTALL: "YES"
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+    info:
+      path: Apps/Extensions/AgentRuntimeWorker/Info.plist
+      properties:
+        CFBundleDisplayName: AgentRuntimeWorker
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        EXAppExtensionAttributes:
+          EXExtensionPointIdentifier: app.vibearbor.ios.agent-worker
+          EXPresentsUserInterface: false
+    dependencies:
+      - package: VibeArborContracts
+      - sdk: ExtensionFoundation.framework
+      - framework: Native/build/VibeArborOmpNatives.xcframework
+        embed: false
+
 schemes:
   VibeArborApp:
     build:
@@ -154,6 +191,7 @@ schemes:
         VibeArborApp: all
         BunRuntimeWorker: all
         GitCommandWorker: all
+        AgentRuntimeWorker: all
     run:
       config: Debug
       storeKitConfiguration: Config/VibeArbor.storekit

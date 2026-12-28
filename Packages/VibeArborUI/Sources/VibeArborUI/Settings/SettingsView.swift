@@ -15,12 +15,15 @@ public struct SettingsView: View {
 
     private let sshKeyManager: SSHKeyManager
     private let forgeAccountStore: ForgeAccountStore
+    private let llmProviderStore: LLMProviderStore
     private let githubClient: GitHubForgeClient
     private let gitlabClient: GitLabForgeClient
+    private let llmClient: UnifiedLLMClient
     private let onCredentialsChanged: @Sendable () -> Void
 
     @State private var sshKeys: [SSHKeyMetadata] = []
     @State private var accounts: [ForgeAccount] = []
+    @State private var llmProvidersCount: Int = 0
     @State private var statusBanner: String?
     @State private var errorBanner: String?
 
@@ -47,14 +50,18 @@ public struct SettingsView: View {
     public init(
         sshKeyManager: SSHKeyManager = SSHKeyManager(),
         forgeAccountStore: ForgeAccountStore = ForgeAccountStore(),
+        llmProviderStore: LLMProviderStore = LLMProviderStore(),
         githubClient: GitHubForgeClient = GitHubForgeClient(),
         gitlabClient: GitLabForgeClient = GitLabForgeClient(),
+        llmClient: UnifiedLLMClient = UnifiedLLMClient(),
         onCredentialsChanged: @escaping @Sendable () -> Void = {}
     ) {
         self.sshKeyManager = sshKeyManager
         self.forgeAccountStore = forgeAccountStore
+        self.llmProviderStore = llmProviderStore
         self.githubClient = githubClient
         self.gitlabClient = gitlabClient
+        self.llmClient = llmClient
         self.onCredentialsChanged = onCredentialsChanged
     }
 
@@ -74,6 +81,7 @@ public struct SettingsView: View {
                 }
             }
 
+            aiProvidersSection
             sshKeysSection
             githubSection
             gitlabSection
@@ -85,6 +93,32 @@ public struct SettingsView: View {
         .onDisappear {
             devicePollingTask?.cancel()
             devicePollingTask = nil
+        }
+    }
+
+    // MARK: - AI Providers
+
+    private var aiProvidersSection: some View {
+        Section {
+            NavigationLink {
+                LLMProvidersView(
+                    providerStore: llmProviderStore,
+                    llmClient: llmClient,
+                    onProvidersChanged: {
+                        onCredentialsChanged()
+                    }
+                )
+            } label: {
+                HStack {
+                    Label("AI Providers (BYOK / LAN)", systemImage: "cpu")
+                    Spacer()
+                    Text("\(llmProvidersCount)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            Text("Agent Models (Cloud BYOK & Tailscale / LAN)")
         }
     }
 
@@ -337,6 +371,7 @@ public struct SettingsView: View {
         do {
             sshKeys = try sshKeyManager.listKeys()
             accounts = try forgeAccountStore.listAccounts()
+            llmProvidersCount = try llmProviderStore.listProviders().count
             errorBanner = nil
         } catch {
             errorBanner = error.localizedDescription

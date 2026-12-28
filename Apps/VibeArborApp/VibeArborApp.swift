@@ -15,6 +15,13 @@ extension AppExtensionPoint {
         Scope(restriction: .application)
         UserInterface(false)
     }
+
+    @Definition
+    static var agentWorker: AppExtensionPoint {
+        Name("agent-worker")
+        Scope(restriction: .application)
+        UserInterface(false)
+    }
 }
 
 @main

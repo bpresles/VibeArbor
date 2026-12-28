@@ -3,6 +3,7 @@ import ExtensionFoundation
 import Foundation
 import os
 import VibeArborContracts
+import VibeArborCore
 import VibeArborRuntimeFFI
 
 @main
@@ -24,12 +25,13 @@ struct BunRuntimeWorkerExtension: AppExtension {
     }
 }
 
-/// Out-of-process XPC service bridging `VABunWorkerXPCProtocol` calls to `VibeArborRuntimeFFI`.
+/// Out-of-process XPC service bridging `VABunWorkerXPCProtocol` calls to `VibeArborJSRuntime` and `VibeArborRuntimeFFI`.
 final class BunWorkerXPCService: NSObject, BunWorkerXPCProtocol, @unchecked Sendable {
     private let serverLock = NSLock()
+    private let jsRuntime = VibeArborJSRuntime()
 
     func ping(reply: @escaping @Sendable (String, UInt64, Int32) -> Void) {
-        let version = String(cString: vibearbor_runtime_version())
+        let version = VibeArborJSRuntime.runtimeVersion
         let availableMemory = UInt64(os_proc_available_memory())
         let pid = getpid()
         reply(version, availableMemory, pid)
@@ -73,40 +75,8 @@ final class BunWorkerXPCService: NSObject, BunWorkerXPCProtocol, @unchecked Send
         env: [String: String],
         reply: @escaping @Sendable (Int32, String, String) -> Void
     ) {
-        _ = env // Reserved for upcoming M1 environment injection.
-
-        let duplicatedArgs: [UnsafeMutablePointer<CChar>] = argv.compactMap { strdup($0) }
-        defer {
-            for ptr in duplicatedArgs {
-                free(ptr)
-            }
-        }
-
-        let constArgs: [UnsafePointer<CChar>] = duplicatedArgs.map { UnsafePointer($0) }
-        let result: VibeArborCommandResult = if constArgs.isEmpty {
-            "".withCString { emptyCString in
-                var dummyArg = emptyCString
-                return cwd.withCString { cwdPtr in
-                    withUnsafePointer(to: &dummyArg) { argvPtr in
-                        vibearbor_runtime_exec(0, argvPtr, cwdPtr)
-                    }
-                }
-            }
-        } else {
-            constArgs.withUnsafeBufferPointer { buffer in
-                cwd.withCString { cwdPtr in
-                    // Safe: `constArgs` is non-empty, so `buffer.baseAddress` is guaranteed non-nil.
-                    vibearbor_runtime_exec(Int32(constArgs.count), buffer.baseAddress!, cwdPtr)
-                }
-            }
-        }
-        defer {
-            vibearbor_command_result_free(result)
-        }
-
-        let stdout = result.stdout_utf8.map { String(cString: $0) } ?? ""
-        let stderr = result.stderr_utf8.map { String(cString: $0) } ?? ""
-        reply(result.exit_code, stdout, stderr)
+        let result = jsRuntime.execute(argv: argv, cwd: cwd, env: env)
+        reply(result.exitCode, result.stdout, result.stderr)
     }
 
 #if DEBUG
