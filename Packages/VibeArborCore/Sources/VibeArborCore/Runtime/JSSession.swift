@@ -6,11 +6,11 @@ import VibeArborContracts
 
 // MARK: - Sandbox Policy
 
-enum SandboxError: Error, LocalizedError, Sendable, Equatable {
+public enum SandboxError: Error, LocalizedError, Sendable, Equatable {
     case protectedDatabasePath(String)
     case outsideSandbox(String)
 
-    var errorDescription: String? {
+    public var errorDescription: String? {
         switch self {
         case let .protectedDatabasePath(path):
             return "sandbox error: access to protected database path '\(path)' is denied"
@@ -20,14 +20,14 @@ enum SandboxError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
-struct SandboxPolicy: Sendable {
-    let resolvedRoot: String
+public struct SandboxPolicy: Sendable {
+    public let resolvedRoot: String
 
-    init(sandboxRoot: String) {
+    public init(sandboxRoot: String) {
         self.resolvedRoot = (try? Self.normalize(sandboxRoot)) ?? "/"
     }
 
-    func resolvePath(_ path: String, relativeTo cwd: String) -> Result<String, SandboxError> {
+    public func resolvePath(_ path: String, relativeTo cwd: String) -> Result<String, SandboxError> {
         let candidate: String
         if (path as NSString).isAbsolutePath {
             candidate = path
@@ -53,9 +53,117 @@ struct SandboxPolicy: Sendable {
         return .success(normalized)
     }
 
+    /// Resolves a Vercel-style `/api/...` route strictly inside `<rootPath>/api`, enforcing
+    /// symlink containment via `SandboxPolicy`, rejecting dotfile segments on both raw/decoded
+    /// and canonicalized paths, and rejecting `.env`, `.env.*`, `.git`, and `VibeArborInternal.noindex/db/`.
+    public static func resolveConfinedAPIFile(for urlPath: String, rootPath: String) -> String? {
+        guard !urlPath.isEmpty,
+              !urlPath.contains("\0"),
+              !urlPath.contains("\\"),
+              !TailwindCompilerHost.containsDeniedPathPattern(urlPath)
+        else {
+            return nil
+        }
+        if let decodedURL = urlPath.removingPercentEncoding {
+            guard !decodedURL.contains("\0"),
+                  !decodedURL.contains("\\"),
+                  !TailwindCompilerHost.containsDeniedPathPattern(decodedURL)
+            else {
+                return nil
+            }
+        }
+
+        let rootPolicy = SandboxPolicy(sandboxRoot: rootPath)
+        guard case let .success(apiRoot) = rootPolicy.resolvePath("api", relativeTo: rootPath),
+              !TailwindCompilerHost.containsDeniedPathPattern(apiRoot)
+        else {
+            return nil
+        }
+
+        var isAPIDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: apiRoot, isDirectory: &isAPIDir), isAPIDir.boolValue else {
+            return nil
+        }
+
+        var trimmed = urlPath
+        if trimmed == "/api" {
+            trimmed = "index"
+        } else if trimmed.hasPrefix("/api/") {
+            trimmed = String(trimmed.dropFirst("/api/".count))
+        } else {
+            return nil
+        }
+
+        while trimmed.hasPrefix("/") {
+            trimmed.removeFirst()
+        }
+        if trimmed.isEmpty {
+            trimmed = "index"
+        }
+
+        let rawSegments = trimmed.split(separator: "/").map(String.init)
+        guard !rawSegments.isEmpty,
+              !rawSegments.contains(where: { $0.hasPrefix(".") })
+        else {
+            return nil
+        }
+        if let decodedTrimmed = trimmed.removingPercentEncoding {
+            let decodedSegments = decodedTrimmed.split(separator: "/").map(String.init)
+            guard !decodedSegments.contains(where: { $0.hasPrefix(".") }) else {
+                return nil
+            }
+        }
+
+        let baseRel = rawSegments.joined(separator: "/")
+        let extensions = ["ts", "js", "mts", "mjs", "cjs"]
+        var candidates: [String] = []
+        let lastSeg = rawSegments.last ?? ""
+        if lastSeg.contains(".") {
+            candidates.append(baseRel)
+        } else {
+            for ext in extensions {
+                candidates.append("\(baseRel).\(ext)")
+            }
+            for ext in extensions {
+                candidates.append("\(baseRel)/index.\(ext)")
+            }
+        }
+
+        let apiPolicy = SandboxPolicy(sandboxRoot: apiRoot)
+        for rel in candidates {
+            guard !TailwindCompilerHost.containsDeniedPathPattern(rel),
+                  case let .success(canonical) = apiPolicy.resolvePath(rel, relativeTo: apiRoot),
+                  !TailwindCompilerHost.containsDeniedPathPattern(canonical)
+            else {
+                continue
+            }
+
+            let canonicalRel: String
+            if canonical == apiRoot {
+                canonicalRel = ""
+            } else if canonical.hasPrefix(apiRoot + "/") {
+                canonicalRel = String(canonical.dropFirst(apiRoot.count + 1))
+            } else {
+                continue
+            }
+            let canonicalSegments = canonicalRel.split(separator: "/").map(String.init)
+            guard !canonicalSegments.isEmpty,
+                  !canonicalSegments.contains(where: { $0.hasPrefix(".") })
+            else {
+                continue
+            }
+
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: canonical, isDirectory: &isDir), !isDir.boolValue {
+                return canonical
+            }
+        }
+        return nil
+    }
+
     /// Walks path components left-to-right from root, resolving every existing symlink prefix
     /// before interpreting `..` or appending non-existent leaf components.
-    static func normalize(_ rawPath: String) throws -> String {
+    public static func normalize(_ rawPath: String) throws -> String {
         var queue = rawPath
             .split(separator: "/", omittingEmptySubsequences: true)
             .map(String.init)

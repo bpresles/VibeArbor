@@ -48,6 +48,9 @@ public struct InternalCLIRouter: Sendable {
     private static let tasksSubcommands: Set<String> = [
         "list", "create", "update",
     ]
+    private static let devServerSubcommands: Set<String> = [
+        "status", "start", "stop", "logs",
+    ]
 
     private let appGroupContainer: AppGroupContainer
     private let sshKeyManager: SSHKeyManager
@@ -62,6 +65,7 @@ public struct InternalCLIRouter: Sendable {
     private let sessionsHandler: CommandHandler
     private let snapshotHandler: CommandHandler
     private let notificationsHandler: CommandHandler
+    private let devServerHandler: CommandHandler
 
     public init(
         appGroupContainer: AppGroupContainer = AppGroupContainer(),
@@ -92,6 +96,15 @@ public struct InternalCLIRouter: Sendable {
         },
         notificationsHandler: @escaping CommandHandler = { args, cwd in
             InternalCLIRouter.defaultUnconfiguredResult(domain: "notifications", args: args, cwd: cwd)
+        },
+        devServerHandler: @escaping CommandHandler = { args, cwd in
+            let action = args.first?.lowercased() ?? "status"
+            return ShellExecutionResult(
+                exitCode: 1,
+                stdout: "",
+                stderr: "Dev server coordinator unavailable for '\(action)'.\n",
+                updatedCwd: cwd
+            )
         }
     ) {
         self.appGroupContainer = appGroupContainer
@@ -107,6 +120,7 @@ public struct InternalCLIRouter: Sendable {
         self.sessionsHandler = sessionsHandler
         self.snapshotHandler = snapshotHandler
         self.notificationsHandler = notificationsHandler
+        self.devServerHandler = devServerHandler
     }
 
     public static func handlesCommand(_ commandName: String) -> Bool {
@@ -278,6 +292,17 @@ public struct InternalCLIRouter: Sendable {
                 handler: tasksHandler
             )
 
+        case "dev-server":
+            return await dispatchSubcommand(
+                invokedName: invokedName,
+                domain: "dev-server",
+                allowedActions: Self.devServerSubcommands,
+                args: remainingArgs,
+                cwd: cwd,
+                defaultAction: "status",
+                handler: devServerHandler
+            )
+
         default:
             return ShellExecutionResult(
                 exitCode: 2,
@@ -445,6 +470,7 @@ public struct InternalCLIRouter: Sendable {
           \(command) browser <list|open|navigate|console|network|eval|screenshot>
           \(command) pages <list|publish>
           \(command) tasks <list|create|update>
+          \(command) dev-server <status|start|stop|logs>
         """ + "\n"
     }
 }

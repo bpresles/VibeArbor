@@ -281,6 +281,7 @@ struct RootIDEView: View {
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
             case .background:
+                bunWorkerHost.setDevServerWatcherPaused(true)
                 backgroundRunGuardian.handleSceneDidEnterBackground()
                 #if os(iOS)
                 Task { @MainActor in
@@ -310,6 +311,7 @@ struct RootIDEView: View {
                 }
                 #endif
             case .active:
+                bunWorkerHost.setDevServerWatcherPaused(false)
                 backgroundRunGuardian.handleSceneDidBecomeActive()
                 Task {
                     await entitlementGate.refreshEntitlements()
@@ -338,8 +340,13 @@ struct RootIDEView: View {
             entitlementExpiryTask = nil
             multiSceneSyncCoordinator.stopObserving()
         }
-        .onChange(of: selectedWorkspacePath) { _, newPath in
+        .onChange(of: selectedWorkspacePath) { oldPath, newPath in
             reloadDetectedPorts(for: newPath)
+            if !oldPath.isEmpty, !newPath.isEmpty, oldPath != newPath, bunWorkerHost.boundServerPort != nil {
+                Task {
+                    await bunWorkerHost.stopDevServer()
+                }
+            }
             #if os(iOS)
             Task {
                 await ompHost.rehydrateWorkspace(worktreeRoot: newPath)
@@ -696,7 +703,23 @@ struct RootIDEView: View {
                 title: "Browser",
                 initialURLString: currentLoopbackURL?.absoluteString ?? defaultDetectedPreviewURLString,
                 detectedPorts: detectedPorts,
-                browserBridge: browserBridge
+                browserBridge: browserBridge,
+                devServerStatus: bunWorkerHost.devServerStatus,
+                onToggleDevServerLAN: { allowLAN in
+                    Task { @MainActor in
+                        await restartDevServerWithLAN(allowLAN)
+                    }
+                },
+                onStopDevServer: {
+                    Task { @MainActor in
+                        await bunWorkerHost.stopDevServer()
+                    }
+                },
+                onReloadDevServer: {
+                    Task { @MainActor in
+                        await reloadActiveDevServer()
+                    }
+                }
             )
 
         case .pages:
@@ -753,7 +776,23 @@ struct RootIDEView: View {
                 initialURLString: descriptor.urlString ?? currentLoopbackURL?.absoluteString ?? defaultDetectedPreviewURLString,
                 detectedPorts: detectedPorts,
                 allowLAN: descriptor.allowLAN,
-                browserBridge: browserBridge
+                browserBridge: browserBridge,
+                devServerStatus: bunWorkerHost.devServerStatus,
+                onToggleDevServerLAN: { allowLAN in
+                    Task { @MainActor in
+                        await restartDevServerWithLAN(allowLAN)
+                    }
+                },
+                onStopDevServer: {
+                    Task { @MainActor in
+                        await bunWorkerHost.stopDevServer()
+                    }
+                },
+                onReloadDevServer: {
+                    Task { @MainActor in
+                        await reloadActiveDevServer()
+                    }
+                }
             )
 
         case .pages:
@@ -916,6 +955,11 @@ struct RootIDEView: View {
                 }
                 try content.write(toFile: filePath, atomically: true, encoding: .utf8)
                 await fileProviderSyncNotifier.scheduleWorkingSetSignal()
+                if bunWorkerHost.boundServerPort != nil {
+                    Task {
+                        _ = await bunWorkerHost.notifyFilesChanged(paths: [filePath])
+                    }
+                }
             }
         )
     }
@@ -1395,6 +1439,9 @@ struct RootIDEView: View {
             },
             notificationsHandler: { args, cwd in
                 await self.handleNotificationsCLI(args: args, cwd: cwd)
+            },
+            devServerHandler: { args, cwd in
+                await self.handleDevServerCLI(args: args, cwd: cwd)
             }
         )
         internalCLIRouter = cliRouter
@@ -1675,6 +1722,12 @@ struct RootIDEView: View {
         }
         ompHost.canMutateWorktreeProvider = { [entitlementGate] in
             entitlementGate.canMutate && entitlementGate.canExecute
+        }
+        ompHost.vfsBridge.onFilesMutated = { [bunWorkerHost] paths in
+            Task { @MainActor in
+                guard bunWorkerHost.boundServerPort != nil else { return }
+                _ = await bunWorkerHost.notifyFilesChanged(paths: paths)
+            }
         }
         ompHost.workspaceFileListProvider = { worktreeRoot in
             let validatedRoot = await MainActor.run {
@@ -4344,6 +4397,218 @@ struct RootIDEView: View {
         let body = rest.count >= 2 ? rest.dropFirst().joined(separator: " ") : "VibeArbor notification"
         await backgroundRunGuardian.notifyAgentCompleted(workspaceName: title, summary: body)
         return ShellExecutionResult(exitCode: 0, stdout: "Scheduled notification for '\(title)': \(body)\n", stderr: "", updatedCwd: cwd)
+    }
+
+    private func handleDevServerCLI(args: [String], cwd: String) async -> ShellExecutionResult {
+        let action = args.first?.lowercased() ?? "status"
+        let rest = Array(args.dropFirst())
+
+        switch action {
+        case "status":
+            _ = await bunWorkerHost.refreshDevServerStatus()
+            let status = await MainActor.run { bunWorkerHost.devServerStatus }
+            guard let status, status.running else {
+                let errDetail = status?.lastError.map { " | lastError=\($0)" } ?? ""
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "Dev server: stopped\(errDetail)\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            }
+            var lines = [
+                "Dev server: running",
+                "  port: \(status.port)",
+                "  local: \(status.urlString ?? "http://127.0.0.1:\(status.port)")",
+                "  allowLAN: \(status.allowLAN)",
+                "  hmrClients: \(status.hmrClientCount)",
+                "  root: \(status.rootPath)",
+            ]
+            if let lan = status.lanURLString {
+                lines.append("  network: \(lan)")
+            }
+            return ShellExecutionResult(
+                exitCode: 0,
+                stdout: lines.joined(separator: "\n") + "\n",
+                stderr: "",
+                updatedCwd: cwd
+            )
+
+        case "start":
+            let canExecute = await MainActor.run { entitlementGate.canExecute }
+            guard canExecute else {
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: Self.readOnlyExecuteMessage, updatedCwd: cwd)
+            }
+
+            var requestedPort: UInt16 = 5173
+            var allowLAN = false
+            var requestedRoot: String?
+            var idx = 0
+            while idx < rest.count {
+                let arg = rest[idx]
+                if (arg == "--port" || arg == "-p"), idx + 1 < rest.count {
+                    if let parsed = UInt16(rest[idx + 1]) {
+                        requestedPort = parsed
+                    } else {
+                        return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Invalid port '\(rest[idx + 1])'\n", updatedCwd: cwd)
+                    }
+                    idx += 2
+                    continue
+                }
+                if arg.hasPrefix("--port=") {
+                    let raw = String(arg.dropFirst("--port=".count))
+                    guard let parsed = UInt16(raw) else {
+                        return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Invalid port '\(raw)'\n", updatedCwd: cwd)
+                    }
+                    requestedPort = parsed
+                    idx += 1
+                    continue
+                }
+                if arg == "--lan" || arg == "--host" {
+                    if arg == "--host", idx + 1 < rest.count, !rest[idx + 1].hasPrefix("-") {
+                        let val = rest[idx + 1].lowercased()
+                        allowLAN = (val == "0.0.0.0" || val == "true" || val == "::")
+                        idx += 2
+                        continue
+                    }
+                    allowLAN = true
+                    idx += 1
+                    continue
+                }
+                if arg.hasPrefix("--host=") {
+                    let val = String(arg.dropFirst("--host=".count)).lowercased()
+                    allowLAN = (val.isEmpty || val == "0.0.0.0" || val == "true" || val == "::")
+                    idx += 1
+                    continue
+                }
+                if (arg == "--root" || arg == "--cwd"), idx + 1 < rest.count {
+                    requestedRoot = rest[idx + 1]
+                    idx += 2
+                    continue
+                }
+                if arg.hasPrefix("--root=") {
+                    requestedRoot = String(arg.dropFirst("--root=".count))
+                    idx += 1
+                    continue
+                }
+                if arg.hasPrefix("--cwd=") {
+                    requestedRoot = String(arg.dropFirst("--cwd=".count))
+                    idx += 1
+                    continue
+                }
+                idx += 1
+            }
+
+            let rawRoot = await MainActor.run { () -> String in
+                if let requestedRoot, !requestedRoot.isEmpty {
+                    return (requestedRoot as NSString).isAbsolutePath
+                        ? requestedRoot
+                        : (cwd as NSString).appendingPathComponent(requestedRoot)
+                }
+                return !selectedWorkspacePath.isEmpty ? selectedWorkspacePath : cwd
+            }
+
+            let resolvedURL = URL(fileURLWithPath: rawRoot).resolvingSymlinksInPath().standardizedFileURL
+            let appGroupPath = appGroupContainer.rootURL.resolvingSymlinksInPath().standardizedFileURL.path
+            let lowerPath = resolvedURL.path.lowercased()
+            guard (resolvedURL.path == appGroupPath || resolvedURL.path.hasPrefix(appGroupPath + "/")),
+                  !lowerPath.contains("/vibearborinternal.noindex/db")
+            else {
+                return ShellExecutionResult(
+                    exitCode: 1,
+                    stdout: "",
+                    stderr: "Sandbox error: dev server root '\(rawRoot)' must reside inside the workspace container.\n",
+                    updatedCwd: cwd
+                )
+            }
+
+            await bunWorkerHost.ensureWorkerRunning()
+            let config = await MainActor.run {
+                makeDevServerConfig(rootPath: resolvedURL.path, port: requestedPort, allowLAN: allowLAN)
+            }
+            guard let status = await bunWorkerHost.startDevServer(config: config), status.running else {
+                let err = await MainActor.run { bunWorkerHost.devServerStatus?.lastError } ?? "Failed to start dev server."
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "\(err)\n", updatedCwd: cwd)
+            }
+            var out = "Dev server started at \(status.urlString ?? "http://127.0.0.1:\(status.port)")\n"
+            if let lanURL = status.lanURLString {
+                out += "LAN URL: \(lanURL)\n"
+            }
+            return ShellExecutionResult(exitCode: 0, stdout: out, stderr: "", updatedCwd: cwd)
+
+        case "stop":
+            let canExecute = await MainActor.run { entitlementGate.canExecute }
+            guard canExecute else {
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: Self.readOnlyExecuteMessage, updatedCwd: cwd)
+            }
+            await bunWorkerHost.stopDevServer()
+            return ShellExecutionResult(exitCode: 0, stdout: "Dev server stopped.\n", stderr: "", updatedCwd: cwd)
+
+        case "logs":
+            let (status, logs) = await MainActor.run {
+                (bunWorkerHost.devServerStatus, Array(bunWorkerHost.eventLogs.suffix(80)))
+            }
+            var lines: [String] = []
+            if let status {
+                lines.append("Status: \(status.running ? "running on :\(status.port)" : "stopped")")
+            }
+            if logs.isEmpty {
+                lines.append("(no worker logs recorded)")
+            } else {
+                lines.append(contentsOf: logs)
+            }
+            return ShellExecutionResult(
+                exitCode: 0,
+                stdout: lines.joined(separator: "\n") + "\n",
+                stderr: "",
+                updatedCwd: cwd
+            )
+
+        default:
+            return ShellExecutionResult(
+                exitCode: 2,
+                stdout: "",
+                stderr: "Usage: dev-server <status|start|stop|logs>\n",
+                updatedCwd: cwd
+            )
+        }
+    }
+
+    @MainActor
+    private func makeDevServerConfig(rootPath: String, port: UInt16, allowLAN: Bool) -> DevServerConfig {
+        let dotEnv = PackageScriptParser.loadDotEnv(rootPath: rootPath)
+        let publicCandidate = (rootPath as NSString).appendingPathComponent("public")
+        var isPublicDir: ObjCBool = false
+        let publicDir = (FileManager.default.fileExists(atPath: publicCandidate, isDirectory: &isPublicDir) && isPublicDir.boolValue)
+            ? publicCandidate
+            : nil
+        return DevServerConfig(
+            rootPath: rootPath,
+            port: port,
+            allowLAN: allowLAN,
+            publicDir: publicDir,
+            workspaceRoots: [rootPath],
+            defines: dotEnv.browserDefines
+        )
+    }
+
+    @MainActor
+    private func restartDevServerWithLAN(_ allowLAN: Bool) async {
+        let currentStatus = bunWorkerHost.devServerStatus
+        let rootPath = (currentStatus?.rootPath.isEmpty == false ? currentStatus?.rootPath : nil) ?? selectedWorkspacePath
+        guard !rootPath.isEmpty else { return }
+        let port = currentStatus?.port ?? bunWorkerHost.boundServerPort ?? 5173
+        await bunWorkerHost.ensureWorkerRunning()
+        let config = makeDevServerConfig(rootPath: rootPath, port: port, allowLAN: allowLAN)
+        _ = await bunWorkerHost.startDevServer(config: config)
+    }
+
+    @MainActor
+    private func reloadActiveDevServer() async {
+        let rootPath = bunWorkerHost.devServerStatus?.rootPath ?? selectedWorkspacePath
+        guard !rootPath.isEmpty, bunWorkerHost.boundServerPort != nil else { return }
+        let indexPath = (rootPath as NSString).appendingPathComponent("index.html")
+        _ = await bunWorkerHost.notifyFilesChanged(paths: [indexPath])
     }
 
     // MARK: - M1 Automated Simulator Smoke Hook

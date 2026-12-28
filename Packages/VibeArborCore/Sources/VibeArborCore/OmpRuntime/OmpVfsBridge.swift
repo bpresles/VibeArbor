@@ -219,12 +219,41 @@ public final class OmpVfsBridge: @unchecked Sendable {
     public let containment: OmpPathContainment
     private let permissionPolicy: ACPPermissionPolicy
 
+    private let mutationLock = NSLock()
+    private var _onFilesMutated: (@Sendable ([String]) -> Void)?
+    private var pendingMutatedPaths: [String] = []
+    private var pendingMutatedPathSet: Set<String> = []
+    private var mutationDebounceWorkItem: DispatchWorkItem?
+    private var mutationDebounceGeneration: UInt64 = 0
+    private let mutationDebounceQueue = DispatchQueue(label: "app.vibearbor.omp.vfs.mutation-debounce")
+
+    /// Optional callback invoked with 150 ms debounced, batched absolute paths whenever OMP mutates
+    /// (writes, appends, creates, renames, or deletes) files/directories inside the workspace.
+    public var onFilesMutated: (@Sendable ([String]) -> Void)? {
+        get {
+            mutationLock.withLock { _onFilesMutated }
+        }
+        set {
+            mutationLock.withLock {
+                _onFilesMutated = newValue
+                if newValue == nil {
+                    mutationDebounceGeneration &+= 1
+                    mutationDebounceWorkItem?.cancel()
+                    mutationDebounceWorkItem = nil
+                    pendingMutatedPaths.removeAll()
+                    pendingMutatedPathSet.removeAll()
+                }
+            }
+        }
+    }
+
     public init(
         appGroupContainer: AppGroupContainer = AppGroupContainer(),
         ompConfigRoot: URL? = nil,
         allowedWorktreeRoots: [URL]? = nil,
         protectedDBURL: URL? = nil,
-        bridgeToken: String? = nil
+        bridgeToken: String? = nil,
+        onFilesMutated: (@Sendable ([String]) -> Void)? = nil
     ) {
         let layout = appGroupContainer.layoutURLs()
         let rawOmpRoot = ompConfigRoot ?? layout.internalRoot.appendingPathComponent("omp", isDirectory: true)
@@ -244,6 +273,17 @@ public final class OmpVfsBridge: @unchecked Sendable {
             self.bridgeToken = bridgeToken
         } else {
             self.bridgeToken = Self.generateBridgeToken()
+        }
+        self._onFilesMutated = onFilesMutated
+    }
+
+    deinit {
+        mutationLock.withLock {
+            mutationDebounceGeneration &+= 1
+            mutationDebounceWorkItem?.cancel()
+            mutationDebounceWorkItem = nil
+            pendingMutatedPaths.removeAll()
+            pendingMutatedPathSet.removeAll()
         }
     }
 
@@ -424,6 +464,9 @@ public final class OmpVfsBridge: @unchecked Sendable {
             }
             guard Darwin.unlink(symlinkTarget.url.path) == 0 else {
                 return posixErrorPayload(errnoCode: errno, path: symlinkTarget.url.path)
+            }
+            if symlinkTarget.rootKind == .worktree {
+                recordWorkspaceMutation([symlinkTarget.url.path])
             }
             return ["ok": true]
         }
@@ -771,6 +814,9 @@ public final class OmpVfsBridge: @unchecked Sendable {
             } else {
                 try data.write(to: rechecked.url, options: .atomic)
             }
+            if rechecked.rootKind == .worktree {
+                recordWorkspaceMutation([rechecked.url.path])
+            }
             return [
                 "ok": true,
                 "path": rechecked.url.path,
@@ -809,6 +855,9 @@ public final class OmpVfsBridge: @unchecked Sendable {
             return errorPayload(code: "EACCES", message: "Containment re-check failed after mkdir.", denied: true)
         }
 
+        if resolved.rootKind == .worktree {
+            recordWorkspaceMutation([resolved.url.path])
+        }
         return [
             "ok": true,
             "path": resolved.url.path,
@@ -877,6 +926,17 @@ public final class OmpVfsBridge: @unchecked Sendable {
             return posixErrorPayload(errnoCode: errno, path: source.url.path)
         }
 
+        var mutated: [String] = []
+        if source.rootKind == .worktree {
+            mutated.append(source.url.path)
+        }
+        if destination.rootKind == .worktree {
+            mutated.append(destination.url.path)
+        }
+        if !mutated.isEmpty {
+            recordWorkspaceMutation(mutated)
+        }
+
         return [
             "ok": true,
             "oldPath": source.url.path,
@@ -908,6 +968,9 @@ public final class OmpVfsBridge: @unchecked Sendable {
             guard Darwin.unlink(resolved.url.path) == 0 else {
                 return posixErrorPayload(errnoCode: errno, path: resolved.url.path)
             }
+            if resolved.rootKind == .worktree {
+                recordWorkspaceMutation([resolved.url.path])
+            }
             return ["ok": true]
         }
 
@@ -920,9 +983,47 @@ public final class OmpVfsBridge: @unchecked Sendable {
 
         do {
             try FileManager.default.removeItem(at: resolved.url)
+            if resolved.rootKind == .worktree {
+                recordWorkspaceMutation([resolved.url.path])
+            }
             return ["ok": true]
         } catch {
             return errorPayload(code: "EIO", message: error.localizedDescription)
+        }
+    }
+
+    private func recordWorkspaceMutation(_ paths: [String]) {
+        let cleaned = paths.filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else { return }
+
+        mutationLock.withLock {
+            guard _onFilesMutated != nil else { return }
+            for path in cleaned where !pendingMutatedPathSet.contains(path) {
+                pendingMutatedPathSet.insert(path)
+                pendingMutatedPaths.append(path)
+            }
+            mutationDebounceWorkItem?.cancel()
+            mutationDebounceGeneration &+= 1
+            let gen = mutationDebounceGeneration
+            let workItem = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                let (callback, batch): ((@Sendable ([String]) -> Void)?, [String]) = self.mutationLock.withLock {
+                    guard gen == self.mutationDebounceGeneration else {
+                        return (nil, [])
+                    }
+                    let cb = self._onFilesMutated
+                    let items = self.pendingMutatedPaths
+                    self.pendingMutatedPaths.removeAll()
+                    self.pendingMutatedPathSet.removeAll()
+                    self.mutationDebounceWorkItem = nil
+                    return (cb, items)
+                }
+                if !batch.isEmpty {
+                    callback?(batch)
+                }
+            }
+            mutationDebounceWorkItem = workItem
+            mutationDebounceQueue.asyncAfter(deadline: .now() + .milliseconds(150), execute: workItem)
         }
     }
 

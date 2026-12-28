@@ -49,6 +49,10 @@ public struct EnhancedBrowserPaneView: View {
     private let detectedPorts: [PortConfig]
     private let browserBridge: BrowserBridge
     private let onAllowLANChanged: @MainActor (Bool) -> Void
+    private let devServerStatus: DevServerStatus?
+    private let onToggleDevServerLAN: (@Sendable (Bool) -> Void)?
+    private let onStopDevServer: (@Sendable () -> Void)?
+    private let onReloadDevServer: (@Sendable () -> Void)?
 
     @State private var urlInput: String
     @State private var activeURL: URL
@@ -79,7 +83,11 @@ public struct EnhancedBrowserPaneView: View {
         detectedPorts: [PortConfig] = [],
         allowLAN: Bool = false,
         browserBridge: BrowserBridge,
-        onAllowLANChanged: @escaping @MainActor (Bool) -> Void = { _ in }
+        onAllowLANChanged: @escaping @MainActor (Bool) -> Void = { _ in },
+        devServerStatus: DevServerStatus? = nil,
+        onToggleDevServerLAN: (@Sendable (Bool) -> Void)? = nil,
+        onStopDevServer: (@Sendable () -> Void)? = nil,
+        onReloadDevServer: (@Sendable () -> Void)? = nil
     ) {
         self.paneID = paneID
         self.workspaceID = workspaceID
@@ -87,17 +95,25 @@ public struct EnhancedBrowserPaneView: View {
         self.detectedPorts = detectedPorts
         self.browserBridge = browserBridge
         self.onAllowLANChanged = onAllowLANChanged
+        self.devServerStatus = devServerStatus
+        self.onToggleDevServerLAN = onToggleDevServerLAN
+        self.onStopDevServer = onStopDevServer
+        self.onReloadDevServer = onReloadDevServer
 
         let resolvedInitial = (try? BrowserURLPolicy.validateAndNormalize(initialURLString))
             ?? URL(string: "about:blank")!
         self._urlInput = State(initialValue: resolvedInitial.absoluteString)
         self._activeURL = State(initialValue: resolvedInitial)
-        self._allowLAN = State(initialValue: allowLAN)
+        let initialAllowLAN = allowLAN || (devServerStatus?.running == true && devServerStatus?.allowLAN == true)
+        self._allowLAN = State(initialValue: initialAllowLAN)
     }
 
     public var body: some View {
         VStack(spacing: 0) {
             browserToolbar
+            if let devServerStatus, devServerStatus.running {
+                devServerStatusPillBar(devServerStatus)
+            }
             if allowLAN {
                 lanWarningBanner
             }
@@ -114,6 +130,13 @@ public struct EnhancedBrowserPaneView: View {
             }
         }
         .background(Self.primaryBackground)
+        .onChange(of: devServerStatus?.allowLAN) { _, newAllowLAN in
+            guard let newAllowLAN, newAllowLAN != allowLAN else { return }
+            allowLAN = newAllowLAN
+            currentLANAddress = LocalNetworkAddressResolver.currentIPv4Address()
+            try? browserBridge.setAllowLAN(workspaceID: workspaceID, paneID: paneID, allowLAN: newAllowLAN)
+            onAllowLANChanged(newAllowLAN)
+        }
     }
 
     // MARK: - Top IDE Browser Chrome
@@ -302,6 +325,106 @@ public struct EnhancedBrowserPaneView: View {
         .tint(isDevToolsExpanded ? .accentColor : .secondary)
         .controlSize(.small)
         .help("Toggle Mini-DevTools")
+    }
+
+    private func devServerStatusPillBar(_ status: DevServerStatus) -> some View {
+        let lanDisplayURL = status.lanURLString
+            ?? LocalNetworkAddressResolver.previewURL(
+                port: status.port,
+                allowLAN: true,
+                lanAddress: currentLANAddress ?? "0.0.0.0"
+            )
+
+        return HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(Color.green)
+                    .frame(width: 7, height: 7)
+                Text(":\(status.port)")
+                    .font(.caption.monospaced().weight(.semibold))
+                    .foregroundStyle(.primary)
+
+                Divider()
+                    .frame(height: 12)
+
+                Button {
+                    let nextLAN = !status.allowLAN
+                    currentLANAddress = LocalNetworkAddressResolver.currentIPv4Address()
+                    allowLAN = nextLAN
+                    try? browserBridge.setAllowLAN(workspaceID: workspaceID, paneID: paneID, allowLAN: nextLAN)
+                    onAllowLANChanged(nextLAN)
+                    onToggleDevServerLAN?(nextLAN)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: status.allowLAN ? "wifi" : "lock.shield")
+                            .font(.caption2)
+                        Text(status.allowLAN ? lanDisplayURL : "LAN Off")
+                            .font(.caption2.monospaced())
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        (status.allowLAN ? Color.orange.opacity(0.16) : Self.tertiaryBackground),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(status.allowLAN ? Color.orange : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(status.allowLAN ? "Disable Dev Server LAN" : "Enable Dev Server LAN")
+                .help(status.allowLAN ? "Reachable on LAN at \(lanDisplayURL). Tap to restrict to 127.0.0.1." : "Loopback only. Tap to expose dev server on LAN.")
+
+                Button {
+                    statusErrorMessage = nil
+                    reloadToken &+= 1
+                    onReloadDevServer?()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption2.weight(.semibold))
+                        .padding(4)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("Reload Dev Server")
+                .help("Reload Dev Server")
+
+                Button {
+                    onStopDevServer?()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 9))
+                        Text("Stop")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.red.opacity(0.14), in: Capsule())
+                    .foregroundStyle(.red)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Stop Dev Server")
+                .help("Stop Dev Server")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(Self.primaryBackground, in: Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(Color.secondary.opacity(0.22), lineWidth: 1)
+            )
+
+            if status.hmrClientCount > 0 {
+                Text("\(status.hmrClientCount) HMR")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Self.secondaryBackground)
     }
 
     private var lanWarningBanner: some View {

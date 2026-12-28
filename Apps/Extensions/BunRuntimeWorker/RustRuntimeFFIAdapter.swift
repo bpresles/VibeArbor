@@ -1,9 +1,10 @@
+import Darwin
 import Foundation
 import VibeArborContracts
 import VibeArborCore
 import VibeArborRuntimeFFI
 
-/// In-process Rust (`oxc`, `oxc_resolver`, `tar`/`flate2`, Tailwind scanner) FFI adapter for `BunRuntimeWorker`.
+/// In-process Rust (`oxc`, `oxc_resolver`, `tar`/`flate2`, Tailwind scanner, Vite/Bun dev server) FFI adapter for `BunRuntimeWorker`.
 struct RustRuntimeFFIAdapter: JSModuleCompiling, TailwindCandidateScanning, PackageArchiveExtracting, Sendable {
     func transform(
         source: String,
@@ -74,11 +75,138 @@ struct RustRuntimeFFIAdapter: JSModuleCompiling, TailwindCandidateScanning, Pack
     }
 
     func prebundleDeps(options: PrebundleOptions) -> PrebundleReport {
-        _ = options
-        return PrebundleReport(
-            exitCode: 1,
-            error: "Dependency prebundling is not yet implemented (scheduled for M8.3)."
+        prebundleDeps(options: options, workspaceRoots: [], tsconfigPath: nil, force: nil)
+    }
+
+    func prebundleDeps(
+        options: PrebundleOptions,
+        workspaceRoots: [String],
+        tsconfigPath: String?,
+        force: Bool? = nil
+    ) -> PrebundleReport {
+        let optionsJSON = Self.encodePrebundleOptions(
+            options,
+            workspaceRoots: workspaceRoots,
+            tsconfigPath: tsconfigPath,
+            force: force
         )
+        var reportPtr: UnsafeMutablePointer<CChar>?
+        let exitCode: Int32 = options.projectRoot.withCString { rootPtr in
+            options.outDir.withCString { outPtr in
+                Self.withOptionalCString(optionsJSON) { optPtr in
+                    vibearbor_runtime_prebundle_deps(rootPtr, outPtr, optPtr, &reportPtr)
+                }
+            }
+        }
+        defer {
+            vibearbor_runtime_string_free(reportPtr)
+        }
+
+        if let reportPtr {
+            let reportString = String(cString: reportPtr)
+            if let data = reportString.data(using: .utf8),
+               let report = try? JSONDecoder().decode(FFIPrebundleReport.self, from: data)
+            {
+                var bundledFiles = (report.optimized?.values.map(\.file) ?? []).sorted()
+                if let sharedFile = report.sharedFile,
+                   !sharedFile.isEmpty,
+                   !bundledFiles.contains(sharedFile)
+                {
+                    bundledFiles.append(sharedFile)
+                }
+                let errorMessage: String? = {
+                    if let err = report.error, !err.isEmpty {
+                        return err
+                    }
+                    if exitCode != 0 {
+                        return "vibearbor_runtime_prebundle_deps failed with code \(exitCode)"
+                    }
+                    return nil
+                }()
+                return PrebundleReport(
+                    exitCode: exitCode,
+                    bundledFiles: bundledFiles,
+                    depHash: report.hash,
+                    metadataJSON: reportString,
+                    warnings: report.warnings ?? [],
+                    error: errorMessage
+                )
+            }
+            if exitCode != 0 {
+                return PrebundleReport(
+                    exitCode: exitCode,
+                    error: reportString
+                )
+            }
+        }
+
+        return PrebundleReport(
+            exitCode: exitCode,
+            error: exitCode == 0 ? nil : "vibearbor_runtime_prebundle_deps failed with code \(exitCode)"
+        )
+    }
+
+    func startDevServer(
+        configJSON: String,
+        dynamicCallback: VibeArborDynamicRequestCallback?,
+        contextPointer: UnsafeMutableRawPointer?
+    ) -> (boundPort: UInt16, error: String?) {
+        var boundPort: UInt16 = 0
+        var errorPtr: UnsafeMutablePointer<CChar>?
+        let freeCallback: VibeArborMemoryFreeFn? = dynamicCallback != nil ? { ptr in
+            Darwin.free(ptr)
+        } : nil
+
+        let rc: Int32 = configJSON.withCString { cfgPtr in
+            vibearbor_runtime_start_dev_server(
+                cfgPtr,
+                dynamicCallback,
+                freeCallback,
+                contextPointer,
+                &boundPort,
+                &errorPtr
+            )
+        }
+        defer {
+            vibearbor_runtime_string_free(errorPtr)
+        }
+
+        if rc == 0 && boundPort > 0 {
+            return (boundPort, nil)
+        }
+        let message = errorPtr.map { String(cString: $0) }
+            ?? "vibearbor_runtime_start_dev_server failed with code \(rc)"
+        return (0, message)
+    }
+
+    func stopHTTPServer() {
+        vibearbor_runtime_stop_http_server()
+    }
+
+    func hmrBroadcast(jsonPayload: String) {
+        jsonPayload.withCString { ptr in
+            vibearbor_runtime_hmr_broadcast(ptr)
+        }
+    }
+
+    func hmrClientCount() -> Int {
+        Int(vibearbor_runtime_hmr_client_count())
+    }
+
+    func notifyFilesChanged(paths: [String]) {
+        guard !paths.isEmpty,
+              let data = try? JSONEncoder().encode(paths),
+              let json = String(data: data, encoding: .utf8)
+        else {
+            return
+        }
+        json.withCString { ptr in
+            vibearbor_runtime_notify_files_changed(ptr)
+        }
+    }
+
+    func setWatcherPaused(_ paused: Bool) {
+        vibearbor_runtime_set_watcher_paused(paused ? 1 : 0)
     }
 
     func scanCandidates(rootPath: String, changedPaths: [String]) -> [String] {
@@ -199,6 +327,40 @@ struct RustRuntimeFFIAdapter: JSModuleCompiling, TailwindCandidateScanning, Pack
         return json
     }
 
+    private static func encodePrebundleOptions(
+        _ options: PrebundleOptions,
+        workspaceRoots: [String],
+        tsconfigPath: String?,
+        force: Bool?
+    ) -> String? {
+        var payload: [String: Any] = [:]
+        if !options.entryPoints.isEmpty {
+            payload["entries"] = options.entryPoints
+        }
+        if !options.external.isEmpty {
+            payload["exclude"] = options.external
+        }
+        if !options.defines.isEmpty {
+            payload["defines"] = options.defines
+        }
+        if !workspaceRoots.isEmpty {
+            payload["workspaceRoots"] = workspaceRoots
+        }
+        if let tsconfigPath, !tsconfigPath.isEmpty {
+            payload["tsconfigPath"] = tsconfigPath
+        }
+        if let force {
+            payload["force"] = force
+        }
+        guard !payload.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8)
+        else {
+            return nil
+        }
+        return json
+    }
+
     private static func withOptionalCString<R>(
         _ value: String?,
         _ body: (UnsafePointer<CChar>?) -> R
@@ -214,6 +376,21 @@ struct RustRuntimeFFIAdapter: JSModuleCompiling, TailwindCandidateScanning, Pack
 
 private struct FFIResolveResponse: Decodable {
     let resolved: String?
+    let error: String?
+}
+
+private struct FFIPrebundleOptimizedInfo: Decodable {
+    let file: String
+    let needsInterop: Bool?
+}
+
+private struct FFIPrebundleReport: Decodable {
+    let status: String?
+    let cached: Bool?
+    let hash: String?
+    let sharedFile: String?
+    let optimized: [String: FFIPrebundleOptimizedInfo]?
+    let warnings: [String]?
     let error: String?
 }
 

@@ -36,11 +36,8 @@ struct BunRuntimeWorkerExtension: AppExtension {
 /// Out-of-process XPC service bridging `VABunWorkerXPCProtocol` calls to `VibeArborJSRuntime` and `VibeArborRuntimeFFI`.
 final class BunWorkerXPCService: NSObject, BunWorkerXPCProtocol, @unchecked Sendable {
     private let ffiAdapter: RustRuntimeFFIAdapter
+    private let coordinator: DevServerCoordinator
     private let jsRuntime: VibeArborJSRuntime
-
-    private let serverLock = NSLock()
-    private var devServerStatus = DevServerStatus(running: false)
-    private var devServerWatcherPaused = false
 
     private let connectionLock = NSLock()
     private weak var activeConnection: NSXPCConnection?
@@ -57,10 +54,15 @@ final class BunWorkerXPCService: NSObject, BunWorkerXPCProtocol, @unchecked Send
 
     override init() {
         let adapter = RustRuntimeFFIAdapter()
+        let devCoordinator = DevServerCoordinator(ffiAdapter: adapter)
         self.ffiAdapter = adapter
+        self.coordinator = devCoordinator
         self.jsRuntime = VibeArborJSRuntime(
             moduleCompiler: adapter,
-            archiveExtractor: adapter
+            archiveExtractor: adapter,
+            onStartDevServer: { request in
+                await devCoordinator.start(request: request)
+            }
         )
         self.memoryPressureSource = DispatchSource.makeMemoryPressureSource(
             eventMask: [.warning, .critical],
@@ -68,8 +70,11 @@ final class BunWorkerXPCService: NSObject, BunWorkerXPCProtocol, @unchecked Send
         )
         super.init()
 
+        devCoordinator.onStatusChanged = { [weak self] status in
+            self?.emitDevServerUpdate(status)
+        }
         memoryPressureSource.setEventHandler {
-            RustRuntimeFFIAdapter.evictCaches()
+            devCoordinator.evictCaches()
         }
         memoryPressureSource.resume()
     }
@@ -107,9 +112,7 @@ final class BunWorkerXPCService: NSObject, BunWorkerXPCProtocol, @unchecked Send
         allowLAN: Bool,
         reply: @escaping @Sendable (Bool, UInt16, String?) -> Void
     ) {
-        let outcome = startHTTPServerLocked(port: port, rootPath: rootPath, allowLAN: allowLAN)
-        emitDevServerUpdate(outcome.status)
-
+        let outcome = coordinator.startLoopbackServer(port: port, rootPath: rootPath, allowLAN: allowLAN)
         if outcome.statusCode == 0 {
             reply(true, outcome.boundPort, nil)
         } else {
@@ -118,19 +121,7 @@ final class BunWorkerXPCService: NSObject, BunWorkerXPCProtocol, @unchecked Send
     }
 
     func stopLoopbackServer(reply: @escaping @Sendable () -> Void) {
-        let stoppedStatus: DevServerStatus = serverLock.withLock {
-            vibearbor_runtime_stop_http_server()
-            let updated = DevServerStatus(
-                running: false,
-                port: 0,
-                allowLAN: false,
-                rootPath: devServerStatus.rootPath,
-                updatedAtMs: Self.nowMs()
-            )
-            devServerStatus = updated
-            return updated
-        }
-        emitDevServerUpdate(stoppedStatus)
+        coordinator.stop()
         reply()
     }
 
@@ -283,40 +274,27 @@ final class BunWorkerXPCService: NSObject, BunWorkerXPCProtocol, @unchecked Send
                 lastError: "Invalid DevServerConfig JSON: \(error.localizedDescription)",
                 updatedAtMs: Self.nowMs()
             )
-            serverLock.withLock {
-                devServerStatus = errStatus
-            }
             let data = Self.encodeStatus(errStatus)
             emitDevServerUpdate(errStatus)
             reply(data)
             return
         }
 
-        let outcome = startHTTPServerLocked(
-            port: config.port,
-            rootPath: config.rootPath,
-            allowLAN: config.allowLAN
-        )
-        let data = Self.encodeStatus(outcome.status)
-        emitDevServerUpdate(outcome.status)
-        reply(data)
-    }
-
-    func getDevServerStatus(reply: @escaping @Sendable (Data) -> Void) {
-        let status = serverLock.withLock { devServerStatus }
+        let status = coordinator.start(config: config)
         reply(Self.encodeStatus(status))
     }
 
+    func getDevServerStatus(reply: @escaping @Sendable (Data) -> Void) {
+        reply(Self.encodeStatus(coordinator.status()))
+    }
+
     func notifyFilesChanged(paths: [String], reply: @escaping @Sendable (Int32) -> Void) {
-        _ = paths
-        // Placeholder until M8.3 wires DevServerCoordinator HMR broadcast.
-        reply(0)
+        let count = coordinator.handleFilesChanged(paths: paths)
+        reply(count)
     }
 
     func setDevServerWatcherPaused(_ paused: Bool) {
-        serverLock.withLock {
-            devServerWatcherPaused = paused
-        }
+        coordinator.setWatcherPaused(paused)
     }
 
 #if DEBUG
@@ -326,52 +304,6 @@ final class BunWorkerXPCService: NSObject, BunWorkerXPCProtocol, @unchecked Send
 #endif
 
     // MARK: - Private Helpers
-
-    private func startHTTPServerLocked(
-        port: UInt16,
-        rootPath: String,
-        allowLAN: Bool
-    ) -> (statusCode: Int32, boundPort: UInt16, status: DevServerStatus) {
-        serverLock.withLock {
-            var boundPort: UInt16 = 0
-            let rc: Int32 = rootPath.withCString { rootPtr in
-                vibearbor_runtime_start_http_server(
-                    port,
-                    rootPtr,
-                    allowLAN ? 1 : 0,
-                    &boundPort
-                )
-            }
-            let nextStatus: DevServerStatus
-            if rc == 0 {
-                nextStatus = DevServerStatus(
-                    running: true,
-                    port: boundPort,
-                    allowLAN: allowLAN,
-                    rootPath: rootPath,
-                    urlString: "http://127.0.0.1:\(boundPort)",
-                    lanURLString: allowLAN ? "http://0.0.0.0:\(boundPort)" : nil,
-                    lastError: nil,
-                    hmrClientCount: 0,
-                    updatedAtMs: Self.nowMs()
-                )
-            } else {
-                nextStatus = DevServerStatus(
-                    running: false,
-                    port: 0,
-                    allowLAN: allowLAN,
-                    rootPath: rootPath,
-                    urlString: nil,
-                    lanURLString: nil,
-                    lastError: "vibearbor_runtime_start_http_server failed with code \(rc)",
-                    hmrClientCount: 0,
-                    updatedAtMs: Self.nowMs()
-                )
-            }
-            devServerStatus = nextStatus
-            return (rc, boundPort, nextStatus)
-        }
-    }
 
     private func isCommandCancelled(commandID: String, token: UUID) -> Bool {
         commandLock.withLock {

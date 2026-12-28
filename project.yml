@@ -119,6 +119,9 @@ targets:
       - Apps/Extensions/BunRuntimeWorker
       - path: Apps/VibeArborApp/PrivacyInfo.xcprivacy
         buildPhase: resources
+      - path: Native/build/BunRuntime
+        type: folder
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(PRODUCT_BUNDLE_IDENTIFIER_PREFIX).bun-worker

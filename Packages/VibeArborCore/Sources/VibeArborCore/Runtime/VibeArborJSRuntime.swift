@@ -25,17 +25,23 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
     public let archiveExtractor: any PackageArchiveExtracting
     public let urlSession: URLSession
     public let onServeRequest: (@Sendable (BunServeRegistration) -> String?)?
+    public let onStartDevServer: (@Sendable (DevServerLaunchRequest) async -> DevServerLaunchResult)?
+    public let onShellStep: (@Sendable (String, String, [String: String]) async -> JSExecutionResult)?
 
     public init(
         moduleCompiler: any JSModuleCompiling = NoOpJSModuleCompiler(),
         archiveExtractor: any PackageArchiveExtracting = NoOpPackageArchiveExtractor(),
         urlSession: URLSession = NpmInstaller.makeDefaultURLSession(),
-        onServeRequest: (@Sendable (BunServeRegistration) -> String?)? = nil
+        onServeRequest: (@Sendable (BunServeRegistration) -> String?)? = nil,
+        onStartDevServer: (@Sendable (DevServerLaunchRequest) async -> DevServerLaunchResult)? = nil,
+        onShellStep: (@Sendable (String, String, [String: String]) async -> JSExecutionResult)? = nil
     ) {
         self.moduleCompiler = moduleCompiler
         self.archiveExtractor = archiveExtractor
         self.urlSession = urlSession
         self.onServeRequest = onServeRequest
+        self.onStartDevServer = onStartDevServer
+        self.onShellStep = onShellStep
     }
 
     public func execute(argv: [String], cwd: String, env: [String: String]) -> JSExecutionResult {
@@ -43,6 +49,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         switch parsed {
         case let .syncResult(result):
             return result
+        case let .scriptPlan(plan, sandboxRoot):
+            return executePlanSync(plan, sandboxRoot: sandboxRoot)
         case let .packageCommand(subcommand, args, effectiveCwd):
             if env["VIBEARBOR_OFFLINE_SHIM_ONLY"] == "1" && (subcommand == "install" || subcommand == "i") {
                 let sandboxRoot = env["VIBEARBOR_SANDBOX_ROOT"].flatMap { $0.isEmpty ? nil : $0 } ?? effectiveCwd
@@ -76,6 +84,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         switch parsed {
         case let .syncResult(result):
             return result
+        case let .scriptPlan(plan, sandboxRoot):
+            return await executePlanAsync(plan, sandboxRoot: sandboxRoot)
         case let .packageCommand(subcommand, args, effectiveCwd):
             if env["VIBEARBOR_OFFLINE_SHIM_ONLY"] == "1" && (subcommand == "install" || subcommand == "i") {
                 let sandboxRoot = env["VIBEARBOR_SANDBOX_ROOT"].flatMap { $0.isEmpty ? nil : $0 } ?? effectiveCwd
@@ -89,6 +99,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
 
     private enum ParsedExecution {
         case syncResult(JSExecutionResult)
+        case scriptPlan(PackageScriptPlan, sandboxRoot: String)
         case packageCommand(subcommand: String, args: [String], cwd: String)
     }
 
@@ -98,7 +109,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         env: [String: String],
         cancelCheck: (@Sendable () -> Bool)?
     ) -> ParsedExecution {
-        let effectiveCwd = cwd.isEmpty ? FileManager.default.currentDirectoryPath : cwd
+        var effectiveCwd = cwd.isEmpty ? FileManager.default.currentDirectoryPath : cwd
         let sandboxRoot = env["VIBEARBOR_SANDBOX_ROOT"].flatMap { $0.isEmpty ? nil : $0 } ?? effectiveCwd
         let sandbox = SandboxPolicy(sandboxRoot: sandboxRoot)
 
@@ -114,10 +125,31 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             }
         }
 
-        // Parse global runtime flags (`--bun`, `--preload <file>`, `-r <file>`)
+        // Parse global runtime flags (`--bun`, `--cwd <dir>`, `--preload <file>`, `-r <file>`)
         var preloads: [String] = []
         while let flag = args.first {
             if flag == "--bun" {
+                args.removeFirst()
+                continue
+            }
+            if flag == "--cwd", args.count >= 2 {
+                switch sandbox.resolvePath(args[1], relativeTo: effectiveCwd) {
+                case let .success(safeDir):
+                    effectiveCwd = safeDir
+                case let .failure(err):
+                    return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n"))
+                }
+                args.removeFirst(2)
+                continue
+            }
+            if flag.hasPrefix("--cwd=") {
+                let rawDir = String(flag.dropFirst("--cwd=".count))
+                switch sandbox.resolvePath(rawDir, relativeTo: effectiveCwd) {
+                case let .success(safeDir):
+                    effectiveCwd = safeDir
+                case let .failure(err):
+                    return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n"))
+                }
                 args.removeFirst()
                 continue
             }
@@ -158,15 +190,83 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             )
         case "run":
             let rest = Array(args.dropFirst())
-            guard let target = rest.first else {
-                return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "usage: bun run <file.ts|js>\n"))
+            var runCwd = effectiveCwd
+            var parseRunFlags = true
+            var target: String?
+            var scriptArgs: [String] = []
+
+            var rIdx = 0
+            while rIdx < rest.count {
+                let tok = rest[rIdx]
+                if parseRunFlags && tok == "--" {
+                    parseRunFlags = false
+                    rIdx += 1
+                    continue
+                }
+                if parseRunFlags && target == nil {
+                    if tok == "--bun" {
+                        rIdx += 1
+                        continue
+                    }
+                    if tok == "--cwd", rIdx + 1 < rest.count {
+                        switch sandbox.resolvePath(rest[rIdx + 1], relativeTo: runCwd) {
+                        case let .success(safeDir):
+                            runCwd = safeDir
+                        case let .failure(err):
+                            return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n"))
+                        }
+                        rIdx += 2
+                        continue
+                    }
+                    if tok.hasPrefix("--cwd=") {
+                        let rawDir = String(tok.dropFirst("--cwd=".count))
+                        switch sandbox.resolvePath(rawDir, relativeTo: runCwd) {
+                        case let .success(safeDir):
+                            runCwd = safeDir
+                        case let .failure(err):
+                            return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n"))
+                        }
+                        rIdx += 1
+                        continue
+                    }
+                    target = tok
+                } else {
+                    if tok == "--" && scriptArgs.isEmpty {
+                        rIdx += 1
+                        continue
+                    }
+                    scriptArgs.append(tok)
+                }
+                rIdx += 1
             }
+
+            guard let target else {
+                return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "usage: bun run <script|file.ts|js>\n"))
+            }
+
+            if case let .success(scripts) = PackageScriptParser.loadPackageScripts(at: runCwd),
+               scripts[target] != nil
+            {
+                switch PackageScriptParser.parseScript(
+                    name: target,
+                    extraArgs: scriptArgs,
+                    cwd: runCwd,
+                    env: env,
+                    sandboxRoot: sandbox.resolvedRoot
+                ) {
+                case let .success(plan):
+                    return .scriptPlan(plan, sandboxRoot: sandbox.resolvedRoot)
+                case let .failure(err):
+                    return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n"))
+                }
+            }
+
             return .syncResult(
                 runFile(
                     path: target,
-                    scriptArgs: Array(rest.dropFirst()),
+                    scriptArgs: scriptArgs,
                     preloads: preloads,
-                    cwd: effectiveCwd,
+                    cwd: runCwd,
                     env: env,
                     sandbox: sandbox,
                     cancelCheck: cancelCheck
@@ -199,7 +299,29 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         case "tsc":
             return .syncResult(runTsc(args: Array(args.dropFirst()), cwd: effectiveCwd, sandbox: sandbox))
         case "vite":
-            return .syncResult(runViteCommand(args: Array(args.dropFirst())))
+            let viteArgs = Array(args.dropFirst())
+            if viteArgs.contains("--version") || viteArgs.contains("-v") {
+                return .syncResult(runViteCommand(args: viteArgs))
+            }
+            switch PackageScriptParser.parseCLI(
+                argv: [invokedTool] + args,
+                cwd: effectiveCwd,
+                env: env,
+                sandboxRoot: sandbox.resolvedRoot
+            ) {
+            case let .success(plan):
+                return .scriptPlan(plan, sandboxRoot: sandbox.resolvedRoot)
+            case let .failure(err):
+                return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n"))
+            }
+        case "remotion", "ffmpeg", "playwright", "docker":
+            return .syncResult(
+                JSExecutionResult(
+                    exitCode: 1,
+                    stdout: "",
+                    stderr: "'\(sub)' requires desktop native binaries, headless browsers, or containers and is outside the iPadOS sandbox runtime scope.\n"
+                )
+            )
         default:
             let hasScriptExt = sub.hasSuffix(".ts") || sub.hasSuffix(".tsx") || sub.hasSuffix(".mts")
                 || sub.hasSuffix(".js") || sub.hasSuffix(".jsx") || sub.hasSuffix(".mjs") || sub.hasSuffix(".cjs")
@@ -221,6 +343,144 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                 stdout: "",
                 stderr: "bun: unsupported subcommand '\(sub)'\n"
             ))
+        }
+    }
+
+    private func executePlanAsync(_ plan: PackageScriptPlan, sandboxRoot: String) async -> JSExecutionResult {
+        var stdout = ""
+        var stderr = ""
+        let sandbox = SandboxPolicy(sandboxRoot: sandboxRoot)
+
+        for step in plan.steps {
+            switch step {
+            case let .startDevServer(request):
+                if let onStartDevServer {
+                    let result = await onStartDevServer(request)
+                    guard result.started else {
+                        let msg = result.errorMessage ?? "Failed to start VibeArbor Dev Server."
+                        stderr += "\(msg)\n"
+                        return JSExecutionResult(exitCode: 1, stdout: stdout, stderr: stderr)
+                    }
+                    stdout += Self.formatDevServerReadyOutput(result: result)
+                } else {
+                    stdout += "Use VibeArbor Dev Server (Preview pane) to run Vite dev/HMR server on iPadOS.\n"
+                }
+
+            case let .jsRuntime(stepArgv, stepCwd, stepEnv):
+                var mergedEnv = stepEnv
+                if mergedEnv["VIBEARBOR_SANDBOX_ROOT"] == nil {
+                    mergedEnv["VIBEARBOR_SANDBOX_ROOT"] = sandboxRoot
+                }
+                let res = await executeAsync(argv: stepArgv, cwd: stepCwd, env: mergedEnv)
+                stdout += res.stdout
+                stderr += res.stderr
+                if res.exitCode != 0 {
+                    return JSExecutionResult(exitCode: res.exitCode, stdout: stdout, stderr: stderr)
+                }
+
+            case let .shellCommand(command, stepCwd, stepEnv):
+                let res: JSExecutionResult
+                if let onShellStep {
+                    res = await onShellStep(command, stepCwd, stepEnv)
+                } else {
+                    res = Self.runFallbackShellStep(command: command, cwd: stepCwd, sandbox: sandbox)
+                }
+                stdout += res.stdout
+                stderr += res.stderr
+                if res.exitCode != 0 {
+                    return JSExecutionResult(exitCode: res.exitCode, stdout: stdout, stderr: stderr)
+                }
+
+            case let .warningOutput(warnOut, warnErr):
+                stdout += warnOut
+                stderr += warnErr
+
+            case let .unsupportedTool(_, message):
+                stderr += "\(message)\n"
+                return JSExecutionResult(exitCode: 1, stdout: stdout, stderr: stderr)
+            }
+        }
+
+        return JSExecutionResult(exitCode: 0, stdout: stdout, stderr: stderr)
+    }
+
+    private func executePlanSync(_ plan: PackageScriptPlan, sandboxRoot: String) -> JSExecutionResult {
+        final class Box: @unchecked Sendable {
+            var result = JSExecutionResult(exitCode: 1, stdout: "", stderr: "Script execution cancelled\n")
+        }
+        let box = Box()
+        let semaphore = DispatchSemaphore(value: 0)
+        Task.detached { [self] in
+            box.result = await self.executePlanAsync(plan, sandboxRoot: sandboxRoot)
+            semaphore.signal()
+        }
+        semaphore.wait()
+        return box.result
+    }
+
+    private static func formatDevServerReadyOutput(result: DevServerLaunchResult) -> String {
+        let durationInt = Int(max(0, result.durationMs.rounded()))
+        let rawLocal = result.urlString ?? "http://127.0.0.1:\(result.port)/"
+        let localURL = rawLocal.hasSuffix("/") ? rawLocal : rawLocal + "/"
+        var lines = [
+            "  VITE (VibeArbor) ready in \(durationInt) ms",
+            "  ➜  Local:   \(localURL)",
+        ]
+        if let rawLAN = result.lanURLString, !rawLAN.isEmpty {
+            let lanURL = rawLAN.hasSuffix("/") ? rawLAN : rawLAN + "/"
+            lines.append("  ➜  Network: \(lanURL)")
+        }
+        lines.append("  ➜  Control: `varbor dev-server stop` or Browser Stop button")
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    private static func runFallbackShellStep(
+        command: String,
+        cwd: String,
+        sandbox: SandboxPolicy
+    ) -> JSExecutionResult {
+        let tokens = PackageScriptParser.tokenizeSegment(command)
+        guard let head = tokens.first else {
+            return JSExecutionResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        let args = Array(tokens.dropFirst())
+        switch head {
+        case "true", ":":
+            return JSExecutionResult(exitCode: 0, stdout: "", stderr: "")
+        case "false":
+            return JSExecutionResult(exitCode: 1, stdout: "", stderr: "")
+        case "echo":
+            return JSExecutionResult(exitCode: 0, stdout: args.joined(separator: " ") + "\n", stderr: "")
+        case "mkdir":
+            let paths = args.filter { !$0.hasPrefix("-") }
+            for rawPath in paths {
+                switch sandbox.resolvePath(rawPath, relativeTo: cwd) {
+                case let .success(safe):
+                    try? FileManager.default.createDirectory(atPath: safe, withIntermediateDirectories: true)
+                case let .failure(err):
+                    return JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n")
+                }
+            }
+            return JSExecutionResult(exitCode: 0, stdout: "", stderr: "")
+        case "rm":
+            let paths = args.filter { !$0.hasPrefix("-") }
+            for rawPath in paths {
+                switch sandbox.resolvePath(rawPath, relativeTo: cwd) {
+                case let .success(safe):
+                    if FileManager.default.fileExists(atPath: safe) {
+                        try? FileManager.default.removeItem(atPath: safe)
+                    }
+                case let .failure(err):
+                    return JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n")
+                }
+            }
+            return JSExecutionResult(exitCode: 0, stdout: "", stderr: "")
+        default:
+            return JSExecutionResult(
+                exitCode: 1,
+                stdout: "",
+                stderr: "Unsupported shell step '\(head)' in package script.\n"
+            )
         }
     }
 

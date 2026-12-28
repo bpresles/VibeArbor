@@ -241,6 +241,33 @@ final class JSEventLoop: @unchecked Sendable {
         }
     }
 
+    /// Installs web/timer/microtask globals on a standalone `JSContext` without requiring a `JSSession`.
+    /// Must be called on or via `performSync` on the event loop's worker thread.
+    func installStandaloneGlobals(on context: JSContext) {
+        performSync {
+            self.context = context
+            self.session = nil
+
+            let noopLog: @convention(block) (String) -> Void = { _ in }
+            if context.objectForKeyedSubscript("__vaStdout")?.isUndefined ?? true {
+                context.setObject(noopLog, forKeyedSubscript: "__vaStdout" as NSString)
+            }
+            if context.objectForKeyedSubscript("__vaStderr")?.isUndefined ?? true {
+                context.setObject(noopLog, forKeyedSubscript: "__vaStderr" as NSString)
+            }
+
+            self.installTimerBindings(on: context)
+            self.installPlatformHelpers(on: context)
+            self.installFetchBindings(on: context)
+            _ = context.evaluateScript(Self.webGlobalsJS)
+        }
+    }
+
+    /// Switches the active `JSContext` driven by `drainUntilIdle` (must be called on the worker thread).
+    func setActiveContext(_ context: JSContext?) {
+        self.context = context
+    }
+
     func drainMicrotasks() {
         performSync {
             guard let ctx = self.context else { return }
@@ -250,7 +277,8 @@ final class JSEventLoop: @unchecked Sendable {
 
     func drainUntilIdle(
         timeout: TimeInterval,
-        cancelCheck: (@Sendable () -> Bool)? = nil
+        cancelCheck: (@Sendable () -> Bool)? = nil,
+        until stopCondition: (@Sendable () -> Bool)? = nil
     ) -> JSEventLoopDrainOutcome {
         let timeoutNs = UInt64(max(0.01, timeout) * 1_000_000_000)
         let deadlineNs = Self.monotonicNowNs() &+ timeoutNs
@@ -258,6 +286,9 @@ final class JSEventLoop: @unchecked Sendable {
         while true {
             if cancelFlag.isCancelled || (cancelCheck?() == true) {
                 return .cancelled
+            }
+            if stopCondition?() == true {
+                return .idle
             }
 
             enum TickResult {
@@ -267,18 +298,24 @@ final class JSEventLoop: @unchecked Sendable {
             }
 
             let tickResult: TickResult = performSync {
-                guard let ctx = self.context, let session = self.session else {
+                guard let ctx = self.context else {
                     return .idle
                 }
 
-                if let code = session.exitCode {
+                if let code = self.session?.exitCode {
                     return .exited(code)
+                }
+                if stopCondition?() == true {
+                    return .idle
                 }
 
                 // 1. Drain microtasks
                 _ = ctx.evaluateScript("__vaDrainMicrotasks();")
-                if let code = session.exitCode {
+                if let code = self.session?.exitCode {
                     return .exited(code)
+                }
+                if stopCondition?() == true {
+                    return .idle
                 }
 
                 // 2. Drain currently queued immediates
@@ -286,14 +323,17 @@ final class JSEventLoop: @unchecked Sendable {
                     let batch = self.immediates
                     self.immediates.removeAll(keepingCapacity: true)
                     for imm in batch {
-                        if self.cancelFlag.isCancelled || (cancelCheck?() == true) {
+                        if self.cancelFlag.isCancelled || (cancelCheck?() == true) || (stopCondition?() == true) {
                             break
                         }
                         _ = imm.callback.call(withArguments: imm.args)
                         _ = ctx.evaluateScript("__vaDrainMicrotasks();")
-                        if let code = session.exitCode {
+                        if let code = self.session?.exitCode {
                             return .exited(code)
                         }
+                    }
+                    if stopCondition?() == true {
+                        return .idle
                     }
                 }
 
@@ -311,7 +351,7 @@ final class JSEventLoop: @unchecked Sendable {
                 for timer in dueTimers {
                     // May have been cleared by a previous callback in this tick
                     guard self.timers[timer.id] != nil else { continue }
-                    if self.cancelFlag.isCancelled || (cancelCheck?() == true) {
+                    if self.cancelFlag.isCancelled || (cancelCheck?() == true) || (stopCondition?() == true) {
                         break
                     }
 
@@ -328,9 +368,13 @@ final class JSEventLoop: @unchecked Sendable {
 
                     _ = timer.callback.call(withArguments: timer.args)
                     _ = ctx.evaluateScript("__vaDrainMicrotasks();")
-                    if let code = session.exitCode {
+                    if let code = self.session?.exitCode {
                         return .exited(code)
                     }
+                }
+
+                if stopCondition?() == true {
+                    return .idle
                 }
 
                 // Check if any microtasks or immediates or pending async ops or ref'd timers remain
@@ -830,95 +874,13 @@ final class JSEventLoop: @unchecked Sendable {
         guard let host = url.host?.lowercased(), !host.isEmpty else {
             return "Fetch blocked: missing host"
         }
-        if isBlockedPrivateOrMetadataIP(host) {
+        if FetchURLSecurityPolicy.isBlockedPrivateOrMetadataHost(host) {
             return "Fetch blocked: private, link-local, or metadata IP address '\(host)' is forbidden"
         }
-        if scheme == "http" && !isLoopbackHost(host) {
+        if scheme == "http" && !FetchURLSecurityPolicy.isLoopbackHost(host) {
             return "Fetch blocked: insecure http:// URL '\(url.absoluteString)' is only allowed for loopback hosts"
         }
         return nil
-    }
-
-    private static func isBlockedPrivateOrMetadataIP(_ rawHost: String) -> Bool {
-        var host = rawHost
-        if host.hasPrefix("[") && host.hasSuffix("]") && host.count >= 2 {
-            host = String(host.dropFirst().dropLast())
-        }
-        while host.hasSuffix(".") { host.removeLast() }
-        if let zoneIdx = host.firstIndex(of: "%") {
-            host = String(host[..<zoneIdx])
-        }
-
-        var addr4 = in_addr()
-        if inet_pton(AF_INET, host, &addr4) == 1 || inet_aton(host, &addr4) == 1 {
-            return isBlockedIPv4(UInt32(bigEndian: addr4.s_addr))
-        }
-
-        var addr6 = in6_addr()
-        if inet_pton(AF_INET6, host, &addr6) == 1 {
-            return withUnsafeBytes(of: addr6) { raw -> Bool in
-                let b = Array(raw.bindMemory(to: UInt8.self))
-                guard b.count == 16 else { return true }
-                // Allow IPv6 loopback ::1
-                if b[0..<15].allSatisfy({ $0 == 0 }) && b[15] == 1 {
-                    return false
-                }
-                // Block unspecified ::
-                if b.allSatisfy({ $0 == 0 }) {
-                    return true
-                }
-                // IPv4-mapped IPv6 ::ffff:0:0/96 or IPv4-compatible ::/96
-                let isV4Mapped = b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xFF && b[11] == 0xFF
-                let isV4Compat = b[0..<12].allSatisfy({ $0 == 0 })
-                if isV4Mapped || isV4Compat {
-                    let v4 = (UInt32(b[12]) << 24) | (UInt32(b[13]) << 16) | (UInt32(b[14]) << 8) | UInt32(b[15])
-                    return isBlockedIPv4(v4)
-                }
-                // Unique local fc00::/7
-                if (b[0] & 0xFE) == 0xFC {
-                    return true
-                }
-                // Link-local fe80::/10
-                if b[0] == 0xFE && (b[1] & 0xC0) == 0x80 {
-                    return true
-                }
-                // Multicast ff00::/8
-                if b[0] == 0xFF {
-                    return true
-                }
-                return false
-            }
-        }
-        return false
-    }
-
-    private static func isBlockedIPv4(_ ip: UInt32) -> Bool {
-        // Loopback 127.0.0.0/8 is explicitly permitted for local dev-server tests
-        if (ip & 0xFF00_0000) == 0x7F00_0000 { return false }
-        // Unspecified 0.0.0.0/8
-        if (ip & 0xFF00_0000) == 0x0000_0000 { return true }
-        // Private 10.0.0.0/8
-        if (ip & 0xFF00_0000) == 0x0A00_0000 { return true }
-        // CGNAT 100.64.0.0/10
-        if (ip & 0xFFC0_0000) == 0x6440_0000 { return true }
-        // Link-local / cloud metadata 169.254.0.0/16
-        if (ip & 0xFFFF_0000) == 0xA9FE_0000 { return true }
-        // Private 172.16.0.0/12
-        if (ip & 0xFFF0_0000) == 0xAC10_0000 { return true }
-        // Private 192.168.0.0/16
-        if (ip & 0xFFFF_0000) == 0xC0A8_0000 { return true }
-        // Multicast & reserved 224.0.0.0/4
-        if (ip & 0xF000_0000) >= 0xE000_0000 { return true }
-        return false
-    }
-
-    private static func isLoopbackHost(_ rawHost: String) -> Bool {
-        var host = rawHost
-        while host.hasSuffix(".") { host.removeLast() }
-        if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" {
-            return true
-        }
-        return false
     }
 
     private static func extractArrayElements(_ val: JSValue) -> [JSValue] {
@@ -1559,15 +1521,128 @@ private final class FetchRedirectDelegate: NSObject, URLSessionTaskDelegate, @un
         lock.withLock { _didRedirect = true }
 
         var sanitized = request
-        if !Self.isSameOrigin(task.originalRequest?.url, newURL)
-            || !Self.isSameOrigin(task.currentRequest?.url, newURL)
+        if !FetchURLSecurityPolicy.isSameOrigin(task.originalRequest?.url, newURL)
+            || !FetchURLSecurityPolicy.isSameOrigin(task.currentRequest?.url, newURL)
         {
             sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
         }
         completionHandler(sanitized)
     }
+}
 
-    private static func isSameOrigin(_ lhs: URL?, _ rhs: URL) -> Bool {
+/// Shared SSRF, loopback, and HTTP redirect validation policy for `JSEventLoop.fetch`
+/// and `DevServerCoordinator` reverse-proxy forwarding.
+public enum FetchURLSecurityPolicy: Sendable {
+    /// Returns `true` when `rawHost` is an IP literal in a blocked private, CGNAT,
+    /// link-local/metadata, unspecified, unique-local, or multicast range (or IPv4-mapped/compatible
+    /// IPv6 form thereof). Explicit loopback (`127.0.0.0/8`, `::1`, `localhost`) is permitted.
+    public static func isBlockedPrivateOrMetadataHost(_ rawHost: String) -> Bool {
+        let host = normalizeHostLiteral(rawHost)
+
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, host, &addr4) == 1 || inet_aton(host, &addr4) == 1 {
+            return isBlockedIPv4(UInt32(bigEndian: addr4.s_addr))
+        }
+
+        var addr6 = in6_addr()
+        if inet_pton(AF_INET6, host, &addr6) == 1 {
+            return withUnsafeBytes(of: addr6) { raw -> Bool in
+                let b = Array(raw.bindMemory(to: UInt8.self))
+                guard b.count == 16 else { return true }
+                // Allow IPv6 loopback ::1
+                if b[0..<15].allSatisfy({ $0 == 0 }) && b[15] == 1 {
+                    return false
+                }
+                // Block unspecified ::
+                if b.allSatisfy({ $0 == 0 }) {
+                    return true
+                }
+                // IPv4-mapped IPv6 ::ffff:0:0/96 or IPv4-compatible ::/96
+                if let mappedV4 = extractIPv4FromIPv6Bytes(b) {
+                    return isBlockedIPv4(mappedV4)
+                }
+                // Unique local fc00::/7
+                if (b[0] & 0xFE) == 0xFC {
+                    return true
+                }
+                // Link-local fe80::/10
+                if b[0] == 0xFE && (b[1] & 0xC0) == 0x80 {
+                    return true
+                }
+                // Multicast ff00::/8
+                if b[0] == 0xFF {
+                    return true
+                }
+                return false
+            }
+        }
+        return false
+    }
+
+    /// Blocks `169.254.0.0/16`, `0.0.0.0/8`, and `::` (including IPv4-mapped/compatible forms)
+    /// on initial proxy target URLs while allowing explicit loopback and private LAN dev targets.
+    public static func isBlockedInitialProxyHost(_ rawHost: String) -> Bool {
+        let host = normalizeHostLiteral(rawHost)
+
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, host, &addr4) == 1 || inet_aton(host, &addr4) == 1 {
+            return isLinkLocalOrUnspecifiedIPv4(UInt32(bigEndian: addr4.s_addr))
+        }
+
+        var addr6 = in6_addr()
+        if inet_pton(AF_INET6, host, &addr6) == 1 {
+            return withUnsafeBytes(of: addr6) { raw -> Bool in
+                let b = Array(raw.bindMemory(to: UInt8.self))
+                guard b.count == 16 else { return true }
+                // Allow IPv6 loopback ::1
+                if b[0..<15].allSatisfy({ $0 == 0 }) && b[15] == 1 {
+                    return false
+                }
+                // Block unspecified ::
+                if b.allSatisfy({ $0 == 0 }) {
+                    return true
+                }
+                if let mappedV4 = extractIPv4FromIPv6Bytes(b) {
+                    return isLinkLocalOrUnspecifiedIPv4(mappedV4)
+                }
+                return false
+            }
+        }
+        return false
+    }
+
+    /// Returns `true` for `localhost`, `*.localhost`, `127.0.0.0/8`, `::1`,
+    /// or IPv4-mapped/compatible loopback literals (`::ffff:127.x.x.x`).
+    public static func isLoopbackHost(_ rawHost: String) -> Bool {
+        let host = normalizeHostLiteral(rawHost).lowercased()
+        if host == "localhost" || host.hasSuffix(".localhost") {
+            return true
+        }
+
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, host, &addr4) == 1 || inet_aton(host, &addr4) == 1 {
+            let ip = UInt32(bigEndian: addr4.s_addr)
+            return (ip & 0xFF00_0000) == 0x7F00_0000
+        }
+
+        var addr6 = in6_addr()
+        if inet_pton(AF_INET6, host, &addr6) == 1 {
+            return withUnsafeBytes(of: addr6) { raw -> Bool in
+                let b = Array(raw.bindMemory(to: UInt8.self))
+                guard b.count == 16 else { return false }
+                if b[0..<15].allSatisfy({ $0 == 0 }) && b[15] == 1 {
+                    return true
+                }
+                if let mappedV4 = extractIPv4FromIPv6Bytes(b) {
+                    return (mappedV4 & 0xFF00_0000) == 0x7F00_0000
+                }
+                return false
+            }
+        }
+        return false
+    }
+
+    public static func isSameOrigin(_ lhs: URL?, _ rhs: URL) -> Bool {
         guard let lhs,
               let lhsScheme = lhs.scheme?.lowercased(),
               let rhsScheme = rhs.scheme?.lowercased(),
@@ -1577,6 +1652,85 @@ private final class FetchRedirectDelegate: NSObject, URLSessionTaskDelegate, @un
               lhsHost == rhsHost
         else { return false }
         return effectivePort(for: lhs, scheme: lhsScheme) == effectivePort(for: rhs, scheme: rhsScheme)
+    }
+
+    /// Validates an HTTP redirect for the dev-server reverse proxy.
+    ///
+    /// Rejects non-HTTP(S), private/CGNAT/link-local/metadata/unspecified/multicast/IPv4-mapped
+    /// targets, and cross-origin redirects to loopback when `initialURL` was not loopback.
+    /// Strips `Authorization` on cross-origin redirects.
+    public static func validateProxyRedirect(
+        initialURL: URL?,
+        currentURL: URL?,
+        redirectRequest: URLRequest
+    ) -> URLRequest? {
+        guard let newURL = redirectRequest.url,
+              let scheme = newURL.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = newURL.host,
+              !host.isEmpty
+        else {
+            return nil
+        }
+
+        if isBlockedPrivateOrMetadataHost(host) {
+            return nil
+        }
+
+        let initialIsLoopback = initialURL?.host.map(isLoopbackHost) ?? false
+        if isLoopbackHost(host), !initialIsLoopback, !isSameOrigin(initialURL, newURL) {
+            return nil
+        }
+
+        var sanitized = redirectRequest
+        if !isSameOrigin(initialURL, newURL) || !isSameOrigin(currentURL, newURL) {
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+        }
+        return sanitized
+    }
+
+    private static func normalizeHostLiteral(_ rawHost: String) -> String {
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if host.hasPrefix("[") && host.hasSuffix("]") && host.count >= 2 {
+            host = String(host.dropFirst().dropLast())
+        }
+        while host.hasSuffix(".") { host.removeLast() }
+        if let zoneIdx = host.firstIndex(of: "%") {
+            host = String(host[..<zoneIdx])
+        }
+        return host
+    }
+
+    private static func extractIPv4FromIPv6Bytes(_ b: [UInt8]) -> UInt32? {
+        let isV4Mapped = b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xFF && b[11] == 0xFF
+        let isV4Compat = b[0..<12].allSatisfy({ $0 == 0 })
+        guard isV4Mapped || isV4Compat else { return nil }
+        return (UInt32(b[12]) << 24) | (UInt32(b[13]) << 16) | (UInt32(b[14]) << 8) | UInt32(b[15])
+    }
+
+    private static func isBlockedIPv4(_ ip: UInt32) -> Bool {
+        // Loopback 127.0.0.0/8 is explicitly permitted here and gated per-context via isLoopbackHost.
+        if (ip & 0xFF00_0000) == 0x7F00_0000 { return false }
+        if isLinkLocalOrUnspecifiedIPv4(ip) { return true }
+        // Private 10.0.0.0/8
+        if (ip & 0xFF00_0000) == 0x0A00_0000 { return true }
+        // CGNAT 100.64.0.0/10
+        if (ip & 0xFFC0_0000) == 0x6440_0000 { return true }
+        // Private 172.16.0.0/12
+        if (ip & 0xFFF0_0000) == 0xAC10_0000 { return true }
+        // Private 192.168.0.0/16
+        if (ip & 0xFFFF_0000) == 0xC0A8_0000 { return true }
+        // Multicast & reserved 224.0.0.0/4
+        if (ip & 0xF000_0000) >= 0xE000_0000 { return true }
+        return false
+    }
+
+    private static func isLinkLocalOrUnspecifiedIPv4(_ ip: UInt32) -> Bool {
+        // Unspecified 0.0.0.0/8
+        if (ip & 0xFF00_0000) == 0x0000_0000 { return true }
+        // Link-local / cloud metadata 169.254.0.0/16
+        if (ip & 0xFFFF_0000) == 0xA9FE_0000 { return true }
+        return false
     }
 
     private static func effectivePort(for url: URL, scheme: String) -> Int? {
