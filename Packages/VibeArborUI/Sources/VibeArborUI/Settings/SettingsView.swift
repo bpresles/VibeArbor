@@ -11,6 +11,10 @@ import AppKit
 
 /// Native iPadOS Settings view managing Keychain-backed SSH keys, GitHub (Device Flow + PAT), and GitLab accounts.
 public struct SettingsView: View {
+    private enum SettingsDestination: Hashable {
+        case llmProviders
+    }
+
     @Environment(\.openURL) private var openURL
 
     private let sshKeyManager: SSHKeyManager
@@ -21,6 +25,7 @@ public struct SettingsView: View {
     private let llmClient: UnifiedLLMClient
     private let onCredentialsChanged: @Sendable () -> Void
 
+    @State private var navigationPath: [SettingsDestination] = []
     @State private var sshKeys: [SSHKeyMetadata] = []
     @State private var accounts: [ForgeAccount] = []
     @State private var llmProvidersCount: Int = 0
@@ -66,33 +71,50 @@ public struct SettingsView: View {
     }
 
     public var body: some View {
-        Form {
-            if let statusBanner {
-                Section {
-                    Label(statusBanner, systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
+        NavigationStack(path: $navigationPath) {
+            Form {
+                if let statusBanner {
+                    Section {
+                        Label(statusBanner, systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    }
+                }
+
+                if let errorBanner {
+                    Section {
+                        Label(errorBanner, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                    }
+                }
+
+                aiProvidersSection
+                sshKeysSection
+                githubSection
+                gitlabSection
+            }
+            .navigationTitle("Settings")
+            .navigationDestination(for: SettingsDestination.self) { destination in
+                switch destination {
+                case .llmProviders:
+                    LLMProvidersView(
+                        providerStore: llmProviderStore,
+                        llmClient: llmClient,
+                        onProvidersChanged: {
+                            onCredentialsChanged()
+                            Task { @MainActor in
+                                reloadData()
+                            }
+                        }
+                    )
                 }
             }
-
-            if let errorBanner {
-                Section {
-                    Label(errorBanner, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
-                }
+            .task {
+                reloadData()
             }
-
-            aiProvidersSection
-            sshKeysSection
-            githubSection
-            gitlabSection
-        }
-        .navigationTitle("Settings")
-        .task {
-            reloadData()
-        }
-        .onDisappear {
-            devicePollingTask?.cancel()
-            devicePollingTask = nil
+            .onDisappear {
+                devicePollingTask?.cancel()
+                devicePollingTask = nil
+            }
         }
     }
 
@@ -100,15 +122,7 @@ public struct SettingsView: View {
 
     private var aiProvidersSection: some View {
         Section {
-            NavigationLink {
-                LLMProvidersView(
-                    providerStore: llmProviderStore,
-                    llmClient: llmClient,
-                    onProvidersChanged: {
-                        onCredentialsChanged()
-                    }
-                )
-            } label: {
+            NavigationLink(value: SettingsDestination.llmProviders) {
                 HStack {
                     Label("AI Providers (BYOK / LAN)", systemImage: "cpu")
                     Spacer()

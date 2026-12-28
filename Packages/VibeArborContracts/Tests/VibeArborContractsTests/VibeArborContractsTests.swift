@@ -674,4 +674,134 @@ struct VibeArborContractsTests {
         )
         #expect(try JSONDecoder().decode(WorkspaceSearchMatch.self, from: JSONEncoder().encode(match)) == match)
     }
+
+    @Test("OrchestrationContracts Codable round-trips")
+    func orchestrationContractsRoundTrip() throws {
+        let now = Date(timeIntervalSince1970: 1_766_930_000)
+        let startedAt = Date(timeIntervalSince1970: 1_766_929_700)
+        let workspaceID = UUID()
+
+        #expect(OrchestratedAgentStatus.allCases == [
+            .queued, .running, .waitingPermission, .idle, .completed, .blocked, .failed, .cancelled,
+        ])
+        #expect(OrchestrationWorkerKind.allCases == [.chat, .terminal])
+        #expect(OrchestrationSendMode.allCases == [.queue, .steer])
+
+        let session = OrchestratedSessionSummary(
+            id: UUID(),
+            workspaceID: workspaceID,
+            workspaceName: "feat-m4",
+            branch: "feat/m4",
+            agentPresetID: "omp-default",
+            kind: .chat,
+            status: .running,
+            tags: ["ios", "orchestrator"],
+            prompt: "Implement multi-agent governor",
+            lastOutputSummary: "Updated contracts",
+            queuePosition: nil,
+            startedAt: startedAt,
+            updatedAt: now
+        )
+        #expect(try JSONDecoder().decode(OrchestratedSessionSummary.self, from: JSONEncoder().encode(session)) == session)
+
+        let queuedSession = OrchestratedSessionSummary(
+            id: UUID(),
+            workspaceID: workspaceID,
+            workspaceName: "feat-m4-tests",
+            branch: "feat/m4-tests",
+            agentPresetID: "omp-reviewer",
+            kind: .terminal,
+            status: .queued,
+            tags: ["tests"],
+            prompt: "Run swift test",
+            lastOutputSummary: "",
+            queuePosition: 1,
+            startedAt: nil,
+            updatedAt: now
+        )
+        #expect(try JSONDecoder().decode(OrchestratedSessionSummary.self, from: JSONEncoder().encode(queuedSession)) == queuedSession)
+
+        let snapshot = OrchestrationSnapshot(
+            memoryTier: .high12PlusGB,
+            maxHeavyWorkers: 5,
+            activeHeavyWorkers: 2,
+            queuedCount: 1,
+            suspendedDevServerCount: 1,
+            sessions: [session, queuedSession]
+        )
+        #expect(try JSONDecoder().decode(OrchestrationSnapshot.self, from: JSONEncoder().encode(snapshot)) == snapshot)
+
+        let report = TelemetryMemoryReport(
+            id: UUID(),
+            timestamp: now,
+            cumulativeMemoryResourceLimitExitCount: 0,
+            peakMemoryUsageBytes: 2_147_483_648,
+            averageSuspendedMemoryBytes: 67_108_864,
+            source: "MetricKit"
+        )
+        #expect(try JSONDecoder().decode(TelemetryMemoryReport.self, from: JSONEncoder().encode(report)) == report)
+    }
+
+    @Test("LiveActivityContracts Codable round-trips")
+    func liveActivityContractsRoundTrip() throws {
+        let now = Date(timeIntervalSince1970: 1_766_930_000)
+        #expect(AgentActivityPhase.allCases == [.queued, .running, .waitingPermission, .completed, .failed])
+
+        let snapshot = AgentActivitySnapshot(
+            runID: UUID(),
+            workspaceName: "feat-m4",
+            branchName: "feat/m4",
+            phase: .waitingPermission,
+            activeWorkerCount: 2,
+            queuedWorkerCount: 1,
+            statusSummary: "Approval needed for git push",
+            pendingPermissionTitle: "Approve git push?",
+            updatedAt: now
+        )
+        #expect(try JSONDecoder().decode(AgentActivitySnapshot.self, from: JSONEncoder().encode(snapshot)) == snapshot)
+
+        #if canImport(ActivityKit) && os(iOS)
+        let attributes = VibeArborAgentActivityAttributes(
+            runID: snapshot.runID,
+            workspaceName: snapshot.workspaceName,
+            branchName: snapshot.branchName
+        )
+        let contentState = VibeArborAgentActivityAttributes.ContentState(
+            phase: snapshot.phase,
+            activeWorkerCount: snapshot.activeWorkerCount,
+            queuedWorkerCount: snapshot.queuedWorkerCount,
+            statusSummary: snapshot.statusSummary,
+            pendingPermissionTitle: snapshot.pendingPermissionTitle,
+            updatedAt: snapshot.updatedAt
+        )
+        #expect(attributes.runID == snapshot.runID)
+        #expect(try JSONDecoder().decode(VibeArborAgentActivityAttributes.ContentState.self, from: JSONEncoder().encode(contentState)) == contentState)
+        #endif
+    }
+
+    @Test("MultiSceneContracts Codable round-trips")
+    func multiSceneContractsRoundTrip() throws {
+        let now = Date(timeIntervalSince1970: 1_766_930_000)
+        let workspaceID = UUID()
+
+        #expect(SceneWindowRole.allCases == [.primaryIDE, .externalPreview, .workspaceWindow])
+        #expect(SceneSyncEventKind.allCases == [.workspaceUpdated, .layoutUpdated, .agentSessionUpdated, .previewPortChanged])
+
+        let payload = SceneWindowPayload(
+            sceneID: "scene-external-1",
+            workspaceID: workspaceID,
+            workspacePath: "/worktrees/feat-m4",
+            role: .externalPreview,
+            initialPreviewURL: "http://127.0.0.1:3000"
+        )
+        #expect(try JSONDecoder().decode(SceneWindowPayload.self, from: JSONEncoder().encode(payload)) == payload)
+
+        let event = SceneSyncEvent(
+            originSceneID: "scene-primary",
+            workspaceID: workspaceID,
+            kind: .previewPortChanged,
+            timestamp: now
+        )
+        #expect(try JSONDecoder().decode(SceneSyncEvent.self, from: JSONEncoder().encode(event)) == event)
+    }
 }

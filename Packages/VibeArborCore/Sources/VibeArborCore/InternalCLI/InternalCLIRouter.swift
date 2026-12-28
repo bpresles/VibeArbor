@@ -21,6 +21,21 @@ public struct InternalCLIRouter: Sendable {
     public static let supportedAliases: Set<String> = ["varbor", "paradev", "superset"]
     public static let cliVersionString = "VibeArbor CLI 0.1.0 (aliases: varbor, paradev, superset)"
 
+    private static let workspacesSubcommands: Set<String> = [
+        "list", "create", "get", "sleep",
+    ]
+    private static let terminalsSubcommands: Set<String> = [
+        "list", "read", "send", "close",
+    ]
+    private static let agentsSubcommands: Set<String> = [
+        "list", "create", "wait", "explain",
+    ]
+    private static let sessionsSubcommands: Set<String> = [
+        "read", "send", "close",
+    ]
+    private static let notificationsSubcommands: Set<String> = [
+        "show",
+    ]
     private static let panesSubcommands: Set<String> = [
         "list", "split", "new-tab", "resize", "equalize", "swap", "close", "open", "sidebar",
     ]
@@ -41,6 +56,12 @@ public struct InternalCLIRouter: Sendable {
     private let browserHandler: CommandHandler
     private let pagesHandler: CommandHandler
     private let tasksHandler: CommandHandler
+    private let workspacesHandler: CommandHandler?
+    private let terminalsActionHandler: CommandHandler?
+    private let agentsHandler: CommandHandler
+    private let sessionsHandler: CommandHandler
+    private let snapshotHandler: CommandHandler
+    private let notificationsHandler: CommandHandler
 
     public init(
         appGroupContainer: AppGroupContainer = AppGroupContainer(),
@@ -57,6 +78,20 @@ public struct InternalCLIRouter: Sendable {
         },
         tasksHandler: @escaping CommandHandler = { args, cwd in
             InternalCLIRouter.defaultUnconfiguredResult(domain: "tasks", args: args, cwd: cwd)
+        },
+        workspacesHandler: CommandHandler? = nil,
+        terminalsActionHandler: CommandHandler? = nil,
+        agentsHandler: @escaping CommandHandler = { args, cwd in
+            InternalCLIRouter.defaultUnconfiguredResult(domain: "agents", args: args, cwd: cwd)
+        },
+        sessionsHandler: @escaping CommandHandler = { args, cwd in
+            InternalCLIRouter.defaultUnconfiguredResult(domain: "sessions", args: args, cwd: cwd)
+        },
+        snapshotHandler: @escaping CommandHandler = { args, cwd in
+            InternalCLIRouter.defaultUnconfiguredResult(domain: "snapshot", args: args, cwd: cwd)
+        },
+        notificationsHandler: @escaping CommandHandler = { args, cwd in
+            InternalCLIRouter.defaultUnconfiguredResult(domain: "notifications", args: args, cwd: cwd)
         }
     ) {
         self.appGroupContainer = appGroupContainer
@@ -66,6 +101,12 @@ public struct InternalCLIRouter: Sendable {
         self.browserHandler = browserHandler
         self.pagesHandler = pagesHandler
         self.tasksHandler = tasksHandler
+        self.workspacesHandler = workspacesHandler
+        self.terminalsActionHandler = terminalsActionHandler
+        self.agentsHandler = agentsHandler
+        self.sessionsHandler = sessionsHandler
+        self.snapshotHandler = snapshotHandler
+        self.notificationsHandler = notificationsHandler
     }
 
     public static func handlesCommand(_ commandName: String) -> Bool {
@@ -115,28 +156,40 @@ public struct InternalCLIRouter: Sendable {
             )
 
         case "workspaces":
-            let action = remainingArgs.first?.lowercased() ?? "list"
-            guard action == "list" else {
-                return ShellExecutionResult(
-                    exitCode: 2,
-                    stdout: "",
-                    stderr: "Usage: \(invokedName) workspaces list\n",
-                    updatedCwd: cwd
-                )
-            }
-            return listWorkspaces(cwd: cwd)
+            return await dispatchSubcommand(
+                invokedName: invokedName,
+                domain: "workspaces",
+                allowedActions: Self.workspacesSubcommands,
+                args: remainingArgs,
+                cwd: cwd,
+                handler: { forwarded, currentCwd in
+                    if let workspacesHandler {
+                        return await workspacesHandler(forwarded, currentCwd)
+                    }
+                    if forwarded.first == "list" {
+                        return listWorkspaces(cwd: currentCwd)
+                    }
+                    return Self.defaultUnconfiguredResult(domain: "workspaces", args: forwarded, cwd: currentCwd)
+                }
+            )
 
         case "terminals":
-            let action = remainingArgs.first?.lowercased() ?? "list"
-            guard action == "list" else {
-                return ShellExecutionResult(
-                    exitCode: 2,
-                    stdout: "",
-                    stderr: "Usage: \(invokedName) terminals list\n",
-                    updatedCwd: cwd
-                )
-            }
-            return await listTerminals(cwd: cwd)
+            return await dispatchSubcommand(
+                invokedName: invokedName,
+                domain: "terminals",
+                allowedActions: Self.terminalsSubcommands,
+                args: remainingArgs,
+                cwd: cwd,
+                handler: { forwarded, currentCwd in
+                    if let terminalsActionHandler {
+                        return await terminalsActionHandler(forwarded, currentCwd)
+                    }
+                    if forwarded.first == "list" {
+                        return await listTerminals(cwd: currentCwd)
+                    }
+                    return Self.defaultUnconfiguredResult(domain: "terminals", args: forwarded, cwd: currentCwd)
+                }
+            )
 
         case "ssh":
             let action = remainingArgs.first?.lowercased() ?? "list"
@@ -149,6 +202,41 @@ public struct InternalCLIRouter: Sendable {
                 )
             }
             return listSSHKeys(cwd: cwd)
+
+        case "agents":
+            return await dispatchSubcommand(
+                invokedName: invokedName,
+                domain: "agents",
+                allowedActions: Self.agentsSubcommands,
+                args: remainingArgs,
+                cwd: cwd,
+                handler: agentsHandler
+            )
+
+        case "sessions":
+            return await dispatchSubcommand(
+                invokedName: invokedName,
+                domain: "sessions",
+                allowedActions: Self.sessionsSubcommands,
+                args: remainingArgs,
+                cwd: cwd,
+                defaultAction: nil,
+                handler: sessionsHandler
+            )
+
+        case "snapshot":
+            return await snapshotHandler(remainingArgs, cwd)
+
+        case "notifications":
+            return await dispatchSubcommand(
+                invokedName: invokedName,
+                domain: "notifications",
+                allowedActions: Self.notificationsSubcommands,
+                args: remainingArgs,
+                cwd: cwd,
+                defaultAction: "show",
+                handler: notificationsHandler
+            )
 
         case "panes":
             return await dispatchSubcommand(
@@ -206,12 +294,27 @@ public struct InternalCLIRouter: Sendable {
         allowedActions: Set<String>,
         args: [String],
         cwd: String,
+        defaultAction: String? = "list",
         handler: CommandHandler
     ) async -> ShellExecutionResult {
-        let normalizedArgs = args.isEmpty ? ["list"] : args
+        let sortedActions = allowedActions.sorted().joined(separator: "|")
+        let normalizedArgs: [String]
+        if args.isEmpty {
+            guard let defaultAction else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Missing \(domain) subcommand. Usage: \(invokedName) \(domain) <\(sortedActions)> [args...]\n",
+                    updatedCwd: cwd
+                )
+            }
+            normalizedArgs = [defaultAction]
+        } else {
+            normalizedArgs = args
+        }
+
         let action = normalizedArgs[0].lowercased()
         guard allowedActions.contains(action) else {
-            let sortedActions = allowedActions.sorted().joined(separator: "|")
             return ShellExecutionResult(
                 exitCode: 2,
                 stdout: "",
@@ -331,9 +434,13 @@ public struct InternalCLIRouter: Sendable {
         Usage:
           \(command) version
           \(command) help
-          \(command) workspaces list
-          \(command) terminals list
+          \(command) workspaces <list|create|get|sleep>
+          \(command) terminals <list|read|send|close>
           \(command) ssh list
+          \(command) agents <list|create|wait|explain>
+          \(command) sessions <read|send|close>
+          \(command) snapshot
+          \(command) notifications <show>
           \(command) panes <list|split|new-tab|resize|equalize|swap|close|open|sidebar>
           \(command) browser <list|open|navigate|console|network|eval|screenshot>
           \(command) pages <list|publish>

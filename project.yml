@@ -50,6 +50,7 @@ targets:
           - metal
           - ipad-minimum-performance-m1
         UIApplicationSupportsMultipleScenes: true
+        NSSupportsLiveActivities: true
         UILaunchScreen: {}
         UISupportedInterfaceOrientations~ipad:
           - UIInterfaceOrientationPortrait
@@ -74,6 +75,10 @@ targets:
       - sdk: StoreKit.framework
       - sdk: FileProvider.framework
       - sdk: UniformTypeIdentifiers.framework
+      - sdk: ActivityKit.framework
+      - sdk: MetricKit.framework
+      - sdk: UserNotifications.framework
+      - sdk: WidgetKit.framework
       - framework: Native/build/VibeArborShell.xcframework
         embed: false
       - framework: Native/build/VibeArborGit.xcframework
@@ -91,6 +96,10 @@ targets:
         codeSign: true
         link: false
       - target: VibeArborFileProvider
+        embed: true
+        codeSign: true
+        link: false
+      - target: VibeArborWidgets
         embed: true
         codeSign: true
         link: false
@@ -224,6 +233,35 @@ targets:
       - sdk: FileProvider.framework
       - sdk: UniformTypeIdentifiers.framework
 
+  VibeArborWidgets:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - Apps/Extensions/VibeArborWidgets
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(PRODUCT_BUNDLE_IDENTIFIER_PREFIX).widgets
+        CODE_SIGN_ENTITLEMENTS: Config/Widgets.entitlements
+        TARGETED_DEVICE_FAMILY: "2"
+        SWIFT_VERSION: "6.0"
+        SWIFT_APPROACHABLE_CONCURRENCY: "YES"
+        SKIP_INSTALL: "YES"
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+    info:
+      path: Apps/Extensions/VibeArborWidgets/Info.plist
+      properties:
+        CFBundleDisplayName: VibeArbor Live Activity
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    dependencies:
+      - package: VibeArborContracts
+      - sdk: WidgetKit.framework
+      - sdk: ActivityKit.framework
+      - sdk: SwiftUI.framework
+
 schemes:
   VibeArborApp:
     build:
@@ -233,6 +271,7 @@ schemes:
         GitCommandWorker: all
         AgentRuntimeWorker: all
         VibeArborFileProvider: all
+        VibeArborWidgets: all
     run:
       config: Debug
       storeKitConfiguration: Config/VibeArbor.storekit

@@ -27,6 +27,8 @@
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>VibeArbor uses the local network when you opt in to expose a local dev server or connect to a LAN LLM server.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>UIApplicationSupportsMultipleScenes</key>
 	<true/>
 	<key>UILaunchScreen</key>

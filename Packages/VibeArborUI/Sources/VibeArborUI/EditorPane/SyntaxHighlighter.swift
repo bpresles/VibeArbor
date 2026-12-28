@@ -63,51 +63,62 @@ public struct SyntaxHighlighter: Sendable {
         _ text: String,
         filePath: String,
         baseFont: UIFont,
-        visibleRange: NSRange? = nil
+        visibleRange: NSRange? = nil,
+        userInterfaceStyle: UIUserInterfaceStyle = .unspecified
     ) -> NSAttributedString {
+        let plainColor = Palette.resolve(Palette.plain, for: userInterfaceStyle)
         let attributed = NSMutableAttributedString(
             string: text,
             attributes: [
                 .font: baseFont,
-                .foregroundColor: Palette.plain,
+                .foregroundColor: plainColor,
             ]
         )
         applyHighlighting(
             to: attributed,
             filePath: filePath,
             baseFont: baseFont,
-            visibleRange: visibleRange
+            visibleRange: visibleRange,
+            userInterfaceStyle: userInterfaceStyle
         )
         return attributed
     }
 
     /// Applies syntax highlighting attributes directly to `textStorage` (or any `NSMutableAttributedString`).
-    /// For files exceeding `maxFullHighlightByteCount`, only `visibleRange` (capped to 24k chars) is highlighted
-    /// to keep memory usage under 30 MB and scrolling at 120 Hz.
+    /// For files exceeding `maxFullHighlightByteCount`, only `visibleRange` (capped to 24k chars, or the
+    /// top viewport when `visibleRange` is `nil`/empty) is highlighted to keep memory under 30 MB and scrolling at 120 Hz.
+    @discardableResult
     public static func applyHighlighting(
         to attributedString: NSMutableAttributedString,
         filePath: String,
         baseFont: UIFont,
-        visibleRange: NSRange? = nil
-    ) {
+        visibleRange: NSRange? = nil,
+        userInterfaceStyle: UIUserInterfaceStyle = .unspecified
+    ) -> NSRange? {
         let fullRange = NSRange(location: 0, length: attributedString.length)
-        guard fullRange.length > 0 else { return }
+        guard fullRange.length > 0 else { return nil }
 
         let language = SyntaxLanguage.detect(filePath: filePath)
         let string = attributedString.string
         let isHugeFile = string.utf8.count > maxFullHighlightByteCount
 
-        let targetRange: NSRange?
+        let targetRange: NSRange
         if isHugeFile {
+            let nsString = string as NSString
+            let effectiveVisibleRange: NSRange
             if let visibleRange, visibleRange.length > 0 {
-                targetRange = clampedLineAlignedRange(
-                    visibleRange,
-                    in: string as NSString,
-                    maxLength: maxViewportHighlightLength
-                )
+                effectiveVisibleRange = visibleRange
             } else {
-                targetRange = nil
+                effectiveVisibleRange = NSRange(
+                    location: 0,
+                    length: min(nsString.length, maxViewportHighlightLength)
+                )
             }
+            targetRange = clampedLineAlignedRange(
+                effectiveVisibleRange,
+                in: nsString,
+                maxLength: maxViewportHighlightLength
+            )
         } else {
             targetRange = fullRange
         }
@@ -115,32 +126,34 @@ public struct SyntaxHighlighter: Sendable {
         attributedString.beginEditing()
         defer { attributedString.endEditing() }
 
-        let resetRange = targetRange ?? fullRange
         attributedString.addAttributes(
             [
                 .font: baseFont,
-                .foregroundColor: Palette.plain,
+                .foregroundColor: Palette.resolve(Palette.plain, for: userInterfaceStyle),
             ],
-            range: resetRange
+            range: targetRange
         )
 
-        guard let activeRange = targetRange, language != .plainText else {
-            return
+        guard language != .plainText else {
+            return targetRange
         }
 
         let rules = CompiledRuleSet.rules(for: language)
         for rule in rules {
-            rule.regex.enumerateMatches(in: string, options: [], range: activeRange) { match, _, _ in
+            let resolvedColor = Palette.resolve(rule.color, for: userInterfaceStyle)
+            rule.regex.enumerateMatches(in: string, options: [], range: targetRange) { match, _, _ in
                 guard let match else { return }
                 let range = match.range(at: rule.captureGroup)
                 guard range.location != NSNotFound, range.length > 0 else { return }
-                attributedString.addAttribute(.foregroundColor, value: rule.color, range: range)
+                attributedString.addAttribute(.foregroundColor, value: resolvedColor, range: range)
                 if rule.isBold {
                     let boldFont = UIFont.monospacedSystemFont(ofSize: baseFont.pointSize, weight: .semibold)
                     attributedString.addAttribute(.font, value: boldFont, range: range)
                 }
             }
         }
+
+        return targetRange
     }
 
     private static func clampedLineAlignedRange(
@@ -164,16 +177,28 @@ public struct SyntaxHighlighter: Sendable {
 // MARK: - Dynamic Light/Dark Palette
 
 private enum Palette {
-    static let plain = UIColor.label
-    static let keyword = UIColor.systemPink
-    static let type = UIColor.systemTeal
-    static let string = UIColor.systemRed
-    static let number = UIColor.systemOrange
-    static let comment = UIColor.secondaryLabel
-    static let annotation = UIColor.systemPurple
-    static let property = UIColor.systemBlue
-    static let heading = UIColor.systemBlue
-    static let tag = UIColor.systemIndigo
+    private static func dynamic(light: (CGFloat, CGFloat, CGFloat), dark: (CGFloat, CGFloat, CGFloat)) -> UIColor {
+        UIColor { traits in
+            let rgb = traits.userInterfaceStyle == .dark ? dark : light
+            return UIColor(red: rgb.0, green: rgb.1, blue: rgb.2, alpha: 1.0)
+        }
+    }
+
+    static func resolve(_ color: UIColor, for style: UIUserInterfaceStyle) -> UIColor {
+        guard style != .unspecified else { return color }
+        return color.resolvedColor(with: UITraitCollection(userInterfaceStyle: style))
+    }
+
+    static let plain = dynamic(light: (0.10, 0.12, 0.14), dark: (0.91, 0.93, 0.96))       // #1A1E24 / #E8EEF5
+    static let keyword = dynamic(light: (0.68, 0.08, 0.34), dark: (1.00, 0.48, 0.70))     // #AD1457 / #FF7AB2
+    static let type = dynamic(light: (0.00, 0.47, 0.42), dark: (0.42, 0.87, 1.00))        // #00796B / #6BDFFF
+    static let string = dynamic(light: (0.78, 0.16, 0.16), dark: (1.00, 0.54, 0.48))      // #C62828 / #FF8A7A
+    static let number = dynamic(light: (0.78, 0.36, 0.00), dark: (1.00, 0.82, 0.40))      // #C75B00 / #FFD166
+    static let comment = dynamic(light: (0.38, 0.44, 0.50), dark: (0.50, 0.55, 0.61))     // #607080 / #7F8C9B
+    static let annotation = dynamic(light: (0.42, 0.11, 0.60), dark: (0.78, 0.57, 0.92))  // #6A1B9A / #C792EA
+    static let property = dynamic(light: (0.08, 0.40, 0.75), dark: (0.47, 0.72, 1.00))    // #1565C0 / #78B7FF
+    static let heading = dynamic(light: (0.08, 0.40, 0.75), dark: (0.47, 0.72, 1.00))     // #1565C0 / #78B7FF
+    static let tag = dynamic(light: (0.16, 0.21, 0.58), dark: (0.51, 0.67, 1.00))         // #283593 / #82AAFF
 }
 
 // MARK: - Precompiled Language Rules

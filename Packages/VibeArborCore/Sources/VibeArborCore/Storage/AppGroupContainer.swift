@@ -213,4 +213,59 @@ public enum WorkspacePathValidator {
         }
         return candidate
     }
+
+    /// Infers a validated repository folder name from HTTPS, `ssh://`, or SCP-style SSH (`git@host:org/repo.git`) clone URLs.
+    public static func inferRepositoryName(from cloneURL: String) -> String? {
+        var cleaned = cloneURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else {
+            return nil
+        }
+
+        if let queryIndex = cleaned.firstIndex(of: "?") {
+            cleaned = String(cleaned[..<queryIndex])
+        }
+        if let fragmentIndex = cleaned.firstIndex(of: "#") {
+            cleaned = String(cleaned[..<fragmentIndex])
+        }
+        while cleaned.hasSuffix("/") {
+            cleaned.removeLast()
+        }
+        guard !cleaned.isEmpty else {
+            return nil
+        }
+
+        let rawPath: String
+        if let schemeRange = cleaned.range(of: "://") {
+            let afterScheme = String(cleaned[schemeRange.upperBound...])
+            guard let slashIndex = afterScheme.firstIndex(of: "/") else {
+                return nil
+            }
+            rawPath = String(afterScheme[afterScheme.index(after: slashIndex)...])
+        } else if let colonIndex = cleaned.firstIndex(of: ":") {
+            rawPath = String(cleaned[cleaned.index(after: colonIndex)...])
+        } else if cleaned.contains("/") || cleaned.lowercased().hasSuffix(".git") {
+            rawPath = cleaned
+        } else {
+            return nil
+        }
+
+        var trimmedPath = rawPath
+        while trimmedPath.hasSuffix("/") {
+            trimmedPath.removeLast()
+        }
+        guard !trimmedPath.isEmpty else {
+            return nil
+        }
+
+        var candidate = trimmedPath.split(separator: "/").last.map(String.init) ?? ""
+        if candidate.lowercased().hasSuffix(".git") {
+            candidate = String(candidate.dropLast(4))
+        }
+        guard !candidate.isEmpty,
+              let decoded = candidate.removingPercentEncoding,
+              !decoded.isEmpty else {
+            return nil
+        }
+        return try? validateDirectoryComponent(decoded, kind: "folder name")
+    }
 }

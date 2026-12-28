@@ -113,6 +113,7 @@ public struct WorkspacesSidebarView: View {
                     Label("Clone Repository…", systemImage: "square.and.arrow.down")
                 }
                 .disabled(isReadOnly)
+                .opacity(isReadOnly ? 0.45 : 1.0)
 
                 Button {
                     isShowingNewWorktreeSheet = true
@@ -120,6 +121,7 @@ public struct WorkspacesSidebarView: View {
                     Label("New Worktree…", systemImage: "plus.rectangle.on.folder")
                 }
                 .disabled(isReadOnly || repositories.isEmpty)
+                .opacity(isReadOnly || repositories.isEmpty ? 0.45 : 1.0)
 
                 Button {
                     isShowingCheckoutPRSheet = true
@@ -127,6 +129,7 @@ public struct WorkspacesSidebarView: View {
                     Label("Checkout PR as Worktree…", systemImage: "arrow.triangle.pull")
                 }
                 .disabled(isReadOnly || repositories.isEmpty || accounts.isEmpty)
+                .opacity(isReadOnly || repositories.isEmpty || accounts.isEmpty ? 0.45 : 1.0)
             } header: {
                 Text("Workspace Actions")
             }
@@ -307,6 +310,7 @@ private struct CloneRepositorySheet: View {
     @State private var remoteRepos: [ForgeRepository] = []
     @State private var cloneURL = ""
     @State private var destinationName = ""
+    @State private var lastAutoFilledName = ""
     @State private var useSSH = false
     @State private var selectedSSHKeyID: UUID?
     @State private var isLoadingRemoteRepos = false
@@ -351,6 +355,7 @@ private struct CloneRepositorySheet: View {
                             Button {
                                 cloneURL = useSSH ? repo.cloneURLSSH : repo.cloneURLHTTPS
                                 destinationName = repo.name
+                                lastAutoFilledName = repo.name
                             } label: {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(repo.fullName)
@@ -367,8 +372,22 @@ private struct CloneRepositorySheet: View {
                 Section("Repository Details") {
                     TextField("Clone URL (https:// or git@...)", text: $cloneURL)
                         .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .onChange(of: cloneURL) { _, newURL in
+                            let currentTrimmed = destinationName.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if currentTrimmed.isEmpty || destinationName == lastAutoFilledName {
+                                let inferred = WorkspacePathValidator.inferRepositoryName(from: newURL) ?? ""
+                                destinationName = inferred
+                                lastAutoFilledName = inferred
+                            }
+                        }
                     TextField("Folder Name", text: $destinationName)
                         .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
 
                     if !sshKeys.isEmpty {
                         Picker("SSH Key (optional)", selection: $selectedSSHKeyID) {
@@ -430,9 +449,7 @@ private struct CloneRepositorySheet: View {
 
     private func performClone() async {
         let trimmedURL = cloneURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let inferredName = URL(string: trimmedURL)?
-            .deletingPathExtension()
-            .lastPathComponent ?? "repo"
+        let inferredName = WorkspacePathValidator.inferRepositoryName(from: trimmedURL) ?? "repo"
         let rawName = destinationName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? inferredName
             : destinationName

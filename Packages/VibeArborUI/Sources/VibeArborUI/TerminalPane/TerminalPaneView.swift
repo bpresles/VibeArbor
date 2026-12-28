@@ -13,6 +13,7 @@ public struct TerminalPaneView: View {
     private let shellBridge: ShellRuntimeBridge
     private let onCwdChanged: @MainActor (String) -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var currentCwd: String
     @State private var controlActive: Bool = false
     @State private var controller = TerminalPaneController()
@@ -38,6 +39,7 @@ public struct TerminalPaneView: View {
                 initialCwd: initialCwd,
                 shellBridge: shellBridge,
                 controller: controller,
+                colorScheme: colorScheme,
                 onCwdChanged: { updatedCwd in
                     currentCwd = updatedCwd
                     onCwdChanged(updatedCwd)
@@ -47,11 +49,12 @@ public struct TerminalPaneView: View {
                 }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(colorScheme == .dark ? SwiftUI.Color(red: 0.04, green: 0.05, blue: 0.07) : SwiftUI.Color.white)
 
             Divider()
             keyboardAccessoryBar
         }
-        .background(SwiftUI.Color(.systemBackground))
+        .background(colorScheme == .dark ? SwiftUI.Color(red: 0.04, green: 0.05, blue: 0.07) : SwiftUI.Color(.systemBackground))
     }
 
     private var terminalHeader: some View {
@@ -199,6 +202,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
     let initialCwd: String
     let shellBridge: ShellRuntimeBridge
     let controller: TerminalPaneController
+    let colorScheme: ColorScheme
     let onCwdChanged: @MainActor (String) -> Void
     let onControlStateChanged: @MainActor (Bool) -> Void
 
@@ -215,9 +219,8 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         let view = TerminalHostView(frame: .zero)
         view.terminalDelegate = context.coordinator
         view.font = UIFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
-        view.nativeForegroundColor = UIColor.label
-        view.nativeBackgroundColor = UIColor.systemBackground
         view.inputAccessoryView = nil
+        context.coordinator.applyTheme(colorScheme: colorScheme, to: view)
 
         controller.terminalView = view
         controller.coordinator = context.coordinator
@@ -228,6 +231,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
     func updateUIView(_ uiView: TerminalHostView, context: Context) {
         context.coordinator.onCwdChanged = onCwdChanged
         context.coordinator.onControlStateChanged = onControlStateChanged
+        context.coordinator.applyTheme(colorScheme: colorScheme, to: uiView)
         context.coordinator.updateCwdIfNeeded(initialCwd, on: uiView)
     }
 
@@ -260,6 +264,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         private var historyCursor: Int?
         private var isEvaluating = false
         private var hasSeededBanner = false
+        private var lastAppliedColorScheme: ColorScheme?
         private var escapeBuffer: [UInt8] = []
         private var pendingUTF8Bytes: [UInt8] = []
         private var bannerTask: Task<Void, Never>?
@@ -278,6 +283,73 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             self.onCwdChanged = onCwdChanged
             self.onControlStateChanged = onControlStateChanged
         }
+
+        func applyTheme(colorScheme: ColorScheme, to view: TerminalHostView) {
+            guard lastAppliedColorScheme != colorScheme else { return }
+            lastAppliedColorScheme = colorScheme
+
+            if colorScheme == .dark {
+                let bg = UIColor(red: 0.04, green: 0.05, blue: 0.07, alpha: 1.0)
+                let fg = UIColor(red: 0.93, green: 0.95, blue: 0.98, alpha: 1.0)
+                view.overrideUserInterfaceStyle = .dark
+                view.backgroundColor = bg
+                view.nativeBackgroundColor = bg
+                view.nativeForegroundColor = fg
+                view.caretColor = UIColor(red: 0.35, green: 0.85, blue: 1.0, alpha: 1.0)
+                view.installColors(Self.darkANSIPalette)
+            } else {
+                let fg = UIColor(red: 0.10, green: 0.12, blue: 0.16, alpha: 1.0)
+                view.overrideUserInterfaceStyle = .light
+                view.backgroundColor = UIColor.white
+                view.nativeBackgroundColor = UIColor.white
+                view.nativeForegroundColor = fg
+                view.caretColor = UIColor.systemBlue
+                view.installColors(Self.lightANSIPalette)
+            }
+            view.setNeedsDisplay()
+        }
+
+        private static func termColor(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> SwiftTerm.Color {
+            SwiftTerm.Color(red: UInt16(r) * 257, green: UInt16(g) * 257, blue: UInt16(b) * 257)
+        }
+
+        private static let darkANSIPalette: [SwiftTerm.Color] = [
+            termColor(24, 28, 36),     // black
+            termColor(255, 107, 107),  // red
+            termColor(98, 219, 140),   // green
+            termColor(255, 209, 102),  // yellow
+            termColor(102, 178, 255),  // blue
+            termColor(209, 148, 255),  // magenta
+            termColor(86, 218, 245),   // cyan
+            termColor(226, 232, 240),  // white
+            termColor(100, 116, 139),  // bright black
+            termColor(255, 138, 128),  // bright red
+            termColor(134, 239, 172),  // bright green
+            termColor(254, 240, 138),  // bright yellow
+            termColor(147, 197, 253),  // bright blue
+            termColor(233, 190, 255),  // bright magenta
+            termColor(132, 235, 255),  // bright cyan
+            termColor(248, 250, 252),  // bright white
+        ]
+
+        private static let lightANSIPalette: [SwiftTerm.Color] = [
+            termColor(26, 30, 36),     // black
+            termColor(198, 40, 40),    // red
+            termColor(21, 128, 61),    // green
+            termColor(161, 98, 7),     // yellow
+            termColor(21, 101, 192),   // blue
+            termColor(126, 34, 206),   // magenta
+            termColor(14, 116, 144),   // cyan
+            termColor(203, 213, 225),  // white
+            termColor(100, 116, 139),  // bright black
+            termColor(220, 38, 38),    // bright red
+            termColor(22, 163, 74),    // bright green
+            termColor(202, 138, 4),    // bright yellow
+            termColor(37, 99, 235),    // bright blue
+            termColor(147, 51, 234),   // bright magenta
+            termColor(8, 145, 178),    // bright cyan
+            termColor(241, 245, 249),  // bright white
+        ]
 
         func cancelAllTasks() {
             bannerTask?.cancel()

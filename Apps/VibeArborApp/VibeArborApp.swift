@@ -1,5 +1,7 @@
 import ExtensionFoundation
 import SwiftUI
+import VibeArborContracts
+import VibeArborCore
 
 extension AppExtensionPoint {
     @Definition
@@ -26,9 +28,36 @@ extension AppExtensionPoint {
 
 @main
 struct VibeArborApp: App {
+    private let telemetryStore: MetricKitTelemetryStore
+    #if canImport(MetricKit) && os(iOS)
+    private let metricKitObserver: MetricKitTelemetryObserver
+    #endif
+
+    init() {
+        let store = MetricKitTelemetryStore()
+        self.telemetryStore = store
+        #if canImport(MetricKit) && os(iOS)
+        let observer = MetricKitTelemetryObserver(store: store)
+        observer.startObserving()
+        self.metricKitObserver = observer
+        #endif
+    }
+
     var body: some Scene {
-        WindowGroup {
-            RootIDEView()
+        WindowGroup(id: "ide-main") {
+            RootIDEView(telemetryStore: telemetryStore)
+        }
+
+        WindowGroup("External Preview", id: "external-preview", for: SceneWindowPayload.self) { $payload in
+            ExternalPreviewWindowView(
+                payload: payload ?? SceneWindowPayload(
+                    sceneID: "preview-default",
+                    workspaceID: nil,
+                    workspacePath: nil,
+                    role: .externalPreview,
+                    initialPreviewURL: nil
+                )
+            )
         }
     }
 }

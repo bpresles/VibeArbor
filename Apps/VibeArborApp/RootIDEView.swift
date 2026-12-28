@@ -11,6 +11,7 @@ struct RootIDEView: View {
     enum SectionDestination: String, CaseIterable, Identifiable {
         case workspace = "Workspace (Split)"
         case agent = "Agent (Oh My Pi)"
+        case orchestration = "Orchestration"
         case terminal = "Terminal"
         case editor = "Editor"
         case changes = "Changes"
@@ -27,6 +28,7 @@ struct RootIDEView: View {
             switch self {
             case .workspace: return "square.split.2x1"
             case .agent: return "sparkles"
+            case .orchestration: return "cpu.fill"
             case .terminal: return "terminal.fill"
             case .editor: return "chevron.left.forwardslash.chevron.right"
             case .changes: return "arrow.triangle.branch"
@@ -55,6 +57,8 @@ struct RootIDEView: View {
     private let workspaceExporter = WorkspaceExporter()
     private let fileProviderSyncNotifier = FileProviderSyncNotifier()
     private let localPageStore: LocalPageStore
+    private let telemetryStore: MetricKitTelemetryStore
+    private let memoryGovernor = MemoryGovernor()
 
     private static let m1SmokeLogger = Logger(subsystem: "app.vibearbor.ios", category: "m1-smoke")
     private static let m2SmokeLogger = Logger(subsystem: "app.vibearbor.ios", category: "m2-smoke")
@@ -68,6 +72,7 @@ struct RootIDEView: View {
     private nonisolated static let gitNetworkSubcommands: Set<String> = ["clone", "fetch", "pull", "push", "ls-remote", "remote"]
 
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openWindow) private var openWindow
 
     @State private var bunWorkerHost = BunWorkerHost()
     @State private var gitWorkerHost = GitWorkerHost()
@@ -77,7 +82,14 @@ struct RootIDEView: View {
     @State private var shellSessionManager = ShellSessionManager()
     @State private var entitlementGate = EntitlementGate()
     @State private var browserBridge = BrowserBridge()
+    @State private var backgroundRunGuardian: BackgroundRunGuardian
+    @State private var multiSceneSyncCoordinator: MultiSceneSyncCoordinator
+    @State private var orchestrationCoordinator: AgentOrchestrationCoordinator?
+    @State private var orchestrationSnapshot: OrchestrationSnapshot
+    @State private var totalJetsamExits: Int = 0
+    @State private var latestTelemetryReport: TelemetryMemoryReport?
 
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var selectedSection: SectionDestination = .agent
     @State private var selectedWorkspacePath: String = ""
     @State private var activeWorkspaceID: UUID
@@ -98,7 +110,7 @@ struct RootIDEView: View {
     @State private var alertMessage: String?
     @State private var activeSmokeStatus: String?
 
-    init() {
+    init(telemetryStore: MetricKitTelemetryStore = MetricKitTelemetryStore()) {
         let container = AppGroupContainer()
         let keychain = SecurityKeychainStore()
         let policy = ACPPermissionPolicy(appGroupContainer: container)
@@ -113,6 +125,7 @@ struct RootIDEView: View {
         self.llmProviderStore = providerStore
         self.permissionPolicy = policy
         self.localPageStore = LocalPageStore(pagesRoot: pagesRoot)
+        self.telemetryStore = telemetryStore
 
         let initialOrchestrator = ACPOrchestrator(
             llmClient: UnifiedLLMClient(),
@@ -120,6 +133,35 @@ struct RootIDEView: View {
         )
         self.liveOrchestratorBox = LiveOrchestratorBox(initialOrchestrator)
         self._acpOrchestrator = State(initialValue: initialOrchestrator)
+
+        let physicalBytes = ProcessInfo.processInfo.physicalMemory
+        let memoryTier = MemoryTier.classify(physicalMemoryBytes: physicalBytes)
+        self._orchestrationSnapshot = State(
+            initialValue: OrchestrationSnapshot(
+                memoryTier: memoryTier,
+                maxHeavyWorkers: memoryTier.recommendedMaxHeavyWorkers,
+                activeHeavyWorkers: 0,
+                queuedCount: 0,
+                suspendedDevServerCount: 0,
+                sessions: []
+            )
+        )
+
+        #if canImport(ActivityKit) && os(iOS)
+        let liveActivityManager: any LiveActivityManaging = ActivityKitLiveActivityManager()
+        #else
+        let liveActivityManager: any LiveActivityManaging = NoOpLiveActivityManager()
+        #endif
+        self._backgroundRunGuardian = State(
+            initialValue: BackgroundRunGuardian(
+                lifecycleController: UIKitApplicationLifecycleController(),
+                notificationScheduler: UserNotificationsScheduler(),
+                liveActivityManager: liveActivityManager
+            )
+        )
+        self._multiSceneSyncCoordinator = State(
+            initialValue: MultiSceneSyncCoordinator(sceneID: "ide-main-\(UUID().uuidString.prefix(8))")
+        )
 
         let initialWorkspaceID = UUID()
         let initialPane = PaneDescriptor(kind: .terminal, title: "Terminal")
@@ -133,7 +175,7 @@ struct RootIDEView: View {
     }
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebarContent
         } detail: {
             detailContent
@@ -150,20 +192,51 @@ struct RootIDEView: View {
         .task {
             entitlementGate.startTransactionListener()
             await entitlementGate.refreshAll()
+            #if DEBUG
+            let launchArgs = ProcessInfo.processInfo.arguments
+            let isAutomatedSmoke = launchArgs.contains("--auto-m1-smoke")
+                || launchArgs.contains("--auto-m2-smoke")
+                || launchArgs.contains("--auto-m3-smoke")
+                || launchArgs.contains("--auto-m4-smoke")
+            if !isAutomatedSmoke && !launchArgs.contains("--debug-force-readonly") && entitlementGate.isReadOnly {
+                entitlementGate.setDebugOverrideStatus(.lifetimeUnlocked)
+            }
+            #endif
             scheduleEntitlementExpiryRefresh()
+            multiSceneSyncCoordinator.startObserving()
             _ = await fileProviderSyncNotifier.registerDomainIfNeeded()
             reloadLLMProviders()
             await bootstrapWorkspaceShell()
+            await refreshOrchestrationState()
             #if DEBUG
             await runAutoM1SmokeIfRequested()
             await runAutoM2SmokeIfRequested()
             await runAutoM3SmokeIfRequested()
+            await runAutoM4SmokeIfRequested()
             #endif
         }
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .active {
+            switch newPhase {
+            case .background:
+                backgroundRunGuardian.handleSceneDidEnterBackground()
+            case .active:
+                backgroundRunGuardian.handleSceneDidBecomeActive()
                 Task {
                     await entitlementGate.refreshEntitlements()
+                }
+            default:
+                break
+            }
+        }
+        .onChange(of: acpOrchestrator.state) { oldState, newState in
+            Task {
+                await syncACPOrchestratorStateToGuardian(oldState: oldState, newState: newState)
+            }
+        }
+        .onChange(of: selectedSection) { _, newSection in
+            if newSection == .orchestration {
+                Task {
+                    await refreshOrchestrationState()
                 }
             }
         }
@@ -173,11 +246,21 @@ struct RootIDEView: View {
         .onDisappear {
             entitlementExpiryTask?.cancel()
             entitlementExpiryTask = nil
+            multiSceneSyncCoordinator.stopObserving()
         }
         .onChange(of: selectedWorkspacePath) { _, newPath in
             reloadDetectedPorts(for: newPath)
         }
         .onChange(of: bunWorkerHost.boundServerPort) { _, newPort in
+            Task {
+                if let newPort {
+                    await memoryGovernor.registerDevServer(id: "bun-dev-server", port: newPort)
+                } else {
+                    await memoryGovernor.unregisterDevServer(id: "bun-dev-server")
+                }
+                multiSceneSyncCoordinator.broadcast(kind: .previewPortChanged, workspaceID: activeWorkspaceID)
+                await refreshOrchestrationState()
+            }
             guard let newPort else { return }
             let targetURL = "http://127.0.0.1:\(newPort)/"
             try? browserBridge.navigate(
@@ -219,13 +302,13 @@ struct RootIDEView: View {
 
     private var sidebarContent: some View {
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text("IDE Panes")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .textCase(.uppercase)
                     .padding(.horizontal, 12)
-                    .padding(.top, 10)
+                    .padding(.top, 8)
                     .padding(.bottom, 2)
 
                 ForEach(SectionDestination.allCases) { destination in
@@ -248,7 +331,7 @@ struct RootIDEView: View {
                             }
                         }
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
+                        .padding(.vertical, 5.5)
                         .background(
                             isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
                             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -259,7 +342,7 @@ struct RootIDEView: View {
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.bottom, 8)
+            .padding(.bottom, 6)
             .background(Color(.secondarySystemGroupedBackground))
 
             Divider()
@@ -297,8 +380,57 @@ struct RootIDEView: View {
             )
         }
         .navigationTitle("VibeArbor")
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    openExternalPreviewWindow()
+                } label: {
+                    Label("Open External Preview Window", systemImage: "rectangle.badge.plus")
+                }
+                .help("Open External Preview Window")
+
+                #if DEBUG
+                Menu {
+                    Button {
+                        isShowingPaywallSheet = true
+                    } label: {
+                        Label("Open Paywall Sheet", systemImage: "creditcard")
+                    }
+                    Divider()
+                    Button {
+                        entitlementGate.setDebugOverrideStatus(.lifetimeUnlocked)
+                    } label: {
+                        Label("Dev: Unlock Pro (Lifetime)", systemImage: "checkmark.seal.fill")
+                    }
+                    Button {
+                        entitlementGate.setDebugOverrideStatus(
+                            .activeTrial(
+                                productID: VibeArborProductID.yearly.rawValue,
+                                expirationDate: Date().addingTimeInterval(14 * 86_400),
+                                willAutoRenew: true
+                            )
+                        )
+                    } label: {
+                        Label("Dev: 14-Day Trial", systemImage: "clock.badge.checkmark")
+                    }
+                    Button {
+                        entitlementGate.setDebugOverrideStatus(.readAndExportOnly(reason: .subscriptionExpired))
+                    } label: {
+                        Label("Dev: Read & Export Only", systemImage: "lock.fill")
+                    }
+                    Button {
+                        entitlementGate.setDebugOverrideStatus(nil)
+                    } label: {
+                        Label("Dev: Live StoreKit", systemImage: "arrow.clockwise")
+                    }
+                } label: {
+                    Label(
+                        entitlementGate.isReadOnly ? "VibeArbor Pro" : entitlementGate.status.badgeText,
+                        systemImage: entitlementGate.isReadOnly ? "crown" : "checkmark.seal.fill"
+                    )
+                }
+                #else
                 Button {
                     isShowingPaywallSheet = true
                 } label: {
@@ -307,6 +439,7 @@ struct RootIDEView: View {
                         systemImage: entitlementGate.isReadOnly ? "crown" : "checkmark.seal.fill"
                     )
                 }
+                #endif
             }
         }
     }
@@ -340,6 +473,8 @@ struct RootIDEView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(columnVisibility == .detailOnly ? .visible : .hidden, for: .navigationBar)
     }
 
     private var isTerminalVisible: Bool {
@@ -365,6 +500,59 @@ struct RootIDEView: View {
             gatedChatPaneView {
                 Color.clear
             }
+
+        case .orchestration:
+            OrchestrationMonitorView(
+                snapshot: orchestrationSnapshot,
+                totalJetsamExits: totalJetsamExits,
+                latestReport: latestTelemetryReport,
+                keepAwake: Binding(
+                    get: { backgroundRunGuardian.keepAwakeDuringAgentRuns },
+                    set: { backgroundRunGuardian.keepAwakeDuringAgentRuns = $0 }
+                ),
+                activeActivity: backgroundRunGuardian.latestActivitySnapshot,
+                isReadOnly: entitlementGate.isReadOnly,
+                onSuspendIdleServers: {
+                    guard entitlementGate.canMutate else { return }
+                    Task {
+                        _ = await memoryGovernor.suspendIdleDevServers(idleThresholdSeconds: 0)
+                        if bunWorkerHost.boundServerPort != nil {
+                            await bunWorkerHost.stopDevServer()
+                        }
+                        await refreshOrchestrationState()
+                    }
+                },
+                onOpenExternalPreview: {
+                    openExternalPreviewWindow()
+                },
+                onRequestNotifications: {
+                    Task {
+                        _ = await backgroundRunGuardian.requestNotificationPermission()
+                    }
+                },
+                onSendMessage: { sessionID, message, mode in
+                    guard entitlementGate.canMutate && entitlementGate.canExecute else { return }
+                    Task {
+                        do {
+                            _ = try await orchestrationCoordinator?.sendToSession(
+                                id: sessionID,
+                                prompt: message,
+                                mode: mode
+                            )
+                        } catch {
+                            alertMessage = error.localizedDescription
+                        }
+                        await refreshOrchestrationState()
+                    }
+                },
+                onCloseSession: { sessionID in
+                    guard entitlementGate.canMutate else { return }
+                    Task {
+                        _ = await orchestrationCoordinator?.closeSession(id: sessionID)
+                        await refreshOrchestrationState()
+                    }
+                }
+            )
 
         case .terminal:
             EmptyView()
@@ -894,6 +1082,30 @@ struct RootIDEView: View {
             database = nil
         }
 
+        let currentSceneID = multiSceneSyncCoordinator.sceneID
+        multiSceneSyncCoordinator.stopObserving()
+        let syncedCoordinator = MultiSceneSyncCoordinator(sceneID: currentSceneID, database: database)
+        syncedCoordinator.onExternalSyncEvent = { _ in
+            await refreshOrchestrationState()
+        }
+        syncedCoordinator.startObserving()
+        multiSceneSyncCoordinator = syncedCoordinator
+
+        let coordinator = AgentOrchestrationCoordinator(
+            memoryGovernor: memoryGovernor,
+            database: database,
+            worktreeCreator: { name, branch in
+                try await createOrchestratedWorktree(name: name, branch: branch)
+            },
+            agentRunner: { [agentWorkerHost] summary in
+                await runOrchestratedAgentSession(summary, agentWorkerHost: agentWorkerHost)
+            }
+        )
+        await coordinator.setOnSessionStateChanged { summary in
+            await handleOrchestratedSessionStateChanged(summary, coordinator: coordinator)
+        }
+        orchestrationCoordinator = coordinator
+
         let cliRouter = InternalCLIRouter(
             appGroupContainer: appGroupContainer,
             sshKeyManager: sshKeyManager,
@@ -911,6 +1123,24 @@ struct RootIDEView: View {
             },
             tasksHandler: { args, cwd in
                 await self.handleTasksCLI(args: args, cwd: cwd)
+            },
+            workspacesHandler: { args, cwd in
+                await self.handleWorkspacesCLI(args: args, cwd: cwd)
+            },
+            terminalsActionHandler: { args, cwd in
+                await self.handleTerminalsCLI(args: args, cwd: cwd)
+            },
+            agentsHandler: { args, cwd in
+                await self.handleAgentsCLI(args: args, cwd: cwd)
+            },
+            sessionsHandler: { args, cwd in
+                await self.handleSessionsCLI(args: args, cwd: cwd)
+            },
+            snapshotHandler: { args, cwd in
+                await self.handleSnapshotCLI(args: args, cwd: cwd)
+            },
+            notificationsHandler: { args, cwd in
+                await self.handleNotificationsCLI(args: args, cwd: cwd)
             }
         )
         internalCLIRouter = cliRouter
@@ -1214,6 +1444,20 @@ struct RootIDEView: View {
         worktreeName: String,
         createBranch: Bool
     ) async throws {
+        _ = try await createWorktreeReturningPath(
+            repoPath: repoPath,
+            branch: branch,
+            worktreeName: worktreeName,
+            createBranch: createBranch
+        )
+    }
+
+    private func createWorktreeReturningPath(
+        repoPath: String,
+        branch: String,
+        worktreeName: String,
+        createBranch: Bool
+    ) async throws -> String {
         guard entitlementGate.canMutate else {
             throw ReadOnlyMutationError.blocked(Self.readOnlyMutationMessage)
         }
@@ -1251,6 +1495,7 @@ struct RootIDEView: View {
         }
         selectedWorkspacePath = wtURL.path
         await fileProviderSyncNotifier.scheduleWorkingSetSignal()
+        return wtURL.path
     }
 
     private func checkoutPRAsWorktree(
@@ -2011,6 +2256,564 @@ struct RootIDEView: View {
         return (owner: segments[0], repo: segments[1], fullPath: segments.joined(separator: "/"))
     }
 
+    // MARK: - M4 Orchestration, Multi-Window & Guardian Helpers
+
+    private func openExternalPreviewWindow() {
+        let payload = SceneWindowPayload(
+            sceneID: "preview-\(UUID().uuidString.prefix(8))",
+            workspaceID: activeWorkspaceID,
+            workspacePath: selectedWorkspacePath.isEmpty ? nil : selectedWorkspacePath,
+            role: .externalPreview,
+            initialPreviewURL: currentLoopbackURL?.absoluteString ?? defaultDetectedPreviewURLString
+        )
+        openWindow(id: "external-preview", value: payload)
+    }
+
+    private func refreshOrchestrationState() async {
+        if let orchestrationCoordinator {
+            orchestrationSnapshot = await orchestrationCoordinator.snapshot()
+        } else {
+            let active = await memoryGovernor.activeWorkerCount()
+            let queued = await memoryGovernor.queuedWorkerCount()
+            let suspended = await memoryGovernor.suspendedDevServerCount()
+            orchestrationSnapshot = OrchestrationSnapshot(
+                memoryTier: memoryGovernor.tier,
+                maxHeavyWorkers: memoryGovernor.maxHeavyWorkers,
+                activeHeavyWorkers: active,
+                queuedCount: queued,
+                suspendedDevServerCount: suspended,
+                sessions: []
+            )
+        }
+        totalJetsamExits = await telemetryStore.totalJetsamExits()
+        latestTelemetryReport = await telemetryStore.latestReport()
+    }
+
+    private func createOrchestratedWorktree(name: String, branch: String) async throws -> String {
+        let canMutate = await MainActor.run { entitlementGate.canMutate }
+        guard canMutate else {
+            throw ReadOnlyMutationError.blocked(Self.readOnlyMutationMessage)
+        }
+
+        let currentPath = await MainActor.run { selectedWorkspacePath }
+        if !currentPath.isEmpty, case .success = nativeGit.status(repoPath: currentPath) {
+            return try await createWorktreeReturningPath(
+                repoPath: currentPath,
+                branch: branch,
+                worktreeName: name,
+                createBranch: true
+            )
+        }
+
+        let layout = try appGroupContainer.prepareDirectoryLayout()
+        let wtURL = try WorkspacePathValidator.resolveValidatedChildDirectory(
+            named: name,
+            inside: layout.worktrees,
+            kind: "orchestrated workspace"
+        )
+        try FileManager.default.createDirectory(at: wtURL, withIntermediateDirectories: true)
+        return wtURL.path
+    }
+
+    private func runOrchestratedAgentSession(
+        _ summary: OrchestratedSessionSummary,
+        agentWorkerHost: AgentWorkerHost
+    ) async -> OrchestratedAgentRunOutcome {
+        await agentWorkerHost.ensureWorkerRunning()
+        let (workerStateDesc, acpState) = await MainActor.run {
+            (String(describing: agentWorkerHost.state), acpOrchestrator.state)
+        }
+        return OrchestratedAgentRunOutcome(
+            status: .completed,
+            outputSummary: "Orchestrated \(summary.agentPresetID) (\(summary.kind.rawValue)) in \(summary.workspaceName) [worker=\(workerStateDesc), acp=\(acpState.rawValue)]."
+        )
+    }
+
+    private func handleOrchestratedSessionStateChanged(
+        _ summary: OrchestratedSessionSummary,
+        coordinator: AgentOrchestrationCoordinator
+    ) async {
+        let snap = await coordinator.snapshot()
+        await MainActor.run {
+            orchestrationSnapshot = snap
+        }
+        totalJetsamExits = await telemetryStore.totalJetsamExits()
+        latestTelemetryReport = await telemetryStore.latestReport()
+
+        let phase: AgentActivityPhase
+        if snap.sessions.contains(where: { $0.status == .waitingPermission }) {
+            phase = .waitingPermission
+        } else if snap.activeHeavyWorkers > 0 || snap.sessions.contains(where: { $0.status == .running }) {
+            phase = .running
+        } else if snap.queuedCount > 0 || snap.sessions.contains(where: { $0.status == .queued }) {
+            phase = .queued
+        } else if summary.status == .failed {
+            phase = .failed
+        } else {
+            phase = .completed
+        }
+
+        let statusSummary = "\(snap.activeHeavyWorkers)/\(snap.maxHeavyWorkers) active · \(snap.queuedCount) queued"
+        await backgroundRunGuardian.updateActiveRuns(
+            runID: activeWorkspaceID,
+            count: snap.activeHeavyWorkers,
+            queuedCount: snap.queuedCount,
+            workspaceName: summary.workspaceName,
+            branchName: summary.branch,
+            phase: phase,
+            statusSummary: statusSummary,
+            pendingPermissionTitle: summary.status == .waitingPermission ? summary.prompt : nil
+        )
+
+        if summary.status == .completed {
+            await backgroundRunGuardian.notifyAgentCompleted(
+                workspaceName: summary.workspaceName,
+                summary: summary.lastOutputSummary
+            )
+        } else if summary.status == .waitingPermission {
+            await backgroundRunGuardian.notifyPermissionRequired(
+                workspaceName: summary.workspaceName,
+                actionTitle: summary.lastOutputSummary.isEmpty ? summary.prompt : summary.lastOutputSummary
+            )
+        }
+
+        multiSceneSyncCoordinator.broadcast(kind: .agentSessionUpdated, workspaceID: summary.workspaceID)
+    }
+
+    private func syncACPOrchestratorStateToGuardian(
+        oldState: AgentSessionState,
+        newState: AgentSessionState
+    ) async {
+        let snap = await orchestrationCoordinator?.snapshot()
+        let orchestratedActive = snap?.activeHeavyWorkers ?? 0
+        let orchestratedQueued = snap?.queuedCount ?? 0
+
+        let acpRunning = (newState == .running || newState == .waitingPermission) ? 1 : 0
+        let activeCount = orchestratedActive + acpRunning
+        let queuedCount = orchestratedQueued + (newState == .queued ? 1 : 0) + acpOrchestrator.queuedPrompts.count
+        let workspaceName = selectedWorkspaceTitle
+
+        let phase: AgentActivityPhase
+        let pendingTitle: String?
+        let summaryText: String
+        switch newState {
+        case .waitingPermission:
+            phase = .waitingPermission
+            pendingTitle = acpOrchestrator.pendingPermission?.summary
+            summaryText = pendingTitle ?? "Permission required in \(workspaceName)"
+        case .running:
+            phase = .running
+            pendingTitle = nil
+            summaryText = "Oh My Pi active in \(workspaceName)"
+        case .queued:
+            phase = .queued
+            pendingTitle = nil
+            summaryText = "\(queuedCount) queued prompt(s)"
+        case .failed:
+            phase = .failed
+            pendingTitle = nil
+            summaryText = acpOrchestrator.lastErrorMessage ?? "Agent turn failed"
+        case .idle, .cancelled:
+            phase = activeCount > 0 ? .running : .completed
+            pendingTitle = nil
+            summaryText = activeCount > 0 ? "\(activeCount) worker(s) running" : "Agent idle"
+        }
+
+        await backgroundRunGuardian.updateActiveRuns(
+            runID: activeWorkspaceID,
+            count: activeCount,
+            queuedCount: queuedCount,
+            workspaceName: workspaceName,
+            branchName: "main",
+            phase: phase,
+            statusSummary: summaryText,
+            pendingPermissionTitle: pendingTitle
+        )
+
+        if newState == .waitingPermission {
+            await backgroundRunGuardian.notifyPermissionRequired(
+                workspaceName: workspaceName,
+                actionTitle: pendingTitle ?? "Agent tool execution approval needed"
+            )
+        } else if newState == .idle && oldState == .running {
+            let lastAssistant = acpOrchestrator.messages.last(where: { $0.role == .assistant })?.content
+            await backgroundRunGuardian.notifyAgentCompleted(
+                workspaceName: workspaceName,
+                summary: lastAssistant ?? "Oh My Pi turn completed."
+            )
+        }
+    }
+
+    // MARK: - InternalCLIRouter M4 Handlers
+
+    private func handleWorkspacesCLI(args: [String], cwd: String) async -> ShellExecutionResult {
+        let action = args.first?.lowercased() ?? "list"
+        let rest = Array(args.dropFirst())
+
+        if ["create", "sleep"].contains(action) {
+            let allowed = await MainActor.run { entitlementGate.canMutate && entitlementGate.canExecute }
+            guard allowed else {
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "\(Self.readOnlyMutationMessage)\n", updatedCwd: cwd)
+            }
+        }
+
+        switch action {
+        case "list":
+            let layout = appGroupContainer.layoutURLs()
+            let repos = (try? FileManager.default.contentsOfDirectory(atPath: layout.repos.path))?.sorted() ?? []
+            let worktrees = (try? FileManager.default.contentsOfDirectory(atPath: layout.worktrees.path))?.sorted() ?? []
+            var lines = [
+                "Workspaces | active=\(selectedWorkspacePath.isEmpty ? cwd : selectedWorkspacePath)",
+                "Repositories (\(repos.count)):",
+            ]
+            lines.append(contentsOf: repos.isEmpty ? ["  (none)"] : repos.map { "  - \($0)" })
+            lines.append("Worktrees (\(worktrees.count)):")
+            lines.append(contentsOf: worktrees.isEmpty ? ["  (none)"] : worktrees.map { "  - \($0)" })
+            return ShellExecutionResult(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n", stderr: "", updatedCwd: cwd)
+
+        case "get":
+            guard let target = rest.first, !target.isEmpty else {
+                return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: workspaces get <id|name>\n", updatedCwd: cwd)
+            }
+            let sessions = await orchestrationCoordinator?.listSessions() ?? []
+            if let match = sessions.first(where: { $0.workspaceID.uuidString.caseInsensitiveCompare(target) == .orderedSame || $0.workspaceName == target }) {
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "\(match.workspaceID.uuidString) | \(match.workspaceName) | branch=\(match.branch) | status=\(match.status.rawValue)\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            }
+            if let db = database, let uuid = UUID(uuidString: target), let ws = try? await db.fetchWorkspace(id: uuid) {
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "\(ws.id.uuidString) | \(ws.name) | branch=\(ws.branch) | path=\(ws.worktreePath)\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            }
+            return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "Workspace '\(target)' not found.\n", updatedCwd: cwd)
+
+        case "create":
+            guard let name = rest.first, !name.isEmpty else {
+                return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: workspaces create <name> [branch]\n", updatedCwd: cwd)
+            }
+            let branch = rest.dropFirst().first ?? "feat/\(name)"
+            do {
+                let path = try await createOrchestratedWorktree(name: name, branch: branch)
+                return ShellExecutionResult(exitCode: 0, stdout: "Created workspace '\(name)' (\(branch)) at \(path)\n", stderr: "", updatedCwd: cwd)
+            } catch {
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "\(error.localizedDescription)\n", updatedCwd: cwd)
+            }
+
+        case "sleep":
+            let suspended = await memoryGovernor.suspendIdleDevServers(idleThresholdSeconds: 0)
+            if bunWorkerHost.boundServerPort != nil {
+                await bunWorkerHost.stopDevServer()
+            }
+            await refreshOrchestrationState()
+            return ShellExecutionResult(
+                exitCode: 0,
+                stdout: "Suspended \(suspended.count) dev server(s).\n",
+                stderr: "",
+                updatedCwd: cwd
+            )
+
+        default:
+            return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Unknown workspaces action '\(action)'\n", updatedCwd: cwd)
+        }
+    }
+
+    private func handleTerminalsCLI(args: [String], cwd: String) async -> ShellExecutionResult {
+        let action = args.first?.lowercased() ?? "list"
+        let rest = Array(args.dropFirst())
+
+        if ["send", "close"].contains(action) {
+            let allowed = await MainActor.run { entitlementGate.canExecute && entitlementGate.canMutate }
+            guard allowed else {
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: Self.readOnlyExecuteMessage, updatedCwd: cwd)
+            }
+        }
+
+        switch action {
+        case "list":
+            let sessions = await shellSessionManager.listSessions()
+            if sessions.isEmpty {
+                return ShellExecutionResult(exitCode: 0, stdout: "Active terminals: 0\n", stderr: "", updatedCwd: cwd)
+            }
+            let lines = sessions.map { "- \($0.id.uuidString) | \($0.title) | cwd: \($0.cwd)" }
+            return ShellExecutionResult(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n", stderr: "", updatedCwd: cwd)
+
+        case "read":
+            let sessions = await shellSessionManager.listSessions()
+            let targetID = rest.first.flatMap(UUID.init(uuidString:)) ?? sessions.first?.id
+            guard let targetID, let state = await shellSessionManager.session(for: targetID) else {
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "Terminal session not found.\n", updatedCwd: cwd)
+            }
+            let recent = state.history.suffix(20).joined(separator: "\n")
+            return ShellExecutionResult(
+                exitCode: 0,
+                stdout: "Terminal \(state.id.uuidString) (\(state.title)) cwd=\(state.cwd)\n\(recent)\n",
+                stderr: "",
+                updatedCwd: cwd
+            )
+
+        case "send":
+            guard !rest.isEmpty else {
+                return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: terminals send [sessionID] <command...>\n", updatedCwd: cwd)
+            }
+            let sessions = await shellSessionManager.listSessions()
+            let targetID: UUID?
+            let command: String
+            if rest.count >= 2, let parsed = UUID(uuidString: rest[0]) {
+                targetID = parsed
+                command = rest.dropFirst().joined(separator: " ")
+            } else {
+                targetID = sessions.first?.id
+                command = rest.joined(separator: " ")
+            }
+            guard let targetID else {
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "No active terminal session.\n", updatedCwd: cwd)
+            }
+            return await shellSessionManager.evaluate(commandLine: command, in: targetID)
+
+        case "close":
+            guard let idArg = rest.first, let targetID = UUID(uuidString: idArg) else {
+                return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: terminals close <sessionID>\n", updatedCwd: cwd)
+            }
+            await shellSessionManager.closeSession(id: targetID)
+            return ShellExecutionResult(exitCode: 0, stdout: "Closed terminal \(targetID.uuidString)\n", stderr: "", updatedCwd: cwd)
+
+        default:
+            return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Unknown terminals action '\(action)'\n", updatedCwd: cwd)
+        }
+    }
+
+    private func handleAgentsCLI(args: [String], cwd: String) async -> ShellExecutionResult {
+        let action = args.first?.lowercased() ?? "list"
+        let rest = Array(args.dropFirst())
+
+        if ["create", "wait"].contains(action) {
+            let allowed = await MainActor.run { entitlementGate.canExecute && entitlementGate.canMutate }
+            guard allowed else {
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: Self.readOnlyExecuteMessage, updatedCwd: cwd)
+            }
+        }
+
+        guard let coordinator = orchestrationCoordinator else {
+            return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "AgentOrchestrationCoordinator is not initialized.\n", updatedCwd: cwd)
+        }
+
+        switch action {
+        case "list":
+            let sessions = await coordinator.listSessions()
+            if sessions.isEmpty {
+                return ShellExecutionResult(exitCode: 0, stdout: "Orchestrated agents: 0\n", stderr: "", updatedCwd: cwd)
+            }
+            let lines = sessions.map { session in
+                "- \(session.id.uuidString) | \(session.workspaceName) (\(session.branch)) | \(session.agentPresetID) | \(session.status.rawValue)"
+            }
+            return ShellExecutionResult(
+                exitCode: 0,
+                stdout: "Orchestrated agents (\(sessions.count)):\n" + lines.joined(separator: "\n") + "\n",
+                stderr: "",
+                updatedCwd: cwd
+            )
+
+        case "create":
+            guard let name = rest.first, !name.isEmpty else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Usage: agents create <workspaceName> [branch] [preset] [prompt...]\n",
+                    updatedCwd: cwd
+                )
+            }
+            let branch = rest.count >= 2 ? rest[1] : "feat/\(name)"
+            let preset = rest.count >= 3 ? rest[2] : "omp"
+            let prompt = rest.count >= 4 ? rest.dropFirst(3).joined(separator: " ") : "Run orchestrated agent in \(name)"
+
+            do {
+                let projectID: UUID
+                if let db = database {
+                    if let existing = try await db.listProjects().first {
+                        projectID = existing.id
+                    } else {
+                        let fallbackPath = selectedWorkspacePath.isEmpty ? cwd : selectedWorkspacePath
+                        let project = ProjectRecord(
+                            name: URL(fileURLWithPath: fallbackPath).lastPathComponent,
+                            rootPath: fallbackPath,
+                            forgeKind: "local"
+                        )
+                        try await db.upsertProject(project)
+                        projectID = project.id
+                    }
+                } else {
+                    projectID = UUID()
+                }
+
+                let summary = try await coordinator.createWorkspaceAndAgent(
+                    projectID: projectID,
+                    name: name,
+                    branch: branch,
+                    tags: [preset],
+                    agentPresetID: preset,
+                    kind: .chat,
+                    prompt: prompt
+                )
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "Created orchestrated agent \(summary.id.uuidString) [\(summary.status.rawValue)] in \(summary.workspaceName)\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            } catch {
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "\(error.localizedDescription)\n", updatedCwd: cwd)
+            }
+
+        case "wait":
+            guard let idArg = rest.first, let sessionID = UUID(uuidString: idArg) else {
+                return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: agents wait <sessionID> [timeoutSeconds]\n", updatedCwd: cwd)
+            }
+            let timeout: TimeInterval
+            if let rawTimeout = rest.dropFirst().first {
+                guard let parsed = TimeInterval(rawTimeout), parsed.isFinite else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Invalid timeoutSeconds '\(rawTimeout)': must be a finite number (0...86400).\n",
+                        updatedCwd: cwd
+                    )
+                }
+                timeout = min(max(parsed, 0), 86_400)
+            } else {
+                timeout = 30
+            }
+            do {
+                let settled = try await coordinator.waitForSession(id: sessionID, timeoutSeconds: timeout)
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "Session \(settled.id.uuidString) settled with status=\(settled.status.rawValue): \(settled.lastOutputSummary)\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            } catch {
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "\(error.localizedDescription)\n", updatedCwd: cwd)
+            }
+
+        case "explain":
+            guard let idArg = rest.first, let sessionID = UUID(uuidString: idArg) else {
+                return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: agents explain <sessionID>\n", updatedCwd: cwd)
+            }
+            let explanation = await coordinator.explainSession(id: sessionID)
+            return ShellExecutionResult(exitCode: 0, stdout: explanation + "\n", stderr: "", updatedCwd: cwd)
+
+        default:
+            return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Unknown agents action '\(action)'\n", updatedCwd: cwd)
+        }
+    }
+
+    private func handleSessionsCLI(args: [String], cwd: String) async -> ShellExecutionResult {
+        guard let action = args.first?.lowercased() else {
+            return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: sessions <read|send|close> <sessionID> [...]\n", updatedCwd: cwd)
+        }
+        let rest = Array(args.dropFirst())
+
+        if ["send", "close"].contains(action) {
+            let allowed = await MainActor.run { entitlementGate.canExecute && entitlementGate.canMutate }
+            guard allowed else {
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: Self.readOnlyExecuteMessage, updatedCwd: cwd)
+            }
+        }
+
+        guard let coordinator = orchestrationCoordinator else {
+            return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "AgentOrchestrationCoordinator is not initialized.\n", updatedCwd: cwd)
+        }
+
+        guard let idArg = rest.first, let sessionID = UUID(uuidString: idArg) else {
+            return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: sessions \(action) <sessionID> [...]\n", updatedCwd: cwd)
+        }
+
+        switch action {
+        case "read":
+            guard let summary = await coordinator.readSession(id: sessionID) else {
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "Session \(sessionID.uuidString) not found.\n", updatedCwd: cwd)
+            }
+            return ShellExecutionResult(
+                exitCode: 0,
+                stdout: "\(summary.id.uuidString) | \(summary.workspaceName) | \(summary.status.rawValue) | \(summary.lastOutputSummary)\n",
+                stderr: "",
+                updatedCwd: cwd
+            )
+
+        case "send":
+            let mode: OrchestrationSendMode = rest.contains("--queue") ? .queue : .steer
+            let messageParts = rest.dropFirst().filter { $0 != "--queue" && $0 != "--steer" }
+            let message = messageParts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !message.isEmpty else {
+                return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: sessions send <sessionID> <message...> [--queue|--steer]\n", updatedCwd: cwd)
+            }
+            do {
+                let result = try await coordinator.sendToSession(id: sessionID, prompt: message, mode: mode)
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "Dispatched to \(result.summary.id.uuidString) (queued=\(result.queued), steered=\(result.steered))\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            } catch {
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "\(error.localizedDescription)\n", updatedCwd: cwd)
+            }
+
+        case "close":
+            guard let cancelled = await coordinator.closeSession(id: sessionID) else {
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "Session \(sessionID.uuidString) not found.\n", updatedCwd: cwd)
+            }
+            return ShellExecutionResult(
+                exitCode: 0,
+                stdout: "Closed session \(cancelled.id.uuidString) (\(cancelled.status.rawValue))\n",
+                stderr: "",
+                updatedCwd: cwd
+            )
+
+        default:
+            return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Unknown sessions action '\(action)'\n", updatedCwd: cwd)
+        }
+    }
+
+    private func handleSnapshotCLI(args: [String], cwd: String) async -> ShellExecutionResult {
+        _ = args
+        await refreshOrchestrationState()
+        let memSnap = await memoryGovernor.currentSnapshot()
+        let terminals = await shellSessionManager.listSessions()
+        let browserPanes = await MainActor.run { browserBridge.listPanes(workspaceID: activeWorkspaceID) }
+        let jetsamCount = await telemetryStore.totalJetsamExits()
+
+        let lines = [
+            "VibeArbor Snapshot:",
+            "  memoryTier=\(memSnap.tier.rawValue) activeHeavy=\(orchestrationSnapshot.activeHeavyWorkers)/\(orchestrationSnapshot.maxHeavyWorkers) queued=\(orchestrationSnapshot.queuedCount) suspendedDevServers=\(orchestrationSnapshot.suspendedDevServerCount)",
+            "  jetsamExits=\(jetsamCount) sessions=\(orchestrationSnapshot.sessions.count) terminals=\(terminals.count) browserPanes=\(browserPanes.count)",
+            "  sceneID=\(multiSceneSyncCoordinator.sceneID) syncEvents=\(multiSceneSyncCoordinator.receivedEventCount)",
+        ]
+        return ShellExecutionResult(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n", stderr: "", updatedCwd: cwd)
+    }
+
+    private func handleNotificationsCLI(args: [String], cwd: String) async -> ShellExecutionResult {
+        let action = args.first?.lowercased() ?? "show"
+        guard action == "show" else {
+            return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: notifications show [title] [body...]\n", updatedCwd: cwd)
+        }
+        let allowed = await MainActor.run { entitlementGate.canExecute && entitlementGate.canMutate }
+        guard allowed else {
+            return ShellExecutionResult(exitCode: 1, stdout: "", stderr: Self.readOnlyExecuteMessage, updatedCwd: cwd)
+        }
+        let rest = Array(args.dropFirst())
+        let title = rest.first ?? selectedWorkspaceTitle
+        let body = rest.count >= 2 ? rest.dropFirst().joined(separator: " ") : "VibeArbor notification"
+        await backgroundRunGuardian.notifyAgentCompleted(workspaceName: title, summary: body)
+        return ShellExecutionResult(exitCode: 0, stdout: "Scheduled notification for '\(title)': \(body)\n", stderr: "", updatedCwd: cwd)
+    }
+
     // MARK: - M1 Automated Simulator Smoke Hook
 
     #if DEBUG
@@ -2350,6 +3153,27 @@ struct RootIDEView: View {
             }
         )
         await M3SmokeRunner.runIfRequested(context: context)
+    }
+
+    // MARK: - M4 Automated Simulator Smoke Hook
+
+    private func runAutoM4SmokeIfRequested() async {
+        let context = M4SmokeContext(
+            appGroupContainer: appGroupContainer,
+            entitlementGate: entitlementGate,
+            telemetryStore: telemetryStore,
+            internalCLIRouter: internalCLIRouter,
+            setSelectedSection: { destination in
+                selectedSection = destination
+            },
+            refreshOrchestrationUI: {
+                await refreshOrchestrationState()
+            },
+            setActiveSmokeStatus: { status in
+                activeSmokeStatus = status
+            }
+        )
+        await M4SmokeRunner.runIfRequested(context: context)
     }
 
     private enum SmokeFailure: LocalizedError {

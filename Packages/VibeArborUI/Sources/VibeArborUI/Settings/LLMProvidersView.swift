@@ -176,7 +176,10 @@ public struct LLMProvidersView: View {
                 Button {
                     saveProvider()
                 } label: {
-                    Label(editingProviderID == nil ? "Save Provider" : "Update Provider", systemImage: "checkmark.shield.fill")
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.shield.fill")
+                        Text(editingProviderID == nil ? "Save Provider" : "Update Provider")
+                    }
                 }
                 .buttonStyle(.borderedProminent)
 
@@ -186,7 +189,10 @@ public struct LLMProvidersView: View {
                     if isTestingConnection {
                         ProgressView()
                     } else {
-                        Label("Test Connection", systemImage: "bolt.horizontal.circle")
+                        HStack(spacing: 6) {
+                            Image(systemName: "bolt.horizontal.circle")
+                            Text("Test Connection")
+                        }
                     }
                 }
                 .buttonStyle(.bordered)

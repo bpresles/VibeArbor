@@ -509,6 +509,21 @@ struct VibeArborCoreM1Tests {
         }
     }
 
+    @Test("WorkspacePathValidator.inferRepositoryName handles SSH SCP, ssh://, HTTPS, and invalid URLs")
+    func inferRepositoryName() {
+        #expect(WorkspacePathValidator.inferRepositoryName(from: "git@github.com:bpresles/simulateur2027.git") == "simulateur2027")
+        #expect(WorkspacePathValidator.inferRepositoryName(from: "git@github.com:simulateur2027.git") == "simulateur2027")
+        #expect(WorkspacePathValidator.inferRepositoryName(from: "https://github.com/bpresles/simulateur2027.git") == "simulateur2027")
+        #expect(WorkspacePathValidator.inferRepositoryName(from: "https://github.com/bpresles/simulateur2027/") == "simulateur2027")
+        #expect(WorkspacePathValidator.inferRepositoryName(from: "ssh://git@gitlab.example.com:2222/team/sub/my-app.git") == "my-app")
+        #expect(WorkspacePathValidator.inferRepositoryName(from: "https://github.com/") == nil)
+        #expect(WorkspacePathValidator.inferRepositoryName(from: "git@github.com:") == nil)
+        #expect(WorkspacePathValidator.inferRepositoryName(from: "https://example.com/..git") == nil)
+        #expect(WorkspacePathValidator.inferRepositoryName(from: "https://github.com/org/%2e%2e.git") == nil)
+        #expect(WorkspacePathValidator.inferRepositoryName(from: "https://github.com/org/repo%00") == nil)
+        #expect(WorkspacePathValidator.inferRepositoryName(from: "https://github.com/org/my%20repo.git") == "my repo")
+    }
+
     // MARK: - Helpers
 
     private static func jsonResponse(statusCode: Int, url: URL, json: [String: Any]) -> (Data, HTTPURLResponse) {
