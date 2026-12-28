@@ -1,0 +1,143 @@
+{
+  "appPolicies" : [
+    {
+      "id" : "3F9E4A1B",
+      "policies" : [
+        {
+          "locale" : "en_US",
+          "policyText" : ""
+        }
+      ],
+      "type" : "PrivacyPolicy"
+    },
+    {
+      "id" : "8B2C5D9E",
+      "policies" : [
+        {
+          "locale" : "en_US",
+          "policyText" : ""
+        }
+      ],
+      "type" : "TermsOfService"
+    }
+  ],
+  "identifier" : "E4C9A1D0-6B3E-4F7A-9C2D-1A8B7E6F5D4C",
+  "nonRenewingSubscriptions" : [
+
+  ],
+  "products" : [
+    {
+      "displayPrice" : "79.99",
+      "familyShareable" : false,
+      "internalID" : "A1B2C3D4",
+      "localizations" : [
+        {
+          "description" : "Unlock all VibeArbor Pro features permanently with a single one-time purchase.",
+          "displayName" : "VibeArbor Pro Lifetime",
+          "locale" : "en_US"
+        }
+      ],
+      "productID" : "app.vibearbor.pro.lifetime",
+      "referenceName" : "Pro Lifetime",
+      "type" : "NonConsumable"
+    }
+  ],
+  "settings" : {
+    "_askToBuyEnabled" : false,
+    "_billingGracePeriodEnabled" : false,
+    "_billingIssuesEnabled" : false,
+    "_failTransactionsEnabled" : false,
+    "_locale" : "en_US",
+    "_renewalBillingIssuesEnabled" : false,
+    "_storefront" : "USA",
+    "_storeKitErrors" : [
+
+    ]
+  },
+  "subscriptionGroups" : [
+    {
+      "id" : "21500001",
+      "localizations" : [
+        {
+          "customAppName" : "VibeArbor",
+          "description" : "Full access to terminal, Bun runtime, Oh My Pi agent, Git worktrees, and editor.",
+          "displayName" : "VibeArbor Pro",
+          "locale" : "en_US"
+        }
+      ],
+      "name" : "VibeArbor Pro",
+      "subscriptions" : [
+        {
+          "adHocOffers" : [
+
+          ],
+          "codeOffers" : [
+
+          ],
+          "displayPrice" : "9.99",
+          "familyShareable" : false,
+          "groupNumber" : 1,
+          "internalID" : "B2C3D4E5",
+          "introductoryOffer" : {
+            "internalID" : "C3D4E5F6",
+            "numberOfPeriods" : 1,
+            "paymentMode" : "free",
+            "subscriptionPeriod" : "P2W"
+          },
+          "localizations" : [
+            {
+              "description" : "Monthly subscription with a 14-day free introductory trial.",
+              "displayName" : "VibeArbor Pro Monthly",
+              "locale" : "en_US"
+            }
+          ],
+          "productID" : "app.vibearbor.pro.monthly",
+          "recurringSubscriptionPeriod" : "P1M",
+          "referenceName" : "Pro Monthly",
+          "subscriptionGroupID" : "21500001",
+          "type" : "RecurringSubscription",
+          "winBackOffers" : [
+
+          ]
+        },
+        {
+          "adHocOffers" : [
+
+          ],
+          "codeOffers" : [
+
+          ],
+          "displayPrice" : "79.99",
+          "familyShareable" : false,
+          "groupNumber" : 1,
+          "internalID" : "D4E5F6A7",
+          "introductoryOffer" : {
+            "internalID" : "E5F6A7B8",
+            "numberOfPeriods" : 1,
+            "paymentMode" : "free",
+            "subscriptionPeriod" : "P2W"
+          },
+          "localizations" : [
+            {
+              "description" : "Annual subscription with a 14-day free introductory trial.",
+              "displayName" : "VibeArbor Pro Yearly",
+              "locale" : "en_US"
+            }
+          ],
+          "productID" : "app.vibearbor.pro.yearly",
+          "recurringSubscriptionPeriod" : "P1Y",
+          "referenceName" : "Pro Yearly",
+          "subscriptionGroupID" : "21500001",
+          "type" : "RecurringSubscription",
+          "winBackOffers" : [
+
+          ]
+        }
+      ]
+    }
+  ],
+  "version" : {
+    "major" : 4,
+    "minor" : 0
+  }
+}

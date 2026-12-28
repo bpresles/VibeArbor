@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vibearbor-ffi-smoke",
+    # M1/M2 will add:
+    # "crates/vibearbor-shell",
+    # "crates/omp-natives-ios",
+]

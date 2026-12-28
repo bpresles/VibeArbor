@@ -1,0 +1,63 @@
+diff --git a/Source/WTF/wtf/PlatformJSCOnly.cmake b/Source/WTF/wtf/PlatformJSCOnly.cmake
+index faef5f87f3..22fe206bc4 100644
+--- a/Source/WTF/wtf/PlatformJSCOnly.cmake
++++ b/Source/WTF/wtf/PlatformJSCOnly.cmake
+@@ -89,25 +89,31 @@ if (WIN32)
+         win/MemoryPressureHandlerWin.cpp
+     )
+ elseif (APPLE)
+-    # When cross-compiling from a non-Darwin host, WebKitXcodeSDK.cmake (which
+-    # sets Mig_EXECUTABLE via xcrun) is not included; fall back to PATH lookup.
+-    if (NOT Mig_EXECUTABLE)
+-        find_program(Mig_EXECUTABLE mig REQUIRED)
+-    endif ()
+-    file(COPY mac/MachExceptions.defs DESTINATION ${WTF_DERIVED_SOURCES_DIR})
+-    add_custom_command(
+-        OUTPUT
+-            ${WTF_DERIVED_SOURCES_DIR}/MachExceptionsServer.h
+-            ${WTF_DERIVED_SOURCES_DIR}/mach_exc.h
++    if (NOT CMAKE_SYSTEM_NAME STREQUAL "iOS" AND (NOT CMAKE_OSX_SYSROOT OR EXISTS "${CMAKE_OSX_SYSROOT}/usr/include/mach/mach_exc.defs"))
++        # When cross-compiling from a non-Darwin host, WebKitXcodeSDK.cmake (which
++        # sets Mig_EXECUTABLE via xcrun) is not included; fall back to PATH lookup.
++        if (NOT Mig_EXECUTABLE)
++            find_program(Mig_EXECUTABLE mig REQUIRED)
++        endif ()
++        file(COPY mac/MachExceptions.defs DESTINATION ${WTF_DERIVED_SOURCES_DIR})
++        add_custom_command(
++            OUTPUT
++                ${WTF_DERIVED_SOURCES_DIR}/MachExceptionsServer.h
++                ${WTF_DERIVED_SOURCES_DIR}/mach_exc.h
++                ${WTF_DERIVED_SOURCES_DIR}/mach_excServer.c
++                ${WTF_DERIVED_SOURCES_DIR}/mach_excUser.c
++            MAIN_DEPENDENCY mac/MachExceptions.defs
++            WORKING_DIRECTORY ${WTF_DERIVED_SOURCES_DIR}
++            COMMAND ${Mig_EXECUTABLE} -header mach_exc.h -user mach_excUser.c
++                -sheader MachExceptionsServer.h -server mach_excServer.c
++                -DMACH_EXC_SERVER_TASKIDTOKEN_STATE -isysroot ${CMAKE_OSX_SYSROOT}
++                MachExceptions.defs
++            VERBATIM)
++        list(APPEND WTF_SOURCES
+             ${WTF_DERIVED_SOURCES_DIR}/mach_excServer.c
+             ${WTF_DERIVED_SOURCES_DIR}/mach_excUser.c
+-        MAIN_DEPENDENCY mac/MachExceptions.defs
+-        WORKING_DIRECTORY ${WTF_DERIVED_SOURCES_DIR}
+-        COMMAND ${Mig_EXECUTABLE} -header mach_exc.h -user mach_excUser.c
+-            -sheader MachExceptionsServer.h -server mach_excServer.c
+-            -DMACH_EXC_SERVER_TASKIDTOKEN_STATE -isysroot ${CMAKE_OSX_SYSROOT}
+-            MachExceptions.defs
+-        VERBATIM)
++        )
++    endif ()
+     # Bun: not with USE_BUN_JSC_ADDITIONS. TimeZone.cpp then compiles its no-op listenForTimeZoneChangeNotifications()
+     # on every platform (Bun bumps the time zone ID itself, through timeZoneDidChange()), and this file defines the same
+     # function: libWTF.a would hold two strong definitions of it and the link would take whichever came first.
+@@ -120,9 +126,6 @@ elseif (APPLE)
+         cocoa/MemoryFootprintCocoa.cpp
+ 
+         generic/MemoryPressureHandlerGeneric.cpp
+-
+-        ${WTF_DERIVED_SOURCES_DIR}/mach_excServer.c
+-        ${WTF_DERIVED_SOURCES_DIR}/mach_excUser.c
+     )
+ 
+     set_source_files_properties(darwin/OSLogPrintStream.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)

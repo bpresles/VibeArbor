@@ -1,0 +1,106 @@
+name: VibeArbor
+
+configFiles:
+  Debug: Config/Base.xcconfig
+  Release: Config/Base.xcconfig
+
+options:
+  bundleIdPrefix: app.vibearbor.ios
+  deploymentTarget:
+    iOS: "26.0"
+  xcodeVersion: "27.3"
+  minimumXcodeGenVersion: "2.38.0"
+
+packages:
+  VibeArborContracts:
+    path: Packages/VibeArborContracts
+  VibeArborCore:
+    path: Packages/VibeArborCore
+
+targets:
+  VibeArborApp:
+    type: application
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - Apps/VibeArborApp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(PRODUCT_BUNDLE_IDENTIFIER_PREFIX)
+        INFOPLIST_GENERATION_MODE: GeneratedFile
+        CODE_SIGN_ENTITLEMENTS: Config/App.entitlements
+        TARGETED_DEVICE_FAMILY: "2"
+        SWIFT_VERSION: "6.0"
+        EX_ENABLE_EXTENSION_POINT_GENERATION: "YES"
+        SWIFT_APPROACHABLE_CONCURRENCY: "YES"
+        ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+    info:
+      path: Apps/VibeArborApp/Info.plist
+      properties:
+        CFBundleDisplayName: VibeArbor
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UIRequiredDeviceCapabilities:
+          - arm64
+          - metal
+          - ipad-minimum-performance-m1
+        UIApplicationSupportsMultipleScenes: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        NSLocalNetworkUsageDescription: "VibeArbor uses the local network when you opt in to expose a local dev server or connect to a LAN LLM server."
+    dependencies:
+      - package: VibeArborContracts
+      - package: VibeArborCore
+      - sdk: ExtensionFoundation.framework
+      - sdk: ExtensionKit.framework
+      - sdk: WebKit.framework
+      - target: BunRuntimeWorker
+        embed: true
+        codeSign: true
+        link: false
+
+  BunRuntimeWorker:
+    type: extensionkit-extension
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - Apps/Extensions/BunRuntimeWorker
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(PRODUCT_BUNDLE_IDENTIFIER_PREFIX).bun-worker
+        CODE_SIGN_ENTITLEMENTS: Config/WorkerExtension.entitlements
+        TARGETED_DEVICE_FAMILY: "2"
+        SWIFT_VERSION: "6.0"
+        SWIFT_APPROACHABLE_CONCURRENCY: "YES"
+        SKIP_INSTALL: "YES"
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+    info:
+      path: Apps/Extensions/BunRuntimeWorker/Info.plist
+      properties:
+        CFBundleDisplayName: BunRuntimeWorker
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        EXAppExtensionAttributes:
+          EXExtensionPointIdentifier: app.vibearbor.ios.bun-worker
+          EXPresentsUserInterface: false
+    dependencies:
+      - package: VibeArborContracts
+      - sdk: ExtensionFoundation.framework
+      - framework: Native/build/VibeArborRuntime.xcframework
+        embed: false
+
+schemes:
+  VibeArborApp:
+    build:
+      targets:
+        VibeArborApp: all
+        BunRuntimeWorker: all
+    run:
+      config: Debug
+      storeKitConfiguration: Config/VibeArbor.storekit

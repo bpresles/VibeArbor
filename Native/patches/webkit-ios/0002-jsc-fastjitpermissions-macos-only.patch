@@ -1,0 +1,13 @@
+diff --git a/Source/JavaScriptCore/assembler/FastJITPermissions.h b/Source/JavaScriptCore/assembler/FastJITPermissions.h
+index 19c6d64885..6c62474e9b 100644
+--- a/Source/JavaScriptCore/assembler/FastJITPermissions.h
++++ b/Source/JavaScriptCore/assembler/FastJITPermissions.h
+@@ -93,7 +93,7 @@ static ALWAYS_INLINE void threadSelfRestrict()
+         RELEASE_ASSERT_NOT_REACHED();
+ }
+ 
+-#elif CPU(ARM64)
++#elif CPU(ARM64) && OS(MAC_OS_X)
+ #include <pthread.h>
+ 
+ template <MemoryRestriction restriction>

@@ -1,0 +1,178 @@
+diff --git a/src/malloc/os/mod.rs b/src/malloc/os/mod.rs
+index 76aadbe80..92bb85c8b 100644
+--- a/src/malloc/os/mod.rs
++++ b/src/malloc/os/mod.rs
+@@ -17,7 +17,8 @@ mod windows;
+ pub(crate) use windows::*;
+ 
+ /// Until the system needs the memory, and then it holds zeros.
+-pub(crate) const PURGE_KEEPS_CONTENTS: bool = cfg!(all(target_os = "macos", not(miri)));
++pub(crate) const PURGE_KEEPS_CONTENTS: bool =
++    cfg!(all(any(target_os = "macos", target_os = "ios"), not(miri)));
+ 
+ /// Zeroes the range. Linux shows one shared page for all that were only read, so there those are not written.
+ ///
+diff --git a/src/malloc/os/unix.rs b/src/malloc/os/unix.rs
+index 8d2d9b56a..585aca8fb 100644
+--- a/src/malloc/os/unix.rs
++++ b/src/malloc/os/unix.rs
+@@ -170,7 +170,7 @@ pub(crate) fn thread_id() -> u32 {
+     // SAFETY: each only asks about the calling thread.
+     unsafe {
+         cfg_select! {
+-            target_os = "macos" => libc::pthread_mach_thread_np(libc::pthread_self()),
++            any(target_os = "macos", target_os = "ios") => libc::pthread_mach_thread_np(libc::pthread_self()),
+             target_os = "freebsd" => libc::pthread_getthreadid_np() as u32,
+             all(target_os = "linux", not(miri)) => system_call(libc::SYS_gettid, [0; 4]) as u32,
+             _ => libc::syscall(libc::SYS_gettid) as u32,
+@@ -193,7 +193,7 @@ pub(crate) fn has_overcommit() -> bool {
+     static ANSWER: AtomicU8 = AtomicU8::new(u8::MAX);
+     if ANSWER.get() == u8::MAX {
+         let answer = cfg_select! {
+-            any(miri, target_os = "macos") => true,
++            any(miri, target_os = "macos", target_os = "ios") => true,
+             target_os = "freebsd" => {{
+                 let (mut value, mut size): (c_int, _) = (1, size_of::<c_int>());
+                 let (name, out) = (c"vm.overcommit".as_ptr(), (&raw mut value).cast());
+@@ -212,7 +212,7 @@ pub(crate) fn has_overcommit() -> bool {
+ /// macOS takes a tag for the memory in place of the file.
+ fn tag() -> c_int {
+     match Opt::OsTag.get() {
+-        _ if !cfg!(target_os = "macos") || cfg!(miri) => -1,
++        _ if !cfg!(any(target_os = "macos", target_os = "ios")) || cfg!(miri) => -1,
+         tag @ 100..=255 => (tag as c_int) << 24,
+         _ => 254 << 24,
+     }
+@@ -564,7 +564,7 @@ pub(crate) unsafe fn discard(start: usize, size: usize) -> Purged {
+                 at::<u8>(start).write_bytes(0, size);
+                 true
+             }
+-            target_os = "macos" => {
++            any(target_os = "macos", target_os = "ios") => {
+                 // The system can ignore the advice until the range is written again. ASAN may have poisoned it.
+                 if !cfg!(bun_asan) {
+                     AtomicUsize::from_ptr(at(start)).set(0);
+@@ -633,6 +633,27 @@ unsafe extern "C" {
+ #[cfg(target_os = "macos")]
+ const UL_COMPARE_AND_WAIT: u32 = 1;
+ 
++#[cfg(target_os = "ios")]
++unsafe extern "C" {
++    fn os_sync_wait_on_address(addr: *const AtomicU32, value: u64, size: usize, flags: u32)
++    -> c_int;
++    fn os_sync_wait_on_address_with_timeout(
++        addr: *const AtomicU32,
++        value: u64,
++        size: usize,
++        flags: u32,
++        clockid: u32,
++        timeout_ns: u64,
++    ) -> c_int;
++    fn os_sync_wake_by_address_any(addr: *const AtomicU32, size: usize, flags: u32) -> c_int;
++}
++#[cfg(target_os = "ios")]
++const OS_SYNC_WAIT_ON_ADDRESS_NONE: u32 = 0;
++#[cfg(target_os = "ios")]
++const OS_SYNC_WAKE_BY_ADDRESS_NONE: u32 = 0;
++#[cfg(target_os = "ios")]
++const OS_CLOCK_MACH_ABSOLUTE_TIME: u32 = 32;
++
+ /// Sleeps if `word` is `expected`. May return early.
+ pub(crate) fn wait(word: &AtomicU32, expected: u32, timeout_ms: Option<u32>) {
+     let _errno = keep_errno();
+@@ -645,6 +666,35 @@ pub(crate) fn wait(word: &AtomicU32, expected: u32, timeout_ms: Option<u32>) {
+                 timeout_ms.unwrap_or(0) * 1000,
+             );
+         }
++        target_os = "ios" => {
++            match timeout_ms {
++                Some(0) => return,
++                Some(ms) => {
++                    // SAFETY: `word` points to a valid, 4-byte-aligned `AtomicU32` and outlives the wait.
++                    unsafe {
++                        os_sync_wait_on_address_with_timeout(
++                            word,
++                            expected.into(),
++                            size_of::<AtomicU32>(),
++                            OS_SYNC_WAIT_ON_ADDRESS_NONE,
++                            OS_CLOCK_MACH_ABSOLUTE_TIME,
++                            u64::from(ms) * 1_000_000,
++                        );
++                    }
++                }
++                None => {
++                    // SAFETY: `word` points to a valid, 4-byte-aligned `AtomicU32` and outlives the wait.
++                    unsafe {
++                        os_sync_wait_on_address(
++                            word,
++                            expected.into(),
++                            size_of::<AtomicU32>(),
++                            OS_SYNC_WAIT_ON_ADDRESS_NONE,
++                        );
++                    }
++                }
++            }
++        }
+         _ => {
+             let mut timeout = timeout_ms.map(|ms| libc::timespec {
+                 tv_sec: (ms / 1000).into(),
+@@ -699,7 +749,12 @@ pub(crate) fn wake(word: &AtomicU32) {
+     let _errno = keep_errno();
+     #[cfg(target_os = "macos")]
+     __ulock_wake(UL_COMPARE_AND_WAIT, word, 0);
+-    #[cfg(not(target_os = "macos"))]
++    #[cfg(target_os = "ios")]
++    // SAFETY: `word` points to a valid, 4-byte-aligned `AtomicU32` and outlives the wake.
++    unsafe {
++        os_sync_wake_by_address_any(word, size_of::<AtomicU32>(), OS_SYNC_WAKE_BY_ADDRESS_NONE);
++    }
++    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+     // SAFETY: the pointer outlives the call.
+     unsafe {
+         #[cfg(target_os = "freebsd")]
+@@ -736,7 +791,7 @@ pub(crate) fn spawn_scavenger() -> bool {
+         // SAFETY: the name is a C string.
+         unsafe {
+             cfg_select! {
+-                target_os = "macos" => libc::pthread_setname_np(name),
++                any(target_os = "macos", target_os = "ios") => libc::pthread_setname_np(name),
+                 target_os = "freebsd" => libc::pthread_set_name_np(libc::pthread_self(), name),
+                 _ => libc::prctl(libc::PR_SET_NAME, name),
+             }
+@@ -771,7 +826,7 @@ pub(crate) fn random() -> u64 {
+     // SAFETY: `out` has `size` writable bytes.
+     unsafe {
+         cfg_select! {
+-            any(target_os = "macos", target_os = "freebsd") => libc::arc4random_buf(out, size),
++            any(target_os = "macos", target_os = "ios", target_os = "freebsd") => libc::arc4random_buf(out, size),
+             all(target_os = "linux", not(miri)) => system_call(
+                 libc::SYS_getrandom,
+                 [
+@@ -948,7 +1003,12 @@ pub(crate) fn fill_process_info(info: &mut ProcessInfo) {
+     info.user_ms = milliseconds(usage.ru_utime);
+     info.system_ms = milliseconds(usage.ru_stime);
+     info.page_faults = usage.ru_majflt as usize;
+-    info.peak_rss = usage.ru_maxrss as usize * if cfg!(target_os = "macos") { 1 } else { 1024 };
++    info.peak_rss = usage.ru_maxrss as usize
++        * if cfg!(any(target_os = "macos", target_os = "ios")) {
++            1
++        } else {
++            1024
++        };
+     info.rss = resident_size().unwrap_or(info.commit);
+ }
+ 
+@@ -969,7 +1029,12 @@ fn resident_size() -> Option<usize> {
+     }
+ }
+ 
+-#[cfg(not(target_os = "macos"))]
++#[cfg(target_os = "ios")]
++fn resident_size() -> Option<usize> {
++    None
++}
++
++#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+ fn resident_size() -> Option<usize> {
+     let mut buffer = [0; 64];
+     let text = core::str::from_utf8(File::open(c"/proc/self/statm")?.read(&mut buffer)).ok()?;

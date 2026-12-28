@@ -1,0 +1,8 @@
+[package]
+name = "vibearbor-ffi-smoke"
+version = "0.1.0"
+edition = "2021"
+description = "Smoke-test C ABI static runtime for VibeArbor iOS (M0.1b)"
+
+[lib]
+crate-type = ["staticlib", "rlib"]

@@ -1,0 +1,267 @@
+# Plan d'Architecture, Spécifications & Orchestration — VibeArbor pour iPadOS (MVP)
+
+**Date :** 28 décembre 2026  
+**Référence étude de faisabilité :** [ETUDE_FAISABILITE_IPADOS.md](./ETUDE_FAISABILITE_IPADOS.md)  
+**Statut :** Spécification finale verrouillée après session `/grill-me` — prête pour exécution et orchestration multi-agents.
+
+---
+
+## 1. Contrat de Design Verrouillé (Toutes Décisions `/grill-me`)
+
+### 1.1 Identité, Namespace & Rétrocompatibilité
+- **Nom commercial & applicatif :** **VibeArbor** (attention à la casse CamelCase : `V` et `A` majuscules).
+- **Bundle Identifiers & App Group (centralisés dans `Config/Base.xcconfig`) :**
+  - App principale : `app.vibearbor.ios`
+  - Workers `ExtensionKit` : `app.vibearbor.ios.bun-worker`, `app.vibearbor.ios.agent-worker`, `app.vibearbor.ios.git-worker` (un seul segment après le préfixe parent, requis par `installd` sur iPadOS)
+  - Extension Fichiers : `app.vibearbor.ios.fileprovider`
+  - Live Activity Widget : `app.vibearbor.ios.widgets`
+  - App Group partagé : `group.app.vibearbor.ios`
+- **CLI interne & Configuration des dépôts :**
+  - Commande principale : **`varbor`** (ex: `varbor panes split`, `varbor browser screenshot`, `varbor workspaces create`, `varbor agents wait`).
+  - Dossier de configuration natif : **`.vibearbor/config.toml`** (et `.vibearbor/config.local.toml`, `.vibearbor/setup.sh`).
+  - **Double compatibilité transparente :** Si un dépôt cloné ne contient pas `.vibearbor/config.toml`, VibeArbor détecte et exécute automatiquement `.paradev/config.toml` ou `.superset/config.toml`. Dans le shell embarqué, les alias CLI `paradev` et `superset` pointent vers `varbor`, et les variables d'environnement sont injectées sous les deux préfixes (`VIBEARBOR_WORKSPACE_ID` / `SUPERSET_WORKSPACE_ID`, `VIBEARBOR_WORKSPACE_NAME` / `SUPERSET_WORKSPACE_NAME`, `VIBEARBOR_ROOT_PATH` / `SUPERSET_ROOT_PATH`, `VIBEARBOR_TERMINAL_ID` / `SUPERSET_TERMINAL_ID`, `VIBEARBOR_ENV=local` / `SUPERSET_ENV=local`).
+
+### 1.2 Monétisation StoreKit 2 & Mode « Lecture & Export seul »
+- **Modèle 100 % BYOK :** L'utilisateur fournit ses propres clés API LLM ; VibeArbor ne facture ni ne proxifie aucun token IA.
+- **Écran d'onboarding StoreKit 2 (3 formules) :**
+  1. **Abonnement Mensuel** (`app.vibearbor.pro.monthly`) — inclut une **offre d'introduction gratuite StoreKit 2 de 14 jours** (validation Face ID à 0 €).
+  2. **Abonnement Annuel** (`app.vibearbor.pro.yearly`) — inclut une **offre d'introduction gratuite StoreKit 2 de 14 jours** (validation Face ID à 0 €).
+  3. **Achat unique Lifetime** (`app.vibearbor.pro.lifetime`, Non-Consumable IAP) — déblocage perpétuel immédiat, sans période d'essai.
+- **Règles strictes d'`EntitlementGate` (StoreKit 2 `Transaction.currentEntitlements`) :**
+  - Tant qu'un entitlement vérifié `.verified(transaction)` est présent dans `Transaction.currentEntitlements` (y compris lorsqu'un utilisateur a **résilié le renouvellement automatique pendant sa fenêtre d'essai de 14 jours** mais que `transaction.expirationDate > Date.now`), **100 % des fonctionnalités restent débloquées jusqu'à l'échéance exacte**.
+  - Une fois la date d'expiration dépassée sans abonnement actif ni achat Lifetime, l'application bascule en **mode « Lecture & Export seul »** :
+    - *Autorisé :* Ouverture de l'app, navigation dans les worktrees existants, lecture des fichiers dans Runestone (mode `isEditable = false`), consultation de l'historique Git/*Changes*, export ZIP/dossier et lecture via l'extension *Fichiers* (`VibeArborFileProvider`).
+    - *Verrouillé (affiche la bannière de réactivation StoreKit 2) :* Exécution de commandes Terminal/Bun, lancement d'`Oh My Pi`, édition de fichiers, création de projets/worktrees et opérations Git d'écriture/push.
+  - L'écran Paywall affiche obligatoirement la durée de l'essai (14 jours), le prix récurrent post-essai, le bouton *Restaurer les achats* (`AppStore.sync()`), ainsi que les liens vers l'**EULA** et la **Privacy Policy** (conformité Guideline 3.1.2c).
+
+### 1.3 Cible Matérielle, UI 100 % SwiftUI & Cycle de Vie iPadOS
+- **Restriction matérielle M-series :** `IPHONEOS_DEPLOYMENT_TARGET = 26.0`, `TARGETED_DEVICE_FAMILY = 2` (iPad uniquement), `UIRequiredDeviceCapabilities = ["arm64", "metal", "ipad-minimum-performance-m1"]`.
+  - *Note cible 26.0 :* Requis pour les APIs natives iOS 26.0+ d'`ExtensionFoundation` (`AppExtensionProcess`, `AppExtensionPoint.Monitor`, `ConnectionHandler`), supportées par tous les iPad M1 à M5.
+- **Gouverneur de mémoire adaptatif (`MemoryGovernor`) :**
+  - Détection au démarrage via `ProcessInfo.processInfo.physicalMemory` et monitoring continu via `os_proc_available_memory()` dans chaque processus :
+    - **Palier 8 Go (iPad Air/Pro M1–M4 standard) :** Plafond par défaut de **2 workers lourds simultanés** (ex. 1 agent `omp` + 1 serveur `bun run dev`, ou 2 agents `omp`).
+    - **Palier 12 Go / 16 Go+ (iPad Pro 1 To/2 To & M5+) :** Plafond par défaut de **5 à 6 workers lourds simultanés**.
+  - Les agents supplémentaires lancés par l'utilisateur ou par auto-orchestration sont placés en file d'attente (`queued`) et démarrent automatiquement dès qu'un slot mémoire se libère.
+- **Multi-fenêtrage `UIScene` & Maintien actif :**
+  - Support complet de **`UIApplicationSupportsMultipleScenes = true`** dès le MVP : l'utilisateur en Stage Manager avec écran externe peut ouvrir plusieurs fenêtres VibeArbor (ex: un workspace sur l'iPad et un second workspace ou un panneau *Browser* plein écran sur le moniteur externe).
+  - Option activée par défaut (débrayable dans les réglages) : **« Empêcher la mise en veille de l'écran pendant l'exécution d'un agent »** (`UIApplication.shared.isIdleTimerDisabled = hasActiveAgentTurn`).
+  - Lors d'un passage en arrière-plan : `beginBackgroundTask` (~30 s) pour terminer proprement le tour réseau en cours + **Live Activity (ActivityKit)** affichant l'avancement des agents actifs + notification locale lorsqu'un agent termine ou attend une permission (`session/request_permission`).
+
+### 1.4 Agent IA `Oh My Pi` (`omp`) : Hybride TUI/ACP, Permissions, Orchestration & Modèles
+- **Harnais exclusif :** `Oh My Pi` (`can1357/oh-my-pi`) embarqué et signé (compilation AOT `bun compile` + `@oh-my-pi/pi-natives` cross-compilé pour `aarch64-apple-ios`). Aucun support de Claude Code ni d'Antigravity.
+- **Double mode d'interaction au choix par session :**
+  1. **Mode Terminal TUI (`kind: terminal`) :** Exécute `omp` interactif dans un panneau `SwiftTerm` 120 Hz.
+  2. **Mode Chat Natif SwiftUI (`kind: chat`) :** Exécute `omp acp` (Agent Client Protocol JSON-RPC 2.0 sur socket UNIX `acp-<sessionId>.sock`) et restitue une interface tactile fluide : streaming Markdown/code, diffs pliables, file d'attente de prompts / *steering* en cours de tour, et cartes natives d'approbation d'outils.
+- **Politique de permissions semi-autonome par worktree (médiée par ACP `session/request_permission` et le `ProcessBroker`) :**
+  - *Auto-approuvé dans le worktree actif :* Lecture/édition/création de fichiers sources (hors `.env*`), `bun install`, `bun test`, `bun run`, `bun check/lint/fmt`, recherches `rg`/`fd`, commandes `git` locales (`status`, `diff`, `log`, `add`, `commit`, `branch`, `checkout`), pilotage UI local `varbor panes/browser/tasks`.
+  - *Confirmation tactile explicite requise :* `git push` (avec alerte renforcée sur `--force`), modification/lecture de fichiers `.env*` ou secrets, requêtes réseau sortantes vers des hôtes arbitraires hors endpoints LLM/npm/Git configurés, création massive de sous-agents au-delà d'un seuil, et tout accès hors du répertoire du worktree actif.
+- **Auto-orchestration multi-agents :** Un agent `omp` peut créer des sous-worktrees et dispatcher des agents enfants via `varbor workspaces create --local --name ... --branch ... --agent omp --prompt "..."`, attendre leur complétion (`varbor agents wait`) et lire leur sortie (`varbor terminals read` / `varbor sessions read`), sous contrôle du `MemoryGovernor`.
+- **Fournisseurs IA supportés :**
+  - Tous les fournisseurs Cloud HTTPS en BYOK (Anthropic, Google Gemini, OpenAI, OpenRouter, Mistral, xAI, DeepSeek, Groq, etc.) ;
+  - Les serveurs compatibles OpenAI sur le réseau local LAN ou Tailscale (ex: Ollama, LM Studio, llama.cpp ou vLLM tournant sur un Mac ou serveur personnel).
+  - **Exclusion définitive :** **Aucun LLM local ne tourne ni ne tournera jamais sur l'iPad** (zéro dépendance MLX / CoreML / Apple FoundationModels).
+
+### 1.5 Éditeur Autonome, Browser + Mini-DevTools, Bases de Données & Git/Forges
+- **Éditeur intégré (*Files* — Runestone + Tree-sitter + LSP) :**
+  - Coloration syntaxique incrémentale Tree-sitter (TS, TSX, JS, JSX, JSON, HTML, CSS, TOML, Markdown, YAML, Bash, SQL, et Rust en prévision de la V2), **multi-onglets**, **recherche et remplacement global** (`ripgrep`), numéros de lignes/pliage, et **client LSP léger** connecté à `typescript-language-server` / `bun check` dans `BunRuntimeWorker` (autocomplétion, diagnostics inline, *Go to Definition*).
+- **Panneau *Browser* (`WKWebView`) & Réseau Dev Server :**
+  - Écoute sur **`127.0.0.1` privé par défaut**, avec bascule explicite par workspace **« Exposer sur le Wi-Fi local (`0.0.0.0` / LAN) »** (déclenchant la permission système `NSLocalNetworkUsageDescription` et affichant l'URL `http://<ipad-ip>:<port>`).
+  - **Mini-DevTools SwiftUI intégrés** sous la `WKWebView` :
+    1. *Console JS* interactive (capture `console.log/warn/error` + champ d'évaluation JS direct) ;
+    2. *Inspecteur Réseau* (interception `fetch`, `XMLHttpRequest` et `WebSocket` via `WKUserScript` injecté au `atDocumentStart` : méthode, URL, statut, durée, aperçu payload) ;
+    3. *Viewport Responsive* (sélecteur de largeur simulée : iPhone, iPad Split, Desktop 1440p, Auto).
+- **Bases de données & Services sans Docker :**
+  - **`bun:sqlite`** natif + **`PGlite` (`@electric-sql/pglite`)** pré-embarqué dans le cache interne de VibeArbor (permettant d'exécuter PostgreSQL localement en WebAssembly sans Docker) + bases Cloud distantes.
+  - Les commandes `docker` / `docker compose` rencontrées dans `.vibearbor/config.toml` (ou `.paradev/config.toml`) sont interceptées par un stub shell `docker` qui retourne proprement un avertissement non bloquant dans `[archive]` et un guide explicite dans `[setup]` suggérant `PGlite`, `bun:sqlite` ou une URL distante `.env`.
+- **Stockage APFS, `FileProvider`, Secrets `ThisDeviceOnly` & Forges :**
+  - **Clone / Import obligatoire dans le conteneur interne APFS `.noindex`** (pas d'ouverture *in-place* de dossiers externes).
+  - **`VibeArborFileProvider` (`NSFileProviderReplicatedExtension`) :** Projette de façon asynchrone et *debounced* (2 s après fin d'écriture/commande Git) l'arborescence source des worktrees vers l'app *Fichiers* d'iPadOS, en excluant strictement `node_modules`, `.git/objects`, `.bun` et caches de build.
+  - **Secrets strictement locaux à l'iPad (`ThisDeviceOnly`) :** Toutes les entrées Keychain (clés privées SSH avec Secure Enclave / Face ID, tokens GitHub/GitLab, clés API LLM) utilisent `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` et `kSecAttrSynchronizable = false` (**aucune synchronisation iCloud Keychain**).
+  - **Authentification Forges & PRs :** **GitHub OAuth 2.0 Device Flow** (`github.com/login/device`, sans backend) + **PAT GitHub**, et **PAT GitLab** (`gitlab.com` + URL d'instance self-hosted configurable). Permet de lister/cloner les dépôts, créer un worktree depuis une PR/MR existante (`varbor workspaces create --pr <num>`) et ouvrir/suivre une PR depuis l'onglet *Changes*.
+  - **Fusion de branches :** Aucun outil graphique de merge entre worktrees au MVP (fusion via PR GitHub/GitLab ou via `git merge` / `git rebase` dans le terminal).
+- **Socle d'extensibilité Post-MVP pour Rust (WASI) :**
+  - Protocole `ToolchainProvider` et hôte `WASIHost` (`WKWebView` headless 1×1 pt disposant du JIT WebAssembly d'Apple) intégrés dès le MVP afin d'accueillir en V2 un bundle `rustc` + `cargo` + `lld` + `rust-analyzer` compilé en `wasm32-wasip1/p2`.
+
+---
+
+## 2. Arborescence Cible du Monorepo (`VibeArbor`)
+
+```text
+VibeArbor/
+├── VibeArbor.xcodeproj                   # Généré de façon reproductible via XcodeGen (project.yml)
+├── project.yml                           # Définition déclarative XcodeGen (évite les conflits merge .pbxproj entre agents !)
+├── Config/
+│   ├── Base.xcconfig                     # Bundle IDs, Team ID, Version, IPHONEOS_DEPLOYMENT_TARGET = 26.0
+│   ├── VibeArbor.storekit                # Configuration StoreKit 2 locale (Mensuel 14j, Annuel 14j, Lifetime)
+│   ├── App.entitlements                  # App Group + Keychain + increased-memory-limit
+│   ├── WorkerExtension.entitlements      # App Group + increased-memory-limit
+│   └── FileProvider.entitlements         # App Group + FileProvider
+├── Apps/
+│   ├── VibeArborApp/                     # Cible principale iPadOS (SwiftUI multi-scènes UIScene)
+│   └── Extensions/
+│       ├── BunRuntimeWorker/             # ExtensionKit worker : libbun-ios 1.5 + LSP TypeScript + PGlite
+│       ├── AgentRuntimeWorker/           # ExtensionKit worker : Oh My Pi (AOT) TUI & ACP + brush-core
+│       ├── GitCommandWorker/             # ExtensionKit worker : Git CLI C complet (NO_FORK, worktrees)
+│       ├── VibeArborFileProvider/        # NSFileProviderReplicatedExtension filtrée (sans node_modules/.git)
+│       └── VibeArborLiveActivity/        # WidgetKit / ActivityKit : suivi temps réel des agents en arrière-plan
+├── Packages/
+│   ├── VibeArborContracts/               # Swift Package ZÉRO dépendance : types partagés, RPC XPC, ACP, modèles DB
+│   ├── VibeArborCore/                    # Swift Package : logique métier & moteurs systèmes
+│   │   ├── EntitlementGate/              # StoreKit 2 (offres 14j, Lifetime, mode Lecture & Export seul)
+│   │   ├── ProcessBroker/                # Routage commandes, Virtual PTY, sockets UNIX, pool ExtensionKit
+│   │   ├── MemoryGovernor/               # Quotas 8Go vs 12/16Go+, file d'attente d'agents, MetricKit
+│   │   ├── ACPClient/                    # Client JSON-RPC 2.0 `omp acp` + moteur de permissions semi-autonome
+│   │   ├── WorkspaceEngine/              # libgit2 rapide, worktrees, parseur .vibearbor/.paradev/.superset TOML
+│   │   ├── ForgeClient/                  # GitHub Device Flow + PAT, GitLab PAT (cloud/self-hosted), PRs/MRs
+│   │   ├── SecretsVault/                 # Keychain ThisDeviceOnly + Secure Enclave Face ID + serveur SSH_AUTH_SOCK
+│   │   ├── BrowserBridge/                # Contrôleur WKWebView, option LAN 0.0.0.0, capture Console/Network/Screenshot
+│   │   ├── LSPBridge/                    # Client JSON-RPC LSP TypeScript pour l'éditeur Runestone
+│   │   ├── WASIHost/                     # WKWebView headless WASI Preview 1/2 + registre ToolchainProvider (futur Rust)
+│   │   ├── InternalCLI/                  # Serveur RPC exécutant `varbor` (et alias `paradev` / `superset`)
+│   │   └── Persistence/                  # Schéma & migrations SQLite WAL via GRDB.swift
+│   └── VibeArborUI/                      # Swift Package : vues 100 % SwiftUI
+│       ├── OnboardingPaywall/            # Écran StoreKit 2 (Mensuel/Annuel 14j + Lifetime + bannière Lecture seule)
+│       ├── SceneShell/                   # Multi-fenêtres UIScene, sidebar Projets/Worktrees, jauge RAM, anti-veille
+│       ├── SplitPaneTree/                # Arbre récursif de Split Panes (Main Area + Right Sidebar)
+│       ├── ChatPane/                     # Interface Chat SwiftUI tactile connectée à ACPClient (diffs, approvals, steer)
+│       ├── TerminalPane/                 # Wrapper SwiftTerm 120Hz + barre clavier tactile iPad & Magic Keyboard
+│       ├── EditorPane/                   # Runestone + Tree-sitter + multi-onglets + recherche rg + autocomplétion LSP
+│       ├── ChangesPane/                  # Visualiseur de Diff Git natif + commit/push + création/statut de PR
+│       ├── BrowserPane/                  # WKWebView + switch LAN + Mini-DevTools SwiftUI (Console, Réseau, Viewports)
+│       ├── PagesPane/                    # Visionneuse locale sécurisée de rapports HTML
+│       └── Settings/                     # Clés SSH (Face ID), clés API BYOK & endpoints LAN/Tailscale, comptes GitHub/GitLab
+├── Native/                               # Workspace Cargo (Rust) + scripts CMake cross-compilés vers aarch64-apple-ios
+│   ├── Cargo.toml
+│   ├── include/vibearbor_ffi.h           # En-tête C généré par cbindgen (contrat FFI avec Swift)
+│   ├── crates/
+│   │   ├── vibearbor-shell/              # brush-core + brush-builtins + builtins custom (`varbor`, stub `docker`) + uutils + rg + fd + jq
+│   │   └── omp-natives-ios/              # Adaptation iOS de @oh-my-pi/pi-natives (Tree-sitter, AST, UIPasteboard)
+│   ├── vendor/
+│   │   ├── bun-ios/                      # Fork iOS oven-sh/bun v1.5 (JSC JITless + IPC spawn + WASM shims + cache PGlite)
+│   │   └── git-ios/                      # Git C officiel patché NO_FORK + libgit2 + libssh2 / OpenSSH client
+│   └── scripts/
+│       ├── build-jsc-jitless-ios.sh
+│       ├── build-bun-ios.sh
+│       ├── build-omp-aot-ios.sh
+│       └── build-git-ssh-ios.sh
+└── docs/
+    ├── ETUDE_FAISABILITE_IPADOS.md
+    └── PLAN_IMPLEMENTATION_MVP.md
+```
+
+> [!IMPORTANT]
+> **Règle d'orchestration multi-agents n°1 — `XcodeGen` (`project.yml`) & `VibeArborContracts` :**  
+> Ne jamais commiter un fichier `.pbxproj` édité manuellement par plusieurs agents en parallèle : utiliser **`project.yml` (XcodeGen)** et découper toute la logique dans les Swift Packages locaux (`VibeArborContracts`, `VibeArborCore`, `VibeArborUI`) et le workspace Cargo (`Native/`). En verrouillant d'abord **`VibeArborContracts`** et **`include/vibearbor_ffi.h`**, jusqu'à 4 agents de développement peuvent travailler simultanément sur des worktrees distincts sans aucun conflit de fusion.
+
+---
+
+## 3. Spécifications des Protocoles & Sous-Systèmes Clés
+
+### 3.1 Disposition du Conteneur APFS (`group.app.vibearbor.ios`)
+```text
+<AppGroup: group.app.vibearbor.ios>/
+├── Library/VibeArborInternal.noindex/    # Suffixe .noindex : aucune indexation Spotlight sur node_modules/.git
+│   ├── bun/
+│   │   ├── install/cache/                # Cache global Bun (Copy-on-Write APFS clonefile)
+│   │   └── prebundled-shims/             # Tarballs pré-embarqués : esbuild-wasm, @swc/wasm, @rollup/wasm-node, @electric-sql/pglite
+│   ├── repos/<project-id>/               # Dépôt Git racine ($VIBEARBOR_ROOT_PATH / $SUPERSET_ROOT_PATH)
+│   ├── worktrees/<project-id>/<ws-slug>/ # Worktrees Git isolés (1 par tâche/agent)
+│   ├── db/vibearbor.sqlite               # Base SQLite GRDB en mode WAL (partagée entre UIScenes)
+│   └── run/                              # Sockets UNIX : broker.sock, ssh-agent.sock, pty-<id>.sock, acp-<id>.sock
+└── Documents/Exports/                    # Exports ZIP/dossiers explicites
+```
+
+### 3.2 Routage `VibeArborProcessBroker` & Permissions Semi-Autonomes ACP
+
+1. **Routage des commandes Shell (`vibearbor-shell` → `ProcessBroker`) :**
+   - *Builtins Rust in-process (< 2 ms) :* commandes POSIX standard (`uutils`), `rg`, `fd`, `jq`, `curl`, stub informatif `docker` / `docker-compose`, et client RPC `varbor` (avec alias `paradev` et `superset`).
+   - *Workers `ExtensionKit` out-of-process :*
+     - `git` → `GitCommandWorker` (connecté à `ssh-agent.sock` ou au credential helper HTTPS lisant le PAT/OAuth Keychain) ;
+     - `bun`, `node`, `bunx`, `npx` → `BunRuntimeWorker` (avec transmission du flag `allowLANBinding: Bool` contrôlant si `Bun.serve()` est autorisé sur `0.0.0.0` ou contraint à `127.0.0.1`) ;
+     - `omp` → `AgentRuntimeWorker` (lancé en TUI sur `pty-<id>.sock` ou en serveur JSON-RPC 2.0 `omp acp` sur `acp-<id>.sock`).
+   - *Worker WebKit WASI (`WASIHost`) :* exécute les modules `.wasm` lourds avec le JIT WebAssembly d'Apple (et, en V2, les binaires `rustc.wasm` / `cargo.wasm` / `lld.wasm`).
+
+2. **Matrice d'évaluation du moteur de permissions (`ACPPermissionPolicy`) :**
+   - **Auto-Approve :** Écriture/lecture dans `<worktree_path>/**` *sauf* `.env*`, `*.pem`, `*.key` ; exécution de `bun install/test/run/check/lint/fmt`, `tsc`, `rg`, `fd`, `jq`, `varbor` ; opérations `git` locales sans accès distant.
+   - **Prompt User (Carte SwiftUI interactive dans `ChatPane` + notification/Live Activity si arrière-plan) :** `git push` (badge rouge critique si `--force` / `--force-with-lease`), accès/modification de `.env*`, `curl`/requêtes vers domaines externes non listés, `varbor workspaces create` au-delà de 3 sous-agents, ou tout chemin résolu par `realpath()` hors de `<worktree_path>`.
+   - **Hard Deny :** Tout essai d'accès hors du conteneur `VibeArborInternal.noindex/worktrees/` ou aux sockets d'administration Keychain.
+
+### 3.3 Intercepteur `bun install` iPadOS & Support `PGlite`
+Dans `Native/vendor/bun-ios` :
+- Désactivation à la compilation de `MAP_JIT` dans JSC (`ENABLE_JIT=OFF`, mode interpréteur LLInt/C-Loop) et remplacement de `posix_spawn` par un appel IPC sur `broker.sock` (passage de descripteurs `SCM_RIGHTS`).
+- Table de réécriture intégrée au résolveur `bun install` :
+  - `esbuild` → `esbuild-wasm`
+  - `@rollup/rollup-*` → `@rollup/wasm-node`
+  - `@swc/core` → `@swc/wasm`
+  - `lightningcss` → `lightningcss-wasm`
+  - `@biomejs/biome` → `@biomejs/wasm-nodejs`
+  - `better-sqlite3` → adaptateur JS redirigeant vers `bun:sqlite`
+- Pré-cache hors-ligne de **`@electric-sql/pglite`** dans `prebundled-shims/` + modèle `.vibearbor/config.toml` prêt à l'emploi permettant de démarrer une instance PostgreSQL WASM locale persistée dans le worktree.
+
+### 3.4 Modèle de Données SQLite Local (`GRDB.swift` — Mode WAL Multi-Scènes)
+- `projects` (`id`, `name`, `root_path`, `forge_kind` [`github`|`gitlab`|`generic`], `forge_base_url`, `remote_url`, `default_branch`, `created_at`)
+- `workspaces` (`id`, `project_id`, `parent_workspace_id`, `name`, `branch`, `pr_number`, `worktree_path`, `tags_json`, `allow_lan_server`, `setup_status`, `created_at`)
+- `scene_layouts` (`scene_id`, `active_workspace_id`, `main_tabs_json`, `sidebar_open`, `sidebar_fullscreen`, `sidebar_tabs_json`)
+- `agent_sessions` (`id`, `workspace_id`, `mode` [`chat_acp`|`terminal_tui`], `provider_id`, `model_id`, `state` [`queued`|`running`|`waiting_permission`|`idle`|`failed`], `transcript_jsonl_path`, `updated_at`)
+- `terminals` (`id`, `workspace_id`, `title`, `cwd`, `worker_uuid`, `listening_ports_json`, `scrollback_path`)
+- `tasks` (`id`, `project_id`, `workspace_id`, `title`, `description`, `status`, `dependencies_json`, `updated_at`)
+- `forge_accounts` (`id`, `kind` [`github_oauth`|`github_pat`|`gitlab_pat`], `host_url`, `username`, `keychain_ref`)
+- `llm_providers` (`id`, `kind`, `display_name`, `base_url`, `is_lan_endpoint`, `keychain_ref`, `enabled_models_json`)
+- `ssh_keys_meta` (`id`, `label`, `algorithm`, `public_key`, `fingerprint`, `keychain_ref`, `require_biometrics`)
+
+---
+
+## 4. Plan de Réalisation & Graphe d'Orchestration Multi-Agents (Jalons M0 à M5)
+
+Chaque jalon est structuré pour permettre à un agent **Orchestrateur** de répartir les lots indépendants en parallèle sur des worktrees séparés une fois les contrats (`VibeArborContracts` & `vibearbor_ffi.h`) figés.
+
+### Jalon M0 — Fondations, Contrats & Spike `libbun-ios` sur iPad M-series Physique (Semaines 1 à 3)
+- **Étape M0.A (Séquentielle — Socle commun) :**
+  - Créer `project.yml` (XcodeGen), `Config/Base.xcconfig`, les fichiers `.entitlements` (`ipad-minimum-performance-m1`, `increased-memory-limit`, App Group `group.app.vibearbor.ios`), le package `VibeArborContracts` et l'en-tête C `Native/include/vibearbor_ffi.h`.
+- **Étapes M0.B (Parallélisables en 2 flux) :**
+  - *Flux Natif/Bun :* Scripts `build-jsc-jitless-ios.sh` & `build-bun-ios.sh` cross-compilant Bun 1.5 (`ENABLE_JIT=OFF`, IPC `broker.sock` stub) en `BunRuntime.xcframework`, intégré dans `BunRuntimeWorker`.
+  - *Flux SwiftCore/UI minimal :* Coque SwiftUI minimale + `ProcessBroker` XPC de base + `WKWebView` de test + sonde `MemoryGovernor` (`os_proc_available_memory()`).
+- **Critère Go / No-Go M0 (sur iPad M-series physique) :** Un projet Vite + TypeScript s'installe avec `bun install` (CoW APFS + shims WASM), démarre `bun run dev` sur `127.0.0.1:3000` dans `BunRuntimeWorker` sans crash `MAP_JIT` ni refus AMFI, s'affiche avec HMR dans `WKWebView`, et un `process.exit(1)` du worker laisse l'app hôte intacte.
+
+### Jalon M1 — Shell Rust, Terminal 120 Hz, Git Worktrees, SSH Secure Enclave & Forges (Semaines 4 à 6)
+- **Lots parallélisables en 3 worktrees :**
+  - *Lot M1-Rust (`Native/crates/vibearbor-shell`) :* Intégration de `brush-core`, `brush-builtins`, `uutils`, `ripgrep`, `fd`, `jq`, stub `docker` et client RPC `varbor` (alias `paradev`/`superset`).
+  - *Lot M1-GitSSH (`Native/vendor/git-ios` + `SecretsVault` + `ForgeClient`) :* Compilation Git C (`NO_FORK`, worktrees) dans `GitCommandWorker` + `libgit2` côté UI ; Keychain `ThisDeviceOnly` + Secure Enclave Face ID + démon `SSH_AUTH_SOCK` ; authentification **GitHub Device Flow / PAT** et **GitLab PAT** (cloud & self-hosted).
+  - *Lot M1-TermUI (`ProcessBroker` Virtual PTY + `TerminalPane`) :* Multiplexage sockets UNIX `pty-*.sock`, intégration `SwiftTerm` 120 Hz, barre clavier tactile iPad et raccourcis Magic Keyboard.
+- **Critères d'acceptation M1 :** Génération de clé SSH protégée par Face ID, connexion GitHub par Device Flow, `git clone` SSH et HTTPS, création de worktrees parallèles (y compris depuis une PR GitHub), exécution de pipes complexes dans le shell Rust et interruption propre par `Ctrl+C`.
+
+### Jalon M2 — Intégration d'Oh My Pi (`omp` AOT : TUI + Chat ACP), Shims WASM & `PGlite` (Semaines 7 à 9)
+- **Lots parallélisables en 3 worktrees :**
+  - *Lot M2-OMP (`Native/crates/omp-natives-ios` + `build-omp-aot-ios.sh` + `AgentRuntimeWorker`) :* Portage iOS de `@oh-my-pi/pi-natives` (`UIPasteboard`, Tree-sitter, sans `lldb`), compilation AOT d'`Oh My Pi` via `bun compile`, support du lancement dual (TUI ou serveur `omp acp`).
+  - *Lot M2-ChatACP (`ACPClient` + `ChatPane` + `Settings/LLM`) :* Client JSON-RPC 2.0 ACP, moteur de permissions semi-autonome par worktree, interface Chat SwiftUI native tactile (streaming, diffs, cartes d'approbation, *steering*), configuration Keychain `ThisDeviceOnly` des providers Cloud BYOK et endpoints LAN/Tailscale.
+  - *Lot M2-RuntimeShims (`WASIHost` + Shims `bun install` + `PGlite`) :* `WKWebView` headless WASI + protocole `ToolchainProvider` (prêt pour Rust V2), table d'auto-redirection WASM dans `libbun-ios` et validation d'un projet Drizzle/Prisma sur **`PGlite`** et `bun:sqlite`.
+- **Critères d'acceptation M2 :** L'utilisateur lance `omp` aussi bien dans `ChatPane` (ACP tactile avec approbation sur `git push`) que dans `TerminalPane` (TUI), connecte un provider Cloud ou un serveur Ollama LAN, et fait développer/tester une application full-stack locale utilisant `PGlite` ou `bun:sqlite`.
+
+### Jalon M3 — Expérience VibeArbor Complète (Éditeur LSP, Mini-DevTools, StoreKit 2, FileProvider) & Revue Apple Anticipée (Semaines 10 à 11)
+- **Lots parallélisables en 4 worktrees :**
+  - *Lot M3-Editor (`LSPBridge` + `EditorPane` + `ChangesPane`) :* Éditeur **Runestone + Tree-sitter**, multi-onglets, recherche globale `rg`, client LSP TypeScript (`typescript-language-server` / `bun check`), et onglet *Changes* (diff `libgit2`, commit, push, création/statut PR, sans UI de merge inter-worktrees).
+  - *Lot M3-Browser (`BrowserBridge` + `BrowserPane` + `PagesPane`) :* Switch d'exposition LAN `0.0.0.0` (`NSLocalNetworkUsageDescription`), **Mini-DevTools SwiftUI** (Console JS, Inspecteur Réseau, Viewports responsive), verbes `varbor browser` et visionneuse locale *Pages*.
+  - *Lot M3-StoreKit (`EntitlementGate` + `OnboardingPaywall` + `VibeArbor.storekit`) :* Onboarding StoreKit 2 (Mensuel 14j, Annuel 14j, Lifetime), maintien d'accès jusqu'à `expirationDate` même après résiliation anticipée, et mode **« Lecture & Export seul »**.
+  - *Lot M3-Storage (`WorkspaceEngine` TOML + `VibeArborFileProvider`) :* Exécution automatique de `.vibearbor/config.toml` (et fallback `.paradev/` / `.superset/`), et extension `NSFileProviderReplicatedExtension` *debounced* masquant `node_modules` et `.git/objects`.
+- **Jalon critique de dé-risquage réglementaire :** Soumission à **TestFlight Externe** en fin de semaine 11 afin de passer la **revue humaine complète App Review** (validation officielle des Guidelines 2.5.2, 2.4.1, 3.1.2 et DPLA §3.3.1B un mois avant le lancement).
+
+### Jalon M4 — Multi-Fenêtrage `UIScene`, Auto-Orchestration `omp`, `MemoryGovernor` & Live Activities (Semaines 12 à 13)
+- **Lots parallélisables en 2 worktrees :**
+  - *Lot M4-Orchestration (`InternalCLI` orchestration + `MemoryGovernor`) :* Activation de l'auto-orchestration depuis `omp` (`varbor workspaces create --agent omp`, `agents wait`, `sessions/terminals read/send`), file d'attente régulée selon le palier RAM (2 slots sur 8 Go, 5–6 slots sur 12/16 Go+), mise en veille automatique des dev servers inactifs et télémétrie `MetricKit`.
+  - *Lot M4-Multitasking (`SceneShell` Multi-Window + `VibeArborLiveActivity`) :* Synchronisation multi-fenêtres `UIScene` sur Stage Manager / écran externe via GRDB WAL, gestion de `isIdleTimerDisabled` pendant les runs actifs, `beginBackgroundTask` et Live Activity + notifications locales d'approbation/complétion.
+- **Critères d'acceptation M4 :** Un agent coordinateur `omp` découpe une tâche en 3 sous-worktrees : sur un iPad 8 Go, 2 s'exécutent en parallèle et le 3e démarre automatiquement dès libération mémoire (0 crash Jetsam sur 2 h de charge) ; l'aperçu web tourne en direct dans une seconde fenêtre sur écran externe.
+
+### Jalon M5 — Polissage UX, Audit Sécurité & Lancement App Store 1.0 (Semaine 14)
+- Raccourcis globaux Magic Keyboard (`⌘K` palette, `⌘T`, `⌘D`, `⌘⇧D`, `⌘B`, `⌘1..9`), Nerd Fonts embarquées, accessibilité Dynamic Type.
+- Audit complet du sandbox (isolation `ThisDeviceOnly`, filtrage `realpath()` des permissions ACP, interdiction de navigation `file://` hors pages locales autorisées, vérification de tous les cas limites StoreKit 2 en Sandbox).
+- Production des assets App Store, de la vidéo de démonstration App Review (90 s) et soumission de **VibeArbor 1.0**.
+
+---
+
+## 5. Dossier de Soumission App Review (Notes à Joindre dans App Store Connect)
+
+1. **Nature de l'application :** *« VibeArbor is a native SwiftUI local code editor, Git worktree client, and web development IDE designed exclusively for M-series iPads (`ipad-minimum-performance-m1`). »*
+2. **Conformité Guideline 2.5.2 :** Aucun binaire natif, framework dynamique ou code exécutable compilé n'est téléchargé après l'installation. Le moteur JS/TS (Bun 1.5 en mode interprété sans JIT), le client Git, le client SSH et l'assistant de code local (`Oh My Pi`) sont intégralement signés dans le bundle soumis.
+3. **Conformité DPLA Section 3.3.1B :** L'application n'offre aucune galerie ou boutique d'applications (*no storefront*). L'utilisateur travaille sur ses propres dépôts Git dont l'intégralité du code source est visible et modifiable dans l'éditeur natif *Files* (Runestone), et le panneau d'aperçu web (`WKWebView`) reste encadré en permanence par les outils de développement et Mini-DevTools de l'IDE.
+4. **Conformité Guideline 3.1.2 (StoreKit 2) :** L'application propose un abonnement Mensuel et un abonnement Annuel incluant chacun une offre d'introduction gratuite de 14 jours gérée nativement par StoreKit 2, ainsi qu'un achat unique perpétuel (*Lifetime*). Si un utilisateur ne renouvelle pas à l'issue de l'essai, l'application bascule en mode *Lecture & Export seul* afin qu'il conserve toujours un accès complet à ses fichiers locaux.
+5. **Environnement de test Reviewer :** Fournir l'URL d'un dépôt Git public de démonstration (TypeScript + Vite + SQLite) ainsi qu'une clé API LLM de test plafonnée dédiée à l'équipe App Review et une vidéo de parcours de 90 secondes.

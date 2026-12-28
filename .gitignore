@@ -1,0 +1,23 @@
+# Generated Xcode project (regenerated deterministically via `xcodegen generate`)
+VibeArbor.xcodeproj/
+
+# Build & SwiftPM artifacts
+.build/
+Packages/*/.swiftpm/
+**/DerivedData/
+build/
+*.xcuserdata/
+DerivedData/
+
+# Local developer overrides (e.g. Apple Team ID)
+Config/Local.xcconfig
+
+# Native / Rust / Vendored sources & build outputs
+Native/target/
+Native/build/
+Native/vendor/
+
+# OS / Editor noise
+.DS_Store
+*.swp
+*~
