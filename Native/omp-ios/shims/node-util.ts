@@ -49,4 +49,8 @@ export function parseEnv(content: string): Record<string, string> {
 	return out;
 }
 
-export default { types, TextEncoder, TextDecoder, promisify, inspect, format, stripVTControlCharacters, parseEnv };
+export function parseArgs(): { values: Record<string, unknown>; positionals: string[] } {
+	return { values: {}, positionals: [] };
+}
+
+export default { types, TextEncoder, TextDecoder, promisify, inspect, format, stripVTControlCharacters, parseEnv, parseArgs };

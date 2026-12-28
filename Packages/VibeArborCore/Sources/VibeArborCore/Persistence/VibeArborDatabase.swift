@@ -550,6 +550,100 @@ public actor VibeArborDatabase {
         }
     }
 
+    // MARK: - Omp Key-Value Store
+
+    public func getOmpKV(namespace: String, key: String) throws -> String? {
+        let sql = """
+            SELECT value_json
+            FROM omp_kv
+            WHERE namespace = ? AND key = ?
+            LIMIT 1;
+            """
+        return try executeQuery(
+            sql,
+            bind: { stmt in
+                try bindText(namespace, index: 1, in: stmt)
+                try bindText(key, index: 2, in: stmt)
+            },
+            mapRow: { stmt in
+                try columnText(stmt, index: 0, table: "omp_kv", column: "value_json")
+            }
+        ).first
+    }
+
+    public func upsertOmpKV(
+        namespace: String,
+        key: String,
+        valueJSON: String,
+        updatedAt: Date = Date()
+    ) throws {
+        let sql = """
+            INSERT INTO omp_kv (namespace, key, value_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(namespace, key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = excluded.updated_at;
+            """
+        try executeUpdate(sql) { stmt in
+            try bindText(namespace, index: 1, in: stmt)
+            try bindText(key, index: 2, in: stmt)
+            try bindText(valueJSON, index: 3, in: stmt)
+            try bindDate(updatedAt, index: 4, in: stmt)
+        }
+    }
+
+    public func deleteOmpKV(namespace: String, key: String) throws {
+        try executeUpdate("DELETE FROM omp_kv WHERE namespace = ? AND key = ?;") { stmt in
+            try bindText(namespace, index: 1, in: stmt)
+            try bindText(key, index: 2, in: stmt)
+        }
+    }
+
+    public func loadAllOmpKV(namespace: String) throws -> [String: String] {
+        let sql = """
+            SELECT key, value_json
+            FROM omp_kv
+            WHERE namespace = ?
+            ORDER BY key ASC;
+            """
+        let pairs = try executeQuery(
+            sql,
+            bind: { stmt in try bindText(namespace, index: 1, in: stmt) },
+            mapRow: { stmt in
+                (
+                    key: try columnText(stmt, index: 0, table: "omp_kv", column: "key"),
+                    valueJSON: try columnText(stmt, index: 1, table: "omp_kv", column: "value_json")
+                )
+            }
+        )
+        var result: [String: String] = [:]
+        result.reserveCapacity(pairs.count)
+        for pair in pairs {
+            result[pair.key] = pair.valueJSON
+        }
+        return result
+    }
+
+    public func loadAllOmpKV() throws -> [String: [String: String]] {
+        let sql = """
+            SELECT namespace, key, value_json
+            FROM omp_kv
+            ORDER BY namespace ASC, key ASC;
+            """
+        let rows = try executeQuery(sql) { stmt in
+            (
+                namespace: try columnText(stmt, index: 0, table: "omp_kv", column: "namespace"),
+                key: try columnText(stmt, index: 1, table: "omp_kv", column: "key"),
+                valueJSON: try columnText(stmt, index: 2, table: "omp_kv", column: "value_json")
+            )
+        }
+        var grouped: [String: [String: String]] = [:]
+        for row in rows {
+            grouped[row.namespace, default: [:]][row.key] = row.valueJSON
+        }
+        return grouped
+    }
+
     // MARK: - Pragmas & Migrations
 
     private static func configurePragmas(on handle: OpaquePointer) throws {
@@ -575,6 +669,17 @@ public actor VibeArborDatabase {
             do {
                 try executeRawSQL(v1SchemaSQL, on: handle)
                 try recordMigration(version: 1, on: handle)
+                try executeRawSQL("COMMIT;", on: handle)
+            } catch {
+                try? executeRawSQL("ROLLBACK;", on: handle)
+                throw error
+            }
+        }
+        if currentVersion < 2 {
+            try executeRawSQL("BEGIN IMMEDIATE;", on: handle)
+            do {
+                try executeRawSQL(v2SchemaSQL, on: handle)
+                try recordMigration(version: 2, on: handle)
                 try executeRawSQL("COMMIT;", on: handle)
             } catch {
                 try? executeRawSQL("ROLLBACK;", on: handle)
@@ -732,6 +837,16 @@ public actor VibeArborDatabase {
             created_at REAL NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_local_pages_workspace_id ON local_pages(workspace_id);
+        """
+
+    private static let v2SchemaSQL = """
+        CREATE TABLE IF NOT EXISTS omp_kv (
+            namespace TEXT NOT NULL,
+            key TEXT NOT NULL,
+            value_json TEXT NOT NULL,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (namespace, key)
+        );
         """
 
     // MARK: - Statement Helpers

@@ -19,9 +19,15 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
     public private(set) var lastError: String?
 
     @ObservationIgnored public var llmClient: UnifiedLLMClient
+    @ObservationIgnored public let vfsBridge: OmpVfsBridge
     @ObservationIgnored public var providerResolver: (@MainActor (_ providerID: String) -> (LLMProviderConfig, String?)?)?
     @ObservationIgnored public var toolExecutor: (@Sendable (_ toolName: String, _ argumentsJSON: String, _ toolCallID: String, _ worktreeRoot: String?) async -> (ok: Bool, title: String, outputSummary: String, diffPatch: String?, isError: Bool))?
     @ObservationIgnored public var workspaceFileListProvider: (@Sendable (_ worktreeRoot: String) async -> [String])?
+    @ObservationIgnored public var currentWorktreeRootProvider: (@MainActor () -> String)?
+    @ObservationIgnored public var canMutateWorktreeProvider: (@MainActor () -> Bool)?
+    @ObservationIgnored public var ompKVLoader: (@Sendable () async -> [String: [String: String]])?
+    @ObservationIgnored public var onOmpKVSet: (@Sendable (_ namespace: String, _ key: String, _ valueJSON: String) async -> Void)?
+    @ObservationIgnored public var onOmpKVDelete: (@Sendable (_ namespace: String, _ key: String) async -> Void)?
 
     @ObservationIgnored public var onAgentEvent: (@MainActor (_ event: [String: Any]) -> Void)?
     @ObservationIgnored public var onRuntimeTerminated: (@MainActor () -> Void)?
@@ -31,6 +37,7 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
     @ObservationIgnored public var onTUIPermissionReply: (@MainActor (_ decision: String) -> Void)?
 
     @ObservationIgnored private let schemeHandler: OmpSchemeHandler
+    @ObservationIgnored private let worktreeRootBox = OmpWorktreeRootBox()
     @ObservationIgnored private let contentControllerBox: OmpUncheckedSendableBox<WKUserContentController>
     @ObservationIgnored private let lifecycleBox = OmpHostLifecycleBox()
 
@@ -39,10 +46,16 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
 
     public init(
         llmClient: UnifiedLLMClient = UnifiedLLMClient(),
+        vfsBridge: OmpVfsBridge = OmpVfsBridge(),
         schemeHandler: OmpSchemeHandler? = nil
     ) {
         self.llmClient = llmClient
-        let resolvedSchemeHandler = schemeHandler ?? OmpSchemeHandler()
+        self.vfsBridge = vfsBridge
+        let rootBox = self.worktreeRootBox
+        let resolvedSchemeHandler = schemeHandler ?? OmpSchemeHandler(
+            vfsBridge: vfsBridge,
+            worktreeRootProvider: { rootBox.resolve() }
+        )
         self.schemeHandler = resolvedSchemeHandler
 
         let configuration = WKWebViewConfiguration()
@@ -61,6 +74,10 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
         self.webView = webView
 
         super.init()
+
+        rootBox.resolve = { [weak self] in
+            self?.currentWorktreeRootProvider?() ?? "/workspace"
+        }
 
         let weakProxy = OmpWeakScriptMessageHandler(delegate: self)
         contentController.add(weakProxy, name: Self.messageHandlerName)
@@ -299,6 +316,27 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
         return decoded
     }
 
+    /// Rehydrates the JS VFS and `omp_kv` store for a newly selected or refreshed workspace worktree.
+    public func rehydrateWorkspace(worktreeRoot: String) async {
+        let generation = lifecycleBox.nextHydrationGeneration()
+        let task = scheduleTrackedVfsTask { host in
+            await host.pushHydrationPayload(worktreeRoot: worktreeRoot, generation: generation)
+        }
+        await task.value
+    }
+
+    /// Suspends until all in-flight native VFS and `ompStore` write tasks complete (or are reset on termination).
+    public func flushVfsWrites() async {
+        if !lifecycleBox.hasPendingVfsTasks() {
+            return
+        }
+        let waiterID = UUID()
+        let box = lifecycleBox
+        await withCheckedContinuation { continuation in
+            box.addFlushWaiter(id: waiterID, continuation: continuation)
+        }
+    }
+
     // MARK: - WKNavigationDelegate
 
     public func webView(
@@ -333,7 +371,10 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         isReady = false
         lastError = "OmpWebKitHost WebContent process terminated"
+        _ = lifecycleBox.nextHydrationGeneration()
         lifecycleBox.cancelAllStreamTasks()
+        lifecycleBox.cancelAllToolTasks()
+        lifecycleBox.cancelAllVfsTasksAndResumeFlushWaiters()
         lifecycleBox.resumeAllReadinessWaiters(with: false)
         onRuntimeTerminated?()
         loadRuntime()
@@ -360,6 +401,11 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
             isReady = true
             lastError = nil
             lifecycleBox.resumeAllReadinessWaiters(with: true)
+            let worktreeRoot = currentWorktreeRootProvider?() ?? "/workspace"
+            let generation = lifecycleBox.nextHydrationGeneration()
+            scheduleTrackedVfsTask { host in
+                await host.pushHydrationPayload(worktreeRoot: worktreeRoot, generation: generation)
+            }
 
         case "runtime.error":
             let kind = body["kind"] as? String ?? "error"
@@ -377,6 +423,30 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
 
         case "tool.execute":
             handleToolExecute(body)
+
+        case "vfs.write":
+            handleVfsMessage(body, explicitOp: "write")
+
+        case "vfs.append":
+            handleVfsMessage(body, explicitOp: "append")
+
+        case "vfs.mkdir":
+            handleVfsMessage(body, explicitOp: "mkdir")
+
+        case "vfs.rename":
+            handleVfsMessage(body, explicitOp: "rename")
+
+        case "vfs.rm":
+            handleVfsMessage(body, explicitOp: "rm")
+
+        case "vfs.asyncOp":
+            handleVfsMessage(body, explicitOp: nil)
+
+        case "ompStore.set":
+            handleOmpStoreSet(body)
+
+        case "ompStore.delete":
+            handleOmpStoreDelete(body)
 
         case "workspace.listFiles":
             let worktreeRoot = body["worktreeRoot"] as? String ?? "/workspace"
@@ -435,6 +505,118 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
             if !Task.isCancelled {
                 lastError = error.localizedDescription
             }
+        }
+    }
+
+    private func pushHydrationPayload(worktreeRoot: String, generation: UInt64) async {
+        guard !Task.isCancelled, generation == lifecycleBox.currentHydrationGeneration() else {
+            return
+        }
+        let bridge = vfsBridge
+        let kvLoader = ompKVLoader
+        let vfsPayloadBox = await Task.detached(priority: .userInitiated) {
+            OmpUncheckedSendableBox(await bridge.buildHydrationPayload(worktreeRoot: worktreeRoot))
+        }.value
+        guard !Task.isCancelled, generation == lifecycleBox.currentHydrationGeneration() else {
+            return
+        }
+        let ompKV = await kvLoader?() ?? [:]
+        guard !Task.isCancelled, generation == lifecycleBox.currentHydrationGeneration() else {
+            return
+        }
+
+        await sendToJS([
+            "type": "runtime.hydrate",
+            "vfs": vfsPayloadBox.value,
+            "ompKV": ompKV,
+        ])
+    }
+
+    private func handleVfsMessage(_ body: [String: Any], explicitOp: String?) {
+        var normalized = body
+        if let explicitOp {
+            normalized["op"] = explicitOp
+        }
+        let requestId = normalized["requestId"] as? String
+        let worktreeRoot = currentWorktreeRootProvider?() ?? "/workspace"
+        let canMutate = canMutateWorktreeProvider?() ?? true
+        let bridge = vfsBridge
+        let bodyBox = OmpUncheckedSendableBox(normalized)
+
+        scheduleTrackedVfsTask { host in
+            let resultBox = await Task.detached(priority: .userInitiated) {
+                OmpUncheckedSendableBox(
+                    await bridge.handleAsyncOp(
+                        bodyBox.value,
+                        worktreeRoot: worktreeRoot,
+                        canMutateWorktree: canMutate
+                    )
+                )
+            }.value
+            if Task.isCancelled { return }
+
+            if let requestId, !requestId.isEmpty {
+                var reply = resultBox.value
+                reply["type"] = "vfs.result"
+                reply["requestId"] = requestId
+                await host.sendToJS(reply)
+            }
+        }
+    }
+
+    private static func ompStoreTarget(from body: [String: Any]) -> (namespace: String, key: String)? {
+        guard let namespace = (body["namespace"] as? String) ?? (body["store"] as? String),
+              !namespace.isEmpty,
+              let key = body["key"] as? String, !key.isEmpty
+        else {
+            return nil
+        }
+        return (namespace, key)
+    }
+
+    private func handleOmpStoreSet(_ body: [String: Any]) {
+        guard let target = Self.ompStoreTarget(from: body) else {
+            return
+        }
+
+        let valueJSON: String
+        if let raw = body["valueJSON"] as? String {
+            valueJSON = raw
+        } else if let value = body["value"] {
+            if let encoded = Self.serializeJSONFragment(value) {
+                valueJSON = encoded
+            } else {
+                // Fall back to a JSON-encoded string representation so valid JS values are never dropped.
+                valueJSON = Self.serializeJSONFragment(String(describing: value)) ?? "\"\""
+            }
+        } else {
+            return
+        }
+
+        let callback = onOmpKVSet
+        scheduleTrackedVfsTask { _ in
+            await callback?(target.namespace, target.key, valueJSON)
+        }
+    }
+
+    private func handleOmpStoreDelete(_ body: [String: Any]) {
+        guard let target = Self.ompStoreTarget(from: body) else {
+            return
+        }
+
+        let callback = onOmpKVDelete
+        scheduleTrackedVfsTask { _ in
+            await callback?(target.namespace, target.key)
+        }
+    }
+
+    @discardableResult
+    private func scheduleTrackedVfsTask(
+        _ work: @escaping @MainActor @Sendable (OmpWebKitHost) async -> Void
+    ) -> Task<Void, Never> {
+        lifecycleBox.enqueueVfsTask { [weak self] in
+            guard let self else { return }
+            await work(self)
         }
     }
 
@@ -561,7 +743,12 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
         let toolCallID = body["toolCallId"] as? String ?? ""
         let worktreeRoot = body["worktreeRoot"] as? String
 
-        Task { @MainActor [weak self] in
+        let taskID = UUID()
+        let box = lifecycleBox
+        let task = Task { @MainActor [weak self] in
+            defer {
+                box.removeToolTask(id: taskID)
+            }
             guard let self else { return }
             guard let executor = self.toolExecutor else {
                 await self.sendToJS([
@@ -577,6 +764,7 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
             }
 
             let result = await executor(toolName, argumentsJSON, toolCallID, worktreeRoot)
+            if Task.isCancelled { return }
             let payload: [String: Any] = [
                 "type": "tool.result",
                 "requestId": requestId,
@@ -588,6 +776,7 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
             ]
             await self.sendToJS(payload)
         }
+        box.addToolTask(task, id: taskID)
     }
 
     // MARK: - Payload Mapping
@@ -672,6 +861,24 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
         }
         return try? JSONDecoder().decode(T.self, from: data)
     }
+
+    private static func serializeJSONFragment(_ value: Any) -> String? {
+        if JSONSerialization.isValidJSONObject(value),
+           let data = try? JSONSerialization.data(withJSONObject: value)
+        {
+            return String(data: data, encoding: .utf8)
+        }
+        let wrapped = [value]
+        guard JSONSerialization.isValidJSONObject(wrapped),
+              let data = try? JSONSerialization.data(withJSONObject: wrapped),
+              let json = String(data: data, encoding: .utf8),
+              json.hasPrefix("["),
+              json.hasSuffix("]")
+        else {
+            return nil
+        }
+        return String(json.dropFirst().dropLast())
+    }
 }
 
 /// Invisible 1x1 SwiftUI wrapper keeping `OmpWebKitHost.webView` alive in the iPadOS view hierarchy.
@@ -700,6 +907,11 @@ private enum OmpHostError: Error, LocalizedError {
     }
 }
 
+@MainActor
+private final class OmpWorktreeRootBox {
+    var resolve: @MainActor () -> String = { "/workspace" }
+}
+
 private final class OmpUncheckedSendableBox<T>: @unchecked Sendable {
     let value: T
 
@@ -712,6 +924,25 @@ private final class OmpHostLifecycleBox: @unchecked Sendable {
     private let lock = NSLock()
     private var readinessWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
     private var streamTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
+    private var toolTasks: [UUID: Task<Void, Never>] = [:]
+    private var vfsQueueTail: Task<Void, Never>?
+    private var vfsEpoch: UInt64 = 0
+    private var vfsTasks: [UUID: Task<Void, Never>] = [:]
+    private var flushWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var hydrationGeneration: UInt64 = 0
+
+    func nextHydrationGeneration() -> UInt64 {
+        lock.withLock {
+            hydrationGeneration &+= 1
+            return hydrationGeneration
+        }
+    }
+
+    func currentHydrationGeneration() -> UInt64 {
+        lock.withLock {
+            hydrationGeneration
+        }
+    }
 
     func addReadinessWaiter(id: UUID, continuation: CheckedContinuation<Bool, Never>) {
         lock.withLock {
@@ -771,8 +1002,115 @@ private final class OmpHostLifecycleBox: @unchecked Sendable {
         }
     }
 
+    func addToolTask(_ task: Task<Void, Never>, id: UUID) {
+        lock.withLock {
+            toolTasks[id] = task
+        }
+    }
+
+    func removeToolTask(id: UUID) {
+        _ = lock.withLock {
+            toolTasks.removeValue(forKey: id)
+        }
+    }
+
+    func cancelAllToolTasks() {
+        let tasks = lock.withLock { () -> [Task<Void, Never>] in
+            let current = Array(toolTasks.values)
+            toolTasks.removeAll()
+            return current
+        }
+        for task in tasks {
+            task.cancel()
+        }
+    }
+
+    func hasPendingVfsTasks() -> Bool {
+        lock.withLock {
+            !vfsTasks.isEmpty
+        }
+    }
+
+    /// Enqueues a VFS / `ompStore` / hydration task onto a strict serial FIFO async queue.
+    @discardableResult
+    func enqueueVfsTask(
+        _ work: @escaping @MainActor @Sendable () async -> Void
+    ) -> Task<Void, Never> {
+        let taskID = UUID()
+        return lock.withLock { () -> Task<Void, Never> in
+            let previousTail = vfsQueueTail
+            let expectedEpoch = vfsEpoch
+            let task = Task { @MainActor [weak self] in
+                defer {
+                    self?.removeVfsTask(id: taskID)
+                }
+                await previousTail?.value
+                guard !Task.isCancelled else { return }
+                guard let self, self.currentVfsEpoch() == expectedEpoch else { return }
+                await work()
+            }
+            vfsQueueTail = task
+            vfsTasks[taskID] = task
+            return task
+        }
+    }
+
+    private func currentVfsEpoch() -> UInt64 {
+        lock.withLock {
+            vfsEpoch
+        }
+    }
+
+    private func removeVfsTask(id: UUID) {
+        let waitersToResume = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            vfsTasks.removeValue(forKey: id)
+            guard vfsTasks.isEmpty else { return [] }
+            vfsQueueTail = nil
+            let waiters = Array(flushWaiters.values)
+            flushWaiters.removeAll()
+            return waiters
+        }
+        for waiter in waitersToResume {
+            waiter.resume()
+        }
+    }
+
+    func addFlushWaiter(id: UUID, continuation: CheckedContinuation<Void, Never>) {
+        let shouldResumeImmediately = lock.withLock { () -> Bool in
+            if vfsTasks.isEmpty {
+                return true
+            }
+            flushWaiters[id] = continuation
+            return false
+        }
+        if shouldResumeImmediately {
+            continuation.resume()
+        }
+    }
+
+    func cancelAllVfsTasksAndResumeFlushWaiters() {
+        let (tasks, waiters) = lock.withLock { () -> ([Task<Void, Never>], [CheckedContinuation<Void, Never>]) in
+            vfsEpoch &+= 1
+            vfsQueueTail = nil
+            let currentTasks = Array(vfsTasks.values)
+            vfsTasks.removeAll()
+            let currentWaiters = Array(flushWaiters.values)
+            flushWaiters.removeAll()
+            return (currentTasks, currentWaiters)
+        }
+        for task in tasks {
+            task.cancel()
+        }
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
     func cancelAll() {
+        _ = nextHydrationGeneration()
         cancelAllStreamTasks()
+        cancelAllToolTasks()
+        cancelAllVfsTasksAndResumeFlushWaiters()
         resumeAllReadinessWaiters(with: false)
     }
 }

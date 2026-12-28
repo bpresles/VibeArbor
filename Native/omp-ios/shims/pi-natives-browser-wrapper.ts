@@ -74,3 +74,25 @@ export function countTokens(text: string): number {
 		return approxTokens(text);
 	}
 }
+
+const FALLBACK_EDIT_ERROR_KINDS = [
+	"unseen_lines",
+	"stale_tag",
+	"parse",
+	"ambiguous",
+	"no_match",
+	"invalid_range",
+	"duplicate_line",
+	"file_missing",
+];
+
+export function editErrorKinds(): string[] {
+	if (upstream.isWasmLoaded()) {
+		try {
+			return upstream.editErrorKinds();
+		} catch {
+			// Fall through to static list if unavailable in wasm build.
+		}
+	}
+	return FALLBACK_EDIT_ERROR_KINDS;
+}

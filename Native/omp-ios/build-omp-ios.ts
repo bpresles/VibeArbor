@@ -4,9 +4,17 @@ import * as path from "node:path";
 const SCRIPT_DIR = import.meta.dir;
 const REPO_ROOT = path.resolve(SCRIPT_DIR, "../..");
 const VENDOR_ROOT = path.join(REPO_ROOT, "Native/vendor/oh-my-pi");
-const OUT_DIR = path.join(REPO_ROOT, "Native/build/OmpRuntime");
+const PROFILE = (process.env.OMP_IOS_PROFILE ?? "m6").toLowerCase();
+const IS_M7 = PROFILE === "m7";
+const OUT_DIR = path.join(REPO_ROOT, IS_M7 ? "Native/build/OmpRuntime-M7" : "Native/build/OmpRuntime");
+const BUNDLE_NAME = IS_M7 ? "omp-ios-m7.bundle.js" : "omp-ios.bundle.js";
+const ENTRYPOINT = path.join(SCRIPT_DIR, IS_M7 ? "src/omp-m7-runtime.ts" : "src/omp-runtime.ts");
 const WASM_SRC = path.join(VENDOR_ROOT, "packages/natives/native/pi_natives.wasm32-wasip1.wasm");
 const SHIMS_DIR = path.join(SCRIPT_DIR, "shims");
+const STUBS_DIR = path.join(SHIMS_DIR, "stubs");
+const CODING_AGENT_SRC = path.join(VENDOR_ROOT, "packages/coding-agent/src");
+const AI_SRC = path.join(VENDOR_ROOT, "packages/ai/src");
+const CATALOG_SRC = path.join(VENDOR_ROOT, "packages/catalog/src");
 
 const BUILTIN_SHIMS: Record<string, string> = {
 	"node:util/types": "node-util-types.ts",
@@ -23,10 +31,20 @@ const BUILTIN_SHIMS: Record<string, string> = {
 	"node:crypto": "node-crypto.ts",
 	"node:timers/promises": "node-timers-promises.ts",
 	"node:async_hooks": "node-async-hooks.ts",
+	"node:url": "node-url.ts",
+	"node:assert": "bun-stubs.ts",
 	"node:assert/strict": "bun-stubs.ts",
 	"node:module": "bun-stubs.ts",
 	"node:worker_threads": "bun-stubs.ts",
+	"node:child_process": "bun-stubs.ts",
+	"node:readline": "bun-stubs.ts",
+	"node:readline/promises": "bun-stubs.ts",
+	"node:vm": "bun-stubs.ts",
+	"node:v8": "bun-stubs.ts",
+	"node:inspector": "bun-stubs.ts",
+	"node:inspector/promises": "bun-stubs.ts",
 	"node:stream": "bun-stubs.ts",
+	"node:stream/promises": "bun-stubs.ts",
 	"node:zlib": "bun-stubs.ts",
 	"node:tls": "bun-stubs.ts",
 	"node:net": "bun-stubs.ts",
@@ -41,10 +59,16 @@ const BUILTIN_SHIMS: Record<string, string> = {
 };
 
 const WORKSPACE_MAP: Array<[string, string]> = [
-	["@oh-my-pi/pi-natives/file-poll", path.join(VENDOR_ROOT, "packages/natives/native/file-poll.browser.js")],
+	[
+		"@oh-my-pi/pi-natives/file-poll",
+		IS_M7 ? path.join(STUBS_DIR, "pi-natives-file-poll.ts") : path.join(VENDOR_ROOT, "packages/natives/native/file-poll.browser.js"),
+	],
 	["@oh-my-pi/pi-natives/path", path.join(VENDOR_ROOT, "packages/natives/native/path.browser.js")],
 	["@oh-my-pi/pi-natives/sqlite-locks", path.join(VENDOR_ROOT, "packages/natives/native/sqlite-locks.browser.js")],
-	["@oh-my-pi/pi-natives/vcs", path.join(VENDOR_ROOT, "packages/natives/native/vcs.browser.js")],
+	[
+		"@oh-my-pi/pi-natives/vcs",
+		IS_M7 ? path.join(STUBS_DIR, "pi-natives-vcs.ts") : path.join(VENDOR_ROOT, "packages/natives/native/vcs.browser.js"),
+	],
 	["@oh-my-pi/pi-natives/clipboard", path.join(VENDOR_ROOT, "packages/natives/native/clipboard.browser.js")],
 	["@oh-my-pi/pi-natives/desktop", path.join(VENDOR_ROOT, "packages/natives/native/desktop.browser.js")],
 	["@oh-my-pi/pi-natives/browser", path.join(SHIMS_DIR, "pi-natives-browser-wrapper.ts")],
@@ -54,15 +78,299 @@ const WORKSPACE_MAP: Array<[string, string]> = [
 	["@oh-my-pi/pi-tui/", path.join(VENDOR_ROOT, "packages/tui/src/")],
 	["@oh-my-pi/pi-tui", path.join(VENDOR_ROOT, "packages/tui/src/index.ts")],
 	["@oh-my-pi/pi-wire", path.join(VENDOR_ROOT, "packages/wire/src/index.ts")],
+	["@oh-my-pi/omptype/", path.join(VENDOR_ROOT, "packages/omptype/src/")],
 	["@oh-my-pi/omptype", path.join(VENDOR_ROOT, "packages/omptype/src/index.ts")],
+	["@oh-my-pi/snapcompact/", path.join(VENDOR_ROOT, "packages/snapcompact/src/")],
+	["@oh-my-pi/snapcompact", path.join(VENDOR_ROOT, "packages/snapcompact/src/index.ts")],
 	["@oh-my-pi/pi-utils/", path.join(VENDOR_ROOT, "packages/utils/src/")],
 	["@oh-my-pi/pi-utils", path.join(VENDOR_ROOT, "packages/utils/src/index.ts")],
-	["@oh-my-pi/pi-catalog/models", path.join(SHIMS_DIR, "pi-catalog-models-shim.ts")],
+	["@oh-my-pi/pi-catalog/models", IS_M7 ? path.join(VENDOR_ROOT, "packages/catalog/src/models.ts") : path.join(SHIMS_DIR, "pi-catalog-models-shim.ts")],
 	["@oh-my-pi/pi-catalog/", path.join(VENDOR_ROOT, "packages/catalog/src/")],
 	["@oh-my-pi/pi-catalog", path.join(VENDOR_ROOT, "packages/catalog/src/index.ts")],
 	["@oh-my-pi/pi-ai/", path.join(VENDOR_ROOT, "packages/ai/src/")],
-	["@oh-my-pi/pi-ai", path.join(SHIMS_DIR, "pi-ai-barrel-shim.ts")],
+	["@oh-my-pi/pi-ai", IS_M7 ? path.join(VENDOR_ROOT, "packages/ai/src/index.ts") : path.join(SHIMS_DIR, "pi-ai-barrel-shim.ts")],
+	["@oh-my-pi/pi-coding-agent/", `${CODING_AGENT_SRC}/`],
+	["@oh-my-pi/pi-coding-agent", path.join(CODING_AGENT_SRC, "index.ts")],
 ];
+
+/** Map a coding-agent relative path (POSIX, under `packages/coding-agent/src/`) to an M7 shim/stub if matched. */
+function matchCodingAgentStub(relPosix: string): string | "KEEP_REAL" | null {
+	const clean = relPosix.replace(/\.(tsx?|jsx?)$/, "");
+
+	// SQLite KV shims (exact API replacements).
+	if (clean === "session/agent-storage") return path.join(SHIMS_DIR, "agent-storage-shim.ts");
+	if (clean === "session/history-storage") return path.join(SHIMS_DIR, "history-storage-shim.ts");
+	if (clean === "session/session-index") return path.join(SHIMS_DIR, "session-index-shim.ts");
+
+	// Keep pure setting registries & lightweight constants real so config/all-settings.ts works.
+	if (
+		clean.endsWith("/settings") ||
+		clean === "stt/submit-trigger" ||
+		clean === "collab/protocol" ||
+		clean === "tts/models" ||
+		clean === "commit/settings" ||
+		clean === "cli/gc-settings"
+	) {
+		return "KEEP_REAL";
+	}
+
+	// Web search / browse / http-session stubs
+	if (
+		clean === "web/search/provider" ||
+		clean.startsWith("web/search/providers/") ||
+		clean === "web/browse" ||
+		clean === "web/http-session"
+	) {
+		return path.join(STUBS_DIR, "web-search-stub.ts");
+	}
+
+	// MCP host stubs
+	if (clean === "mcp/host/local" || clean === "mcp/host/store") {
+		return path.join(STUBS_DIR, "mcp-host-stub.ts");
+	}
+
+	// Desktop-only session modules
+	if (
+		clean === "session/lease-client" ||
+		clean === "session/codex-session-store" ||
+		clean === "session/agy-session-store" ||
+		clean === "session/project-move" ||
+		clean === "session/transcript-index" ||
+		clean === "session/session-db-purge"
+	) {
+		return path.join(STUBS_DIR, "session-desktop-stub.ts");
+	}
+
+	// Desktop-only tools
+	if (
+		clean === "tools/browser" ||
+		clean.startsWith("tools/browser/") ||
+		clean === "tools/computer" ||
+		clean.startsWith("tools/computer/") ||
+		clean === "tools/run-code" ||
+		clean === "tools/approval-cache" ||
+		clean === "tools/github-cache" ||
+		clean === "tools/report-tool-issue" ||
+		clean === "tools/read-pdf" ||
+		clean === "tools/read-sqlite" ||
+		clean === "tools/sqlite-reader"
+	) {
+		return path.join(STUBS_DIR, "tools-desktop-stub.ts");
+	}
+
+	// Desktop-only extensibility
+	if (clean === "extensibility/host-api") {
+		return path.join(STUBS_DIR, "coding-agent-host-api-stub.ts");
+	}
+	if (
+		clean === "extensibility/plugins/legacy-pi-compat" ||
+		clean === "extensibility/plugins/bun-cli" ||
+		clean === "extensibility/plugins/bun-git-cache" ||
+		clean === "extensibility/plugins/marketplace" ||
+		clean.startsWith("extensibility/plugins/marketplace/") ||
+		clean === "extensibility/legacy-pi-coding-agent-shim" ||
+		clean === "extensibility/skill-descriptions"
+	) {
+		return path.join(STUBS_DIR, "extensibility-desktop-stub.ts");
+	}
+
+	// Desktop-only utils
+	if (
+		clean === "utils/ttyid" ||
+		clean === "utils/video" ||
+		clean === "utils/video-read" ||
+		clean === "utils/shell-snapshot" ||
+		clean === "utils/forge-cli"
+	) {
+		return path.join(STUBS_DIR, "utils-desktop-stub.ts");
+	}
+
+	// Desktop-only CLI commands
+	if (
+		clean === "cli/restart-supervisor" ||
+		clean === "cli/gc-cli" ||
+		clean === "cli/render-cli" ||
+		clean === "cli/update-cli" ||
+		clean === "cli/git-tui" ||
+		clean.startsWith("cli/git-tui") ||
+		clean === "cli/worktree-cli" ||
+		clean === "cli/skill-cli" ||
+		clean === "cli/oauth-terminal" ||
+		clean === "cli/login-cli" ||
+		clean === "cli/shell-cli" ||
+		clean === "cli/claude-trace-cli"
+	) {
+		return path.join(STUBS_DIR, "cli-desktop-stub.ts");
+	}
+
+	// Desktop-only domains
+	const desktopPrefixes = [
+		"eval/",
+		"lsp/",
+		"ghidra/",
+		"ida/",
+		"binja/",
+		"dap/",
+		"disasm/",
+		"stt/",
+		"tts/",
+		"daemon/",
+		"collab/",
+		"exa/",
+		"if-bench/",
+		"wm-bench/",
+		"size-bench/",
+		"mnemopi/",
+		"hindsight/",
+		"autoresearch/",
+		"security/",
+		"cleanse/",
+		"commit/agentic/",
+		"judgment/",
+		"perf/",
+		"ovnfs/",
+	];
+	const desktopExact = new Set([
+		"eval",
+		"lsp",
+		"ghidra",
+		"ida",
+		"binja",
+		"dap",
+		"disasm",
+		"stt",
+		"tts",
+		"daemon",
+		"collab",
+		"exa",
+		"if-bench",
+		"wm-bench",
+		"size-bench",
+		"mnemopi",
+		"hindsight",
+		"autoresearch",
+		"security",
+		"cleanse",
+		"commit/agentic",
+		"commit/conventional/cache",
+		"judgment",
+		"perf",
+		"ovnfs",
+		"worktree/ovnfs",
+		"worktree/ovnfs-records",
+	]);
+	if (desktopExact.has(clean) || desktopPrefixes.some(p => clean.startsWith(p))) {
+		return path.join(STUBS_DIR, "domain-desktop-stub.ts");
+	}
+
+	return null;
+}
+
+const AI_PROVIDERS_KEEP_REAL = new Set([
+	"providers/transform-messages",
+	"providers/vision-guard",
+	"providers/anthropic-state",
+	"providers/anthropic-identity",
+	"providers/anthropic-slow-mode",
+	"providers/openai-responses-state",
+	"providers/openai-wire-prefix",
+	"providers/openai-data-uri",
+	"providers/claude-code-fingerprint",
+]);
+
+/** Map a `packages/ai/src/` relative path (POSIX) to an M7 stub if matched. */
+function matchAiStub(relPosix: string): string | "KEEP_REAL" | null {
+	const clean = relPosix.replace(/\.(tsx?|jsx?)$/, "").replace(/\/index$/, "");
+
+	if (AI_PROVIDERS_KEEP_REAL.has(clean)) return "KEEP_REAL";
+	if (clean === "api-registry") return path.join(STUBS_DIR, "pi-ai-api-registry-stub.ts");
+	if (clean === "stream") return path.join(STUBS_DIR, "pi-ai-stream-stub.ts");
+	if (clean === "providers" || clean.startsWith("providers/")) {
+		return path.join(STUBS_DIR, "pi-ai-providers-stub.ts");
+	}
+	if (
+		clean === "oauth" ||
+		clean.startsWith("oauth/") ||
+		clean.startsWith("utils/oauth/") ||
+		clean === "utils/oauth" ||
+		clean === "registry" ||
+		clean.startsWith("registry/")
+	) {
+		return path.join(STUBS_DIR, "pi-ai-registry-stub.ts");
+	}
+	if (
+		clean === "auth-storage" ||
+		clean === "auth" ||
+		clean.startsWith("auth/") ||
+		clean === "auth-broker" ||
+		clean.startsWith("auth-broker/") ||
+		clean === "auth-gateway" ||
+		clean.startsWith("auth-gateway/")
+	) {
+		return path.join(STUBS_DIR, "pi-ai-auth-stub.ts");
+	}
+	if (clean.startsWith("usage/")) {
+		return path.join(STUBS_DIR, "pi-ai-usage-stub.ts");
+	}
+	if (
+		clean === "embeddings" ||
+		clean.startsWith("embeddings/") ||
+		clean === "images" ||
+		clean.startsWith("images/") ||
+		clean === "judgment" ||
+		clean.startsWith("judgment/") ||
+		clean === "rerank" ||
+		clean.startsWith("rerank/") ||
+		clean === "speech" ||
+		clean.startsWith("speech/") ||
+		clean === "transcription" ||
+		clean.startsWith("transcription/") ||
+		clean === "video" ||
+		clean.startsWith("video/")
+	) {
+		return path.join(STUBS_DIR, "pi-ai-media-stub.ts");
+	}
+
+	return null;
+}
+
+/** Map a `packages/catalog/src/` relative path (POSIX) to an M7 stub/curated asset if matched. */
+function matchCatalogStub(relPosix: string): string | null {
+	if (relPosix === "models.json") {
+		return path.join(STUBS_DIR, "models-curated.json");
+	}
+	const clean = relPosix.replace(/\.(tsx?|jsx?)$/, "").replace(/\/index$/, "");
+	if (clean === "hosts") {
+		return path.join(STUBS_DIR, "pi-catalog-hosts-stub.ts");
+	}
+	if (clean === "compat/anthropic") {
+		return path.join(STUBS_DIR, "pi-catalog-compat-anthropic-stub.ts");
+	}
+	if (clean === "provider-models/openai-compat") {
+		return path.join(STUBS_DIR, "pi-catalog-openai-compat-stub.ts");
+	}
+	if (
+		clean === "discovery/cursor" ||
+		clean === "discovery/cursor-proto" ||
+		clean === "discovery/devin" ||
+		clean === "discovery/devin-proto" ||
+		clean === "discovery/gitlab-duo-workflow" ||
+		clean === "wire/cursor" ||
+		clean === "provider-models/amazon-bedrock"
+	) {
+		return path.join(STUBS_DIR, "pi-catalog-discovery-stub.ts");
+	}
+	return null;
+}
+
+async function resolveTargetFile(base: string): Promise<string | null> {
+	for (const candidate of [base, `${base}.ts`, `${base}.tsx`, `${base}.js`, path.join(base, "index.ts"), path.join(base, "index.tsx"), path.join(base, "index.js")]) {
+		if (await Bun.file(candidate).exists()) {
+			return candidate;
+		}
+	}
+	return null;
+}
 
 const resolvePlugin: Bun.BunPlugin = {
 	name: "omp-ios-resolve",
@@ -74,17 +382,105 @@ const resolvePlugin: Bun.BunPlugin = {
 			}));
 		}
 
-		// Force .browser.js siblings inside packages/natives/native/ so zero Node bindings leak in.
+		build.onResolve({ filter: /^@opentelemetry\/.*/ }, () => ({
+			path: path.join(SHIMS_DIR, "bun-stubs.ts"),
+		}));
+
+		if (IS_M7) {
+			// Forbidden desktop packages
+			build.onResolve({ filter: /^puppeteer-core(\/.*)?$/ }, () => ({
+				path: path.join(STUBS_DIR, "puppeteer-stub.ts"),
+			}));
+			build.onResolve({ filter: /^axe-core(\/.*)?$/ }, () => ({
+				path: path.join(STUBS_DIR, "axe-stub.ts"),
+			}));
+
+			// Intercept generated JSON assets, notices, & relative imports inside coding-agent/ai/catalog before Bun resolves to disk
+			build.onResolve({ filter: /^\./ }, async args => {
+				if (args.path === "./viewer.generated.json") {
+					return { path: path.join(STUBS_DIR, "empty-viewer.json") };
+				}
+				if (args.path.endsWith("/cursor-palettes.generated.json") || args.path === "./cursor-palettes.generated.json") {
+					return { path: path.join(STUBS_DIR, "empty-palettes.json") };
+				}
+				if (args.path.endsWith("/THIRD-PARTY-NOTICES.txt") || args.path === "THIRD-PARTY-NOTICES.txt") {
+					return { path: path.join(STUBS_DIR, "third-party-notices.txt") };
+				}
+				if (args.path.endsWith("/CHANGELOG.md") || args.path === "CHANGELOG.md") {
+					return { path: path.join(STUBS_DIR, "empty-changelog.md") };
+				}
+				if (!args.importer) return undefined;
+				const importerClean = args.importer.replaceAll("\\", "/");
+				const resolvedAbs = path.resolve(path.dirname(args.importer), args.path);
+				const resolvedClean = resolvedAbs.replaceAll("\\", "/");
+				if (/\/Native\/vendor\/oh-my-pi\/packages\/[^/]+\/package\.json$/.test(resolvedClean)) {
+					return { path: path.join(STUBS_DIR, "minimal-package.json") };
+				}
+
+				const codingAgentRoot = CODING_AGENT_SRC.replaceAll("\\", "/");
+				if (importerClean.startsWith(`${codingAgentRoot}/`)) {
+					const rel = path.relative(CODING_AGENT_SRC, resolvedAbs).replaceAll("\\", "/");
+					const stub = matchCodingAgentStub(rel);
+					if (stub === "KEEP_REAL") return undefined;
+					if (stub) return { path: stub };
+					const indexStub = matchCodingAgentStub(`${rel}/index`);
+					if (indexStub && indexStub !== "KEEP_REAL") return { path: indexStub };
+					return undefined;
+				}
+
+				const aiRoot = AI_SRC.replaceAll("\\", "/");
+				if (importerClean.startsWith(`${aiRoot}/`)) {
+					const rel = path.relative(AI_SRC, resolvedAbs).replaceAll("\\", "/");
+					const stub = matchAiStub(rel);
+					if (stub === "KEEP_REAL") return undefined;
+					if (stub) return { path: stub };
+					return undefined;
+				}
+
+				const catalogRoot = CATALOG_SRC.replaceAll("\\", "/");
+				if (importerClean.startsWith(`${catalogRoot}/`)) {
+					const rel = path.relative(CATALOG_SRC, resolvedAbs).replaceAll("\\", "/");
+					const stub = matchCatalogStub(rel);
+					if (stub) return { path: stub };
+					return undefined;
+				}
+
+				return undefined;
+			});
+		}
+
+		// Force .browser.js siblings inside packages/natives/native/ & workspace resolution
 		build.onResolve({ filter: /^@oh-my-pi\// }, async args => {
+			if (IS_M7 && (args.path === "@oh-my-pi/omp-stats" || args.path.startsWith("@oh-my-pi/omp-stats/") || args.path === "@oh-my-pi/pi-mnemopi" || args.path.startsWith("@oh-my-pi/pi-mnemopi/"))) {
+				return { path: path.join(STUBS_DIR, "omp-stats-stub.ts") };
+			}
+			if (IS_M7 && args.path.endsWith("/THIRD-PARTY-NOTICES.txt")) {
+				return { path: path.join(STUBS_DIR, "third-party-notices.txt") };
+			}
+			if (IS_M7 && args.path.startsWith("@oh-my-pi/pi-ai/")) {
+				const rest = args.path.slice("@oh-my-pi/pi-ai/".length);
+				const stub = matchAiStub(rest);
+				if (stub && stub !== "KEEP_REAL") return { path: stub };
+			}
+			if (IS_M7 && args.path.startsWith("@oh-my-pi/pi-catalog/")) {
+				const rest = args.path.slice("@oh-my-pi/pi-catalog/".length);
+				const stub = matchCatalogStub(rest);
+				if (stub) return { path: stub };
+			}
+			if (IS_M7 && args.path.startsWith("@oh-my-pi/pi-coding-agent/")) {
+				const rest = args.path.slice("@oh-my-pi/pi-coding-agent/".length);
+				const stub = matchCodingAgentStub(rest);
+				if (stub && stub !== "KEEP_REAL") return { path: stub };
+				if (stub !== "KEEP_REAL") {
+					const indexStub = matchCodingAgentStub(`${rest}/index`);
+					if (indexStub && indexStub !== "KEEP_REAL") return { path: indexStub };
+				}
+			}
 			for (const [prefix, target] of WORKSPACE_MAP) {
 				if (prefix.endsWith("/") && args.path.startsWith(prefix)) {
 					const rest = args.path.slice(prefix.length);
-					const base = path.join(target, rest);
-					for (const candidate of [base, `${base}.ts`, `${base}.js`, path.join(base, "index.ts"), path.join(base, "index.js")]) {
-						if (await Bun.file(candidate).exists()) {
-							return { path: candidate };
-						}
-					}
+					const resolved = await resolveTargetFile(path.join(target, rest));
+					if (resolved) return { path: resolved };
 				} else if (args.path === prefix) {
 					return { path: target };
 				}
@@ -102,10 +498,38 @@ const INDEX_HTML = `<!doctype html>
 <title>VibeArbor Oh My Pi Runtime</title>
 </head>
 <body>
-<script type="module" src="vibearbor-omp://local/omp-ios.bundle.js"></script>
+<script type="module" src="vibearbor-omp://local/${BUNDLE_NAME}"></script>
 </body>
 </html>
 `;
+
+function bucketForInput(inputPath: string): string {
+	const clean = inputPath.replaceAll("\\", "/");
+	const codingIdx = clean.indexOf("packages/coding-agent/src/");
+	if (codingIdx >= 0) {
+		const sub = clean.slice(codingIdx + "packages/coding-agent/src/".length);
+		const top = sub.split("/")[0] || "(root)";
+		return `coding-agent/src/${top}`;
+	}
+	const pkgIdx = clean.indexOf("Native/vendor/oh-my-pi/packages/");
+	if (pkgIdx >= 0) {
+		const sub = clean.slice(pkgIdx + "Native/vendor/oh-my-pi/packages/".length);
+		const pkg = sub.split("/")[0] || "(root)";
+		return `packages/${pkg}`;
+	}
+	if (clean.includes("Native/omp-ios/")) {
+		const sub = clean.slice(clean.indexOf("Native/omp-ios/") + "Native/omp-ios/".length);
+		const dir = sub.split("/")[0] || "omp-ios";
+		return `omp-ios/${dir}`;
+	}
+	if (clean.includes("node_modules/")) {
+		const after = clean.slice(clean.lastIndexOf("node_modules/") + "node_modules/".length);
+		const parts = after.split("/");
+		const pkg = parts[0]?.startsWith("@") ? `${parts[0]}/${parts[1] ?? ""}` : (parts[0] ?? "node_modules");
+		return `node_modules/${pkg}`;
+	}
+	return "other";
+}
 
 async function main() {
 	await fs.mkdir(OUT_DIR, { recursive: true });
@@ -237,14 +661,15 @@ const RUNTIME_BANNER = `(() => {
   }
 })();`;
 
-const result = await Bun.build({
-		entrypoints: [path.join(SCRIPT_DIR, "src/omp-runtime.ts")],
+	const result = await Bun.build({
+		entrypoints: [ENTRYPOINT],
 		outdir: OUT_DIR,
-		naming: "omp-ios.bundle.js",
+		naming: BUNDLE_NAME,
 		target: "browser",
 		format: "esm",
 		minify: true,
 		sourcemap: "none",
+		metafile: true,
 		banner: RUNTIME_BANNER,
 		plugins: [resolvePlugin],
 		define: {
@@ -255,17 +680,38 @@ const result = await Bun.build({
 
 	if (!result.success) {
 		for (const log of result.logs) console.error(log);
-		throw new Error("bun build failed for omp-ios.bundle.js");
+		throw new Error(`bun build failed for ${BUNDLE_NAME}`);
 	}
 
 	await fs.writeFile(path.join(OUT_DIR, "index.html"), INDEX_HTML, "utf8");
 
-	const files = skipWasm ? ["index.html", "omp-ios.bundle.js"] : ["index.html", "omp-ios.bundle.js", "pi_natives.wasm32-wasip1.wasm"];
+	if (IS_M7 && result.metafile?.inputs) {
+		const buckets = new Map<string, { files: number; bytes: number }>();
+		let totalSourceBytes = 0;
+		for (const [inp, info] of Object.entries(result.metafile.inputs)) {
+			const bucket = bucketForInput(inp);
+			const prev = buckets.get(bucket) ?? { files: 0, bytes: 0 };
+			prev.files += 1;
+			prev.bytes += info.bytes;
+			buckets.set(bucket, prev);
+			totalSourceBytes += info.bytes;
+		}
+		const sorted = [...buckets.entries()].sort((a, b) => b[1].bytes - a[1].bytes);
+		console.log(`Source breakdown by directory (${result.metafile ? Object.keys(result.metafile.inputs).length : 0} modules, ${(totalSourceBytes / 1024 / 1024).toFixed(2)} MiB pre-minify):`);
+		for (const [bucket, info] of sorted.slice(0, 30)) {
+			console.log(`  ${bucket.padEnd(36)} ${String(info.files).padStart(4)} files  ${(info.bytes / 1024).toFixed(1).padStart(8)} KiB`);
+		}
+		if (sorted.length > 30) {
+			console.log(`  ... (${sorted.length - 30} smaller buckets)`);
+		}
+	}
+
+	const files = skipWasm ? ["index.html", BUNDLE_NAME] : ["index.html", BUNDLE_NAME, "pi_natives.wasm32-wasip1.wasm"];
 	for (const file of files) {
 		const stat = await fs.stat(path.join(OUT_DIR, file));
-		console.log(`  ${file}: ${(stat.size / 1024).toFixed(1)} KiB (${stat.size} bytes)`);
+		console.log(`  ${file}: ${(stat.size / 1024).toFixed(1)} KiB (${(stat.size / 1024 / 1024).toFixed(2)} MiB, ${stat.size} bytes)`);
 	}
-	console.log(`Built OmpRuntime -> ${path.relative(REPO_ROOT, OUT_DIR)}`);
+	console.log(`Built ${IS_M7 ? "OmpRuntime-M7" : "OmpRuntime"} -> ${path.relative(REPO_ROOT, OUT_DIR)}`);
 }
 
 await main();
