@@ -208,6 +208,41 @@ function matchCodingAgentStub(relPosix: string): string | "KEEP_REAL" | null {
 	}
 
 	// Desktop-only domains
+	if (clean === "auto-graph" || clean.startsWith("auto-graph/")) {
+		return path.join(STUBS_DIR, "auto-graph-stub.ts");
+	}
+	if (clean === "blob-broker" || clean.startsWith("blob-broker/")) {
+		return path.join(STUBS_DIR, "blob-broker-stub.ts");
+	}
+	if (clean === "spotlight" || clean.startsWith("spotlight/") || clean === "ui/overlays/panels/spotlight-sheet" || clean === "ui/styles/panels/spotlight-sheet" || clean === "ui/transcript/figures/spotlight" || clean === "ui/styles/figures/spotlight") {
+		return path.join(STUBS_DIR, "spotlight-stub.ts");
+	}
+	if (((clean === "live" || clean.startsWith("live/")) && !relPosix.endsWith(".md")) || clean === "modes/controllers/live-command-controller") {
+		return path.join(STUBS_DIR, "live-stub.ts");
+	}
+	if (clean === "ui/overlays/panels/cleanse-panel" || clean === "ui/styles/panels/cleanse-panel") {
+		return path.join(STUBS_DIR, "ui-apps-desktop-stub.ts");
+	}
+	const desktopUiApps = [
+		"autoresearch",
+		"git",
+		"live-visualizer",
+		"log-viewer",
+		"protocol-probe",
+		"ps-top",
+		"raw-sse",
+		"shell-visualizer",
+	];
+	if (desktopUiApps.some(app => clean === `ui/apps/${app}` || clean.startsWith(`ui/apps/${app}/`))) {
+		return path.join(STUBS_DIR, "ui-apps-desktop-stub.ts");
+	}
+	if (clean === "ui/styles/apps/git/colors") {
+		return "KEEP_REAL";
+	}
+	if (desktopUiApps.some(app => clean === `ui/styles/apps/${app}` || clean.startsWith(`ui/styles/apps/${app}/`))) {
+		return path.join(STUBS_DIR, "ui-apps-desktop-stub.ts");
+	}
+
 	const desktopPrefixes = [
 		"eval/",
 		"lsp/",
@@ -410,7 +445,7 @@ const resolvePlugin: Bun.BunPlugin = {
 				if (args.path.endsWith("/THIRD-PARTY-NOTICES.txt") || args.path === "THIRD-PARTY-NOTICES.txt") {
 					return { path: path.join(STUBS_DIR, "third-party-notices.txt") };
 				}
-				if (args.path.endsWith("/CHANGELOG.md") || args.path === "CHANGELOG.md") {
+				if (args.path.endsWith("/CHANGELOG.md") || args.path === "CHANGELOG.md" || args.path.includes("/live/prompts/")) {
 					return { path: path.join(STUBS_DIR, "empty-changelog.md"), namespace: "omp-empty-text" };
 				}
 				if (!args.importer) return undefined;

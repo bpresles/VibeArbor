@@ -75,6 +75,7 @@ export interface InteractiveDriverInit {
 	readonly driver?: Omit<TerminalDriverOptions, "sink" | "stdin" | "stdout" | "events" | "env">;
 	readonly onOutput: (ansi: string) => void;
 	readonly onTitle?: (title: string) => void;
+	readonly onInputFlushed?: () => void;
 	readonly cursor?: () => { readonly x: number; readonly y: number };
 }
 
@@ -140,6 +141,37 @@ export function createInteractiveDriver(init: InteractiveDriverInit): Interactiv
 			};
 		},
 		...init.driver,
+		clock: {
+			now: () => performance.now(),
+			schedule(ms, fn) {
+				if (ms <= 0) {
+					let cancelled = false;
+					queueMicrotask(() => {
+						if (cancelled || disposed) return;
+						fn();
+						init.onInputFlushed?.();
+					});
+					return () => {
+						cancelled = true;
+					};
+				}
+				let cancelled = false;
+				const timer = setTimeout(() => {
+					if (cancelled || disposed) return;
+					fn();
+					init.onInputFlushed?.();
+				}, ms);
+				return () => {
+					cancelled = true;
+					clearTimeout(timer);
+				};
+			},
+		},
+		decoder: {
+			keyTimeout: 0,
+			reportTimeout: 5,
+			...(init.driver?.decoder ?? {}),
+		},
 		env,
 		sink: {
 			write: data => {

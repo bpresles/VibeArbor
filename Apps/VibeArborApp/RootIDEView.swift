@@ -253,6 +253,7 @@ struct RootIDEView: View {
                 || launchArgs.contains("--auto-m4-smoke")
                 || launchArgs.contains("--auto-m5-smoke")
                 || launchArgs.contains("--auto-m6-smoke")
+                || launchArgs.contains("--auto-m7-smoke")
             if !isAutomatedSmoke && !launchArgs.contains("--debug-force-readonly") && entitlementGate.isReadOnly {
                 entitlementGate.setDebugOverrideStatus(.lifetimeUnlocked)
             }
@@ -270,6 +271,7 @@ struct RootIDEView: View {
             await runAutoM4SmokeIfRequested()
             await runAutoM5SmokeIfRequested()
             await runAutoM6SmokeIfRequested()
+            await runAutoM7SmokeIfRequested()
             if launchArgs.contains("--debug-open-omp-tui") {
                 selectedSection = .agent
                 acpOrchestrator.mode = .terminalTUI
@@ -918,14 +920,35 @@ struct RootIDEView: View {
         )
     }
 
+    private nonisolated static let noRepositorySelectedMessage =
+        "No repository or worktree selected, please select one on \"Repositories & Worktrees\" section on the side panel."
+
+    private func isContainerRootWorkspacePath(_ path: String) -> Bool {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let normalized = URL(fileURLWithPath: trimmed).standardizedFileURL.path
+        let rootPath = appGroupContainer.rootURL.standardizedFileURL.path
+        if normalized == rootPath { return true }
+        if let layout = try? appGroupContainer.prepareDirectoryLayout() {
+            if normalized == layout.repos.standardizedFileURL.path ||
+                normalized == layout.worktrees.standardizedFileURL.path {
+                return true
+            }
+        }
+        return false
+    }
+
     private func makeChangesPaneView() -> ChangesPaneView {
         ChangesPaneView(
             isReadOnly: entitlementGate.isReadOnly,
             defaultBaseBranch: "main",
+            workspacePath: selectedWorkspacePath,
             onRefresh: {
-                let repoPath = await MainActor.run { self.selectedWorkspacePath }
-                guard !repoPath.isEmpty else {
-                    return (nil, [], "No workspace selected.")
+                let (repoPath, isContainerRoot) = await MainActor.run {
+                    (self.selectedWorkspacePath, self.isContainerRootWorkspacePath(self.selectedWorkspacePath))
+                }
+                guard !isContainerRoot else {
+                    return (nil, [], Self.noRepositorySelectedMessage)
                 }
                 switch nativeGit.status(repoPath: repoPath) {
                 case let .success(status):
@@ -936,6 +959,10 @@ struct RootIDEView: View {
                         return (status, [], diffError.localizedDescription)
                     }
                 case let .failure(statusError):
+                    let lower = statusError.localizedDescription.lowercased()
+                    if lower.contains("could not find repository") || lower.contains("not a git repository") {
+                        return (nil, [], Self.noRepositorySelectedMessage)
+                    }
                     return (nil, [], statusError.localizedDescription)
                 }
             },
@@ -943,8 +970,10 @@ struct RootIDEView: View {
                 let allowed = await MainActor.run { self.entitlementGate.canMutate }
                 guard allowed else { return Self.readOnlyMutationMessage }
 
-                let repoPath = await MainActor.run { self.selectedWorkspacePath }
-                guard !repoPath.isEmpty else { return "No workspace selected." }
+                let (repoPath, isContainerRoot) = await MainActor.run {
+                    (self.selectedWorkspacePath, self.isContainerRootWorkspacePath(self.selectedWorkspacePath))
+                }
+                guard !isContainerRoot else { return Self.noRepositorySelectedMessage }
 
                 do {
                     let output = try await gitWorkerHost.runGitCLI(argv: ["add", "-A"], cwd: repoPath)
@@ -961,8 +990,10 @@ struct RootIDEView: View {
                 let allowed = await MainActor.run { self.entitlementGate.canMutate }
                 guard allowed else { return Self.readOnlyMutationMessage }
 
-                let repoPath = await MainActor.run { self.selectedWorkspacePath }
-                guard !repoPath.isEmpty else { return "No workspace selected." }
+                let (repoPath, isContainerRoot) = await MainActor.run {
+                    (self.selectedWorkspacePath, self.isContainerRootWorkspacePath(self.selectedWorkspacePath))
+                }
+                guard !isContainerRoot else { return Self.noRepositorySelectedMessage }
 
                 do {
                     let output = try await gitWorkerHost.runGitCLI(
@@ -982,8 +1013,10 @@ struct RootIDEView: View {
                 let allowed = await MainActor.run { self.entitlementGate.canMutate }
                 guard allowed else { return Self.readOnlyMutationMessage }
 
-                let repoPath = await MainActor.run { self.selectedWorkspacePath }
-                guard !repoPath.isEmpty else { return "No workspace selected." }
+                let (repoPath, isContainerRoot) = await MainActor.run {
+                    (self.selectedWorkspacePath, self.isContainerRootWorkspacePath(self.selectedWorkspacePath))
+                }
+                guard !isContainerRoot else { return Self.noRepositorySelectedMessage }
 
                 let sshKey = (try? sshKeyManager.listKeys())?.first
                 let pem = sshKey.flatMap { try? sshKeyManager.loadPrivateKeyPEM(for: $0.id) }
@@ -1012,9 +1045,11 @@ struct RootIDEView: View {
                     return .failure(ReadOnlyMutationError.blocked(Self.readOnlyMutationMessage))
                 }
 
-                let repoPath = await MainActor.run { self.selectedWorkspacePath }
-                guard !repoPath.isEmpty else {
-                    return .failure(ReadOnlyMutationError.blocked("No workspace selected."))
+                let (repoPath, isContainerRoot) = await MainActor.run {
+                    (self.selectedWorkspacePath, self.isContainerRootWorkspacePath(self.selectedWorkspacePath))
+                }
+                guard !isContainerRoot else {
+                    return .failure(ReadOnlyMutationError.blocked(Self.noRepositorySelectedMessage))
                 }
 
                 do {
@@ -1485,6 +1520,38 @@ struct RootIDEView: View {
             }
             let apiKey = try? llmProviderStore.loadAPIKey(for: provider)
             return (provider, apiKey)
+        }
+        let openRouterKeyClient = OpenRouterKeyInfoClient()
+        ompHost.openRouterKeyInfoFetcher = { [llmProviderStore] in
+            let apiKey: String? = await MainActor.run {
+                let openRouterProviders = self.llmProviders.filter { $0.kind == .openRouter }
+                if let selectedID = self.selectedProviderID,
+                   let selected = openRouterProviders.first(where: { $0.id == selectedID }),
+                   let key = try? llmProviderStore.loadAPIKey(for: selected)?
+                       .trimmingCharacters(in: .whitespacesAndNewlines),
+                   !key.isEmpty
+                {
+                    return key
+                }
+                for provider in openRouterProviders {
+                    if let key = try? llmProviderStore.loadAPIKey(for: provider)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                       !key.isEmpty
+                    {
+                        return key
+                    }
+                }
+                return nil
+            }
+            guard let apiKey else {
+                return OpenRouterKeyInfoResult(
+                    ok: false,
+                    status: 0,
+                    sanitizedJSON: nil,
+                    error: "no OpenRouter key"
+                )
+            }
+            return await openRouterKeyClient.fetchKeyInfo(apiKey: apiKey)
         }
         let orchestrator = acpOrchestrator
         ompHost.toolExecutor = { [
@@ -4689,6 +4756,29 @@ struct RootIDEView: View {
             }
         )
         await M6SmokeRunner.runIfRequested(context: context)
+        #endif
+    }
+
+    // MARK: - M7 Automated Simulator Smoke Hook
+
+    private func runAutoM7SmokeIfRequested() async {
+        #if os(iOS)
+        let context = M7SmokeContext(
+            appGroupContainer: appGroupContainer,
+            entitlementGate: entitlementGate,
+            acpOrchestrator: acpOrchestrator,
+            ompHost: ompHost,
+            restoreProviders: {
+                await syncOmpProviders()
+            },
+            setSelectedSection: { destination in
+                selectedSection = destination
+            },
+            setActiveSmokeStatus: { status in
+                activeSmokeStatus = status
+            }
+        )
+        await M7SmokeRunner.runIfRequested(context: context)
         #endif
     }
 

@@ -7,6 +7,7 @@ import VibeArborContracts
 public struct ChangesPaneView: View {
     private let isReadOnly: Bool
     private let defaultBaseBranch: String
+    private let workspacePath: String
     private let onRefresh: @Sendable () async -> (GitRepoStatus?, [GitDiffEntry], String?)
     private let onStageAll: @Sendable () async -> String?
     private let onCommit: @Sendable (_ message: String) async -> String?
@@ -33,6 +34,7 @@ public struct ChangesPaneView: View {
     public init(
         isReadOnly: Bool = false,
         defaultBaseBranch: String = "main",
+        workspacePath: String = "",
         onRefresh: @escaping @Sendable () async -> (GitRepoStatus?, [GitDiffEntry], String?),
         onStageAll: @escaping @Sendable () async -> String?,
         onCommit: @escaping @Sendable (_ message: String) async -> String?,
@@ -41,6 +43,7 @@ public struct ChangesPaneView: View {
     ) {
         self.isReadOnly = isReadOnly
         self.defaultBaseBranch = defaultBaseBranch
+        self.workspacePath = workspacePath
         self.onRefresh = onRefresh
         self.onStageAll = onStageAll
         self.onCommit = onCommit
@@ -60,7 +63,12 @@ public struct ChangesPaneView: View {
             }
 
             if let errorBanner {
-                bannerView(text: errorBanner, tint: .red, icon: "exclamationmark.triangle.fill") {
+                let isNoRepoSelection = errorBanner.hasPrefix("No repository or worktree selected")
+                bannerView(
+                    text: errorBanner,
+                    tint: isNoRepoSelection ? .blue : .red,
+                    icon: isNoRepoSelection ? "info.circle.fill" : "exclamationmark.triangle.fill"
+                ) {
                     self.errorBanner = nil
                 }
                 Divider()
@@ -101,6 +109,9 @@ public struct ChangesPaneView: View {
         .background(Color(.systemBackground))
         .task {
             await performRefresh()
+        }
+        .onChange(of: workspacePath) { _, _ in
+            Task { await performRefresh() }
         }
         .sheet(isPresented: $showCreatePRSheet) {
             createPRSheet
@@ -324,13 +335,21 @@ public struct ChangesPaneView: View {
         ScrollView {
             if filteredDiffs.isEmpty {
                 VStack(spacing: 10) {
-                    Image(systemName: "text.alignleft")
+                    let isNoRepoSelection =
+                        status == nil && (errorBanner?.hasPrefix("No repository or worktree selected") == true)
+                    Image(systemName: isNoRepoSelection ? "folder.badge.questionmark" : "text.alignleft")
                         .font(.largeTitle)
                         .foregroundStyle(.secondary)
-                    Text(allFilePaths.isEmpty ? "No uncommitted changes" : "No unified diff patch for selection")
+                    Text(
+                        isNoRepoSelection
+                            ? "Select a repository or worktree from \"Repositories & Worktrees\" in the side panel"
+                            : (allFilePaths.isEmpty ? "No uncommitted changes" : "No unified diff patch for selection")
+                    )
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
                 }
+                .padding(.horizontal, 16)
                 .frame(maxWidth: .infinity, minHeight: 220)
             } else {
                 LazyVStack(alignment: .leading, spacing: 12) {

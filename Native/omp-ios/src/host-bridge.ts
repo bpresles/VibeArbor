@@ -116,6 +116,13 @@ export interface AgentsResult {
 	data?: unknown;
 }
 
+export interface OpenRouterKeyInfoReply {
+	ok: boolean;
+	status: number;
+	data: Record<string, unknown> | null;
+	error: string | null;
+}
+
 interface PendingStream {
 	stream: ReturnType<typeof createAssistantMessageEventStream>;
 	model: Model;
@@ -212,6 +219,7 @@ export class HostBridge {
 	#streams = new Map<string, PendingStream>();
 	#tools = new Map<string, PendingRpc<ToolExecutionBridgeResult>>();
 	#rpcs = new Map<string, PendingRpc<any>>();
+	#pendingOpenRouterKeyInfo = new Map<string, PendingRpc<OpenRouterKeyInfoReply>>();
 	#mcpTunnels = new Map<string, McpTunnelHandlers>();
 	#usageListeners = new Set<(event: StreamUsageEvent) => void>();
 	#vcsSnapshotListeners = new Set<(snapshot: OmpVcsSnapshot | null) => void>();
@@ -534,6 +542,31 @@ export class HostBridge {
 			return;
 		}
 
+		if (type === "openrouter.keyInfoResult") {
+			const requestId = String(payload.requestId ?? "");
+			const pending = requestId ? this.#pendingOpenRouterKeyInfo.get(requestId) : undefined;
+			if (!pending) return;
+			this.#pendingOpenRouterKeyInfo.delete(requestId);
+			let data: Record<string, unknown> | null = null;
+			if (typeof payload.json === "string" && payload.json.trim()) {
+				try {
+					const parsed = JSON.parse(payload.json);
+					if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+						data = parsed as Record<string, unknown>;
+					}
+				} catch {
+					data = null;
+				}
+			}
+			pending.resolve({
+				ok: Boolean(payload.ok),
+				status: typeof payload.status === "number" ? payload.status : 0,
+				data,
+				error: typeof payload.error === "string" ? payload.error : null,
+			});
+			return;
+		}
+
 		if (type === "runtime.hydrate") {
 			for (const listener of this.#hydrateListeners) listener(payload);
 		}
@@ -737,6 +770,48 @@ export class HostBridge {
 	onAgentsChanged(listener: (snapshot: unknown) => void): () => void {
 		this.#agentsChangedListeners.add(listener);
 		return () => { this.#agentsChangedListeners.delete(listener); };
+	}
+
+	// ── OpenRouter Key Info RPC ─────────────────────────────────────────────
+
+	fetchOpenRouterKeyInfo(): Promise<OpenRouterKeyInfoReply> {
+		const requestId = makeCounterId("ork", ++this.#seq);
+		return new Promise<OpenRouterKeyInfoReply>(resolve => {
+			const timer = setTimeout(() => {
+				if (!this.#pendingOpenRouterKeyInfo.has(requestId)) return;
+				this.#pendingOpenRouterKeyInfo.delete(requestId);
+				resolve({
+					ok: false,
+					status: 0,
+					data: null,
+					error: "timeout",
+				});
+			}, 10_000);
+			if (typeof (timer as { unref?: () => void }).unref === "function") {
+				(timer as { unref: () => void }).unref();
+			}
+
+			this.#pendingOpenRouterKeyInfo.set(requestId, {
+				resolve: reply => {
+					clearTimeout(timer);
+					resolve(reply);
+				},
+				reject: () => {
+					clearTimeout(timer);
+					resolve({
+						ok: false,
+						status: 0,
+						data: null,
+						error: "unavailable",
+					});
+				},
+			});
+
+			this.post({
+				type: "openrouter.keyInfo",
+				requestId,
+			});
+		});
 	}
 
 	// ── Permissions & Lifecycle ─────────────────────────────────────────────

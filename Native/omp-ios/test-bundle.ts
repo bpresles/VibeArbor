@@ -33,6 +33,7 @@ const {
 	AgentStorage,
 	AppFrame,
 	BUILTIN_SLASH_COMMANDS,
+	EditStore,
 	HistoryStorage,
 	HostBridge,
 	InteractiveMode,
@@ -67,6 +68,7 @@ const {
 	setVfsRootAliases,
 	setVfsSyncFallback,
 	setVfsTransport,
+	shellReservedCommandNames,
 	statusLineHost,
 	vcsShim,
 	vfsStore,
@@ -115,6 +117,12 @@ assert.equal(typeof loadSkills, "function", "Expected loadSkills export");
 
 	const smoke = await probeRuntime.smokeCheck();
 	assert.equal(await warmHighlighter(), undefined, "warmHighlighter() must remain a no-op after WASM init");
+	const reservedCmds = shellReservedCommandNames();
+	assert.ok(Array.isArray(reservedCmds) && reservedCmds.includes("if") && reservedCmds.includes("cd"), "shellReservedCommandNames() must include POSIX reserved words and builtins");
+	const editStore = new EditStore();
+	const tag = editStore.recordSnapshot("/workspace/demo.ts", "const a = 1;\n");
+	assert.ok(typeof tag === "string" && tag.length === 4);
+	editStore.close();
 	assert.equal(smoke.wasmTarget, "wasm32-wasip1");
 	assert.ok((smoke.visibleWidth as number) > 0, "visibleWidth should be > 0");
 	assert.equal(smoke.highlightHasANSI, true, "highlightCode should emit ANSI");
@@ -546,6 +554,40 @@ assert.equal(typeof loadSkills, "function", "Expected loadSkills export");
 					});
 				});
 			}
+			if (msg.type === "openrouter.keyInfo") {
+				const requestId = String(msg.requestId);
+				queueMicrotask(() => {
+					handleHostMessage({
+						type: "openrouter.keyInfoResult",
+						requestId,
+						ok: true,
+						status: 200,
+						json: JSON.stringify({
+							data: {
+								budgets: [
+									{
+										scope: "guardrail",
+										guardrail_id: "gr-weekly",
+										limit_usd: 25,
+										spend_usd: 3.28,
+										reset_interval: "weekly",
+										resets_at: "2027-01-04T00:00:00.000Z",
+									},
+									{
+										scope: "guardrail",
+										guardrail_id: "gr-monthly",
+										limit_usd: 100,
+										spend_usd: 12.5,
+										reset_interval: "monthly",
+										resets_at: "2027-02-01T00:00:00.000Z",
+									},
+								],
+							},
+						}),
+						error: null,
+					});
+				});
+			}
 		},
 	});
 	setDefaultHostBridge(runtime.bridge);
@@ -604,10 +646,54 @@ assert.equal(typeof loadSkills, "function", "Expected loadSkills export");
 	await new Promise(r => setTimeout(r, 20));
 
 	const initialPlain = stripAnsi(tuiANSI);
-	assert.ok(initialPlain.includes("Sonnet 4.5"), "Statusline should render model name");
-	assert.ok(initialPlain.includes("feat/m7-3a"), "Statusline should render git branch");
-	assert.ok(initialPlain.includes("*3") && initialPlain.includes("+1"), "Statusline should render dirty/staged counts");
-	assert.ok(initialPlain.includes("200K") || initialPlain.includes("0%"), "Statusline should render context tokens");
+	assert.ok(initialPlain.includes("⎇") && initialPlain.includes("feat/m7-3a"), "Statusline should render git branch with ⎇");
+	assert.ok(initialPlain.includes("●") && initialPlain.includes("Sonnet 4.5"), "Statusline should render model name with ●");
+	assert.ok(initialPlain.includes("~3") && initialPlain.includes("+1"), "Statusline should render dirty/staged counts");
+	assert.ok(initialPlain.includes("context") && (initialPlain.includes("200K") || initialPlain.includes("0.0%")), "Statusline should render context tokens");
+	assert.equal(initialPlain.includes("global limits:"), false, "OpenRouter limits must not render without an OpenRouter key");
+
+	// Sync an OpenRouter provider with hasKey: true and verify PastelStatusline renders all 4-5 lines
+	const ansiBeforeOpenRouter = tuiANSI.length;
+	handleHostMessage({
+		type: "providers.sync",
+		providers: [
+			{
+				id: "anthropic-main",
+				kind: "anthropic",
+				displayName: "Anthropic",
+				baseURL: "https://api.anthropic.com",
+				defaultModel: "claude-sonnet-4-5",
+				models: ["claude-sonnet-4-5", "claude-opus-4-5"],
+				isLANEndpoint: false,
+				hasKey: true,
+			},
+			{
+				id: "openrouter-main",
+				kind: "openRouter",
+				displayName: "OpenRouter",
+				baseURL: "https://openrouter.ai/api/v1",
+				defaultModel: "anthropic/claude-sonnet-4.5",
+				models: ["anthropic/claude-sonnet-4.5"],
+				isLANEndpoint: false,
+				hasKey: true,
+			},
+		],
+		selectedProviderId: "anthropic-main",
+	});
+	await new Promise(r => setTimeout(r, 80));
+	runtime.mode?.shell.host?.presentNow?.();
+	await new Promise(r => setTimeout(r, 20));
+	const openRouterPlain = stripAnsi(tuiANSI.slice(ansiBeforeOpenRouter));
+	assert.ok(openRouterPlain.includes("global limits: weekly"), `Expected 'global limits: weekly', got: ${openRouterPlain}`);
+	assert.ok(openRouterPlain.includes("monthly"), `Expected 'monthly' guardrail line, got: ${openRouterPlain}`);
+	const widgetEntry = runtime.mode!.hud.widgets.below().find((w: any) => w.key === "openrouter-statusline");
+	assert.ok(widgetEntry && Array.isArray(widgetEntry.content) && widgetEntry.content.length >= 5, "PastelStatusline widget should have 5 lines with OpenRouter guardrails");
+	const widgetPlainLines = (widgetEntry.content as string[]).map(stripAnsi);
+	assert.ok(widgetPlainLines[0].includes("⎇") && widgetPlainLines[0].includes("feat/m7-3a"));
+	assert.ok(widgetPlainLines[1].includes("●") && widgetPlainLines[1].includes("Sonnet 4.5"));
+	assert.ok(widgetPlainLines[2].includes("context"));
+	assert.ok(widgetPlainLines[3].includes("global limits: weekly"));
+	assert.ok(widgetPlainLines[4].includes("monthly"));
 
 	// AgentSession prompt -> tool loop -> real costUsd usage_update
 	const promptRes = await runtime.sendPrompt({
@@ -694,6 +780,36 @@ assert.equal(typeof loadSkills, "function", "Expected loadSkills export");
 		assert.equal(runtime.tui.permissionText(), null);
 	}
 
+	// Verify ApprovalDialog focus, arming, choices, and iPadOS keyboard approval:
+	// Enter -> allowOnce, ↓+Enter -> allowSession, Ctrl+J -> allowOnce, Esc -> deny
+	for (const [keys, expected] of [
+		[["\r"], "allowOnce"],
+		[["\x1b[B", "\r"], "allowSession"],
+		[["\n"], "allowOnce"],
+		[["\x1b"], "deny"],
+	] as const) {
+		events.length = 0;
+		runtime.setPermissionState("bash: confirm command");
+		await new Promise(r => setTimeout(r, 20));
+		assert.notEqual(
+			runtime.mode!.shell.surface.focused(),
+			runtime.mode!.composer.field,
+			"ApprovalDialog must take focus away from composer.field",
+		);
+		for (const k of keys) {
+			runtime.sendTUIInput(k);
+			await new Promise(r => setTimeout(r, 20));
+		}
+		const reply = events.find(e => e.type === "tui.permission");
+		assert.equal(reply?.decision, expected, `Expected ${JSON.stringify(keys)} -> '${expected}'`);
+		assert.equal(runtime.tui.permissionText(), null);
+		assert.equal(
+			runtime.mode!.shell.surface.focused(),
+			runtime.mode!.composer.field,
+			"Dismissing ApprovalDialog must restore focus to composer.field",
+		);
+	}
+
 	// Graceful exit via Ctrl+D preserves AgentSession + flushes VFS writes + allows TUI reopen
 	const sessionBeforeExit = runtime.session;
 	runtime.sendTUIInput("\x04");
@@ -709,17 +825,29 @@ assert.equal(typeof loadSkills, "function", "Expected loadSkills export");
 	await new Promise(r => setTimeout(r, 80));
 	assert.equal(runtime.status().tuiRunning, true);
 	runtime.sendTUIInput("/exit\r");
-	await new Promise(r => setTimeout(r, 120));
+	for (let i = 0; i < 20 && !tuiExited; i++) {
+		await new Promise(r => setTimeout(r, 25));
+	}
 	assert.equal(tuiExited, true, "Expected /exit to emit tui.exit");
 	assert.equal(runtime.session!.isDisposed, false, "AgentSession must NOT be disposed on /exit");
 
 	// Concurrent stopTUI(true) calls must serialize cleanly and emit tui.exit once
 	await runtime.startTUI({ columns: 100, rows: 30, dark: true, worktreeRoot: "/workspace/demo" });
 	await new Promise(r => setTimeout(r, 80));
+	const belowWidgetsSignal = runtime.mode!.hud.widgets.below;
+	assert.ok(
+		belowWidgetsSignal().some((w: any) => w.key === "openrouter-statusline"),
+		"Expected openrouter-statusline widget while TUI is active",
+	);
 	events.length = 0;
 	await Promise.all([runtime.stopTUI(true), runtime.stopTUI(true)]);
 	assert.equal(events.filter(e => e.type === "tui.exit").length, 1, "Concurrent stopTUI(true) must emit tui.exit only once");
 	assert.equal(runtime.status().tuiRunning, false);
+	assert.equal(
+		belowWidgetsSignal().some((w: any) => w.key === "openrouter-statusline"),
+		false,
+		"Expected openrouter-statusline widget to be removed on stopTUI",
+	);
 	await runtime.flushVfsWrites();
 
 	console.log(

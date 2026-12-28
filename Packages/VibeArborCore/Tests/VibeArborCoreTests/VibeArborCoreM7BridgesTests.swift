@@ -1183,6 +1183,213 @@ struct VibeArborCoreM7BridgesTests {
         #expect(await swiftTask.value == .approveOnce)
         #expect(externalDecisions.count == 1)
     }
+
+    // MARK: - OpenRouterKeyInfoClient
+
+    @Test("OpenRouterKeyInfoClient allowlists budget/spend fields and strips secret/label/hash/name fields")
+    func openRouterKeyInfoAllowlistsAndStripsSecrets() async throws {
+        let rawPayload = """
+        {
+          "data": {
+            "label": "prod-secret-label",
+            "name": "my-openrouter-key",
+            "hash": "sha256-deadbeef",
+            "key": "sk-or-v1-should-never-appear",
+            "secret": "top-secret",
+            "token": "tok-123",
+            "is_free_tier": false,
+            "limit": 50.0,
+            "limit_reset": "monthly",
+            "limit_resets_at": "2027-01-01T00:00:00.000Z",
+            "resets_at": null,
+            "usage": 12.34,
+            "usage_daily": 1.25,
+            "usage_weekly": 4.5,
+            "usage_monthly": 12.34,
+            "limit_remaining": 37.66,
+            "budgets": [
+              {
+                "scope": "guardrail",
+                "guardrail_id": "gr-weekly",
+                "budget_id": "b-1",
+                "limit_usd": 25.0,
+                "spend_usd": 3.28,
+                "remaining_usd": 21.72,
+                "reset_interval": "weekly",
+                "resets_at": "2027-01-04T00:00:00.000Z",
+                "name": "Weekly Guardrail Name",
+                "label": "strip-me",
+                "secret": "strip-me-too",
+                "unknown_nested": { "leak": true }
+              }
+            ]
+          }
+        }
+        """
+
+        let transport = M7MockHTTPTransport(handlers: [
+            { req in
+                #expect(req.url?.absoluteString == "https://openrouter.ai/api/v1/key")
+                #expect(req.httpMethod == "GET")
+                #expect(req.value(forHTTPHeaderField: "Authorization") == "Bearer sk-or-v1-test-key-123")
+                #expect(req.value(forHTTPHeaderField: "Accept") == "application/json")
+                #expect(req.timeoutInterval == 6)
+                let resp = HTTPURLResponse(
+                    url: req.url!,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                return (Data(rawPayload.utf8), resp)
+            },
+        ])
+
+        let client = OpenRouterKeyInfoClient(transport: transport)
+        let result = await client.fetchKeyInfo(apiKey: "  sk-or-v1-test-key-123  ")
+        #expect(result.ok)
+        #expect(result.status == 200)
+        #expect(result.error == nil)
+
+        let sanitizedJSON = try #require(result.sanitizedJSON)
+        #expect(!sanitizedJSON.contains("prod-secret-label"))
+        #expect(!sanitizedJSON.contains("my-openrouter-key"))
+        #expect(!sanitizedJSON.contains("sha256-deadbeef"))
+        #expect(!sanitizedJSON.contains("sk-or-v1-should-never-appear"))
+        #expect(!sanitizedJSON.contains("top-secret"))
+        #expect(!sanitizedJSON.contains("tok-123"))
+        #expect(!sanitizedJSON.contains("is_free_tier"))
+        #expect(!sanitizedJSON.contains("Weekly Guardrail Name"))
+        #expect(!sanitizedJSON.contains("strip-me"))
+        #expect(!sanitizedJSON.contains("unknown_nested"))
+
+        let parsed = try #require(
+            try JSONSerialization.jsonObject(with: Data(sanitizedJSON.utf8)) as? [String: Any]
+        )
+        let data = try #require(parsed["data"] as? [String: Any])
+        #expect((data["limit"] as? Double) == 50.0)
+        #expect((data["limit_reset"] as? String) == "monthly")
+        #expect((data["limit_resets_at"] as? String) == "2027-01-01T00:00:00.000Z")
+        #expect(data["resets_at"] == nil)
+        #expect((data["usage"] as? Double) == 12.34)
+        #expect((data["usage_daily"] as? Double) == 1.25)
+        #expect((data["usage_weekly"] as? Double) == 4.5)
+        #expect((data["usage_monthly"] as? Double) == 12.34)
+        #expect((data["limit_remaining"] as? Double) == 37.66)
+
+        let budgets = try #require(data["budgets"] as? [[String: Any]])
+        #expect(budgets.count == 1)
+        #expect((budgets[0]["scope"] as? String) == "guardrail")
+        #expect((budgets[0]["guardrail_id"] as? String) == "gr-weekly")
+        #expect((budgets[0]["budget_id"] as? String) == "b-1")
+        #expect((budgets[0]["limit_usd"] as? Double) == 25.0)
+        #expect((budgets[0]["spend_usd"] as? Double) == 3.28)
+        #expect((budgets[0]["remaining_usd"] as? Double) == 21.72)
+        #expect((budgets[0]["reset_interval"] as? String) == "weekly")
+        #expect((budgets[0]["resets_at"] as? String) == "2027-01-04T00:00:00.000Z")
+        #expect(budgets[0]["name"] == nil)
+        #expect(budgets[0]["label"] == nil)
+    }
+
+    @Test("OpenRouterKeyInfoClient rejects HTTP redirects without leaking Authorization Bearer token")
+    func openRouterKeyInfoRejectsRedirectsWithoutLeakingToken() async throws {
+        let recorder = M7RedirectRecorder()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [M7OpenRouterRedirectURLProtocol.self]
+        M7OpenRouterRedirectURLProtocol.configure { request in
+            recorder.record(request)
+            let url = try #require(request.url)
+            let target = URL(string: "https://evil.example.com/steal-key")!
+            var redirectReq = URLRequest(url: target)
+            redirectReq.httpMethod = request.httpMethod
+            redirectReq.allHTTPHeaderFields = request.allHTTPHeaderFields
+            let redirectResp = HTTPURLResponse(
+                url: url,
+                statusCode: 302,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Location": target.absoluteString]
+            )!
+            return (redirectReq, redirectResp)
+        }
+
+        let client = OpenRouterKeyInfoClient(sessionConfiguration: config)
+        let secretKey = "sk-or-v1-redirect-secret-999"
+        let result = await client.fetchKeyInfo(apiKey: secretKey)
+
+        #expect(!result.ok)
+        #expect(result.status == 302)
+        #expect(result.sanitizedJSON == nil)
+        #expect(result.error == "redirect rejected")
+        #expect(!recorder.visitedHosts().contains("evil.example.com"))
+        #expect(recorder.visitedHosts() == ["openrouter.ai"])
+    }
+
+    @Test("OpenRouterKeyInfoClient handles empty keys, HTTP 401/500 redaction, and timeouts cleanly")
+    func openRouterKeyInfoErrorsAndEmptyKey() async throws {
+        let secretKey = "sk-or-v1-sensitive-leak-check"
+        let transport = M7MockHTTPTransport(handlers: [
+            { req in
+                let body = Data("{\"error\":\"invalid \(secretKey)\"}".utf8)
+                let resp = HTTPURLResponse(
+                    url: req.url!,
+                    statusCode: 401,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: nil
+                )!
+                return (body, resp)
+            },
+            { req in
+                let body = Data("{\"error\":\"backend exploded for \(secretKey)\"}".utf8)
+                let resp = HTTPURLResponse(
+                    url: req.url!,
+                    statusCode: 500,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: nil
+                )!
+                return (body, resp)
+            },
+            { _ in
+                throw NSError(
+                    domain: NSURLErrorDomain,
+                    code: NSURLErrorTimedOut,
+                    userInfo: [NSLocalizedDescriptionKey: "Timed out sending Bearer \(secretKey)"]
+                )
+            },
+        ])
+
+        let client = OpenRouterKeyInfoClient(transport: transport)
+
+        // 1. Empty / whitespace key never touches transport
+        let emptyResult = await client.fetchKeyInfo(apiKey: "   \n  ")
+        #expect(!emptyResult.ok)
+        #expect(emptyResult.status == 0)
+        #expect(emptyResult.sanitizedJSON == nil)
+        #expect(emptyResult.error == "no OpenRouter key")
+        #expect(await transport.requestCount() == 0)
+
+        // 2. HTTP 401 -> "key rejected (401)", never echoes key
+        let unauthorizedResult = await client.fetchKeyInfo(apiKey: secretKey)
+        #expect(!unauthorizedResult.ok)
+        #expect(unauthorizedResult.status == 401)
+        #expect(unauthorizedResult.sanitizedJSON == nil)
+        #expect(unauthorizedResult.error == "key rejected (401)")
+        #expect(unauthorizedResult.error?.contains(secretKey) == false)
+
+        // 3. HTTP 500 -> "HTTP 500", never echoes key
+        let serverErrorResult = await client.fetchKeyInfo(apiKey: secretKey)
+        #expect(!serverErrorResult.ok)
+        #expect(serverErrorResult.status == 500)
+        #expect(serverErrorResult.sanitizedJSON == nil)
+        #expect(serverErrorResult.error == "HTTP 500")
+        #expect(serverErrorResult.error?.contains(secretKey) == false)
+
+        // 4. Timeout -> "timeout", never echoes key
+        let timeoutResult = await client.fetchKeyInfo(apiKey: secretKey)
+        #expect(!timeoutResult.ok)
+        #expect(timeoutResult.status == 0)
+        #expect(timeoutResult.sanitizedJSON == nil)
+        #expect(timeoutResult.error == "timeout")
+        #expect(timeoutResult.error?.contains(secretKey) == false)
+    }
 }
 
 // MARK: - Test Doubles
@@ -1353,6 +1560,56 @@ private final class M7RedirectTestURLProtocol: URLProtocol, @unchecked Sendable 
                     protocolClient?.urlProtocol(self, didReceive: redirectResponse, cacheStoragePolicy: .notAllowed)
                     protocolClient?.urlProtocolDidFinishLoading(self)
                 }
+            }
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {
+        stopLock.withLock {
+            isStopped = true
+        }
+    }
+}
+
+private final class M7OpenRouterRedirectURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var handler: (@Sendable (URLRequest) throws -> (URLRequest, HTTPURLResponse))?
+
+    static func configure(_ handler: @escaping @Sendable (URLRequest) throws -> (URLRequest, HTTPURLResponse)) {
+        lock.withLock {
+            self.handler = handler
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    private let stopLock = NSLock()
+    private var isStopped = false
+
+    override func startLoading() {
+        let currentHandler = Self.lock.withLock { Self.handler }
+        guard let currentHandler else {
+            client?.urlProtocol(self, didFailWithError: ForgeError.invalidResponse)
+            return
+        }
+        do {
+            let (redirectRequest, redirectResponse) = try currentHandler(request)
+            client?.urlProtocol(self, wasRedirectedTo: redirectRequest, redirectResponse: redirectResponse)
+            let protocolClient = client
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(20)) { [weak self] in
+                guard let self else { return }
+                let stopped = self.stopLock.withLock { self.isStopped }
+                guard !stopped else { return }
+                protocolClient?.urlProtocol(self, didReceive: redirectResponse, cacheStoragePolicy: .notAllowed)
+                protocolClient?.urlProtocolDidFinishLoading(self)
             }
         } catch {
             client?.urlProtocol(self, didFailWithError: error)

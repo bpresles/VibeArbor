@@ -33,6 +33,7 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
     @ObservationIgnored public var mcpPermissionChecker: (@Sendable (_ serverID: String, _ toolName: String, _ argumentsJSON: String) async -> Bool)?
     @ObservationIgnored public var vcsGitExecHandler: (@Sendable (_ worktreeRoot: String, _ argv: [String]) async -> (exitCode: Int32, stdout: String, stderr: String))?
     @ObservationIgnored public var agentsHandler: (@Sendable (_ action: String, _ payload: [String: Any]) async -> (ok: Bool, error: String?, data: Any?))?
+    @ObservationIgnored public var openRouterKeyInfoFetcher: (@Sendable () async -> OpenRouterKeyInfoResult)?
     @ObservationIgnored public var onModelChanged: (@MainActor (_ providerID: String, _ modelID: String) -> Void)?
     @ObservationIgnored public var onPermissionResolved: (@MainActor (_ permissionID: String, _ decision: String) -> Void)?
     @ObservationIgnored public var providerResolver: (@MainActor (_ providerID: String) -> (LLMProviderConfig, String?)?)?
@@ -637,6 +638,9 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
             let action = String(type.dropFirst("agents.".count))
             handleAgentsMessage(action: action, body: body)
 
+        case "openrouter.keyInfo":
+            handleOpenRouterKeyInfo(body)
+
         case "tui.prompt":
             // `omp-runtime.ts` already invokes `sendPrompt` directly on TUI submit.
             break
@@ -1165,6 +1169,36 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
                 reply["data"] = data
             }
             await host.sendToJS(reply)
+        }
+    }
+
+    private func handleOpenRouterKeyInfo(_ body: [String: Any]) {
+        guard let requestId = body["requestId"] as? String, !requestId.isEmpty else {
+            return
+        }
+        let fetcher = openRouterKeyInfoFetcher
+
+        scheduleBridgeTask { host in
+            let res: OpenRouterKeyInfoResult
+            if let fetcher {
+                res = await fetcher()
+            } else {
+                res = OpenRouterKeyInfoResult(
+                    ok: false,
+                    status: 0,
+                    sanitizedJSON: nil,
+                    error: "no OpenRouter key"
+                )
+            }
+            if Task.isCancelled { return }
+            await host.sendToJS([
+                "type": "openrouter.keyInfoResult",
+                "requestId": requestId,
+                "ok": res.ok,
+                "status": res.status,
+                "json": res.sanitizedJSON ?? NSNull(),
+                "error": res.error ?? NSNull(),
+            ])
         }
     }
 

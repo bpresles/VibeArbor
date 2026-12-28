@@ -35,12 +35,14 @@ import {
 	type HostProviderEntry,
 	type HostTransport,
 	type OmpVcsSnapshot,
+	type OpenRouterKeyInfoReply,
 	type PermissionDecision,
 	type ProvidersSyncPayload,
 	type StreamUsageEvent,
 	type VcsGitResult,
 } from "./host-bridge";
 import { createInteractiveDriver, type InteractiveDriver } from "./interactive-driver";
+import { PastelStatuslineController } from "./pastel-statusline";
 import {
 	applyExternalChange,
 	flushVfsWrites,
@@ -64,8 +66,18 @@ import { Agent } from "@oh-my-pi/pi-agent-core/agent";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core/types";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { diffWords, highlightCode, initWasm, isWasmLoaded, nativeAddonStatus, visibleWidth, warmHighlighter } from "@oh-my-pi/pi-natives/browser";
-import { jsx } from "@oh-my-pi/pi-tui";
+import {
+	EditStore,
+	diffWords,
+	highlightCode,
+	initWasm,
+	isWasmLoaded,
+	nativeAddonStatus,
+	shellReservedCommandNames,
+	visibleWidth,
+	warmHighlighter,
+} from "@oh-my-pi/pi-natives/browser";
+import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
 import { setProjectDir } from "@oh-my-pi/pi-utils";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -81,13 +93,20 @@ import { loadSkills, type Skill } from "@oh-my-pi/pi-coding-agent/extensibility/
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { AppFrame } from "@oh-my-pi/pi-coding-agent/modes/interactive/frame";
-import { cfgComposerShape } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import {
+	cfgComposerShape,
+	cfgStatusLineLeftSegments,
+	cfgStatusLinePreset,
+	cfgStatusLineRightSegments,
+	cfgSymbolPreset,
+} from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { statusLineHost } from "@oh-my-pi/pi-coding-agent/modes/status-line-host";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { BUILTIN_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { ApprovalDialog } from "@oh-my-pi/pi-coding-agent/ui/overlays/panels/approval-dialog";
-import { setTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
+import { singleNode } from "@oh-my-pi/pi-coding-agent/ui/extensions/render-output";
+import { setSymbolPreset, setTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 
 const OMP_VERSION = "19.8.15";
 const DEFAULT_WASM_URL = "vibearbor-omp://local/pi_natives.wasm32-wasip1.wasm";
@@ -513,6 +532,7 @@ export class OmpAgentRuntime {
 	#unsubs: Array<() => void> = [];
 	#workspaceFiles: string[] = [];
 	#toolUiContext: ExtensionUIContext | null = null;
+	#pastelStatusline: PastelStatuslineController | null = null;
 	#inPermissionPrompt = false;
 	#tuiTransition: Promise<void> = Promise.resolve();
 
@@ -601,6 +621,9 @@ export class OmpAgentRuntime {
 		setVfsProjectDir(this.#worktreeRoot);
 
 		this.settings = await Settings.init({ cwd: this.#worktreeRoot, agentDir: this.#agentDir });
+		if (cfgSymbolPreset.provenance(this.settings) === "default") {
+			await setSymbolPreset("nerd");
+		}
 		this.sessionManager = SessionManager.create(this.#worktreeRoot, sessionsDir);
 
 		const access = await mcpHostAccess();
@@ -674,6 +697,7 @@ export class OmpAgentRuntime {
 			}),
 			this.bridge.onStreamUsage(ev => {
 				this.#emittedUsageForActiveTurn = true;
+				this.#pastelStatusline?.recordStreamUsage(ev);
 				this.bridge.post({
 					type: "agent.event",
 					eventType: "usage_update",
@@ -691,6 +715,10 @@ export class OmpAgentRuntime {
 			}),
 			this.bridge.onVcsSnapshot(() => {
 				this.mode?.statusLine.refreshVcs();
+				this.#pastelStatusline?.refresh();
+			}),
+			this.bridge.onAgentsChanged(() => {
+				this.#pastelStatusline?.refresh();
 			}),
 			modelRegistryShim.onChange(() => {
 				const selected = modelRegistryShim.getSelectedModel();
@@ -699,6 +727,7 @@ export class OmpAgentRuntime {
 					this.#modelId = selected.id;
 					void this.session.setModel(selected as unknown as Model).catch(() => {});
 				}
+				this.#pastelStatusline?.refresh();
 			}),
 			this.sessionManager.onSessionNameChanged(() => {
 				const sid = this.sessionManager?.getSessionId() ?? null;
@@ -893,6 +922,7 @@ export class OmpAgentRuntime {
 		}
 		this.mode?.clearTransientSessionUi({ sessionReplaced: true });
 		this.mode?.resetTranscript();
+		this.#pastelStatusline?.resetSessionStats();
 		this.#status = "idle";
 		this.bridge.post({ type: "agent.event", eventType: "cleared" });
 	}
@@ -907,6 +937,7 @@ export class OmpAgentRuntime {
 		this.mode?.statusLine.invalidateVcs();
 		this.mode?.statusLine.refreshVcs();
 		this.mode?.statusLine.refresh();
+		this.#pastelStatusline?.refresh();
 	}
 
 	#enqueueTuiTransition<T>(fn: () => Promise<T>): Promise<T> {
@@ -949,10 +980,18 @@ export class OmpAgentRuntime {
 			this.driver.setDark(this.#dark);
 			this.mode.statusLine.refreshVcs();
 			this.mode.statusLine.refresh();
+			this.#pastelStatusline?.resize(this.#columns);
+			this.#pastelStatusline?.refresh(true);
 			if (args.worktreeRoot) {
 				void this.mode.refreshSlashCommandState(this.#worktreeRoot);
 			}
 			return;
+		}
+
+		if (this.settings && cfgStatusLinePreset.provenance(this.settings) === "default") {
+			cfgStatusLinePreset.override(this.settings, "custom");
+			cfgStatusLineLeftSegments.override(this.settings, []);
+			cfgStatusLineRightSegments.override(this.settings, []);
 		}
 
 		const driver = createInteractiveDriver({
@@ -961,6 +1000,9 @@ export class OmpAgentRuntime {
 			dark: this.#dark,
 			onOutput: ansi => this.bridge.post({ type: "tui.output", data: ansi }),
 			onTitle: title => this.bridge.post({ type: "tui.title", title }),
+			onInputFlushed: () => {
+				if (this.#tuiRunning) this.mode?.shell.host?.presentNow?.();
+			},
 		});
 
 		const frame = new AppFrame({
@@ -997,6 +1039,9 @@ export class OmpAgentRuntime {
 
 		try {
 			await mode.init({ suppressWelcomeIntro: true });
+			if (this.settings && cfgSymbolPreset.provenance(this.settings) === "default") {
+				await setSymbolPreset("nerd");
+			}
 			this.#installPostInitHooks(mode);
 			mode.statusLine.finishStartup();
 			mode.statusLine.refreshVcs();
@@ -1005,10 +1050,33 @@ export class OmpAgentRuntime {
 				await mode.renderInitialMessages();
 			}
 
+			this.#pastelStatusline?.dispose();
+			const statusline = new PastelStatuslineController({
+				bridge: this.bridge,
+				getSession: () => this.session,
+				getSessionManager: () => this.sessionManager,
+				getSettings: () => this.settings,
+				getSessionModes: () => mode.sessionModes,
+				getModel: () => this.session?.model ?? this.agent?.state.model,
+				getWorktreeRoot: () => this.#worktreeRoot,
+				setWidget: (key, content, options) => {
+					this.#toolUiContext?.setWidget(key, content, options);
+				},
+				onChanged: () => {
+					if (this.#tuiRunning) {
+						mode.shell.host?.presentNow?.();
+					}
+				},
+				columns: this.#columns,
+			});
+			this.#pastelStatusline = statusline;
 			this.#tuiRunning = true;
+			statusline.start();
 			this.bridge.post({ type: "workspace.listFiles", worktreeRoot: this.#worktreeRoot });
 		} catch (err) {
 			this.#tuiRunning = false;
+			this.#pastelStatusline?.dispose();
+			this.#pastelStatusline = null;
 			if (this.mode === mode) this.mode = null;
 			if (this.frame === frame) this.frame = null;
 			if (this.driver === driver) this.driver = null;
@@ -1114,7 +1182,7 @@ export class OmpAgentRuntime {
 			const activeId = this.#permissionOrder.at(-1);
 			if (!activeId) return false;
 			const keyId = event.key.id;
-			if (keyId === "shift+a") {
+			if (keyId === "shift+a" || keyId === "ctrl+enter" || keyId === "ctrl+return" || keyId === "ctrl+j") {
 				this.resolvePermission(activeId, "allowOnce");
 				return true;
 			}
@@ -1324,7 +1392,9 @@ export class OmpAgentRuntime {
 
 		const permissionId = makePermissionUuid();
 		const dismissSlot = () => {
-			this.mode?.shell.dock.slot("approval").clear();
+			if (!this.mode) return;
+			this.mode.shell.dock.slot("approval").clear();
+			this.mode.shell.focus(this.mode.composer.field);
 		};
 		const settle = (decision: PermissionDecision) => {
 			if (!this.#pendingPermissions.has(permissionId)) return;
@@ -1342,14 +1412,27 @@ export class OmpAgentRuntime {
 
 		if (this.mode) {
 			const slot = this.mode.shell.dock.slot("approval");
-			slot.set(() =>
-				jsx(ApprovalDialog, {
-					prompt: text,
-					options: { now: () => Date.now() - 1000 },
-					onApprove: choice => settle(choice.kind === "session" ? "allowSession" : "allowOnce"),
-					onDeny: () => settle("deny"),
-				}),
+			let nowTick = 0;
+			let node: UiNode | undefined;
+			slot.set(
+				() =>
+					(node = singleNode(
+						jsx(ApprovalDialog, {
+							prompt: text,
+							options: {
+								strictKeys: false,
+								session: { label: "Approve for session" },
+								now: () => (nowTick++ === 0 ? 0 : 1000),
+							},
+							onApprove: choice => settle(choice.kind === "session" ? "allowSession" : "allowOnce"),
+							onDeny: () => settle("deny"),
+						}),
+					)),
 			);
+			if (node) {
+				this.mode.shell.focus(node);
+			}
+			this.mode.shell.host?.presentNow?.();
 		}
 
 		this.bridge.post({
@@ -1385,6 +1468,9 @@ export class OmpAgentRuntime {
 		const wasActive =
 			this.#tuiRunning || this.mode !== null || this.frame !== null || this.driver !== null;
 		this.#tuiRunning = false;
+		this.#pastelStatusline?.dispose();
+		this.#pastelStatusline = null;
+		this.#toolUiContext = null;
 		const mode = this.mode;
 		const frame = this.frame;
 		const driver = this.driver;
@@ -1426,6 +1512,7 @@ export class OmpAgentRuntime {
 		this.#columns = Math.max(20, Math.floor(columns));
 		this.#rows = Math.max(6, Math.floor(rows));
 		this.driver?.resize(this.#columns, this.#rows);
+		this.#pastelStatusline?.resize(this.#columns);
 	}
 
 	setTheme(dark: boolean): void {
@@ -1573,6 +1660,7 @@ export class OmpAgentRuntime {
 						});
 						this.#activeAssistantEntryId = null;
 					}
+					this.#pastelStatusline?.notifyTurnEnded();
 				}
 				break;
 			case "tool_execution_start":
@@ -1612,11 +1700,13 @@ export class OmpAgentRuntime {
 						modelId: model.id,
 					});
 				}
+				this.#pastelStatusline?.refresh();
 				break;
 			}
 			case "agent_end":
 				this.#status = this.#permissionOrder.length > 0 ? "waitingPermission" : "idle";
 				this.bridge.post({ type: "agent.event", eventType: "agent_end" });
+				this.#pastelStatusline?.notifyTurnEnded();
 				break;
 		}
 	}
@@ -1637,6 +1727,11 @@ function attachGlobalRuntime(): void {
 		stopTUI: () => runtime.stopTUI(),
 		sendTUIInput: (data: string) => runtime.sendTUIInput(data),
 		getTUIDraft: () => runtime.tui.draft(),
+		getTUIDebugState: () => ({
+			tuiRunning: runtime.status().tuiRunning,
+			draft: runtime.tui.draft(),
+			composerFocused: Boolean(runtime.mode && runtime.mode.shell.focused() === runtime.mode.composer.field),
+		}),
 		resizeTUI: (cols: number, rows: number) => runtime.resizeTUI(cols, rows),
 		setTheme: (dark: boolean) => runtime.setTheme(dark),
 		setWorkspaceFiles: (files: string[]) => runtime.setWorkspaceFiles(files),
@@ -1645,6 +1740,7 @@ function attachGlobalRuntime(): void {
 			runtime.resolvePermission(permissionId, decision),
 		flushVfsWrites: () => runtime.flushVfsWrites(),
 		smokeCheck: () => runtime.smokeCheck(),
+		shellReservedCommandNames: () => shellReservedCommandNames(),
 		modelRegistryShim,
 		getProviders: () => modelRegistryShim.getProviders(),
 		selectModel: (providerId: string, modelId: string) => modelRegistryShim.selectModel(providerId, modelId),
@@ -1667,6 +1763,7 @@ function attachGlobalRuntime(): void {
 		setVfsRootAliases,
 		hydrateOmpKV,
 		flushOmpStores,
+		vfsStore,
 	};
 	void runtime.init();
 }
@@ -1683,12 +1780,14 @@ export {
 	BUILTIN_SLASH_COMMANDS,
 	BridgeMcpHostAccess,
 	BridgeTunnel,
+	EditStore,
 	HistoryStorage,
 	HostBridge,
 	InteractiveMode,
 	MCPManager,
 	ModelRegistryShim,
 	NATIVE_KEYCHAIN_SENTINEL,
+	PastelStatuslineController,
 	STDIO_UNAVAILABLE_ERROR,
 	SessionManager,
 	Settings,
@@ -1720,6 +1819,7 @@ export {
 	setVfsSyncFallback,
 	setVfsTransport,
 	settings,
+	shellReservedCommandNames,
 	statusLineHost,
 	updateVcsSnapshot,
 	vcsShim,
@@ -1729,6 +1829,7 @@ export {
 	type HostProviderEntry,
 	type HostTransport,
 	type OmpVcsSnapshot,
+	type OpenRouterKeyInfoReply,
 	type PermissionDecision,
 	type ProvidersSyncPayload,
 	type SanitizedHostProvider,

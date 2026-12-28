@@ -298,10 +298,15 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         )
     }
 
+    static var terminalFont: UIFont {
+        UIFont(name: "HackNFM-Regular", size: 13.5)
+            ?? UIFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
+    }
+
     func makeUIView(context: Context) -> TerminalHostView {
         let view = TerminalHostView(frame: .zero)
         view.terminalDelegate = context.coordinator
-        view.font = UIFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
+        view.font = Self.terminalFont
         view.inputAccessoryView = nil
         context.coordinator.applyTheme(colorScheme: colorScheme, to: view)
 
