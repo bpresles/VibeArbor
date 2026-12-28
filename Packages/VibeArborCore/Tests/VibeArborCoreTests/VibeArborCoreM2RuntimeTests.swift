@@ -39,7 +39,11 @@ struct VibeArborCoreM2RuntimeTests {
 
         #expect(BunShimResolver.isBlockedNativeAddon(filename: "foo/build/Release/binding.node") == true)
         #expect(BunShimResolver.isBlockedNativeAddon(filename: "libfoo.dylib") == true)
+        #expect(BunShimResolver.isBlockedNativeAddon(filename: "libfoo.so") == true)
         #expect(BunShimResolver.isBlockedNativeAddon(filename: "libfoo.so.1") == true)
+        #expect(BunShimResolver.isBlockedNativeAddon(filename: "libfoo.so.1.2") == true)
+        #expect(BunShimResolver.isBlockedNativeAddon(filename: "foo.so.js") == false)
+        #expect(BunShimResolver.isBlockedNativeAddon(filename: "foo.so.1.js") == false)
         #expect(BunShimResolver.isBlockedNativeAddon(filename: "addon.dll") == true)
         #expect(BunShimResolver.isBlockedNativeAddon(filename: "/System/Library/Frameworks/Security.framework/Security") == false)
         #expect(BunShimResolver.isBlockedNativeAddon(filename: "/usr/lib/libSystem.B.dylib") == true)
@@ -224,7 +228,10 @@ struct VibeArborCoreM2RuntimeTests {
         let installRes = runtime.execute(
             argv: ["bun", "install"],
             cwd: tempDir.path,
-            env: ["VIBEARBOR_SANDBOX_ROOT": tempDir.path]
+            env: [
+                "VIBEARBOR_SANDBOX_ROOT": tempDir.path,
+                "VIBEARBOR_OFFLINE_SHIM_ONLY": "1",
+            ]
         )
         #expect(installRes.exitCode == 0, "stderr: \(installRes.stderr)")
         #expect(installRes.stdout.contains("esbuild -> esbuild-wasm"))
@@ -252,7 +259,10 @@ struct VibeArborCoreM2RuntimeTests {
         let blockedRes = runtime.execute(
             argv: ["bun", "install"],
             cwd: tempDir.path,
-            env: ["VIBEARBOR_SANDBOX_ROOT": tempDir.path]
+            env: [
+                "VIBEARBOR_SANDBOX_ROOT": tempDir.path,
+                "VIBEARBOR_OFFLINE_SHIM_ONLY": "1",
+            ]
         )
         #expect(blockedRes.exitCode == 1)
         #expect(blockedRes.stderr.contains("2.5.2"))
@@ -274,7 +284,10 @@ struct VibeArborCoreM2RuntimeTests {
         let traversalRes = runtime.execute(
             argv: ["bun", "install"],
             cwd: tempDir.path,
-            env: ["VIBEARBOR_SANDBOX_ROOT": tempDir.path]
+            env: [
+                "VIBEARBOR_SANDBOX_ROOT": tempDir.path,
+                "VIBEARBOR_OFFLINE_SHIM_ONLY": "1",
+            ]
         )
         #expect(traversalRes.exitCode == 1)
         #expect(traversalRes.stderr.contains("invalid or unsafe package name"))

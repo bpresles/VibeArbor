@@ -18,6 +18,7 @@ public final class BunWorkerHost {
     public private(set) var discoveredBundleIDs: [String] = []
     public private(set) var boundServerPort: UInt16?
     public private(set) var allowLAN: Bool = false
+    public private(set) var devServerStatus: DevServerStatus?
     public private(set) var lastCommandOutput: String = ""
     public private(set) var eventLogs: [String] = []
 
@@ -27,6 +28,7 @@ public final class BunWorkerHost {
     private var activeProcessBox: ProcessBox?
     private var xpcBox: XPCConnectionBox?
     private var activeSpawnTask: Task<Void, Never>?
+    private var outputHandlers: [String: @MainActor @Sendable (String, String) -> Void] = [:]
 
     private let logTimeFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -143,8 +145,29 @@ public final class BunWorkerHost {
         appendLog("Spawning out-of-process worker \(identity.bundleIdentifier)…")
 
         do {
+            let clientProxy = BunWorkerClientProxy(
+                onEmitOutput: { [weak self] commandID, stream, chunk in
+                    Task { @MainActor [weak self] in
+                        self?.handleEmittedOutput(
+                            generation: generation,
+                            commandID: commandID,
+                            stream: stream,
+                            chunk: chunk
+                        )
+                    }
+                },
+                onUpdateDevServer: { [weak self] statusJSON in
+                    Task { @MainActor [weak self] in
+                        self?.handleDevServerUpdate(
+                            generation: generation,
+                            statusJSON: statusJSON
+                        )
+                    }
+                }
+            )
             let launched = try await Self.launchProcessAndConnection(
                 identity: identity,
+                clientProxy: clientProxy,
                 onInterruption: { [weak self] in
                     Task { @MainActor [weak self] in
                         self?.handleWorkerTermination(
@@ -266,6 +289,7 @@ public final class BunWorkerHost {
     public func stopDevServer() async {
         guard let box = xpcBox else {
             boundServerPort = nil
+            devServerStatus = nil
             appendLog("Stop server ignored: no active worker connection.")
             return
         }
@@ -277,6 +301,7 @@ public final class BunWorkerHost {
                 return
             }
             boundServerPort = nil
+            devServerStatus = nil
             appendLog("Loopback dev server stopped.")
         } catch {
             guard stateMachine.isActive(generation: generation) else {
@@ -284,6 +309,88 @@ public final class BunWorkerHost {
             }
             appendLog("XPC stopLoopbackServer error: \(error.localizedDescription)")
         }
+    }
+
+    /// Starts the M8 Vite-compatible dev server with full `DevServerConfig` over XPC.
+    @discardableResult
+    public func startDevServer(config: DevServerConfig) async -> DevServerStatus? {
+        guard let box = xpcBox else {
+            let message = "Cannot start dev server: worker is not spawned."
+            appendLog(message)
+            stateMachine.setState(.failed(message))
+            return nil
+        }
+
+        let generation = stateMachine.currentGeneration
+        self.allowLAN = config.allowLAN
+        let hostAddress = config.allowLAN ? "0.0.0.0" : "127.0.0.1"
+        appendLog("Starting Vite-compatible dev server on \(hostAddress):\(config.port) (root: \(config.rootPath))…")
+
+        do {
+            let configData = try JSONEncoder().encode(config)
+            let statusData = try await box.startDevServer(configJSON: configData)
+            guard stateMachine.isActive(generation: generation) else {
+                return nil
+            }
+            if let status = applyDevServerStatusJSON(statusData) {
+                if status.running {
+                    appendLog("Dev server listening on \(status.urlString ?? "http://127.0.0.1:\(status.port)")")
+                } else if let err = status.lastError {
+                    appendLog("Dev server failed to start: \(err)")
+                }
+                return status
+            }
+            appendLog("Dev server returned invalid status payload.")
+            return nil
+        } catch {
+            guard stateMachine.isActive(generation: generation) else {
+                return nil
+            }
+            boundServerPort = nil
+            appendLog("XPC startDevServer error: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    /// Polls the live `DevServerStatus` from `BunRuntimeWorker` and synchronizes `boundServerPort`.
+    @discardableResult
+    public func refreshDevServerStatus() async -> DevServerStatus? {
+        guard let box = xpcBox else {
+            return nil
+        }
+        let generation = stateMachine.currentGeneration
+        do {
+            let data = try await box.getDevServerStatus()
+            guard stateMachine.isActive(generation: generation), !data.isEmpty else {
+                return nil
+            }
+            return applyDevServerStatusJSON(data, preserveLoopbackIfInactive: true)
+        } catch {
+            return nil
+        }
+    }
+
+    /// Notifies the worker dev server watcher that files changed on disk and triggers HMR updates.
+    @discardableResult
+    public func notifyFilesChanged(paths: [String]) async -> Int32? {
+        guard let box = xpcBox, !paths.isEmpty else {
+            return nil
+        }
+        let generation = stateMachine.currentGeneration
+        do {
+            let count = try await box.notifyFilesChanged(paths: paths)
+            guard stateMachine.isActive(generation: generation) else {
+                return nil
+            }
+            return count
+        } catch {
+            return nil
+        }
+    }
+
+    /// Pauses or resumes the worker's APFS dev server file watcher (e.g., when backgrounded).
+    public func setDevServerWatcherPaused(_ paused: Bool) {
+        xpcBox?.setDevServerWatcherPaused(paused)
     }
 
     /// Executes a command inside the worker via `VibeArborRuntimeFFI`.
@@ -312,6 +419,8 @@ public final class BunWorkerHost {
 
             lastCommandOutput = formatted
             appendLog("Command result: \(formatted)")
+            // Polling fallback in case Simulator XPC misses a dev server status callback.
+            _ = await refreshDevServerStatus()
             return result
         } catch {
             guard stateMachine.isActive(generation: generation) else {
@@ -322,6 +431,70 @@ public final class BunWorkerHost {
             appendLog(message)
             return nil
         }
+    }
+
+    /// Executes a command with streaming stdout/stderr chunks routed via `BunWorkerClientXPCProtocol`.
+    public func runCommandWithStreaming(
+        commandID: String = UUID().uuidString,
+        argv: [String],
+        cwd: String,
+        env: [String: String] = [:],
+        onOutput: (@MainActor @Sendable (String, String) -> Void)? = nil
+    ) async -> (exitCode: Int32, stdout: String, stderr: String)? {
+        guard let box = xpcBox else {
+            let message = "Cannot run command \(argv.joined(separator: " ")): worker is not spawned."
+            lastCommandOutput = message
+            appendLog(message)
+            return nil
+        }
+
+        let generation = stateMachine.currentGeneration
+        if let onOutput {
+            outputHandlers[commandID] = onOutput
+        }
+        defer {
+            outputHandlers.removeValue(forKey: commandID)
+        }
+
+        appendLog("Running streaming worker command [\(commandID)]: \(argv.joined(separator: " "))")
+        do {
+            let result = try await box.runCommandWithID(
+                commandID: commandID,
+                argv: argv,
+                cwd: cwd,
+                env: env
+            )
+            guard stateMachine.isActive(generation: generation) else {
+                return nil
+            }
+            let formatted = [
+                "exit_code=\(result.exitCode)",
+                result.stdout.isEmpty ? nil : "stdout: \(result.stdout.trimmingCharacters(in: .newlines))",
+                result.stderr.isEmpty ? nil : "stderr: \(result.stderr.trimmingCharacters(in: .newlines))",
+            ]
+            .compactMap { $0 }
+            .joined(separator: " | ")
+
+            lastCommandOutput = formatted
+            appendLog("Command [\(commandID)] result: \(formatted)")
+            // Polling fallback in case Simulator XPC misses a dev server status callback.
+            _ = await refreshDevServerStatus()
+            return result
+        } catch {
+            guard stateMachine.isActive(generation: generation) else {
+                return nil
+            }
+            let message = "XPC runCommandWithID error: \(error.localizedDescription)"
+            lastCommandOutput = message
+            appendLog(message)
+            return nil
+        }
+    }
+
+    /// Requests cancellation of an in-flight command started via `runCommandWithStreaming`.
+    public func cancelCommand(commandID: String) {
+        xpcBox?.cancelCommand(commandID: commandID)
+        appendLog("Requested cancellation for worker command [\(commandID)].")
     }
 
     /// Fire-and-forget convenience overload preserving existing call sites.
@@ -368,12 +541,47 @@ public final class BunWorkerHost {
         eventLogs.removeAll()
     }
 
+    private func handleEmittedOutput(generation: UInt64, commandID: String, stream: String, chunk: String) {
+        guard stateMachine.isActive(generation: generation) else {
+            return
+        }
+        outputHandlers[commandID]?(stream, chunk)
+    }
+
+    private func handleDevServerUpdate(generation: UInt64, statusJSON: Data) {
+        guard stateMachine.isActive(generation: generation) else {
+            return
+        }
+        _ = applyDevServerStatusJSON(statusJSON)
+    }
+
+    @discardableResult
+    private func applyDevServerStatusJSON(
+        _ data: Data,
+        preserveLoopbackIfInactive: Bool = false
+    ) -> DevServerStatus? {
+        guard let status = try? JSONDecoder().decode(DevServerStatus.self, from: data) else {
+            return nil
+        }
+        let previousRunning = devServerStatus?.running ?? false
+        devServerStatus = status
+        if status.running && status.port > 0 {
+            allowLAN = status.allowLAN
+            boundServerPort = status.port
+        } else if !preserveLoopbackIfInactive || previousRunning {
+            boundServerPort = nil
+        }
+        return status
+    }
+
     private func handleWorkerTermination(generation: UInt64, source: String) {
         guard let outcome = stateMachine.markTerminated(generation: generation, source: source) else {
             return
         }
 
         boundServerPort = nil
+        devServerStatus = nil
+        outputHandlers.removeAll()
         xpcBox?.invalidate()
         xpcBox = nil
         activeProcessBox?.invalidate()
@@ -403,6 +611,8 @@ public final class BunWorkerHost {
     private func tearDownActiveWorkerReturningSlot(reason: String, clearLogs: Bool) -> String? {
         let slotToRelease = stateMachine.beginTeardown()
         boundServerPort = nil
+        devServerStatus = nil
+        outputHandlers.removeAll()
 
         if let box = xpcBox {
             box.invalidate()
@@ -436,6 +646,7 @@ public final class BunWorkerHost {
 
     private nonisolated static func launchProcessAndConnection(
         identity: AppExtensionIdentity,
+        clientProxy: BunWorkerClientProxy,
         onInterruption: @escaping @Sendable () -> Void,
         onXPCInterruption: @escaping @Sendable () -> Void,
         onXPCInvalidation: @escaping @Sendable () -> Void
@@ -447,10 +658,33 @@ public final class BunWorkerHost {
         let process = try await AppExtensionProcess(configuration: configuration)
         let connection = try process.makeXPCConnection()
         connection.remoteObjectInterface = makeBunWorkerXPCInterface()
+        connection.exportedInterface = makeBunWorkerClientXPCInterface()
+        connection.exportedObject = clientProxy
         connection.interruptionHandler = onXPCInterruption
         connection.invalidationHandler = onXPCInvalidation
         connection.resume()
-        return (ProcessBox(process: process), XPCConnectionBox(connection: connection))
+        return (ProcessBox(process: process), XPCConnectionBox(connection: connection, clientProxy: clientProxy))
+    }
+}
+
+private final class BunWorkerClientProxy: NSObject, BunWorkerClientXPCProtocol, @unchecked Sendable {
+    private let onEmitOutput: @Sendable (String, String, String) -> Void
+    private let onUpdateDevServer: @Sendable (Data) -> Void
+
+    init(
+        onEmitOutput: @escaping @Sendable (String, String, String) -> Void,
+        onUpdateDevServer: @escaping @Sendable (Data) -> Void
+    ) {
+        self.onEmitOutput = onEmitOutput
+        self.onUpdateDevServer = onUpdateDevServer
+    }
+
+    func didEmitOutput(commandID: String, stream: String, chunk: String) {
+        onEmitOutput(commandID, stream, chunk)
+    }
+
+    func didUpdateDevServer(statusJSON: Data) {
+        onUpdateDevServer(statusJSON)
     }
 }
 
@@ -515,18 +749,22 @@ private final class OnceContinuation<T: Sendable>: @unchecked Sendable {
 private final class XPCConnectionBox: @unchecked Sendable {
     private let lock = NSLock()
     private var connection: NSXPCConnection?
+    private var clientProxy: BunWorkerClientProxy?
 
-    init(connection: NSXPCConnection) {
+    init(connection: NSXPCConnection, clientProxy: BunWorkerClientProxy) {
         self.connection = connection
+        self.clientProxy = clientProxy
     }
 
     func invalidate() {
         lock.lock()
         let conn = connection
         connection = nil
+        clientProxy = nil
         lock.unlock()
         conn?.interruptionHandler = nil
         conn?.invalidationHandler = nil
+        conn?.exportedObject = nil
         conn?.invalidate()
     }
 
@@ -615,6 +853,95 @@ private final class XPCConnectionBox: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    func runCommandWithID(
+        commandID: String,
+        argv: [String],
+        cwd: String,
+        env: [String: String]
+    ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
+        try await withCheckedThrowingContinuation { continuation in
+            let once = OnceContinuation(continuation)
+            switch resolveProxy(errorHandler: { error in
+                once.resume(throwing: error)
+            }) {
+            case let .failure(error):
+                once.resume(throwing: error)
+            case let .success(proxy):
+                proxy.runCommandWithID(commandID: commandID, argv: argv, cwd: cwd, env: env) { exitCode, stdout, stderr in
+                    once.resume(returning: (exitCode, stdout, stderr))
+                }
+            }
+        }
+    }
+
+    func cancelCommand(commandID: String) {
+        lock.lock()
+        let conn = connection
+        lock.unlock()
+        guard let proxy = conn?.remoteObjectProxy as? BunWorkerXPCProtocol else {
+            return
+        }
+        proxy.cancelCommand(commandID: commandID)
+    }
+
+    func startDevServer(configJSON: Data) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            let once = OnceContinuation(continuation)
+            switch resolveProxy(errorHandler: { error in
+                once.resume(throwing: error)
+            }) {
+            case let .failure(error):
+                once.resume(throwing: error)
+            case let .success(proxy):
+                proxy.startDevServer(configJSON: configJSON) { data in
+                    once.resume(returning: data)
+                }
+            }
+        }
+    }
+
+    func getDevServerStatus() async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            let once = OnceContinuation(continuation)
+            switch resolveProxy(errorHandler: { error in
+                once.resume(throwing: error)
+            }) {
+            case let .failure(error):
+                once.resume(throwing: error)
+            case let .success(proxy):
+                proxy.getDevServerStatus { data in
+                    once.resume(returning: data)
+                }
+            }
+        }
+    }
+
+    func notifyFilesChanged(paths: [String]) async throws -> Int32 {
+        try await withCheckedThrowingContinuation { continuation in
+            let once = OnceContinuation(continuation)
+            switch resolveProxy(errorHandler: { error in
+                once.resume(throwing: error)
+            }) {
+            case let .failure(error):
+                once.resume(throwing: error)
+            case let .success(proxy):
+                proxy.notifyFilesChanged(paths: paths) { count in
+                    once.resume(returning: count)
+                }
+            }
+        }
+    }
+
+    func setDevServerWatcherPaused(_ paused: Bool) {
+        lock.lock()
+        let conn = connection
+        lock.unlock()
+        guard let proxy = conn?.remoteObjectProxy as? BunWorkerXPCProtocol else {
+            return
+        }
+        proxy.setDevServerWatcherPaused(paused)
     }
 
 #if DEBUG

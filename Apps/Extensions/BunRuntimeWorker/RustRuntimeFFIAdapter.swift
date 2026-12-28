@@ -1,0 +1,229 @@
+import Foundation
+import VibeArborContracts
+import VibeArborCore
+import VibeArborRuntimeFFI
+
+/// In-process Rust (`oxc`, `oxc_resolver`, `tar`/`flate2`, Tailwind scanner) FFI adapter for `BunRuntimeWorker`.
+struct RustRuntimeFFIAdapter: JSModuleCompiling, TailwindCandidateScanning, PackageArchiveExtracting, Sendable {
+    func transform(
+        source: String,
+        filename: String,
+        mode: JSTransformMode,
+        jsxRuntime: String?,
+        defineJSON: String?
+    ) -> JSTransformOutput {
+        // Note: `vibearbor_runtime_transform_module` currently uses automatic JSX transform in `oxc_engine`.
+        _ = jsxRuntime
+
+        let raw: VibeArborTransformResult = source.withCString { srcPtr in
+            filename.withCString { filePtr in
+                mode.rawValue.withCString { modePtr in
+                    Self.withOptionalCString(defineJSON) { defPtr in
+                        vibearbor_runtime_transform_module(srcPtr, filePtr, modePtr, defPtr)
+                    }
+                }
+            }
+        }
+        defer {
+            vibearbor_transform_result_free(raw)
+        }
+
+        let code = raw.code_utf8.map { String(cString: $0) } ?? ""
+        let sourceMap = raw.map_utf8.map { String(cString: $0) }
+        let exportsJSON = raw.exports_json.map { String(cString: $0) }
+        let error = raw.error_utf8.map { String(cString: $0) }
+
+        return JSTransformOutput(
+            exitCode: raw.exit_code,
+            code: code,
+            sourceMap: sourceMap,
+            error: error,
+            exportsJSON: exportsJSON
+        )
+    }
+
+    func resolve(
+        specifier: String,
+        fromFile: String,
+        options: JSResolveOptions
+    ) -> String? {
+        let optionsJSON = Self.encodeResolveOptions(options)
+        let rawPtr: UnsafeMutablePointer<CChar>? = specifier.withCString { specPtr in
+            fromFile.withCString { importerPtr in
+                Self.withOptionalCString(optionsJSON) { optPtr in
+                    vibearbor_runtime_resolve_specifier(specPtr, importerPtr, optPtr)
+                }
+            }
+        }
+        defer {
+            vibearbor_runtime_string_free(rawPtr)
+        }
+
+        guard let rawPtr else {
+            return nil
+        }
+        let jsonString = String(cString: rawPtr)
+        guard let data = jsonString.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(FFIResolveResponse.self, from: data),
+              let resolved = decoded.resolved,
+              !resolved.isEmpty
+        else {
+            return nil
+        }
+        return resolved
+    }
+
+    func prebundleDeps(options: PrebundleOptions) -> PrebundleReport {
+        _ = options
+        return PrebundleReport(
+            exitCode: 1,
+            error: "Dependency prebundling is not yet implemented (scheduled for M8.3)."
+        )
+    }
+
+    func scanCandidates(rootPath: String, changedPaths: [String]) -> [String] {
+        let changedPathsJSON: String?
+        if changedPaths.isEmpty {
+            changedPathsJSON = nil
+        } else if let encoded = try? JSONEncoder().encode(changedPaths),
+                  let str = String(data: encoded, encoding: .utf8)
+        {
+            changedPathsJSON = str
+        } else {
+            changedPathsJSON = nil
+        }
+
+        let rawPtr: UnsafeMutablePointer<CChar>? = rootPath.withCString { rootPtr in
+            Self.withOptionalCString(changedPathsJSON) { changedPtr in
+                vibearbor_runtime_scan_tailwind_candidates(rootPtr, changedPtr)
+            }
+        }
+        defer {
+            vibearbor_runtime_string_free(rawPtr)
+        }
+
+        guard let rawPtr else {
+            return []
+        }
+        let jsonString = String(cString: rawPtr)
+        guard let data = jsonString.data(using: .utf8),
+              let candidates = try? JSONDecoder().decode([String].self, from: data)
+        else {
+            return []
+        }
+        return candidates
+    }
+
+    func extractNpmTarball(tgzPath: String, destDir: String, isOptional: Bool) -> ArchiveExtractResult {
+        var reportPtr: UnsafeMutablePointer<CChar>?
+        let exitCode = tgzPath.withCString { tgzPtr in
+            destDir.withCString { destPtr in
+                vibearbor_runtime_extract_npm_tgz(
+                    tgzPtr,
+                    destPtr,
+                    isOptional ? 1 : 0,
+                    &reportPtr
+                )
+            }
+        }
+        defer {
+            vibearbor_runtime_string_free(reportPtr)
+        }
+
+        if let reportPtr {
+            let reportString = String(cString: reportPtr)
+            if let data = reportString.data(using: .utf8),
+               let report = try? JSONDecoder().decode(FFIExtractReport.self, from: data)
+            {
+                let rawStatus = report.status ?? Self.fallbackStatus(exitCode: exitCode)
+                let normalizedStatus = rawStatus == "blocked_native" ? "blocked" : rawStatus
+                return ArchiveExtractResult(
+                    status: normalizedStatus,
+                    reason: report.reason,
+                    blockedFiles: report.blockedFiles ?? [],
+                    wasmFiles: report.wasmFiles ?? [],
+                    extractedFileCount: report.extractedFiles ?? report.extractedFileCount ?? 0,
+                    extractedBytes: report.totalBytes ?? report.extractedBytes ?? 0
+                )
+            }
+        }
+
+        return ArchiveExtractResult(
+            status: Self.fallbackStatus(exitCode: exitCode),
+            reason: exitCode == 0 ? nil : "vibearbor_runtime_extract_npm_tgz failed with code \(exitCode)"
+        )
+    }
+
+    static func evictCaches() {
+        vibearbor_runtime_evict_caches()
+    }
+
+    // MARK: - Helpers
+
+    private static func fallbackStatus(exitCode: Int32) -> String {
+        switch exitCode {
+        case 0:
+            return "ok"
+        case 2:
+            return "blocked"
+        default:
+            return "error"
+        }
+    }
+
+    /// Only serializes non-empty fields so Rust's `ResolverOptionsJson` preserves its built-in defaults
+    /// when `JSResolveOptions` leaves arrays empty, and maps `aliases` -> `"alias"`.
+    private static func encodeResolveOptions(_ options: JSResolveOptions) -> String? {
+        var payload: [String: Any] = [:]
+        if !options.conditions.isEmpty {
+            payload["conditions"] = options.conditions
+        }
+        if !options.mainFields.isEmpty {
+            payload["mainFields"] = options.mainFields
+        }
+        if !options.extensions.isEmpty {
+            payload["extensions"] = options.extensions
+        }
+        if let tsconfigPath = options.tsconfigPath, !tsconfigPath.isEmpty {
+            payload["tsconfigPath"] = tsconfigPath
+        }
+        if !options.aliases.isEmpty {
+            payload["alias"] = options.aliases
+        }
+        guard !payload.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8)
+        else {
+            return nil
+        }
+        return json
+    }
+
+    private static func withOptionalCString<R>(
+        _ value: String?,
+        _ body: (UnsafePointer<CChar>?) -> R
+    ) -> R {
+        if let value {
+            return value.withCString { ptr in
+                body(ptr)
+            }
+        }
+        return body(nil)
+    }
+}
+
+private struct FFIResolveResponse: Decodable {
+    let resolved: String?
+    let error: String?
+}
+
+private struct FFIExtractReport: Decodable {
+    let status: String?
+    let reason: String?
+    let blockedFiles: [String]?
+    let wasmFiles: [String]?
+    let extractedFiles: Int?
+    let totalBytes: UInt64?
+    let extractedFileCount: Int?
+    let extractedBytes: UInt64?
+}

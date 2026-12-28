@@ -20,9 +20,58 @@ public struct JSExecutionResult: Sendable, Equatable {
 public final class VibeArborJSRuntime: @unchecked Sendable {
     public static let runtimeVersion = "1.5.0-vibearbor-jsc (Apple JavaScriptCore + SQLite3)"
 
-    public init() {}
+    public let moduleCompiler: any JSModuleCompiling
+    public let archiveExtractor: any PackageArchiveExtracting
+    public let urlSession: URLSession
+
+    public init(
+        moduleCompiler: any JSModuleCompiling = NoOpJSModuleCompiler(),
+        archiveExtractor: any PackageArchiveExtracting = NoOpPackageArchiveExtractor(),
+        urlSession: URLSession = NpmInstaller.makeDefaultURLSession()
+    ) {
+        self.moduleCompiler = moduleCompiler
+        self.archiveExtractor = archiveExtractor
+        self.urlSession = urlSession
+    }
 
     public func execute(argv: [String], cwd: String, env: [String: String]) -> JSExecutionResult {
+        let parsed = parseCommand(argv: argv, cwd: cwd, env: env)
+        switch parsed {
+        case let .syncResult(result):
+            return result
+        case let .packageCommand(subcommand, args, effectiveCwd):
+            if env["VIBEARBOR_OFFLINE_SHIM_ONLY"] == "1" && (subcommand == "install" || subcommand == "i") {
+                let sandboxRoot = env["VIBEARBOR_SANDBOX_ROOT"].flatMap { $0.isEmpty ? nil : $0 } ?? effectiveCwd
+                let sandbox = SandboxPolicy(sandboxRoot: sandboxRoot)
+                let targetDir = args.first(where: { !$0.hasPrefix("-") }) ?? effectiveCwd
+                return runInstall(targetDir: targetDir, cwd: effectiveCwd, env: env, sandbox: sandbox)
+            }
+            return runPackageCommandSync(subcommand: subcommand, args: args, cwd: effectiveCwd, env: env)
+        }
+    }
+
+    public func executeAsync(argv: [String], cwd: String, env: [String: String]) async -> JSExecutionResult {
+        let parsed = parseCommand(argv: argv, cwd: cwd, env: env)
+        switch parsed {
+        case let .syncResult(result):
+            return result
+        case let .packageCommand(subcommand, args, effectiveCwd):
+            if env["VIBEARBOR_OFFLINE_SHIM_ONLY"] == "1" && (subcommand == "install" || subcommand == "i") {
+                let sandboxRoot = env["VIBEARBOR_SANDBOX_ROOT"].flatMap { $0.isEmpty ? nil : $0 } ?? effectiveCwd
+                let sandbox = SandboxPolicy(sandboxRoot: sandboxRoot)
+                let targetDir = args.first(where: { !$0.hasPrefix("-") }) ?? effectiveCwd
+                return runInstall(targetDir: targetDir, cwd: effectiveCwd, env: env, sandbox: sandbox)
+            }
+            return await runPackageCommandAsync(subcommand: subcommand, args: args, cwd: effectiveCwd, env: env)
+        }
+    }
+
+    private enum ParsedExecution {
+        case syncResult(JSExecutionResult)
+        case packageCommand(subcommand: String, args: [String], cwd: String)
+    }
+
+    private func parseCommand(argv: [String], cwd: String, env: [String: String]) -> ParsedExecution {
         let effectiveCwd = cwd.isEmpty ? FileManager.default.currentDirectoryPath : cwd
         let sandboxRoot = env["VIBEARBOR_SANDBOX_ROOT"].flatMap { $0.isEmpty ? nil : $0 } ?? effectiveCwd
         let sandbox = SandboxPolicy(sandboxRoot: sandboxRoot)
@@ -38,40 +87,113 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         }
 
         guard let sub = args.first else {
-            return JSExecutionResult(exitCode: 0, stdout: "\(Self.runtimeVersion)\n", stderr: "")
+            return .syncResult(JSExecutionResult(exitCode: 0, stdout: "\(Self.runtimeVersion)\n", stderr: ""))
         }
 
         switch sub {
         case "--version", "-v":
-            return JSExecutionResult(exitCode: 0, stdout: "\(Self.runtimeVersion)\n", stderr: "")
+            return .syncResult(JSExecutionResult(exitCode: 0, stdout: "\(Self.runtimeVersion)\n", stderr: ""))
         case "eval", "-e":
             let code = args.dropFirst().joined(separator: " ")
-            return runScript(source: code, filename: "<eval>", cwd: effectiveCwd, env: env, sandbox: sandbox)
+            return .syncResult(runScript(source: code, filename: "<eval>", cwd: effectiveCwd, env: env, sandbox: sandbox))
         case "run":
             guard let target = args.dropFirst().first else {
-                return JSExecutionResult(exitCode: 1, stdout: "", stderr: "usage: bun run <file.ts|js>\n")
+                return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "usage: bun run <file.ts|js>\n"))
             }
-            return runFile(path: target, cwd: effectiveCwd, env: env, sandbox: sandbox)
+            return .syncResult(runFile(path: target, cwd: effectiveCwd, env: env, sandbox: sandbox))
         case "test":
-            return runTests(targets: Array(args.dropFirst()), cwd: effectiveCwd, env: env, sandbox: sandbox)
-        case "install", "i":
-            let targetDir = args.dropFirst().first ?? effectiveCwd
-            return runInstall(targetDir: targetDir, cwd: effectiveCwd, env: env, sandbox: sandbox)
+            return .syncResult(runTests(targets: Array(args.dropFirst()), cwd: effectiveCwd, env: env, sandbox: sandbox))
+        case "install", "i", "add", "remove", "rm":
+            let rest = Array(args.dropFirst())
+            if let validationError = validatePackageCommandSandbox(subcommand: sub, args: rest, cwd: effectiveCwd, sandbox: sandbox) {
+                return .syncResult(validationError)
+            }
+            return .packageCommand(subcommand: sub, args: rest, cwd: effectiveCwd)
         case "check":
             guard let target = args.dropFirst().first else {
-                return JSExecutionResult(exitCode: 1, stdout: "", stderr: "usage: bun check <file.ts|js>\n")
+                return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "usage: bun check <file.ts|js>\n"))
             }
-            return runCheck(path: target, cwd: effectiveCwd, sandbox: sandbox)
+            return .syncResult(runCheck(path: target, cwd: effectiveCwd, sandbox: sandbox))
         default:
             if invokedAsNode || sub.hasSuffix(".ts") || sub.hasSuffix(".js") || sub.hasSuffix(".mts") || sub.hasSuffix(".mjs") {
-                return runFile(path: sub, cwd: effectiveCwd, env: env, sandbox: sandbox)
+                return .syncResult(runFile(path: sub, cwd: effectiveCwd, env: env, sandbox: sandbox))
             }
-            return JSExecutionResult(
+            return .syncResult(JSExecutionResult(
                 exitCode: 1,
                 stdout: "",
                 stderr: "bun: unsupported subcommand '\(sub)'\n"
-            )
+            ))
         }
+    }
+
+    private func validatePackageCommandSandbox(
+        subcommand: String,
+        args: [String],
+        cwd: String,
+        sandbox: SandboxPolicy
+    ) -> JSExecutionResult? {
+        if case let .failure(err) = sandbox.resolvePath(cwd, relativeTo: cwd) {
+            return JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n")
+        }
+        var effectiveDir = cwd
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            if arg == "--cwd", i + 1 < args.count {
+                switch sandbox.resolvePath(args[i + 1], relativeTo: cwd) {
+                case let .success(safe):
+                    effectiveDir = safe
+                case let .failure(err):
+                    return JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n")
+                }
+                i += 2
+                continue
+            }
+            if arg.hasPrefix("--cwd=") {
+                let dir = String(arg.dropFirst("--cwd=".count))
+                switch sandbox.resolvePath(dir, relativeTo: cwd) {
+                case let .success(safe):
+                    effectiveDir = safe
+                case let .failure(err):
+                    return JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n")
+                }
+            } else if (subcommand == "install" || subcommand == "i"), !arg.hasPrefix("-") {
+                if case let .failure(err) = sandbox.resolvePath(arg, relativeTo: effectiveDir) {
+                    return JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n")
+                }
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    private func runPackageCommandAsync(
+        subcommand: String,
+        args: [String],
+        cwd: String,
+        env: [String: String]
+    ) async -> JSExecutionResult {
+        let installer = NpmInstaller(urlSession: urlSession, archiveExtractor: archiveExtractor)
+        return await installer.executeCLI(subcommand: subcommand, args: args, cwd: cwd, env: env)
+    }
+
+    private func runPackageCommandSync(
+        subcommand: String,
+        args: [String],
+        cwd: String,
+        env: [String: String]
+    ) -> JSExecutionResult {
+        final class ResultBox: @unchecked Sendable {
+            var value = JSExecutionResult(exitCode: 1, stdout: "", stderr: "package command cancelled\n")
+        }
+        let box = ResultBox()
+        let semaphore = DispatchSemaphore(value: 0)
+        Task.detached { [self] in
+            box.value = await self.runPackageCommandAsync(subcommand: subcommand, args: args, cwd: cwd, env: env)
+            semaphore.signal()
+        }
+        semaphore.wait()
+        return box.value
     }
 
     // MARK: - Subcommands

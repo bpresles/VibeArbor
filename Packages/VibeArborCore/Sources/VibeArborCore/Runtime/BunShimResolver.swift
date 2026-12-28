@@ -152,8 +152,9 @@ public enum BunShimResolver {
         if blockedExtensions.contains(where: { lower.hasSuffix($0) }) {
             return true
         }
-        // Also catch versioned shared libraries such as `libfoo.so.1`
-        if lower.contains(".so.") {
+        // Also catch versioned shared libraries such as `libfoo.so.1` or `libfoo.so.1.2`
+        // while allowing JS/TS files or packages like `foo.so.js`.
+        if lower.range(of: #"\.so(\.[0-9]+)+$"#, options: .regularExpression) != nil {
             return true
         }
         return false
@@ -166,5 +167,153 @@ public enum BunShimResolver {
         executable native code (.node/.dylib/.so/.dll) at runtime. Replace with a pure-JS/WASM/WASI package \
         (executed in WASIHost) or use built-in 'bun:sqlite'.
         """
+    }
+
+    /// Returns `true` when an optional/platform package targets a host OS, CPU, or libc incompatible with `vibearbor-ios` (iOS arm64).
+    public static func isPlatformOptionalNativePackage(
+        _ name: String,
+        os: [String]? = nil,
+        cpu: [String]? = nil,
+        libc: [String]? = nil
+    ) -> Bool {
+        let lowerName = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        // Never filter out explicit WASM builds.
+        if !isExplicitWasmPackage(lowerName) {
+            if lowerName == "fsevents" {
+                return true
+            }
+            if lowerName.hasPrefix("@tailwindcss/oxide-")
+                || lowerName.hasPrefix("@rolldown/binding-")
+                || lowerName.hasPrefix("@esbuild/")
+                || lowerName.hasPrefix("lightningcss-")
+                || lowerName.hasPrefix("@rollup/rollup-")
+                || lowerName.hasPrefix("@remotion/compositor-")
+                || lowerName.hasPrefix("@swc/core-")
+                || lowerName.hasPrefix("@biomejs/cli-")
+                || lowerName.hasPrefix("@parcel/watcher-")
+                || lowerName.hasPrefix("@img/sharp-")
+                || lowerName.hasPrefix("@img/sharp-libvips-")
+            {
+                return true
+            }
+            if lowerName.hasPrefix("esbuild-") && containsPlatformToken(lowerName) {
+                return true
+            }
+        }
+
+        if let os, !os.isEmpty {
+            if isConstraintIncompatible(os, target: "ios") {
+                return true
+            }
+        }
+        if let cpu, !cpu.isEmpty {
+            if isConstraintIncompatible(cpu, target: "arm64") {
+                return true
+            }
+        }
+        if let libc, !libc.isEmpty {
+            // iPadOS does not use glibc or musl native addons.
+            let positives = libc.filter { !$0.hasPrefix("!") }
+            if !positives.isEmpty {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Classifies packages that are shimmed at build time or skipped cleanly on iPadOS instead of downloading desktop native binaries.
+    /// Returns `(skipped: false, reason)` when handled by a VibeArbor shim/oxc compiler, or `(skipped: true, reason)` when omitted.
+    public static func isBuildTimeShimmedOrSkippedPackage(_ name: String) -> (skipped: Bool, reason: String)? {
+        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch lower {
+        case "esbuild":
+            return (
+                skipped: false,
+                reason: rewriteTable["esbuild"]?.reason
+                    ?? "Native esbuild is shimmed to VibeArbor oxc / esbuild-wasm."
+            )
+        case "rolldown":
+            return (
+                skipped: false,
+                reason: "Native rolldown bundler is shimmed to VibeArbor's built-in oxc module compiler and prebundler."
+            )
+        case "rollup":
+            return (
+                skipped: false,
+                reason: "Rollup native bindings are shimmed to VibeArbor oxc / @rollup/wasm-node."
+            )
+        case "lightningcss":
+            return (
+                skipped: false,
+                reason: rewriteTable["lightningcss"]?.reason
+                    ?? "Native lightningcss is shimmed to VibeArbor CSS / lightningcss-wasm."
+            )
+        case "@swc/core":
+            return (
+                skipped: false,
+                reason: rewriteTable["@swc/core"]?.reason
+                    ?? "Native @swc/core is shimmed to @swc/wasm via WASIHost."
+            )
+        case "@biomejs/biome":
+            return (
+                skipped: false,
+                reason: rewriteTable["@biomejs/biome"]?.reason
+                    ?? "Native @biomejs/biome is shimmed to @biomejs/wasm-nodejs."
+            )
+        case "@tailwindcss/oxide":
+            return (
+                skipped: true,
+                reason: "Native @tailwindcss/oxide scanner is skipped on iPadOS; VibeArbor uses its built-in Rust oxc Tailwind candidate scanner and pure-JS Tailwind v4 compiler."
+            )
+        case "fsevents":
+            return (
+                skipped: true,
+                reason: "macOS fsevents native file watcher is skipped on iPadOS; VibeArbor uses its built-in APFS watcher."
+            )
+        case "@playwright/test", "playwright", "puppeteer", "chromium":
+            return (
+                skipped: true,
+                reason: "Headless desktop browser binary '\(name)' is skipped on iPadOS (App Store Guideline 2.5.2); use VibeArbor's embedded WKWebView BrowserPane."
+            )
+        case "sharp", "ffmpeg-static":
+            return (
+                skipped: true,
+                reason: "Native desktop binary package '\(name)' is skipped on iPadOS (App Store Guideline 2.5.2)."
+            )
+        default:
+            if lower.hasPrefix("@remotion/compositor-") {
+                return (
+                    skipped: true,
+                    reason: "Remotion native compositor binary '\(name)' is skipped on iPadOS (App Store Guideline 2.5.2)."
+                )
+            }
+            return nil
+        }
+    }
+
+    private static func isExplicitWasmPackage(_ lowerName: String) -> Bool {
+        lowerName.contains("-wasm") || lowerName.contains("wasm-") || lowerName.hasSuffix("/wasm")
+    }
+
+    private static func containsPlatformToken(_ lowerName: String) -> Bool {
+        let tokens = [
+            "darwin", "linux", "win32", "freebsd", "openbsd", "netbsd", "sunos", "android",
+            "arm64", "x64", "ia32", "ppc64", "s390x", "riscv64", "mips",
+        ]
+        return tokens.contains { lowerName.contains($0) }
+    }
+
+    private static func isConstraintIncompatible(_ values: [String], target: String) -> Bool {
+        let normalized = values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        if normalized.contains("!\(target)") {
+            return true
+        }
+        let positives = normalized.filter { !$0.hasPrefix("!") && !$0.isEmpty }
+        if !positives.isEmpty && !positives.contains(target) {
+            return true
+        }
+        return false
     }
 }

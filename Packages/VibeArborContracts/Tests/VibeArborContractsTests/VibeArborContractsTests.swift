@@ -804,4 +804,113 @@ struct VibeArborContractsTests {
         )
         #expect(try JSONDecoder().decode(SceneSyncEvent.self, from: JSONEncoder().encode(event)) == event)
     }
+
+    @Test("DevRuntimeDTOs Codable round-trips and M8 XPC interfaces")
+    func devRuntimeDTOsAndM8XPCInterfaces() throws {
+        #expect(JSTransformMode.browserESM.rawValue == "browser_esm")
+        #expect(JSTransformMode.workerCJS.rawValue == "worker_cjs")
+        #expect(JSTransformMode.check.rawValue == "check")
+        #expect(JSTransformMode.svgr.rawValue == "svgr")
+
+        let transformOutput = JSTransformOutput(
+            exitCode: 0,
+            code: "export const x = 1;",
+            sourceMap: #"{"version":3}"#,
+            error: nil,
+            exportsJSON: #"["x"]"#
+        )
+        #expect(try JSONDecoder().decode(JSTransformOutput.self, from: JSONEncoder().encode(transformOutput)) == transformOutput)
+
+        let resolveOptions = JSResolveOptions(
+            conditions: ["browser", "import"],
+            mainFields: ["browser", "module", "main"],
+            extensions: [".ts", ".tsx", ".js"],
+            tsconfigPath: "/repo/tsconfig.json",
+            aliases: ["@": "/repo/src"]
+        )
+        #expect(try JSONDecoder().decode(JSResolveOptions.self, from: JSONEncoder().encode(resolveOptions)) == resolveOptions)
+
+        let prebundleOptions = PrebundleOptions(
+            entryPoints: ["react", "react-dom/client"],
+            projectRoot: "/repo",
+            outDir: "/repo/node_modules/.vite/deps",
+            aliases: ["@": "/repo/src"],
+            defines: ["process.env.NODE_ENV": "\"development\""]
+        )
+        #expect(try JSONDecoder().decode(PrebundleOptions.self, from: JSONEncoder().encode(prebundleOptions)) == prebundleOptions)
+
+        let prebundleReport = PrebundleReport(
+            exitCode: 0,
+            bundledFiles: ["react.js", "chunk-shared.js"],
+            depHash: "abc123",
+            metadataJSON: #"{"optimized":{}}"#,
+            warnings: []
+        )
+        #expect(try JSONDecoder().decode(PrebundleReport.self, from: JSONEncoder().encode(prebundleReport)) == prebundleReport)
+
+        let archiveResult = ArchiveExtractResult(
+            status: "ok",
+            reason: nil,
+            blockedFiles: [],
+            wasmFiles: ["pkg/wasm.wasm"],
+            extractedFileCount: 12,
+            extractedBytes: 4096
+        )
+        #expect(try JSONDecoder().decode(ArchiveExtractResult.self, from: JSONEncoder().encode(archiveResult)) == archiveResult)
+
+        let devConfig = DevServerConfig(
+            rootPath: "/repo/frontend",
+            port: 5173,
+            allowLAN: true,
+            publicDir: "public",
+            entryHTML: "index.html",
+            workspaceRoots: ["/repo"],
+            aliases: ["@": "/repo/frontend/src"],
+            defines: ["__DEV__": "true"],
+            proxyRules: [DevServerProxyRule(prefix: "/api", target: "http://127.0.0.1:8787")]
+        )
+        #expect(try JSONDecoder().decode(DevServerConfig.self, from: JSONEncoder().encode(devConfig)) == devConfig)
+
+        let devStatus = DevServerStatus(
+            running: true,
+            port: 5173,
+            allowLAN: true,
+            rootPath: "/repo/frontend",
+            urlString: "http://127.0.0.1:5173",
+            lanURLString: "http://192.168.1.25:5173",
+            lastError: nil,
+            hmrClientCount: 2,
+            updatedAtMs: 1_766_930_000_000
+        )
+        #expect(try JSONDecoder().decode(DevServerStatus.self, from: JSONEncoder().encode(devStatus)) == devStatus)
+
+        let installSummary = InstallSummary(
+            installedCount: 12,
+            reusedFromCacheCount: 4,
+            shimmedPackages: ["esbuild"],
+            skippedOptionalPackages: ["fsevents"],
+            skippedLifecycleScriptCount: 2,
+            warnings: ["Skipped 2 lifecycle script(s)"],
+            lockfilePath: "/repo/vibearbor.lock.json"
+        )
+        #expect(try JSONDecoder().decode(InstallSummary.self, from: JSONEncoder().encode(installSummary)) == installSummary)
+
+        let workerInterface = makeBunWorkerXPCInterface()
+        let runWithIDSelector = #selector(BunWorkerXPCProtocol.runCommandWithID(commandID:argv:cwd:env:reply:))
+        let runWithIDArgvClasses = workerInterface.classes(for: runWithIDSelector, argumentIndex: 1, ofReply: false)
+        #expect(runWithIDArgvClasses.contains { ($0 as? AnyClass) === NSArray.self })
+        #expect(runWithIDArgvClasses.contains { ($0 as? AnyClass) === NSString.self })
+        let runWithIDEnvClasses = workerInterface.classes(for: runWithIDSelector, argumentIndex: 3, ofReply: false)
+        #expect(runWithIDEnvClasses.contains { ($0 as? AnyClass) === NSDictionary.self })
+        #expect(runWithIDEnvClasses.contains { ($0 as? AnyClass) === NSString.self })
+
+        let notifySelector = #selector(BunWorkerXPCProtocol.notifyFilesChanged(paths:reply:))
+        let notifyClasses = workerInterface.classes(for: notifySelector, argumentIndex: 0, ofReply: false)
+        #expect(notifyClasses.contains { ($0 as? AnyClass) === NSArray.self })
+        #expect(notifyClasses.contains { ($0 as? AnyClass) === NSString.self })
+
+        let clientInterface = makeBunWorkerClientXPCInterface()
+        #expect(protocol_isEqual(clientInterface.protocol, BunWorkerClientXPCProtocol.self))
+        #expect(NSStringFromProtocol(clientInterface.protocol) == "VABunWorkerClientXPCProtocol")
+    }
 }
