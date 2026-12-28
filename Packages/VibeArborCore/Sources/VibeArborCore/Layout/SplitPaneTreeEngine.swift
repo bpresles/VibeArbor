@@ -322,6 +322,8 @@ public struct SplitPaneTreeEngine: Sendable {
         filePath: String? = nil,
         urlString: String? = nil,
         pageSlug: String? = nil,
+        paneID: UUID = UUID(),
+        allowLAN: Bool = false,
         background: Bool = false
     ) -> (state: WorkspaceLayoutState, paneID: UUID) {
         if kind != .browser {
@@ -347,11 +349,13 @@ public struct SplitPaneTreeEngine: Sendable {
         }
 
         let pane = PaneDescriptor(
+            id: paneID,
             kind: kind,
             title: title,
             filePath: filePath,
             urlString: urlString,
-            pageSlug: pageSlug
+            pageSlug: pageSlug,
+            allowLAN: allowLAN
         )
         let tab = WorkspaceTabState(
             title: title,

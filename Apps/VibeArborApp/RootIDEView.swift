@@ -105,6 +105,7 @@ struct RootIDEView: View {
     @State private var llmProviders: [LLMProviderConfig] = []
     @State private var selectedProviderID: UUID?
     @State private var isShowingPaywallSheet: Bool = false
+    @State private var isShowingCommandPalette: Bool = false
     @State private var isExportingWorkspace: Bool = false
     @State private var exportedArchiveItem: ExportedArchiveItem?
     @State private var alertMessage: String?
@@ -189,6 +190,9 @@ struct RootIDEView: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
+        .background {
+            keyboardShortcutsView
+        }
         .task {
             entitlementGate.startTransactionListener()
             await entitlementGate.refreshAll()
@@ -198,6 +202,7 @@ struct RootIDEView: View {
                 || launchArgs.contains("--auto-m2-smoke")
                 || launchArgs.contains("--auto-m3-smoke")
                 || launchArgs.contains("--auto-m4-smoke")
+                || launchArgs.contains("--auto-m5-smoke")
             if !isAutomatedSmoke && !launchArgs.contains("--debug-force-readonly") && entitlementGate.isReadOnly {
                 entitlementGate.setDebugOverrideStatus(.lifetimeUnlocked)
             }
@@ -213,6 +218,7 @@ struct RootIDEView: View {
             await runAutoM2SmokeIfRequested()
             await runAutoM3SmokeIfRequested()
             await runAutoM4SmokeIfRequested()
+            await runAutoM5SmokeIfRequested()
             #endif
         }
         .onChange(of: scenePhase) { _, newPhase in
@@ -280,6 +286,17 @@ struct RootIDEView: View {
                 }
             )
         }
+        .sheet(isPresented: $isShowingCommandPalette) {
+            CommandPaletteView(
+                items: Self.makeCommandPaletteItems(),
+                onSelect: { item in
+                    handleCommandPaletteSelection(item)
+                },
+                onDismiss: {
+                    isShowingCommandPalette = false
+                }
+            )
+        }
         .sheet(item: $exportedArchiveItem) { item in
             ExportArchiveSheet(archiveURL: item.url)
         }
@@ -339,6 +356,7 @@ struct RootIDEView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(destination.rawValue)
                 }
             }
             .padding(.horizontal, 10)
@@ -384,11 +402,12 @@ struct RootIDEView: View {
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
-                    openExternalPreviewWindow()
+                    isShowingCommandPalette = true
                 } label: {
-                    Label("Open External Preview Window", systemImage: "rectangle.badge.plus")
+                    Label("Command Palette", systemImage: "magnifyingglass")
                 }
-                .help("Open External Preview Window")
+                .help("Command Palette (⌘K)")
+                .accessibilityLabel("Command Palette")
 
                 #if DEBUG
                 Menu {
@@ -430,6 +449,9 @@ struct RootIDEView: View {
                         systemImage: entitlementGate.isReadOnly ? "crown" : "checkmark.seal.fill"
                     )
                 }
+                .accessibilityLabel(
+                    entitlementGate.isReadOnly ? "VibeArbor Pro" : entitlementGate.status.badgeText
+                )
                 #else
                 Button {
                     isShowingPaywallSheet = true
@@ -439,6 +461,9 @@ struct RootIDEView: View {
                         systemImage: entitlementGate.isReadOnly ? "crown" : "checkmark.seal.fill"
                     )
                 }
+                .accessibilityLabel(
+                    entitlementGate.isReadOnly ? "VibeArbor Pro" : entitlementGate.status.badgeText
+                )
                 #endif
             }
         }
@@ -478,7 +503,7 @@ struct RootIDEView: View {
     }
 
     private var isTerminalVisible: Bool {
-        selectedSection == .terminal || (selectedSection == .agent && acpOrchestrator.mode == .terminalTUI)
+        selectedSection == .terminal
     }
 
     @ViewBuilder
@@ -498,7 +523,7 @@ struct RootIDEView: View {
 
         case .agent:
             gatedChatPaneView {
-                Color.clear
+                gatedTerminalPaneView(title: "Oh My Pi TUI · \(selectedWorkspaceTitle)")
             }
 
         case .orchestration:
@@ -512,6 +537,7 @@ struct RootIDEView: View {
                 ),
                 activeActivity: backgroundRunGuardian.latestActivitySnapshot,
                 isReadOnly: entitlementGate.isReadOnly,
+                showInlineReadOnlyNotice: false,
                 onSuspendIdleServers: {
                     guard entitlementGate.canMutate else { return }
                     Task {
@@ -612,7 +638,7 @@ struct RootIDEView: View {
 
         case .chatACP:
             gatedChatPaneView {
-                EmptyView()
+                gatedTerminalPaneView(title: "Oh My Pi TUI · \(selectedWorkspaceTitle)")
             }
 
         case .editor:
@@ -628,6 +654,7 @@ struct RootIDEView: View {
                 title: descriptor.title,
                 initialURLString: descriptor.urlString ?? currentLoopbackURL?.absoluteString ?? defaultDetectedPreviewURLString,
                 detectedPorts: detectedPorts,
+                allowLAN: descriptor.allowLAN,
                 browserBridge: browserBridge
             )
 
@@ -1198,6 +1225,13 @@ struct RootIDEView: View {
                     return output
                 }
                 return (1, "", "Bun worker command failed.\n")
+            },
+            sshKeygenHandler: { [sshKeyManager, entitlementGate] argv, _, _ in
+                await Self.handleSSHKeygenCLI(
+                    argv: argv,
+                    sshKeyManager: sshKeyManager,
+                    entitlementGate: entitlementGate
+                )
             }
         )
 
@@ -1507,10 +1541,14 @@ struct RootIDEView: View {
             throw ReadOnlyMutationError.blocked(Self.readOnlyMutationMessage)
         }
 
+        let sshKey = (try? sshKeyManager.listKeys())?.first
+        let pem = sshKey.flatMap { try? sshKeyManager.loadPrivateKeyPEM(for: $0.id) }
         let token = try account.flatMap { try forgeAccountStore.loadToken(for: $0) }
         let fetchResult = try await gitWorkerHost.runGitCLI(
             argv: ["fetch", "origin", pullRequest.sourceBranch],
             cwd: repoPath,
+            sshPrivateKeyPEM: pem,
+            sshPublicKey: sshKey?.publicKeyOpenSSH,
             httpsUsername: account?.username,
             httpsToken: token
         )
@@ -1819,9 +1857,20 @@ struct RootIDEView: View {
                         urlString: urlArg,
                         allowLAN: allowLAN
                     )
+                    let mounted = SplitPaneTreeEngine.openSidebarPane(
+                        in: workspaceLayout,
+                        kind: .browser,
+                        title: summary.title,
+                        urlString: summary.currentURL,
+                        paneID: summary.paneID,
+                        allowLAN: allowLAN,
+                        background: false
+                    )
+                    workspaceLayout = mounted.state
+                    focusedPaneID = mounted.paneID
                     return ShellExecutionResult(
                         exitCode: 0,
-                        stdout: "Opened browser pane \(summary.paneID.uuidString) -> \(summary.currentURL ?? urlArg)\n",
+                        stdout: "Opened browser pane \(mounted.paneID.uuidString) -> \(summary.currentURL ?? urlArg)\n",
                         stderr: "",
                         updatedCwd: cwd
                     )
@@ -3176,6 +3225,27 @@ struct RootIDEView: View {
         await M4SmokeRunner.runIfRequested(context: context)
     }
 
+    // MARK: - M5 Automated Simulator Smoke Hook
+
+    private func runAutoM5SmokeIfRequested() async {
+        let context = M5SmokeContext(
+            appGroupContainer: appGroupContainer,
+            entitlementGate: entitlementGate,
+            internalCLIRouter: internalCLIRouter,
+            commandPaletteItems: Self.makeCommandPaletteItems(),
+            getWorkspaceLayout: {
+                workspaceLayout
+            },
+            setSelectedSection: { destination in
+                selectedSection = destination
+            },
+            setActiveSmokeStatus: { status in
+                activeSmokeStatus = status
+            }
+        )
+        await M5SmokeRunner.runIfRequested(context: context)
+    }
+
     private enum SmokeFailure: LocalizedError {
         case step(String)
         var errorDescription: String? {
@@ -3184,6 +3254,343 @@ struct RootIDEView: View {
         }
     }
     #endif
+
+    // MARK: - Magic Keyboard Shortcuts & Command Palette
+
+    private static let numberedShortcutSections: [SectionDestination] = [
+        .workspace,
+        .agent,
+        .orchestration,
+        .terminal,
+        .editor,
+        .changes,
+        .browser,
+        .pages,
+        .settings,
+    ]
+
+    private var keyboardShortcutsView: some View {
+        let modalActive = isShowingCommandPalette || isShowingPaywallSheet
+        return ZStack {
+            Button("Command Palette") {
+                isShowingCommandPalette.toggle()
+            }
+            .keyboardShortcut("k", modifiers: .command)
+            .disabled(isShowingPaywallSheet)
+
+            Button("New Tab") {
+                openNewWorkspaceTerminalTab()
+            }
+            .keyboardShortcut("t", modifiers: .command)
+            .disabled(modalActive)
+
+            Button("Split Right") {
+                splitFocusedWorkspacePane(direction: .right)
+            }
+            .keyboardShortcut("d", modifiers: .command)
+            .disabled(modalActive)
+
+            Button("Split Down") {
+                splitFocusedWorkspacePane(direction: .down)
+            }
+            .keyboardShortcut("d", modifiers: [.command, .shift])
+            .disabled(modalActive)
+
+            Button("Toggle Right Sidebar") {
+                toggleWorkspaceSidebar()
+            }
+            .keyboardShortcut("b", modifiers: .command)
+            .disabled(modalActive)
+
+            ForEach(Array(Self.numberedShortcutSections.enumerated()), id: \.offset) { index, destination in
+                Button(destination.rawValue) {
+                    selectedSection = destination
+                }
+                .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
+                .disabled(modalActive)
+            }
+
+            Button("Settings") {
+                selectedSection = .settings
+            }
+            .keyboardShortcut(",", modifiers: .command)
+            .disabled(modalActive)
+        }
+        .opacity(0)
+        .frame(width: 0, height: 0)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private static func handleSSHKeygenCLI(
+        argv: [String],
+        sshKeyManager: SSHKeyManager,
+        entitlementGate: EntitlementGate
+    ) async -> (exitCode: Int32, stdout: String, stderr: String) {
+        let first = argv.first?.lowercased() ?? ""
+        if first == "-h" || first == "--help" || first == "help" {
+            let usage = """
+            usage: ssh-keygen [-t ed25519|ecdsa] [-C <label>]
+                   ssh-keygen -l | list
+            Generates or lists Keychain-backed SSH keys inside VibeArbor (private keys never touch disk).
+
+            """
+            return (0, usage, "")
+        }
+
+        if first == "-l" || first == "list" {
+            do {
+                let keys = try sshKeyManager.listKeys()
+                if keys.isEmpty {
+                    return (0, "No SSH keys stored in Keychain. Run `ssh-keygen -t ed25519 -C <label>`.\n", "")
+                }
+                let lines = keys.map {
+                    "\($0.algorithm.rawValue) \($0.fingerprintSHA256) \($0.label)\n\($0.publicKeyOpenSSH)"
+                }
+                return (0, lines.joined(separator: "\n\n") + "\n", "")
+            } catch {
+                return (1, "", "Failed to list SSH keys: \(error.localizedDescription)\n")
+            }
+        }
+
+        let canMutate = await MainActor.run { entitlementGate.canMutate }
+        guard canMutate else {
+            return (1, "", Self.readOnlyMutationMessage)
+        }
+
+        var algorithm: SSHKeyAlgorithm = .ed25519
+        var label = "vibearbor-ipad"
+        var index = 0
+        while index < argv.count {
+            let arg = argv[index]
+            switch arg {
+            case "-t":
+                guard index + 1 < argv.count else {
+                    return (2, "", "ssh-keygen: option requires an argument -- t\n")
+                }
+                let algRaw = argv[index + 1].lowercased()
+                switch algRaw {
+                case "ed25519":
+                    algorithm = .ed25519
+                case "ecdsa", "ecdsa-sha2-nistp256", "p256":
+                    algorithm = .ecdsaP256
+                default:
+                    return (2, "", "ssh-keygen: unsupported key type '\(argv[index + 1])' (use ed25519 or ecdsa)\n")
+                }
+                index += 2
+            case "-C":
+                guard index + 1 < argv.count else {
+                    return (2, "", "ssh-keygen: option requires an argument -- C\n")
+                }
+                label = argv[index + 1]
+                index += 2
+            case "-f":
+                return (2, "", "ssh-keygen: -f is unsupported; private keys are stored strictly in the iPadOS Keychain.\n")
+            default:
+                index += 1
+            }
+        }
+
+        do {
+            let metadata = try sshKeyManager.generateKey(label: label, algorithm: algorithm)
+            let out = """
+            Generated \(metadata.algorithm.rawValue) key stored securely in iPadOS Keychain.
+            Label: \(metadata.label)
+            Fingerprint: \(metadata.fingerprintSHA256)
+            Public key (add to GitHub/GitLab SSH keys):
+            \(metadata.publicKeyOpenSSH)
+
+            """
+            return (0, out, "")
+        } catch {
+            return (1, "", "ssh-keygen failed: \(error.localizedDescription)\n")
+        }
+    }
+
+    private func openNewWorkspaceTerminalTab() {
+        selectedSection = .workspace
+        let newPane = makePaneDescriptor(for: .terminal)
+        let result = SplitPaneTreeEngine.newTab(
+            in: workspaceLayout,
+            pane: newPane,
+            title: "Terminal",
+            inSidebar: false
+        )
+        workspaceLayout = result.state
+        focusedPaneID = newPane.id
+    }
+
+    private func splitFocusedWorkspacePane(direction: SplitInsertionDirection) {
+        selectedSection = .workspace
+        let newPane = makePaneDescriptor(for: .terminal)
+        let activeMainTab = workspaceLayout.tabs.first(where: { $0.id == workspaceLayout.activeTabID })
+            ?? workspaceLayout.tabs.first
+        let targetID: UUID? = {
+            if let focusedPaneID, SplitPaneTreeEngine.findPane(in: workspaceLayout, paneID: focusedPaneID) != nil {
+                return focusedPaneID
+            }
+            return activeMainTab?.panes.first?.id ?? SplitPaneTreeEngine.allPanes(in: workspaceLayout).first?.id
+        }()
+
+        if let targetID {
+            workspaceLayout = SplitPaneTreeEngine.split(
+                in: workspaceLayout,
+                paneID: targetID,
+                direction: direction,
+                newPane: newPane
+            )
+        } else {
+            let result = SplitPaneTreeEngine.newTab(
+                in: workspaceLayout,
+                pane: newPane,
+                title: "Terminal",
+                inSidebar: false
+            )
+            workspaceLayout = result.state
+        }
+        focusedPaneID = newPane.id
+    }
+
+    private func toggleWorkspaceSidebar() {
+        selectedSection = .workspace
+        workspaceLayout = SplitPaneTreeEngine.setSidebar(
+            in: workspaceLayout,
+            open: !workspaceLayout.sidebar.open
+        )
+    }
+
+    private static func sectionCommandID(for destination: SectionDestination) -> String {
+        switch destination {
+        case .workspace: return "section.workspace"
+        case .agent: return "section.agent"
+        case .orchestration: return "section.orchestration"
+        case .terminal: return "section.terminal"
+        case .editor: return "section.editor"
+        case .changes: return "section.changes"
+        case .browser: return "section.browser"
+        case .pages: return "section.pages"
+        case .settings: return "section.settings"
+        #if DEBUG
+        case .diagnostics: return "section.diagnostics"
+        #endif
+        }
+    }
+
+    static func makeCommandPaletteItems() -> [CommandPaletteItem] {
+        var items: [CommandPaletteItem] = Self.numberedShortcutSections.enumerated().map { index, destination in
+            let shortcut = "⌘\(index + 1)"
+            return CommandPaletteItem(
+                id: sectionCommandID(for: destination),
+                title: destination.rawValue,
+                subtitle: "Switch to \(destination.rawValue) (\(shortcut))",
+                category: "IDE Sections",
+                systemImage: destination.systemImage,
+                shortcutHint: shortcut
+            )
+        }
+
+        #if DEBUG
+        items.append(
+            CommandPaletteItem(
+                id: sectionCommandID(for: .diagnostics),
+                title: SectionDestination.diagnostics.rawValue,
+                subtitle: "Switch to Diagnostics",
+                category: "IDE Sections",
+                systemImage: SectionDestination.diagnostics.systemImage,
+                shortcutHint: nil
+            )
+        )
+        #endif
+
+        items.append(contentsOf: [
+            CommandPaletteItem(
+                id: "workspace.newTab",
+                title: "New Tab",
+                subtitle: "Open a new Terminal tab in Workspace (Split) (⌘T)",
+                category: "Workspace",
+                systemImage: "plus.square",
+                shortcutHint: "⌘T"
+            ),
+            CommandPaletteItem(
+                id: "workspace.splitRight",
+                title: "Split Right",
+                subtitle: "Split the focused workspace pane to the right (⌘D)",
+                category: "Workspace",
+                systemImage: "rectangle.split.2x1",
+                shortcutHint: "⌘D"
+            ),
+            CommandPaletteItem(
+                id: "workspace.splitDown",
+                title: "Split Down",
+                subtitle: "Split the focused workspace pane downward (⌘⇧D)",
+                category: "Workspace",
+                systemImage: "rectangle.split.1x2",
+                shortcutHint: "⌘⇧D"
+            ),
+            CommandPaletteItem(
+                id: "workspace.toggleSidebar",
+                title: "Toggle Right Sidebar",
+                subtitle: "Show or hide the workspace right sidebar (⌘B)",
+                category: "Workspace",
+                systemImage: "sidebar.right",
+                shortcutHint: "⌘B"
+            ),
+            CommandPaletteItem(
+                id: "workspace.externalPreview",
+                title: "Open External Preview Window",
+                subtitle: "Open a dedicated multi-window browser preview scene",
+                category: "Workspace",
+                systemImage: "rectangle.badge.plus",
+                shortcutHint: nil
+            ),
+            CommandPaletteItem(
+                id: "workspace.exportZip",
+                title: "Export ZIP",
+                subtitle: "Archive and export the active workspace as a ZIP file",
+                category: "Workspace",
+                systemImage: "square.and.arrow.up",
+                shortcutHint: nil
+            ),
+            CommandPaletteItem(
+                id: "app.paywall",
+                title: "VibeArbor Pro / Paywall",
+                subtitle: "View VibeArbor Pro trial, subscription, and lifetime unlock options",
+                category: "Pro",
+                systemImage: "crown.fill",
+                shortcutHint: nil
+            ),
+        ])
+
+        return items
+    }
+
+    private func handleCommandPaletteSelection(_ item: CommandPaletteItem) {
+        isShowingCommandPalette = false
+
+        if let matchedDestination = SectionDestination.allCases.first(where: { Self.sectionCommandID(for: $0) == item.id }) {
+            selectedSection = matchedDestination
+            return
+        }
+
+        switch item.id {
+        case "workspace.newTab":
+            openNewWorkspaceTerminalTab()
+        case "workspace.splitRight":
+            splitFocusedWorkspacePane(direction: .right)
+        case "workspace.splitDown":
+            splitFocusedWorkspacePane(direction: .down)
+        case "workspace.toggleSidebar":
+            toggleWorkspaceSidebar()
+        case "workspace.externalPreview":
+            openExternalPreviewWindow()
+        case "workspace.exportZip":
+            Task { await exportCurrentWorkspace() }
+        case "app.paywall":
+            isShowingPaywallSheet = true
+        default:
+            break
+        }
+    }
 }
 
 private struct ExportedArchiveItem: Identifiable {

@@ -45,7 +45,9 @@ public struct TerminalPaneView: View {
                     onCwdChanged(updatedCwd)
                 },
                 onControlStateChanged: { active in
-                    controlActive = active
+                    if controlActive != active {
+                        controlActive = active
+                    }
                 }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -292,6 +294,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                 let bg = UIColor(red: 0.04, green: 0.05, blue: 0.07, alpha: 1.0)
                 let fg = UIColor(red: 0.93, green: 0.95, blue: 0.98, alpha: 1.0)
                 view.overrideUserInterfaceStyle = .dark
+                view.keyboardAppearance = .dark
                 view.backgroundColor = bg
                 view.nativeBackgroundColor = bg
                 view.nativeForegroundColor = fg
@@ -300,6 +303,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             } else {
                 let fg = UIColor(red: 0.10, green: 0.12, blue: 0.16, alpha: 1.0)
                 view.overrideUserInterfaceStyle = .light
+                view.keyboardAppearance = .light
                 view.backgroundColor = UIColor.white
                 view.nativeBackgroundColor = UIColor.white
                 view.nativeForegroundColor = fg
@@ -711,5 +715,15 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
     }
 }
 
-private final class TerminalHostView: TerminalView {}
+private final class TerminalHostView: TerminalView {
+    var inlinePredictionType: UITextInlinePredictionType {
+        get { .no }
+        set {}
+    }
+
+    var writingToolsBehavior: UIWritingToolsBehavior {
+        get { .none }
+        set {}
+    }
+}
 #endif

@@ -145,6 +145,7 @@ public struct EnhancedBrowserPaneView: View {
                     Image(systemName: "chevron.left")
                 }
                 .disabled(!canGoBack)
+                .accessibilityLabel("Back")
                 .help("Back")
 
                 Button {
@@ -153,6 +154,7 @@ public struct EnhancedBrowserPaneView: View {
                     Image(systemName: "chevron.right")
                 }
                 .disabled(!canGoForward)
+                .accessibilityLabel("Forward")
                 .help("Forward")
 
                 Button {
@@ -161,10 +163,12 @@ public struct EnhancedBrowserPaneView: View {
                 } label: {
                     Image(systemName: isLoading ? "xmark" : "arrow.clockwise")
                 }
+                .accessibilityLabel(isLoading ? "Stop Loading" : "Reload")
                 .help(isLoading ? "Stop / Reload" : "Reload")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .fixedSize()
 
             HStack(spacing: 6) {
                 TextField("http://127.0.0.1:3000", text: $urlInput)
@@ -184,11 +188,11 @@ public struct EnhancedBrowserPaneView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.mini)
+                .fixedSize()
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
-            .frame(minWidth: compact ? 150 : 260, maxWidth: .infinity)
-            .layoutPriority(1)
+            .frame(minWidth: compact ? 72 : 220, maxWidth: .infinity)
             .background(Self.primaryBackground, in: RoundedRectangle(cornerRadius: 8))
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
@@ -196,8 +200,11 @@ public struct EnhancedBrowserPaneView: View {
             )
 
             portsMenu(compact: compact)
+                .fixedSize()
             lanToggleButton(compact: compact)
+                .fixedSize()
             devToolsToggleButton(compact: compact)
+                .fixedSize()
         }
     }
 
@@ -223,10 +230,12 @@ public struct EnhancedBrowserPaneView: View {
         } label: {
             if compact {
                 Image(systemName: "point.3.connected.trianglepath.dotted")
+                    .lineLimit(1)
                     .accessibilityLabel("Ports")
             } else {
                 Label("Ports", systemImage: "point.3.connected.trianglepath.dotted")
                     .font(.caption.weight(.medium))
+                    .lineLimit(1)
             }
         }
         .buttonStyle(.bordered)
@@ -247,6 +256,7 @@ public struct EnhancedBrowserPaneView: View {
                 if !compact {
                     Text(allowLAN ? (currentLANAddress ?? "0.0.0.0") : "127.0.0.1")
                         .font(.caption.monospaced())
+                        .lineLimit(1)
                 }
             }
             .accessibilityLabel(allowLAN ? "LAN Exposed" : "Loopback Only")
@@ -275,6 +285,7 @@ public struct EnhancedBrowserPaneView: View {
                 if !compact {
                     Text("DevTools")
                         .font(.caption.weight(.medium))
+                        .lineLimit(1)
                 }
                 if errorCount > 0 {
                     Text("\(errorCount)")
@@ -323,6 +334,7 @@ public struct EnhancedBrowserPaneView: View {
                     .font(.caption2)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss Error")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 4)

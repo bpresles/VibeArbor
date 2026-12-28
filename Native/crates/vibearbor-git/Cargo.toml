@@ -10,9 +10,9 @@ description = "In-process Git + Worktrees C ABI static library for VibeArbor iOS
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2", "https"] }
+git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2", "https", "ssh", "vendored-openssl"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-[patch.crates-io]
-openssl-sys = { path = "vendor/openssl-sys-stub" }
+[build-dependencies]
+openssl-src = { version = "400", features = ["no-dso"] }

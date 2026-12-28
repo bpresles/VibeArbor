@@ -673,10 +673,10 @@ public final class BrowserBridge {
         workspaceID: UUID,
         urlString: String,
         title: String? = nil,
-        allowLAN: Bool = false
+        allowLAN: Bool = false,
+        paneID: UUID = UUID()
     ) throws -> BrowserPaneSummary {
         let validatedURL = try BrowserURLPolicy.validateAndNormalize(urlString)
-        let paneID = UUID()
         let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedTitle = (trimmedTitle?.isEmpty == false ? trimmedTitle : nil)
             ?? validatedURL.host

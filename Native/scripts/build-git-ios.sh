@@ -10,6 +10,7 @@ INCLUDE_DIR="${NATIVE_DIR}/include-git"
 XCFRAMEWORK_PATH="${NATIVE_DIR}/build/VibeArborGit.xcframework"
 
 export IPHONEOS_DEPLOYMENT_TARGET="26.0"
+unset SDKROOT || true
 
 echo "==> Building vibearbor-git for aarch64-apple-ios (IPHONEOS_DEPLOYMENT_TARGET=${IPHONEOS_DEPLOYMENT_TARGET})"
 cargo build \

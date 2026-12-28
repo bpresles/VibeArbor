@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(StoreKit)
+import StoreKit
+#endif
 import SwiftUI
 import VibeArborContracts
 import VibeArborCore
@@ -26,6 +29,7 @@ public struct OnboardingPaywallView: View {
     @State private var selectedProductID: VibeArborProductID = .yearly
     @State private var activeLegalSheet: LegalSheet?
     @State private var statusMessage: String?
+    @State private var isShowingOfferCodeRedemption = false
 
     private let entitlementGate: EntitlementGate
     private let onContinueReadOnly: () -> Void
@@ -109,6 +113,9 @@ public struct OnboardingPaywallView: View {
             }
             .sheet(item: $activeLegalSheet) { sheet in
                 legalSheetView(for: sheet)
+            }
+            .applyOfferCodeRedemption(isPresented: $isShowingOfferCodeRedemption) { result in
+                handleOfferCodeRedemptionResult(result)
             }
         }
     }
@@ -269,6 +276,10 @@ public struct OnboardingPaywallView: View {
             )
         }
         .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(planAccessibilityLabel(title: title, priceText: priceText, subtitle: subtitle, badge: descriptor.badge, isSelected: isSelected))
+        .accessibilityHint("Double-tap to select \(title)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private var disclosureSection: some View {
@@ -311,32 +322,87 @@ public struct OnboardingPaywallView: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(entitlementGate.isLoading || selectedProduct == nil)
+            .accessibilityLabel("\(primaryCTATitle) for \(selectedDescriptor.title)")
+            .accessibilityHint(
+                selectedProduct == nil
+                    ? "StoreKit products are unavailable offline"
+                    : "Initiates App Store purchase for \(selectedDescriptor.title)"
+            )
 
             if !entitlementGate.isLoading && selectedProduct == nil {
-                Text("StoreKit products unavailable offline — retry or continue in Read & Export Only mode.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+                VStack(spacing: 8) {
+                    Text("StoreKit products unavailable offline — retry or continue in Read & Export Only mode.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    Button {
+                        Task {
+                            await entitlementGate.refreshAll()
+                        }
+                    } label: {
+                        Label("Retry Loading Plans", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityLabel("Retry Loading Plans")
+                    .accessibilityHint("Reloads StoreKit subscription and lifetime products")
+                }
             }
 
-            HStack(spacing: 16) {
-                Button("Restore Purchases") {
-                    Task {
-                        await restorePurchases()
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    restorePurchasesButton
+                    redeemOfferCodeButton
+                    Spacer(minLength: 8)
+                    continueReadOnlyButton
+                }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        restorePurchasesButton
+                        redeemOfferCodeButton
+                        Spacer(minLength: 0)
                     }
+                    continueReadOnlyButton
                 }
-                .buttonStyle(.bordered)
-                .disabled(entitlementGate.isLoading)
-
-                Spacer()
-
-                Button("Continue in Read & Export Only Mode") {
-                    onContinueReadOnly()
-                }
-                .buttonStyle(.borderless)
-                .foregroundStyle(.secondary)
             }
         }
+    }
+
+    private var restorePurchasesButton: some View {
+        Button("Restore Purchases") {
+            Task {
+                await restorePurchases()
+            }
+        }
+        .buttonStyle(.bordered)
+        .disabled(entitlementGate.isLoading)
+        .accessibilityLabel("Restore Purchases")
+        .accessibilityHint("Checks your Apple Account for existing VibeArbor Pro purchases or trials")
+    }
+
+    @ViewBuilder
+    private var redeemOfferCodeButton: some View {
+        #if os(iOS) && canImport(StoreKit)
+        Button("Redeem Offer / Promo Code") {
+            statusMessage = nil
+            isShowingOfferCodeRedemption = true
+        }
+        .buttonStyle(.bordered)
+        .disabled(entitlementGate.isLoading)
+        .accessibilityLabel("Redeem Offer or Promo Code")
+        .accessibilityHint("Opens App Store offer and promo code redemption")
+        #endif
+    }
+
+    private var continueReadOnlyButton: some View {
+        Button("Continue in Read & Export Only Mode") {
+            onContinueReadOnly()
+        }
+        .buttonStyle(.borderless)
+        .foregroundStyle(.secondary)
+        .accessibilityLabel("Continue in Read and Export Only Mode")
+        .accessibilityHint("Dismisses the paywall without subscribing; browsing and exporting remain available")
     }
 
     private var legalFooterSection: some View {
@@ -418,6 +484,57 @@ public struct OnboardingPaywallView: View {
         }
     }
 
+    private func handleOfferCodeRedemptionResult(_ result: Result<Void, Error>) {
+        switch result {
+        case .success:
+            statusMessage = "Offer code redeemed. Refreshing VibeArbor Pro entitlements…"
+            Task {
+                await entitlementGate.refreshAll()
+                if !entitlementGate.isReadOnly {
+                    onUnlocked()
+                } else if entitlementGate.lastError == nil {
+                    statusMessage = "Offer code redeemed. Your Apple Account access has been refreshed."
+                }
+            }
+        case let .failure(error):
+            if isUserCancelledError(error) {
+                statusMessage = "Offer code redemption was cancelled."
+            } else {
+                statusMessage = "Could not redeem offer code: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func isUserCancelledError(_ error: Error) -> Bool {
+        if error is CancellationError {
+            return true
+        }
+        #if canImport(StoreKit)
+        if case .userCancelled = error as? StoreKitError {
+            return true
+        }
+        #endif
+        let nsError = error as NSError
+        return nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError
+    }
+
+    private func planAccessibilityLabel(
+        title: String,
+        priceText: String,
+        subtitle: String,
+        badge: String?,
+        isSelected: Bool
+    ) -> String {
+        var parts = [title, priceText, subtitle]
+        if let badge, !badge.isEmpty {
+            parts.append(badge)
+        }
+        if isSelected {
+            parts.append("Selected")
+        }
+        return parts.joined(separator: ", ")
+    }
+
     private func legalSheetView(for sheet: LegalSheet) -> some View {
         NavigationStack {
             ScrollView {
@@ -464,3 +581,38 @@ public struct OnboardingPaywallView: View {
         }
     }
 }
+
+// MARK: - StoreKit Offer Code Redemption Modifier
+
+private extension View {
+    @ViewBuilder
+    func applyOfferCodeRedemption(
+        isPresented: Binding<Bool>,
+        onResult: @escaping @MainActor (Result<Void, Error>) -> Void
+    ) -> some View {
+        #if os(iOS) && canImport(StoreKit)
+        modifier(OfferCodeRedemptionModifier(isPresented: isPresented, onResult: onResult))
+        #else
+        self
+        #endif
+    }
+}
+
+#if os(iOS) && canImport(StoreKit)
+private struct OfferCodeRedemptionModifier: ViewModifier {
+    @Binding var isPresented: Bool
+    let onResult: @MainActor (Result<Void, Error>) -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 27.0, *) {
+            content.offerCodeRedemption(options: [], isPresented: $isPresented) { result in
+                onResult(result.map { _ in () })
+            }
+        } else {
+            content.offerCodeRedemption(isPresented: $isPresented) { result in
+                onResult(result)
+            }
+        }
+    }
+}
+#endif

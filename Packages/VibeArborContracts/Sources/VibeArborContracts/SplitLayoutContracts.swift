@@ -33,6 +33,7 @@ public struct PaneDescriptor: Codable, Sendable, Identifiable, Equatable {
     public let filePath: String?
     public let urlString: String?
     public let pageSlug: String?
+    public let allowLAN: Bool
 
     public init(
         id: UUID = UUID(),
@@ -41,7 +42,8 @@ public struct PaneDescriptor: Codable, Sendable, Identifiable, Equatable {
         terminalID: UUID? = nil,
         filePath: String? = nil,
         urlString: String? = nil,
-        pageSlug: String? = nil
+        pageSlug: String? = nil,
+        allowLAN: Bool = false
     ) {
         self.id = id
         self.kind = kind
@@ -50,6 +52,30 @@ public struct PaneDescriptor: Codable, Sendable, Identifiable, Equatable {
         self.filePath = filePath
         self.urlString = urlString
         self.pageSlug = pageSlug
+        self.allowLAN = allowLAN
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case kind
+        case title
+        case terminalID
+        case filePath
+        case urlString
+        case pageSlug
+        case allowLAN
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.kind = try container.decode(PaneKind.self, forKey: .kind)
+        self.title = try container.decode(String.self, forKey: .title)
+        self.terminalID = try container.decodeIfPresent(UUID.self, forKey: .terminalID)
+        self.filePath = try container.decodeIfPresent(String.self, forKey: .filePath)
+        self.urlString = try container.decodeIfPresent(String.self, forKey: .urlString)
+        self.pageSlug = try container.decodeIfPresent(String.self, forKey: .pageSlug)
+        self.allowLAN = try container.decodeIfPresent(Bool.self, forKey: .allowLAN) ?? false
     }
 }
 

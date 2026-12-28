@@ -1,0 +1,110 @@
+# VibeArbor — Soumission App Store Connect & Notes de Review
+
+Ce document regroupe :
+1. **Section 1 (Français)** : la checklist opérationnelle de soumission pour Bertrand (Team `5VQE5755TC`).
+2. **Section 2 (English)** : le texte prêt à copier-coller dans le champ **App Review Information → Notes** d'App Store Connect.
+
+---
+
+## Section 1 — Checklist de soumission pour Bertrand (Français)
+
+### 1. Capabilities Apple Developer Portal (Team `5VQE5755TC`)
+
+Avant d'archiver en Release pour App Store Connect / TestFlight, vérifier dans **Apple Developer Portal → Certificates, Identifiers & Profiles → Identifiers** :
+
+- **Entitlements mémoire avancés** à activer sur l'App ID principal et sur les **3 App ID ExtensionKit** (`Config/App.entitlements` et `Config/WorkerExtension.entitlements`) :
+  - `com.apple.developer.kernel.increased-memory-limit`
+  - `com.apple.developer.kernel.extended-virtual-addressing`
+  - Identifiants concernés :
+    - `app.vibearbor.ios` (`VibeArborApp`)
+    - `app.vibearbor.ios.bun-worker` (`BunRuntimeWorker`)
+    - `app.vibearbor.ios.git-worker` (`GitCommandWorker`)
+    - `app.vibearbor.ios.agent-worker` (`AgentRuntimeWorker`)
+- **App Group** `group.app.vibearbor.ios` à associer aux **6 App ID** de l'application :
+  - `app.vibearbor.ios` (`Config/App.entitlements`)
+  - `app.vibearbor.ios.bun-worker` (`Config/WorkerExtension.entitlements`)
+  - `app.vibearbor.ios.git-worker` (`Config/WorkerExtension.entitlements`)
+  - `app.vibearbor.ios.agent-worker` (`Config/WorkerExtension.entitlements`)
+  - `app.vibearbor.ios.fileprovider` (`Config/FileProvider.entitlements`)
+  - `app.vibearbor.ios.widgets` (`Config/Widgets.entitlements`)
+- Vérifier `DEVELOPMENT_TEAM = 5VQE5755TC` dans `Config/Local.xcconfig` avant `xcodegen generate` et archivage.
+
+### 2. Parcours de soumission recommandé : TestFlight Externe d'abord
+
+- Soumettre d'abord un build Archive vers **TestFlight → Testeurs externes** afin de déclencher une première **Beta App Review** humaine par Apple.
+- Cela permet de valider en amont la conformité des 3 extensions ExtensionKit (`bun-worker`, `git-worker`, `agent-worker`), des entitlements mémoire, de `PrivacyInfo.xcprivacy` et du flux StoreKit 2 avant la soumission App Store finale.
+
+### 3. Débloquer VibeArbor Pro à vie sur ton propre iPad (Promo Code officiel)
+
+1. Dans **App Store Connect → VibeArbor → Achats intégrés (In-App Purchases) → `app.vibearbor.pro.lifetime` → Promo Codes**, générer **1 Promo Code officiel** pour le produit non-consommable `app.vibearbor.pro.lifetime`.
+2. Installer le build TestFlight (ou App Store) sur ton iPad.
+3. Ouvrir le paywall VibeArbor Pro, appuyer sur le bouton **« Redeem Offer / Promo Code »** (qui présente la feuille native StoreKit `.offerCodeRedemption`), puis saisir le code généré.
+4. Aucun mécanisme de déblocage `#if DEBUG` n'existe en Release : l'activation passe exclusivement par StoreKit 2.
+
+### 4. Rappel technique `vibearbor-git` & Export Compliance (Chiffrement)
+
+- **Transport HTTPS** : actif et opérationnel via Apple `SecureTransport` (`https=yes`).
+- **Transport SSH in-process (`libssh2` + OpenSSL vendored `no-dso`)** : actif et opérationnel (`ssh=yes`), compilé statiquement dans `VibeArborGit.xcframework` / `GitCommandWorker.appex` sans `dlopen`, `fork`, `exec` ni `posix_spawn`.
+- **Clés SSH & `known_hosts`** : génération via `ssh-keygen` (ed25519 / ecdsa) avec stockage strictement local dans le Keychain (`ThisDeviceOnly`), authentification en mémoire (`Cred::ssh_key_from_memory`), et vérification d'empreinte hôte **TOFU** persistée dans `VibeArborInternal.noindex/db/known_hosts` (rejet MITM en cas de changement d'empreinte).
+- **Export Compliance (à vérifier lors de la soumission App Store Connect)** : `ITSAppUsesNonExemptEncryption` est positionné à `false` dans `Apps/VibeArborApp/Info.plist` (chiffrement de transport standard HTTPS/TLS + SSH open-source `libssh2`/OpenSSL, aucun algorithme propriétaire). Avant la mise en ligne, vérifier le questionnaire Export Compliance d'App Store Connect ainsi que l'exemption/déclaration française (ANSSI) applicable au chiffrement de transport SSH embarqué (`libssh2` / OpenSSL) — voir la documentation Apple *Complying with Encryption Export Regulations*.
+
+### 5. Résumé de l'audit binaire Release Mach-O (`nm -u -m`) des 6 binaires (post-SSH)
+
+Audit effectué sur le build Release `generic/platform=iOS` (`build/DerivedData-Release/Build/Products/Release-iphoneos/VibeArborApp.app`). Les **6 bundles** embarquent chacun un `PrivacyInfo.xcprivacy` valide (`plutil -lint OK`), `Assets.car` est présent (`CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconName = AppIcon`), et aucune chaîne DEBUG (`Dev: Unlock Pro`, `M5_SMOKE_ALL_PASS`, `auto-m5-smoke`) n'est présente dans le binaire Release (`RELEASE_DEBUG_MENU_STRIPPED`).
+
+| Binaire | Statut `nm -u -m` | Symboles détectés (`_fork`/`_exec*`/`_posix_spawn`/`_popen`/`_system`/`_ptrace`/`_dlopen`/`_dlsym`/`MAP_JIT`) |
+|---|---|---|
+| `VibeArborApp` | **CLEAN (source & `.o`)** | Uniquement `_dlopen` et `_dlsym` `(from libSystem)` (runtime système Apple). |
+| `BunRuntimeWorker` | **CLEAN (source & `.o`)** | Uniquement `_dlopen` et `_dlsym` `(from libSystem)` (runtime système Apple). |
+| `GitCommandWorker` | **CLEAN** | Aucun symbole restreint *(y compris avec `libssh2` + OpenSSL `no-dso` activés)*. |
+| `AgentRuntimeWorker` | **CLEAN** | Aucun symbole restreint. |
+| `VibeArborFileProvider` | **CLEAN (source & `.o`)** | Uniquement `_dlsym` `(from libSystem)` (runtime système Apple). |
+| `VibeArborWidgets` | **CLEAN** | Aucun symbole restreint. |
+
+---
+
+## Section 2 — Ready-to-Paste App Store Connect Review Notes (English)
+
+Copy and paste everything inside the block below into **App Store Connect → App Review Information → Notes**:
+
+```text
+VibeArbor — App Review Notes
+
+1. App Overview & Hardware Target
+VibeArbor is a local-first software development IDE built specifically for M-series iPads (requiring arm64, metal, and ipad-minimum-performance-m1 in UIRequiredDeviceCapabilities). It lets developers clone and inspect Git repositories across parallel worktrees, edit local source files, run a local terminal and bundled JavaScript/TypeScript tooling, preview local web output in an IDE-framed browser pane with DevTools, and optionally invoke Bring-Your-Own-Key (BYOK) AI coding workflows.
+
+2. Guideline 2.5.2 Compliance (Bundled Signed Runtimes, Zero OTA Code Download)
+- All native frameworks and runtimes embedded in the app bundle (VibeArborShell, VibeArborGit with statically linked libssh2 + OpenSSL no-dso for Git over SSH/HTTPS, VibeArborRuntime, VibeArborOmpNatives) are compiled ahead of time, signed with the app bundle, and executed strictly inside sandboxed ExtensionKit workers (BunRuntimeWorker, GitCommandWorker, AgentRuntimeWorker).
+- VibeArbor does NOT download, patch, or execute any external native binaries, plugins, or executable code over the air.
+- VibeArbor application and extension source code contains zero calls to fork, exec, posix_spawn, or dlopen (Release nm -u -m shows zero restricted symbols in GitCommandWorker, AgentRuntimeWorker, and VibeArborWidgets; only libSystem _dlopen/_dlsym appear in VibeArborApp, BunRuntimeWorker, and VibeArborFileProvider). All execution operates strictly on user-owned, user-editable local workspace files.
+
+3. Guideline 3.1.1 & 3.1.2 Compliance (StoreKit 2 Subscriptions & Lifetime)
+- Subscriptions and purchases are handled exclusively via Apple StoreKit 2:
+  * VibeArbor Pro Monthly (app.vibearbor.pro.monthly) — includes a 14-day free introductory trial.
+  * VibeArbor Pro Yearly (app.vibearbor.pro.yearly) — includes a 14-day free introductory trial.
+  * VibeArbor Pro Lifetime (app.vibearbor.pro.lifetime) — one-time non-consumable purchase.
+- Cancelling early during the 14-day free trial or an active billing period preserves full Pro access until the expiration date.
+- When a trial or subscription expires without renewal, VibeArbor transitions cleanly to "Read & Export Only" mode: users keep full access to browse files, view diffs/transcripts, search, and export their local repositories as ZIP archives, while code mutation and runtime execution remain locked until an active entitlement is restored.
+- Includes native StoreKit "Redeem Offer / Promo Code" support (.offerCodeRedemption) and standard Restore Purchases.
+- Zero #if DEBUG unlock bypasses exist in Release builds.
+
+4. Guideline 2.4.1 / 2.5.1 / 2.5.4 & Privacy Compliance
+- iPad-only experience (TARGETED_DEVICE_FAMILY = 2, ipad-minimum-performance-m1) supporting multi-window scenes, Files app integration via VibeArborFileProvider, and ActivityKit Live Activities via VibeArborWidgets.
+- PrivacyInfo.xcprivacy is bundled in the main app and all 5 extensions, declaring NSPrivacyTracking = false and zero collected user data (NSPrivacyCollectedDataTypes is empty). BYOK API keys, Git tokens, and SSH private keys are stored strictly on-device in Apple Keychain (ThisDeviceOnly) and are never sent to any developer backend. Git SSH uses in-memory Keychain credentials and persistent TOFU known_hosts host-key verification (rejecting mismatches).
+- Standard transport encryption only: HTTPS/TLS via Apple SecureTransport and standard open-source SSH via statically linked libssh2 + OpenSSL (no-dso) for user-initiated Git operations; no proprietary or custom cryptography. ITSAppUsesNonExemptEncryption is set to false in Info.plist (subject to final App Store Connect export compliance confirmation).
+- No abusive or undeclared UIBackgroundModes are used.
+
+5. DPLA §3.3.1B Compliance (IDE Web Preview)
+- The integrated WKWebView + Mini-DevTools preview pane is strictly an IDE developer preview targeting local loopback / user-authored web files (with NSAllowsLocalNetworking = true for opt-in local dev servers). All code being previewed is user-owned and editable inside the IDE.
+
+6. Reviewer Demo Instructions & Test Credentials
+- Demo Git Repository (HTTPS): [INSERT_PUBLIC_DEMO_GIT_HTTPS_URL]
+- Optional Reviewer BYOK API Key (usage-capped for review): [INSERT_CAPPED_REVIEWER_API_KEY_OR_PROVIDER]
+- 90-Second Demo Walkthrough Video: [INSERT_90S_DEMO_VIDEO_URL]
+
+Suggested Review Walkthrough:
+1. Launch VibeArbor on an M-series iPad and inspect the StoreKit 2 paywall (Monthly/Yearly with 14-day free trial, Lifetime purchase, Restore Purchases, Redeem Offer / Promo Code, or "Continue in Read & Export Only Mode").
+2. Open or clone the demo Git repository using the URL above (or create a local workspace from the onboarding screen).
+3. Browse files, edit a source file, view Git status/diff in the Changes pane, and run a command in the integrated terminal / Bun runtime pane.
+4. Optionally paste the reviewer BYOK API key in Settings (stored strictly in on-device Keychain) to test the Oh My Pi agent workflow, or test "Read & Export Only" ZIP export behavior.
+```

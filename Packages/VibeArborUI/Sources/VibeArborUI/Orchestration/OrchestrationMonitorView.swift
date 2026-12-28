@@ -10,6 +10,7 @@ public struct OrchestrationMonitorView: View {
     @Binding private var keepAwake: Bool
     private let activeActivity: AgentActivitySnapshot?
     private let isReadOnly: Bool
+    public let showInlineReadOnlyNotice: Bool
 
     private let onSuspendIdleServers: @MainActor () -> Void
     private let onOpenExternalPreview: @MainActor () -> Void
@@ -28,6 +29,7 @@ public struct OrchestrationMonitorView: View {
         keepAwake: Binding<Bool>,
         activeActivity: AgentActivitySnapshot? = nil,
         isReadOnly: Bool = false,
+        showInlineReadOnlyNotice: Bool = true,
         onSuspendIdleServers: @escaping @MainActor () -> Void = {},
         onOpenExternalPreview: @escaping @MainActor () -> Void = {},
         onRequestNotifications: @escaping @MainActor () -> Void = {},
@@ -40,6 +42,7 @@ public struct OrchestrationMonitorView: View {
         self._keepAwake = keepAwake
         self.activeActivity = activeActivity
         self.isReadOnly = isReadOnly
+        self.showInlineReadOnlyNotice = showInlineReadOnlyNotice
         self.onSuspendIdleServers = onSuspendIdleServers
         self.onOpenExternalPreview = onOpenExternalPreview
         self.onRequestNotifications = onRequestNotifications
@@ -56,7 +59,7 @@ public struct OrchestrationMonitorView: View {
                     Spacer(minLength: 0)
                 }
 
-                if isReadOnly {
+                if isReadOnly && showInlineReadOnlyNotice {
                     readOnlyNoticeBanner
                 }
 
@@ -133,6 +136,10 @@ public struct OrchestrationMonitorView: View {
                 ProgressView(value: Double(clampedActive), total: Double(clampedTotal))
                     .tint(clampedActive >= clampedTotal ? .orange : .accentColor)
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(
+                "Heavy Workers gauge: \(snapshot.activeHeavyWorkers) of \(snapshot.maxHeavyWorkers) active, \(tierStyle.label)"
+            )
 
             LazyVGrid(
                 columns: [
@@ -302,70 +309,74 @@ public struct OrchestrationMonitorView: View {
         let statusStyle = SessionStatusPresentation(status: session.status)
 
         return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 8) {
-                Label(statusStyle.label, systemImage: statusStyle.symbolName)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(statusStyle.tint)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(statusStyle.tint.opacity(0.15), in: Capsule())
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 8) {
+                    Label(statusStyle.label, systemImage: statusStyle.symbolName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(statusStyle.tint)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(statusStyle.tint.opacity(0.15), in: Capsule())
 
-                Text(session.workspaceName)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
+                    Text(session.workspaceName)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
 
-                Text(session.branch)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(Color.secondary.opacity(0.12), in: Capsule())
-                    .lineLimit(1)
-
-                if let queuePosition = session.queuePosition {
-                    Text("Queue #\(queuePosition)")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(.orange)
+                    Text(session.branch)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background(Color.orange.opacity(0.16), in: Capsule())
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                        .lineLimit(1)
+
+                    if let queuePosition = session.queuePosition {
+                        Text("Queue #\(queuePosition)")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.16), in: Capsule())
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Text("\(session.kind.rawValue.uppercased()) · \(session.agentPresetID)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
                 }
 
-                Spacer(minLength: 4)
-
-                Text("\(session.kind.rawValue.uppercased()) · \(session.agentPresetID)")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-            }
-
-            if !session.tags.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(session.tags, id: \.self) { tag in
-                            Text(tag)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Self.primaryBackground, in: Capsule())
+                if !session.tags.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(session.tags, id: \.self) { tag in
+                                Text(tag)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Self.primaryBackground, in: Capsule())
+                            }
                         }
                     }
                 }
-            }
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(session.prompt)
-                    .font(.subheadline)
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-
-                if !session.lastOutputSummary.isEmpty {
-                    Text(session.lastOutputSummary)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(session.prompt)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
                         .lineLimit(2)
+
+                    if !session.lastOutputSummary.isEmpty {
+                        Text(session.lastOutputSummary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
                 }
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(sessionAccessibilityLabel(for: session, statusLabel: statusStyle.label))
 
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
@@ -380,6 +391,7 @@ public struct OrchestrationMonitorView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(isReadOnly)
+                .accessibilityLabel("Steer or queue follow-up for \(session.workspaceName)")
 
                 Button(role: .destructive) {
                     onCloseSession(session.id)
@@ -389,10 +401,35 @@ public struct OrchestrationMonitorView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(isReadOnly)
+                .accessibilityLabel("Close \(session.workspaceName) session")
             }
         }
         .padding(12)
         .background(Self.secondaryBackground, in: RoundedRectangle(cornerRadius: 12))
+        .accessibilityElement(children: .contain)
+    }
+
+    private func sessionAccessibilityLabel(
+        for session: OrchestratedSessionSummary,
+        statusLabel: String
+    ) -> String {
+        var parts = [
+            "\(statusLabel) session",
+            "Workspace \(session.workspaceName)",
+            "Branch \(session.branch)",
+            "\(session.kind.rawValue) \(session.agentPresetID)",
+        ]
+        if let queuePosition = session.queuePosition {
+            parts.append("Queue position \(queuePosition)")
+        }
+        if !session.tags.isEmpty {
+            parts.append("Tags: \(session.tags.joined(separator: ", "))")
+        }
+        parts.append("Prompt: \(session.prompt)")
+        if !session.lastOutputSummary.isEmpty {
+            parts.append("Latest output: \(session.lastOutputSummary)")
+        }
+        return parts.joined(separator: ", ")
     }
 
     // MARK: - Follow-Up Sheet
@@ -462,6 +499,8 @@ public struct OrchestrationMonitorView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
         .background(Self.primaryBackground, in: RoundedRectangle(cornerRadius: 10))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title): \(value)")
     }
 
     private static var primaryBackground: Color {

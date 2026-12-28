@@ -19,6 +19,7 @@ public struct CodeEditorPaneView: View {
     @State private var tabs: [EditorTabModel] = []
     @State private var activeTabID: UUID?
     @State private var buffers: [UUID: String] = [:]
+    @State private var bufferVersions: [UUID: Int] = [:]
     @State private var diagnostics: [EditorDiagnostic] = []
     @State private var completions: [EditorCompletionItem] = []
     @State private var activePrefix: String = ""
@@ -125,8 +126,15 @@ public struct CodeEditorPaneView: View {
             set: { newValue in
                 guard !isReadOnly, let tab = activeTab else { return }
                 buffers[tab.id] = newValue
+                let nextVersion = (bufferVersions[tab.id] ?? 0) + 1
+                bufferVersions[tab.id] = nextVersion
                 markTabDirty(tab.id, isDirty: true)
-                scheduleDiagnostics(for: tab.filePath, content: newValue)
+                scheduleDiagnostics(
+                    for: tab.id,
+                    filePath: tab.filePath,
+                    content: newValue,
+                    version: nextVersion
+                )
             }
         )
     }
@@ -146,6 +154,7 @@ public struct CodeEditorPaneView: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
             .help("Toggle Worktree File Browser")
+            .accessibilityLabel(showFileBrowser ? "Hide Worktree Files" : "Show Worktree Files")
 
             if let tab = activeTab {
                 Text(relativeDisplayPath(for: tab.filePath))
@@ -180,6 +189,7 @@ public struct CodeEditorPaneView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .accessibilityLabel("Workspace Search")
 
             Button {
                 showDiagnosticsPanel.toggle()
@@ -196,6 +206,10 @@ public struct CodeEditorPaneView: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
             .help("Toggle Diagnostics Panel")
+            .accessibilityLabel(
+                "Diagnostics: \(diagnostics.filter { $0.severity == .error }.count) errors, \(diagnostics.filter { $0.severity == .warning }.count) warnings"
+            )
+            .accessibilityHint("Toggles the diagnostics panel")
 
             Button {
                 Task { await saveActiveTab() }
@@ -205,6 +219,7 @@ public struct CodeEditorPaneView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
             .disabled(isReadOnly || activeTab?.isDirty != true)
+            .accessibilityLabel("Save File")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -241,6 +256,7 @@ public struct CodeEditorPaneView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Close \(tab.displayName)")
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
@@ -276,6 +292,7 @@ public struct CodeEditorPaneView: View {
                         .font(.caption)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Refresh Worktree Files")
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -543,6 +560,7 @@ public struct CodeEditorPaneView: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss message")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -583,6 +601,7 @@ public struct CodeEditorPaneView: View {
         )
         tabs.append(newTab)
         buffers[newTab.id] = content
+        bufferVersions[newTab.id] = 0
         activeTabID = newTab.id
         errorMessage = nil
         completions = []
@@ -602,11 +621,13 @@ public struct CodeEditorPaneView: View {
     private func closeTab(_ tabID: UUID) {
         tabs.removeAll { $0.id == tabID }
         buffers.removeValue(forKey: tabID)
+        bufferVersions.removeValue(forKey: tabID)
         if activeTabID == tabID {
             activeTabID = tabs.first?.id
             if let next = activeTab {
                 runDiagnosticsNow(filePath: next.filePath, content: buffers[next.id] ?? "")
             } else {
+                diagnosticsTask?.cancel()
                 diagnostics = []
                 completions = []
             }
@@ -661,14 +682,33 @@ public struct CodeEditorPaneView: View {
         }
     }
 
-    private func scheduleDiagnostics(for filePath: String, content: String) {
+    private func scheduleDiagnostics(
+        for tabID: UUID,
+        filePath: String,
+        content: String,
+        version: Int
+    ) {
         diagnosticsTask?.cancel()
         let service = diagnosticsService
         diagnosticsTask = Task {
             try? await Task.sleep(for: .milliseconds(220))
             guard !Task.isCancelled else { return }
-            let results = service.analyze(filePath: filePath, content: content)
-            guard !Task.isCancelled else { return }
+
+            let analysisTask = Task.detached(priority: .utility) {
+                service.analyze(filePath: filePath, content: content)
+            }
+            let results = await withTaskCancellationHandler {
+                await analysisTask.value
+            } onCancel: {
+                analysisTask.cancel()
+            }
+
+            guard !Task.isCancelled,
+                  activeTab?.id == tabID,
+                  (bufferVersions[tabID] ?? 0) == version
+            else {
+                return
+            }
             diagnostics = results
         }
     }
@@ -845,10 +885,10 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
     func makeUIView(context: Context) -> CodeEditorContainerView {
         let container = CodeEditorContainerView()
         let textView = container.textView
-        textView.delegate = context.coordinator
         textView.isEditable = !isReadOnly
         textView.isSelectable = true
         container.applyTheme(colorScheme: colorScheme)
+        context.coordinator.isSyncingFromSwiftUI = true
         context.coordinator.lastColorScheme = colorScheme
         textView.text = text
         context.coordinator.lastSyncedText = text
@@ -856,7 +896,10 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         context.coordinator.lastHighlightedRange = nil
         context.coordinator.lastTabID = activeTabID
         context.coordinator.applySyntaxHighlighting(in: container, forceFull: true)
+        container.gutterView.invalidateLineCache()
         container.gutterView.setNeedsDisplay()
+        context.coordinator.isSyncingFromSwiftUI = false
+        textView.delegate = context.coordinator
         return container
     }
 
@@ -892,6 +935,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
             context.coordinator.lastHighlightedRange = nil
             context.coordinator.lastTabID = activeTabID
             context.coordinator.applySyntaxHighlighting(in: container, forceFull: true)
+            container.gutterView.invalidateLineCache()
             container.gutterView.setNeedsDisplay()
         } else if themeChanged && textView.markedTextRange == nil {
             context.coordinator.applySyntaxHighlighting(in: container, forceFull: false)
@@ -948,6 +992,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
                 if textView.markedTextRange == nil {
                     applySyntaxHighlighting(in: container, forceFull: false)
                 }
+                container.gutterView.invalidateLineCache()
                 container.gutterView.setNeedsDisplay()
             }
             isApplyingInternalEdit = false
@@ -1054,6 +1099,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
             if textView.markedTextRange == nil {
                 applySyntaxHighlighting(in: container, forceFull: false)
             }
+            container.gutterView.invalidateLineCache()
             container.gutterView.setNeedsDisplay()
             emitCursorContext(for: textView)
         }
@@ -1171,11 +1217,21 @@ private final class LineNumberGutterView: UIView {
     private var gutterSeparatorColor: UIColor = .separator
     private var gutterTextColor: UIColor = UIColor(red: 0.486, green: 0.529, blue: 0.596, alpha: 1.0)
 
+    private var cachedLineStarts: [Int] = [0]
+    private var cachedTextLength: Int = -1
+    private var cachedTextHash: Int = 0
+
     init(textView: UITextView) {
         self.textView = textView
         super.init(frame: .zero)
         backgroundColor = gutterBackgroundColor
         contentMode = .redraw
+    }
+
+    func invalidateLineCache() {
+        cachedTextLength = -1
+        cachedTextHash = 0
+        cachedLineStarts = [0]
     }
 
     func applyTheme(isDark: Bool) {
@@ -1211,7 +1267,8 @@ private final class LineNumberGutterView: UIView {
 
         let layoutManager = textView.layoutManager
         let textContainer = textView.textContainer
-        let nsText = (textView.text ?? "") as NSString
+        let rawText = textView.text ?? ""
+        let nsText = rawText as NSString
         let offsetY = textView.textContainerInset.top - textView.contentOffset.y
 
         let attributes: [NSAttributedString.Key: Any] = [
@@ -1219,47 +1276,85 @@ private final class LineNumberGutterView: UIView {
             .foregroundColor: gutterTextColor,
         ]
 
-        let visibleRect = CGRect(origin: textView.contentOffset, size: textView.bounds.size)
-        let visibleGlyphRange = layoutManager.glyphRange(forBoundingRect: visibleRect, in: textContainer)
-        let visibleCharRange = layoutManager.characterRange(forGlyphRange: visibleGlyphRange, actualGlyphRange: nil)
-
-        var lineNumber = 1
-        var scanIndex = 0
-        while scanIndex < visibleCharRange.location && scanIndex < nsText.length {
-            if nsText.character(at: scanIndex) == 0x0A {
-                lineNumber += 1
-            }
-            scanIndex += 1
-        }
-
         if nsText.length == 0 {
             drawLineNumber(1, atY: offsetY + 1, attributes: attributes)
             return
         }
 
-        var charIndex = nsText.lineRange(for: NSRange(location: min(visibleCharRange.location, max(0, nsText.length - 1)), length: 0)).location
-        if charIndex < visibleCharRange.location && charIndex > 0 {
-            // Recompute exact line number at the start of the first visible line.
-            lineNumber = 1
-            for i in 0..<charIndex where nsText.character(at: i) == 0x0A {
-                lineNumber += 1
-            }
+        updateLineCacheIfNeeded(text: rawText, nsText: nsText)
+
+        let visibleRect = CGRect(origin: textView.contentOffset, size: textView.bounds.size)
+        let visibleGlyphRange = layoutManager.glyphRange(forBoundingRect: visibleRect, in: textContainer)
+        let visibleCharRange = layoutManager.characterRange(forGlyphRange: visibleGlyphRange, actualGlyphRange: nil)
+        guard visibleCharRange.location != NSNotFound else {
+            return
         }
 
+        let firstVisibleOffset = min(visibleCharRange.location, max(0, nsText.length - 1))
+        var lineIdx = lineIndex(forUTF16Offset: firstVisibleOffset)
         let maxVisibleChar = NSMaxRange(visibleCharRange)
-        while charIndex < nsText.length && charIndex <= maxVisibleChar {
-            let lineRange = nsText.lineRange(for: NSRange(location: charIndex, length: 0))
-            let glyphIndex = layoutManager.glyphIndexForCharacter(at: lineRange.location)
+
+        while lineIdx < cachedLineStarts.count {
+            let lineStart = cachedLineStarts[lineIdx]
+            if lineStart > maxVisibleChar {
+                break
+            }
+            let glyphIndex = layoutManager.glyphIndexForCharacter(at: lineStart)
             var lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
             lineRect.origin.y += offsetY
 
             if lineRect.maxY >= 0 && lineRect.minY <= bounds.height {
-                drawLineNumber(lineNumber, atY: lineRect.origin.y + 1, attributes: attributes)
+                drawLineNumber(lineIdx + 1, atY: lineRect.origin.y + 1, attributes: attributes)
             }
 
-            charIndex = NSMaxRange(lineRange)
-            lineNumber += 1
+            lineIdx += 1
         }
+    }
+
+    private func updateLineCacheIfNeeded(text: String, nsText: NSString) {
+        let length = nsText.length
+        let hash = text.hashValue
+        if cachedTextLength == length && cachedTextHash == hash {
+            return
+        }
+
+        var starts: [Int] = []
+        starts.reserveCapacity(max(16, length / 32))
+        var offset = 0
+        while offset < length {
+            starts.append(offset)
+            let lineRange = nsText.lineRange(for: NSRange(location: offset, length: 0))
+            let nextOffset = NSMaxRange(lineRange)
+            if nextOffset <= offset {
+                break
+            }
+            offset = nextOffset
+        }
+        if starts.isEmpty {
+            starts.append(0)
+        }
+
+        cachedLineStarts = starts
+        cachedTextLength = length
+        cachedTextHash = hash
+    }
+
+    /// Binary-searches `cachedLineStarts` for the 0-based line index containing `utf16Offset`.
+    private func lineIndex(forUTF16Offset utf16Offset: Int) -> Int {
+        guard !cachedLineStarts.isEmpty else { return 0 }
+        var low = 0
+        var high = cachedLineStarts.count - 1
+        var result = 0
+        while low <= high {
+            let mid = low + (high - low) / 2
+            if cachedLineStarts[mid] <= utf16Offset {
+                result = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        return result
     }
 
     private func drawLineNumber(_ number: Int, atY y: CGFloat, attributes: [NSAttributedString.Key: Any]) {

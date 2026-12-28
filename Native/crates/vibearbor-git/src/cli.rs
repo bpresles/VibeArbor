@@ -34,13 +34,16 @@ impl CliOutput {
 }
 
 pub fn version_string() -> String {
-    let (major, minor, rev) = git2::Version::get().libgit2_version();
+    let ver = git2::Version::get();
+    let (major, minor, rev) = ver.libgit2_version();
     format!(
-        "vibearbor-git {} (libgit2 {}.{}.{}, https=yes, ssh=no)",
+        "vibearbor-git {} (libgit2 {}.{}.{}, https={}, ssh={})",
         env!("CARGO_PKG_VERSION"),
         major,
         minor,
-        rev
+        rev,
+        if ver.https() { "yes" } else { "no" },
+        if ver.ssh() { "yes" } else { "no" }
     )
 }
 

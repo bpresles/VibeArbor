@@ -27,6 +27,24 @@ struct GitCommandWorkerExtension: AppExtension {
 
 /// Out-of-process XPC service bridging `VAGitWorkerXPCProtocol` calls to `VibeArborGitFFI`.
 final class GitWorkerXPCService: NSObject, GitWorkerXPCProtocol, @unchecked Sendable {
+    override init() {
+        super.init()
+        Self.configureKnownHostsPath()
+    }
+
+    private static func configureKnownHostsPath() {
+        let fm = FileManager.default
+        let baseURL = fm.containerURL(forSecurityApplicationGroupIdentifier: "group.app.vibearbor.ios")
+            ?? fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.temporaryDirectory
+        let dbDir = baseURL
+            .appendingPathComponent("VibeArborInternal.noindex", isDirectory: true)
+            .appendingPathComponent("db", isDirectory: true)
+        try? fm.createDirectory(at: dbDir, withIntermediateDirectories: true)
+        let knownHostsURL = dbDir.appendingPathComponent("known_hosts", isDirectory: false)
+        setenv("VIBEARBOR_SSH_KNOWN_HOSTS", knownHostsURL.path, 1)
+    }
+
     func ping(reply: @escaping @Sendable (String, UInt64, Int32) -> Void) {
         let version = String(cString: vibearbor_git_version())
         let availableMemory = UInt64(os_proc_available_memory())

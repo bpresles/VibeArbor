@@ -350,6 +350,11 @@ private struct CloneRepositorySheet: View {
                         }
 
                         Toggle("Prefer SSH Clone URL", isOn: $useSSH)
+                            .onChange(of: useSSH) { _, prefersSSH in
+                                if prefersSSH, selectedSSHKeyID == nil {
+                                    selectedSSHKeyID = sshKeys.first?.id
+                                }
+                            }
 
                         ForEach(remoteRepos) { repo in
                             Button {
@@ -382,6 +387,9 @@ private struct CloneRepositorySheet: View {
                                 destinationName = inferred
                                 lastAutoFilledName = inferred
                             }
+                            if Self.isSSHCloneURL(newURL), selectedSSHKeyID == nil {
+                                selectedSSHKeyID = sshKeys.first?.id
+                            }
                         }
                     TextField("Folder Name", text: $destinationName)
                         .autocorrectionDisabled()
@@ -396,7 +404,16 @@ private struct CloneRepositorySheet: View {
                                 Text("\(key.label) (\(key.algorithm.rawValue))").tag(Optional(key.id))
                             }
                         }
+                    } else if Self.isSSHCloneURL(cloneURL) || useSSH {
+                        Text("No SSH key found. Generate one in Settings → SSH Keys and add the public key to GitHub/GitLab.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
                     }
+                }
+            }
+            .onAppear {
+                if (Self.isSSHCloneURL(cloneURL) || useSSH), selectedSSHKeyID == nil {
+                    selectedSSHKeyID = sshKeys.first?.id
                 }
             }
             .navigationTitle("Clone Repository")
@@ -412,6 +429,26 @@ private struct CloneRepositorySheet: View {
                 }
             }
         }
+    }
+
+    private static func isSSHCloneURL(_ url: String) -> Bool {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("ssh://") || lower.hasPrefix("git+ssh://") {
+            return true
+        }
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://")
+            || lower.hasPrefix("file://") || lower.hasPrefix("git://")
+            || trimmed.hasPrefix("/")
+        {
+            return false
+        }
+        if let colonIndex = trimmed.firstIndex(of: ":") {
+            let prefix = trimmed[..<colonIndex]
+            return !prefix.isEmpty && !prefix.contains("/")
+        }
+        return false
     }
 
     private var selectedAccount: ForgeAccount? {

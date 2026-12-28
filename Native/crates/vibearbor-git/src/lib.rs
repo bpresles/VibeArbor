@@ -405,6 +405,7 @@ mod tests {
         let ver = unsafe { CStr::from_ptr(ver_ptr) }.to_str().unwrap();
         assert!(ver.contains("vibearbor-git"));
         assert!(ver.contains("https=yes"));
+        assert!(ver.contains("ssh=yes"));
 
         let (code, _, stderr) = unsafe { unpack_result(vibearbor_git_status_json(ptr::null())) };
         assert_ne!(code, 0);
@@ -686,12 +687,20 @@ mod tests {
         assert_eq!(code, 0, "pull failed: {err}");
         assert_eq!(fs::read_to_string(repo2.join("a.txt")).unwrap(), "v2\n");
 
-        // Verify clear error when SSH URL is requested without SSH support
+        // Verify clear error when SSH URL is requested without an SSH key configured
         let (code, _, err) = run_cli(&tmp.path, &["clone", "git@github.com:org/repo.git"]);
         assert_ne!(code, 0);
         assert!(
-            err.contains("SSH transport unavailable in this build"),
-            "unexpected ssh error: {err}"
+            err.contains("SSH authentication required")
+                || err.contains("SSH host key")
+                || err.contains("failed to resolve")
+                || err.contains("failed to connect")
+                || err.contains("SSH"),
+            "unexpected ssh error without key: {err}"
+        );
+        assert!(
+            !err.contains("SSH transport unavailable"),
+            "SSH transport must be enabled: {err}"
         );
     }
 
