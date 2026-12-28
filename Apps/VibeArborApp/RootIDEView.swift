@@ -73,12 +73,17 @@ struct RootIDEView: View {
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var bunWorkerHost = BunWorkerHost()
     @State private var gitWorkerHost = GitWorkerHost()
     @State private var agentWorkerHost = AgentWorkerHost()
     @State private var acpOrchestrator: ACPOrchestrator
     @State private var wasiHost = WASIHost()
+    #if os(iOS)
+    @State private var ompHost = OmpWebKitHost()
+    #endif
+    @State private var tuiRoutingSink = OmpTUIRoutingSink()
     @State private var shellSessionManager = ShellSessionManager()
     @State private var entitlementGate = EntitlementGate()
     @State private var browserBridge = BrowserBridge()
@@ -99,6 +104,7 @@ struct RootIDEView: View {
     @State private var primaryBrowserPaneID = UUID()
     @State private var database: VibeArborDatabase?
     @State private var internalCLIRouter: InternalCLIRouter?
+    @State private var externalCommandRouter: (any ExternalCommandRouting)?
 
     @State private var shellBridge: (any ShellRuntimeBridge)?
     @State private var entitlementExpiryTask: Task<Void, Never>?
@@ -183,13 +189,25 @@ struct RootIDEView: View {
         }
         .navigationSplitViewStyle(.balanced)
         .background(alignment: .bottomTrailing) {
-            // Keep headless 1x1 WebKit WASIHost mounted in the active window hierarchy for JIT Wasm execution.
-            WASIHostView(host: wasiHost)
-                .frame(width: 1, height: 1)
-                .opacity(0.01)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
+            // Keep headless 1x1 WebKit hosts mounted in the active window hierarchy for JIT Wasm execution.
+            ZStack {
+                WASIHostView(host: wasiHost)
+                #if os(iOS)
+                OmpWebKitHostView(host: ompHost)
+                #endif
+            }
+            .frame(width: 1, height: 1)
+            .opacity(0.01)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
+        #if os(iOS)
+        .onChange(of: colorScheme) { _, newScheme in
+            Task {
+                await ompHost.setTheme(dark: newScheme == .dark)
+            }
+        }
+        #endif
         .background {
             keyboardShortcutsView
         }
@@ -203,6 +221,7 @@ struct RootIDEView: View {
                 || launchArgs.contains("--auto-m3-smoke")
                 || launchArgs.contains("--auto-m4-smoke")
                 || launchArgs.contains("--auto-m5-smoke")
+                || launchArgs.contains("--auto-m6-smoke")
             if !isAutomatedSmoke && !launchArgs.contains("--debug-force-readonly") && entitlementGate.isReadOnly {
                 entitlementGate.setDebugOverrideStatus(.lifetimeUnlocked)
             }
@@ -219,6 +238,11 @@ struct RootIDEView: View {
             await runAutoM3SmokeIfRequested()
             await runAutoM4SmokeIfRequested()
             await runAutoM5SmokeIfRequested()
+            await runAutoM6SmokeIfRequested()
+            if launchArgs.contains("--debug-open-omp-tui") {
+                selectedSection = .agent
+                acpOrchestrator.mode = .terminalTUI
+            }
             #endif
         }
         .onChange(of: scenePhase) { _, newPhase in
@@ -485,13 +509,24 @@ struct RootIDEView: View {
             )
 
             ZStack {
-                gatedTerminalPaneView(title: selectedWorkspaceTitle)
-                    .opacity(isTerminalVisible ? 1 : 0)
-                    .allowsHitTesting(isTerminalVisible)
-                    .accessibilityHidden(!isTerminalVisible)
-                    .zIndex(isTerminalVisible ? 2 : 0)
+                gatedTerminalPaneView(
+                    title: selectedWorkspaceTitle,
+                    tuiBridge: makeShellOmpTUIBridge()
+                )
+                .opacity(isTerminalVisible ? 1 : 0)
+                .allowsHitTesting(isTerminalVisible)
+                .accessibilityHidden(!isTerminalVisible)
+                .zIndex(isTerminalVisible ? 2 : 0)
 
-                if selectedSection != .terminal {
+                gatedChatPaneView {
+                    gatedOmpTUIPaneView
+                }
+                .opacity(isAgentVisible ? 1 : 0)
+                .allowsHitTesting(isAgentVisible)
+                .accessibilityHidden(!isAgentVisible)
+                .zIndex(isAgentVisible ? 2 : 0)
+
+                if !isTerminalVisible && !isAgentVisible {
                     nonTerminalDetailContent
                         .zIndex(1)
                 }
@@ -504,6 +539,10 @@ struct RootIDEView: View {
 
     private var isTerminalVisible: Bool {
         selectedSection == .terminal
+    }
+
+    private var isAgentVisible: Bool {
+        selectedSection == .agent
     }
 
     @ViewBuilder
@@ -522,9 +561,7 @@ struct RootIDEView: View {
             )
 
         case .agent:
-            gatedChatPaneView {
-                gatedTerminalPaneView(title: "Oh My Pi TUI · \(selectedWorkspaceTitle)")
-            }
+            EmptyView()
 
         case .orchestration:
             OrchestrationMonitorView(
@@ -634,11 +671,11 @@ struct RootIDEView: View {
     private func splitPaneContent(for descriptor: PaneDescriptor) -> some View {
         switch descriptor.kind {
         case .terminal:
-            gatedTerminalPaneView(title: descriptor.title)
+            gatedTerminalPaneView(title: descriptor.title, tuiBridge: makeShellOmpTUIBridge())
 
         case .chatACP:
             gatedChatPaneView {
-                gatedTerminalPaneView(title: "Oh My Pi TUI · \(selectedWorkspaceTitle)")
+                gatedOmpTUIPaneView
             }
 
         case .editor:
@@ -669,14 +706,26 @@ struct RootIDEView: View {
     }
 
     @ViewBuilder
-    private func gatedTerminalPaneView(title: String) -> some View {
+    private var gatedOmpTUIPaneView: some View {
+        gatedTerminalPaneView(
+            title: "Oh My Pi TUI · \(selectedWorkspaceTitle)",
+            tuiBridge: makeDedicatedOmpTUIBridge()
+        )
+    }
+
+    @ViewBuilder
+    private func gatedTerminalPaneView(
+        title: String,
+        tuiBridge: TerminalTUIBridge? = nil
+    ) -> some View {
         ZStack {
             Group {
-                if let shellBridge {
+                if let shellBridge, !(tuiBridge?.isDedicatedTUI == true && entitlementGate.isReadOnly) {
                     TerminalPaneView(
                         title: title,
                         initialCwd: selectedWorkspacePath,
                         shellBridge: shellBridge,
+                        tuiBridge: tuiBridge,
                         onCwdChanged: { updatedCwd in
                             selectedWorkspacePath = updatedCwd
                         }
@@ -1235,14 +1284,33 @@ struct RootIDEView: View {
             }
         )
 
+        #if os(iOS)
         let rootRouter = RootExternalCommandRouter(
             composite: baseRouter,
             agentWorkerHost: agentWorkerHost,
-            orchestratorProvider: { [liveOrchestratorBox] in
-                (liveOrchestratorBox.current.state, liveOrchestratorBox.current.mode)
+            orchestratorBox: liveOrchestratorBox,
+            ompHost: ompHost,
+            providerResolver: {
+                let provider = llmProviders.first { $0.id == selectedProviderID } ?? llmProviders.first
+                let apiKey = provider.flatMap { try? llmProviderStore.loadAPIKey(for: $0) }
+                return (provider, apiKey)
             },
             canExecute: canExecute
         )
+        #else
+        let rootRouter = RootExternalCommandRouter(
+            composite: baseRouter,
+            agentWorkerHost: agentWorkerHost,
+            orchestratorBox: liveOrchestratorBox,
+            providerResolver: {
+                let provider = llmProviders.first { $0.id == selectedProviderID } ?? llmProviders.first
+                let apiKey = provider.flatMap { try? llmProviderStore.loadAPIKey(for: $0) }
+                return (provider, apiKey)
+            },
+            canExecute: canExecute
+        )
+        #endif
+        externalCommandRouter = rootRouter
 
         let nativeBridge = NativeShellRuntimeBridge(
             initialCwd: initialCwd,
@@ -1257,13 +1325,114 @@ struct RootIDEView: View {
         _ = await shellSessionManager.createSession(title: "Main", initialCwd: initialCwd, bridge: gatedBridge)
         shellBridge = gatedBridge
 
-        // Wire live out-of-process tools for ACPOrchestrator
-        let wiredOrchestrator = ACPOrchestrator(
-            llmClient: llmClient,
-            permissionPolicy: permissionPolicy,
-            toolExecutor: { [agentWorkerHost, gitWorkerHost, bunWorkerHost, entitlementGate] toolCall, worktreeRoot in
-                try await Self.executeACPTool(
-                    toolCall: toolCall,
+        #if os(iOS)
+        ompHost.llmClient = llmClient
+        ompHost.providerResolver = { providerID in
+            let targetUUID = UUID(uuidString: providerID)
+            let matched = targetUUID.flatMap { id in
+                llmProviders.first(where: { $0.id == id })
+            }
+            let fallback = selectedProviderID.flatMap { id in
+                llmProviders.first(where: { $0.id == id })
+            } ?? llmProviders.first
+            guard let provider = matched ?? fallback else {
+                return nil
+            }
+            let apiKey = try? llmProviderStore.loadAPIKey(for: provider)
+            return (provider, apiKey)
+        }
+        let orchestrator = acpOrchestrator
+        ompHost.toolExecutor = { [
+            agentWorkerHost,
+            gitWorkerHost,
+            bunWorkerHost,
+            entitlementGate,
+            permissionPolicy,
+            weak orchestrator
+        ] toolName, argumentsJSON, toolCallID, requestedWorktreeRoot in
+            let isAllowed = await MainActor.run {
+                entitlementGate.canMutate && entitlementGate.canExecute
+            }
+            guard isAllowed else {
+                return (
+                    ok: false,
+                    title: toolName,
+                    outputSummary: Self.readOnlyAgentToolMessage,
+                    diffPatch: nil,
+                    isError: true
+                )
+            }
+
+            let worktreeRoot = await MainActor.run {
+                self.resolveOmpToolWorktreeRoot(requestedWorktreeRoot)
+            }
+            let normalizedArgsJSON = Self.normalizeOmpToolArguments(
+                toolName: toolName,
+                argumentsJSON: argumentsJSON
+            )
+            let call = LLMToolCall(
+                id: toolCallID,
+                name: toolName,
+                argumentsJSON: normalizedArgsJSON
+            )
+            let action = Self.actionDescriptor(from: call)
+            let evaluation = permissionPolicy.evaluate(action, worktreeRoot: worktreeRoot)
+            switch evaluation.decision {
+            case .autoApprove:
+                break
+            case let .deny(reason):
+                return (
+                    ok: false,
+                    title: toolName,
+                    outputSummary: "Denied by ACPPermissionPolicy: \(reason)",
+                    diffPatch: nil,
+                    isError: true
+                )
+            case let .requireUserConfirmation(reason):
+                guard let orchestrator else {
+                    return (
+                        ok: false,
+                        title: toolName,
+                        outputSummary: "Denied by user: \(reason)",
+                        diffPatch: nil,
+                        isError: true
+                    )
+                }
+                let decision = await orchestrator.requestExternalPermission(
+                    toolCallID: toolCallID,
+                    toolName: toolName,
+                    argumentsJSON: normalizedArgsJSON,
+                    reason: reason,
+                    recheckAutoApproved: {
+                        permissionPolicy.evaluate(action, worktreeRoot: worktreeRoot).decision == .autoApprove
+                    },
+                    onDecision: { response in
+                        if response == .approveForWorktree {
+                            permissionPolicy.recordApproval(
+                                for: action.toolKind,
+                                response: .approveForWorktree,
+                                worktreeRoot: worktreeRoot
+                            )
+                        }
+                    }
+                )
+                switch decision {
+                case .approveOnce, .approveForWorktree:
+                    break
+                case .deny:
+                    return (
+                        ok: false,
+                        title: toolName,
+                        outputSummary: "Denied by user: \(reason)",
+                        diffPatch: nil,
+                        isError: true
+                    )
+                }
+            }
+
+            do {
+                let output = try await Self.executeACPTool(
+                    toolCall: call,
                     worktreeRoot: worktreeRoot,
                     agentWorkerHost: agentWorkerHost,
                     gitWorkerHost: gitWorkerHost,
@@ -1271,10 +1440,497 @@ struct RootIDEView: View {
                     externalRouter: rootRouter,
                     entitlementGate: entitlementGate
                 )
+                let succeeded = output.status == "completed" || output.status == "ok"
+                return (
+                    ok: succeeded,
+                    title: output.title,
+                    outputSummary: output.outputSummary,
+                    diffPatch: output.diffPatch,
+                    isError: !succeeded
+                )
+            } catch {
+                return (
+                    ok: false,
+                    title: toolName,
+                    outputSummary: error.localizedDescription,
+                    diffPatch: nil,
+                    isError: true
+                )
+            }
+        }
+        ompHost.workspaceFileListProvider = { worktreeRoot in
+            let validatedRoot = await MainActor.run {
+                self.resolveOmpToolWorktreeRoot(worktreeRoot)
+            }
+            return await Self.listWorkspaceRelativeFiles(at: validatedRoot)
+        }
+        ompHost.onTUIOutput = { [tuiRoutingSink] ansi in
+            tuiRoutingSink.emitOutput(ansi)
+        }
+        ompHost.onTUIExit = { [tuiRoutingSink] in
+            tuiRoutingSink.emitExit()
+        }
+        ompHost.onRuntimeTerminated = { [weak orchestrator, tuiRoutingSink] in
+            orchestrator?.handleOmpRuntimeTerminated()
+            tuiRoutingSink.emitAllTerminated()
+        }
+        ompHost.onTUIPermissionReply = { [liveOrchestratorBox] decision in
+            let response: ACPPermissionResponse
+            switch decision {
+            case "allowOnce":
+                response = .approveOnce
+            case "allowSession":
+                response = .approveForWorktree
+            default:
+                response = .deny
+            }
+            liveOrchestratorBox.current.respondToPermission(response)
+        }
+        #endif
+
+        // Wire live out-of-process tools onto the existing @State ACPOrchestrator and attach OmpWebKitHost.
+        acpOrchestrator.setToolExecutor { [agentWorkerHost, gitWorkerHost, bunWorkerHost, entitlementGate] toolCall, worktreeRoot in
+            try await Self.executeACPTool(
+                toolCall: toolCall,
+                worktreeRoot: worktreeRoot,
+                agentWorkerHost: agentWorkerHost,
+                gitWorkerHost: gitWorkerHost,
+                bunWorkerHost: bunWorkerHost,
+                externalRouter: rootRouter,
+                entitlementGate: entitlementGate
+            )
+        }
+        #if os(iOS)
+        acpOrchestrator.attachOmpHost(ompHost)
+        #endif
+        liveOrchestratorBox.current = acpOrchestrator
+    }
+
+    private func currentOmpWorktreeRoot() -> String {
+        if !selectedWorkspacePath.isEmpty {
+            return selectedWorkspacePath
+        }
+        return appGroupContainer.layoutURLs().repos.path
+    }
+
+    private func resolveOmpToolWorktreeRoot(_ requestedWorktreeRoot: String?) -> String {
+        let fallback = currentOmpWorktreeRoot()
+        guard let raw = requestedWorktreeRoot?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty
+        else {
+            return fallback
+        }
+        guard let canonicalCandidate = ACPPermissionPolicy.canonicalizePath(raw, relativeTo: nil)?
+            .resolvingSymlinksInPath().standardizedFileURL
+        else {
+            return fallback
+        }
+        let layout = appGroupContainer.layoutURLs()
+        let allowedRoots = [layout.repos, layout.worktrees].compactMap { root -> URL? in
+            ACPPermissionPolicy.canonicalizePath(root.path, relativeTo: nil)?
+                .resolvingSymlinksInPath().standardizedFileURL
+        }
+        let candPath = canonicalCandidate.path
+        for root in allowedRoots {
+            let rootPath = root.path
+            let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+            if candPath == rootPath || candPath.hasPrefix(rootPrefix) {
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: candPath, isDirectory: &isDir), isDir.boolValue {
+                    return candPath
+                }
+            }
+        }
+        return fallback
+    }
+
+    private func makeShellOmpTUIBridge() -> TerminalTUIBridge? {
+        makeOmpTUIBridge(isDedicatedTUI: false)
+    }
+
+    private func makeDedicatedOmpTUIBridge() -> TerminalTUIBridge? {
+        makeOmpTUIBridge(isDedicatedTUI: true)
+    }
+
+    private func makeOmpTUIBridge(isDedicatedTUI: Bool) -> TerminalTUIBridge? {
+        #if os(iOS)
+        let token = UUID()
+        return TerminalTUIBridge(
+            isDedicatedTUI: isDedicatedTUI,
+            start: { cols, rows, dark, onOutput, onExit in
+                guard entitlementGate.canExecute else {
+                    return false
+                }
+                let ready = ompHost.isReady ? true : await ompHost.waitUntilReady(timeoutSeconds: 15)
+                guard ready else {
+                    return false
+                }
+                if isDedicatedTUI {
+                    tuiRoutingSink.registerDedicated(
+                        token: token,
+                        onOutput: onOutput,
+                        onExit: onExit
+                    )
+                } else {
+                    tuiRoutingSink.registerShell(
+                        token: token,
+                        onOutput: onOutput,
+                        onExit: onExit
+                    )
+                }
+                let worktreeRoot = currentOmpWorktreeRoot()
+                let files = await Self.listWorkspaceRelativeFiles(at: worktreeRoot)
+                let provider = llmProviders.first { $0.id == selectedProviderID } ?? llmProviders.first
+                let modelID = provider?.defaultModel ?? "unconfigured"
+                await ompHost.startTUI(
+                    columns: cols,
+                    rows: rows,
+                    dark: dark,
+                    modelID: modelID,
+                    worktreeRoot: worktreeRoot,
+                    files: files
+                )
+                return true
+            },
+            sendRawInput: { data in
+                Task {
+                    await ompHost.sendTUIInput(data)
+                }
+            },
+            resize: { cols, rows in
+                Task {
+                    await ompHost.resizeTUI(columns: cols, rows: rows)
+                }
+            },
+            setDark: { dark in
+                Task {
+                    await ompHost.setTheme(dark: dark)
+                }
+            },
+            stop: {
+                let shouldStopBackend = tuiRoutingSink.unregister(isDedicated: isDedicatedTUI, token: token)
+                if shouldStopBackend {
+                    Task {
+                        await ompHost.stopTUI()
+                    }
+                }
             }
         )
-        liveOrchestratorBox.current = wiredOrchestrator
-        acpOrchestrator = wiredOrchestrator
+        #else
+        return nil
+        #endif
+    }
+
+    private nonisolated static func listWorkspaceRelativeFiles(
+        at worktreeRoot: String,
+        limit: Int = 500
+    ) async -> [String] {
+        await Task.detached(priority: .utility) {
+            listWorkspaceFilesSync(rootPath: worktreeRoot, limit: limit)
+        }.value
+    }
+
+    private nonisolated static func listWorkspaceFilesSync(
+        rootPath: String,
+        limit: Int
+    ) -> [String] {
+        let trimmed = rootPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let rootURL = URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: rootURL.path, isDirectory: &isDir), isDir.boolValue else {
+            return []
+        }
+
+        let skippedDirs: Set<String> = [".git", "node_modules", ".build", "target", "DerivedData"]
+        let rootPathPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
+        var collected: [String] = []
+        let scanCap = max(limit * 4, limit)
+
+        guard let enumerator = fm.enumerator(
+            at: rootURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [],
+            errorHandler: nil
+        ) else {
+            return []
+        }
+
+        while let itemURL = enumerator.nextObject() as? URL {
+            let name = itemURL.lastPathComponent
+            let values = try? itemURL.resourceValues(forKeys: [.isDirectoryKey])
+            if values?.isDirectory == true {
+                if skippedDirs.contains(name) {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+            let standardizedPath = itemURL.standardizedFileURL.path
+            let relative: String
+            if standardizedPath.hasPrefix(rootPathPrefix) {
+                relative = String(standardizedPath.dropFirst(rootPathPrefix.count))
+            } else {
+                relative = name
+            }
+            if !relative.isEmpty {
+                collected.append(relative)
+                if collected.count >= scanCap {
+                    break
+                }
+            }
+        }
+
+        collected.sort()
+        return Array(collected.prefix(limit))
+    }
+
+    private nonisolated static func normalizeOmpToolArguments(
+        toolName: String,
+        argumentsJSON: String
+    ) -> String {
+        guard let data = argumentsJSON.data(using: .utf8),
+              var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else {
+            return argumentsJSON
+        }
+        let lower = toolName.lowercased()
+        if let argsArray = obj["args"] as? [String] {
+            var changed = false
+            let resolvedArgv: [String] = if lower == "varbor" {
+                argsArray.first?.lowercased() == "varbor" ? argsArray : (["varbor"] + argsArray)
+            } else {
+                argsArray
+            }
+            if obj["argv"] == nil {
+                obj["argv"] = resolvedArgv
+                changed = true
+            }
+            if obj["command"] == nil {
+                obj["command"] = resolvedArgv.joined(separator: " ")
+                changed = true
+            }
+            if changed,
+               let updated = try? JSONSerialization.data(withJSONObject: obj),
+               let jsonString = String(data: updated, encoding: .utf8)
+            {
+                return jsonString
+            }
+        }
+        return argumentsJSON
+    }
+
+    private nonisolated static func resolveToolKind(from toolName: String) -> ACPToolKind {
+        let lower = toolName.lowercased()
+        if lower == "find" || lower == "find_files" {
+            return .searchFiles
+        }
+        return ACPOrchestrator.inferToolKind(from: toolName)
+    }
+
+    private nonisolated static func actionDescriptor(from toolCall: LLMToolCall) -> ACPActionDescriptor {
+        let kind = resolveToolKind(from: toolCall.name)
+        let args = (try? JSONSerialization.jsonObject(with: Data(toolCall.argumentsJSON.utf8)) as? [String: Any]) ?? [:]
+        let targetPath = (args["path"] as? String)
+            ?? (args["relativePath"] as? String)
+            ?? (args["file"] as? String)
+        let commandLine = (args["command"] as? String)
+            ?? (args["cmd"] as? String)
+            ?? ((args["argv"] as? [String])?.joined(separator: " "))
+        let host = (args["host"] as? String)
+            ?? (args["url"] as? String).flatMap { URL(string: $0)?.host }
+        let subAgentCount = args["subAgentCount"] as? Int ?? 1
+
+        return ACPActionDescriptor(
+            toolKind: kind,
+            targetPath: targetPath,
+            commandLine: commandLine,
+            subAgentCount: subAgentCount,
+            host: host
+        )
+    }
+
+    private struct ContainedWorkspacePath {
+        let canonicalRoot: URL
+        let fileURL: URL
+        let relativePath: String
+    }
+
+    private nonisolated static func resolveContainedPath(
+        _ rawPath: String,
+        inside worktreeRoot: String,
+        allowRoot: Bool = false
+    ) throws -> ContainedWorkspacePath {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw WorkspaceNameValidationError.emptyName(kind: "file path")
+        }
+        guard !trimmed.contains("\0") else {
+            throw WorkspaceNameValidationError.invalidCharacters(kind: "file path", name: trimmed)
+        }
+        guard let canonicalRoot = ACPPermissionPolicy.canonicalizePath(worktreeRoot, relativeTo: nil)?
+            .resolvingSymlinksInPath().standardizedFileURL
+        else {
+            throw WorkspaceNameValidationError.escapesSandboxDirectory(
+                resolvedPath: rawPath,
+                baseDirectory: worktreeRoot
+            )
+        }
+        guard let candidate = ACPPermissionPolicy.canonicalizePath(trimmed, relativeTo: canonicalRoot)?
+            .resolvingSymlinksInPath().standardizedFileURL
+        else {
+            throw WorkspaceNameValidationError.escapesSandboxDirectory(
+                resolvedPath: trimmed,
+                baseDirectory: canonicalRoot.path
+            )
+        }
+
+        let rootPath = canonicalRoot.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        let isRoot = candidate.path == rootPath
+        let isDescendant = candidate.path.hasPrefix(rootPrefix)
+
+        guard (allowRoot && isRoot) || isDescendant else {
+            throw WorkspaceNameValidationError.escapesSandboxDirectory(
+                resolvedPath: candidate.path,
+                baseDirectory: rootPath
+            )
+        }
+
+        let relativePath = isRoot ? "." : String(candidate.path.dropFirst(rootPrefix.count))
+        return ContainedWorkspacePath(
+            canonicalRoot: canonicalRoot,
+            fileURL: candidate,
+            relativePath: relativePath
+        )
+    }
+
+    private nonisolated static func globToRegex(_ query: String) -> NSRegularExpression? {
+        var regex = query.contains("/") ? "^" : "(?:^|/)"
+        for ch in query {
+            switch ch {
+            case "*":
+                regex.append(".*")
+            case "?":
+                regex.append(".")
+            default:
+                regex.append(NSRegularExpression.escapedPattern(for: String(ch)))
+            }
+        }
+        regex.append("$")
+        return try? NSRegularExpression(pattern: regex, options: [.caseInsensitive])
+    }
+
+    private nonisolated static func compactUnifiedDiff(
+        relativePath: String,
+        original: String,
+        matchRange: Range<String.Index>,
+        oldText: String,
+        newText: String
+    ) -> String {
+        let startLine = original[..<matchRange.lowerBound].reduce(into: 1) { count, ch in
+            if ch == "\n" { count += 1 }
+        }
+        let oldLines = oldText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let newLines = newText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var lines = [
+            "--- a/\(relativePath)",
+            "+++ b/\(relativePath)",
+            "@@ -\(startLine),\(oldLines.count) +\(startLine),\(newLines.count) @@",
+        ]
+        lines.append(contentsOf: oldLines.map { "-\($0)" })
+        lines.append(contentsOf: newLines.map { "+\($0)" })
+        if lines.count > 80 {
+            let omitted = lines.count - 80
+            lines = Array(lines.prefix(80)) + ["... (\(omitted) more lines)"]
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private nonisolated static func grepWorkspace(
+        pattern: String,
+        searchTarget: ContainedWorkspacePath,
+        maxMatches: Int = 100
+    ) -> [String] {
+        let fm = FileManager.default
+        let skippedDirs: Set<String> = [".git", "node_modules", ".build", "target", "DerivedData"]
+        let maxFileBytes = 2_000_000
+        let regex = try? NSRegularExpression(pattern: pattern, options: [])
+        let rootPath = searchTarget.canonicalRoot.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+
+        var results: [String] = []
+
+        func scanFile(_ fileURL: URL) {
+            guard results.count < maxMatches else { return }
+            let resolvedFile = fileURL.resolvingSymlinksInPath().standardizedFileURL
+            guard resolvedFile.path.hasPrefix(rootPrefix) else { return }
+            if let size = (try? resolvedFile.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+               size > maxFileBytes
+            {
+                return
+            }
+            guard let content = try? String(contentsOf: resolvedFile, encoding: .utf8) else {
+                return
+            }
+            let relPath = String(resolvedFile.path.dropFirst(rootPrefix.count))
+            var lineNumber = 0
+            content.enumerateLines { line, stop in
+                lineNumber += 1
+                let matched: Bool
+                if let regex {
+                    let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
+                    matched = regex.firstMatch(in: line, options: [], range: nsRange) != nil
+                } else {
+                    matched = line.range(of: pattern) != nil
+                }
+                if matched {
+                    results.append("\(relPath):\(lineNumber): \(line)")
+                    if results.count >= maxMatches {
+                        stop = true
+                    }
+                }
+            }
+        }
+
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: searchTarget.fileURL.path, isDirectory: &isDir) else {
+            return []
+        }
+        if !isDir.boolValue {
+            scanFile(searchTarget.fileURL)
+            return results
+        }
+
+        guard let enumerator = fm.enumerator(
+            at: searchTarget.fileURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: [],
+            errorHandler: nil
+        ) else {
+            return []
+        }
+
+        while let itemURL = enumerator.nextObject() as? URL {
+            if results.count >= maxMatches {
+                break
+            }
+            let values = try? itemURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            if values?.isSymbolicLink == true {
+                if values?.isDirectory == true {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+            if values?.isDirectory == true {
+                if skippedDirs.contains(itemURL.lastPathComponent) {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+            scanFile(itemURL)
+        }
+        return results
     }
 
     private func resolveBunSandboxRoot(
@@ -1302,11 +1958,11 @@ struct RootIDEView: View {
         externalRouter: ExternalCommandRouting,
         entitlementGate: EntitlementGate
     ) async throws -> ACPToolExecutionOutput {
-        let kind = ACPOrchestrator.inferToolKind(from: toolCall.name)
-        let isAllowed = await MainActor.run {
-            entitlementGate.canMutate && entitlementGate.canExecute
+        let kind = resolveToolKind(from: toolCall.name)
+        let (canMutate, canExecute) = await MainActor.run {
+            (entitlementGate.canMutate, entitlementGate.canExecute)
         }
-        guard isAllowed else {
+        guard canMutate && canExecute else {
             return ACPToolExecutionOutput(
                 toolKind: kind,
                 title: toolCall.name,
@@ -1320,18 +1976,135 @@ struct RootIDEView: View {
 
         switch kind {
         case .readFile:
-            let path = (args["path"] as? String) ?? (args["relativePath"] as? String) ?? ""
-            let result = try await agentWorkerHost.hashLineReadFile(worktreePath: worktreeRoot, relativePath: path)
+            let path = (args["path"] as? String)
+                ?? (args["relativePath"] as? String)
+                ?? (args["file"] as? String)
+                ?? ""
+            let resolved = try resolveContainedPath(path, inside: worktreeRoot)
+            let result = try await agentWorkerHost.hashLineReadFile(
+                worktreePath: resolved.canonicalRoot.path,
+                relativePath: resolved.relativePath
+            )
             return ACPToolExecutionOutput(
                 toolKind: .readFile,
-                title: "Read \(path)",
+                title: "Read \(resolved.relativePath)",
                 outputSummary: result.stdout.isEmpty ? result.stderr : result.stdout,
                 diffPatch: nil,
                 status: result.exitCode == 0 ? "completed" : "failed"
             )
 
+        case .writeFile:
+            guard canMutate else {
+                return ACPToolExecutionOutput(
+                    toolKind: .writeFile,
+                    title: toolCall.name,
+                    outputSummary: Self.readOnlyMutationMessage,
+                    diffPatch: nil,
+                    status: "failed"
+                )
+            }
+            let path = (args["path"] as? String)
+                ?? (args["relativePath"] as? String)
+                ?? (args["file"] as? String)
+                ?? ""
+            guard let content = args["content"] as? String else {
+                return ACPToolExecutionOutput(
+                    toolKind: .writeFile,
+                    title: "Write \(path)",
+                    outputSummary: "Missing required 'content' string for write.",
+                    diffPatch: nil,
+                    status: "failed"
+                )
+            }
+            let resolved = try resolveContainedPath(path, inside: worktreeRoot)
+            let parentURL = resolved.fileURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
+            let verifiedURL = resolved.fileURL.resolvingSymlinksInPath().standardizedFileURL
+            let rootPrefix = resolved.canonicalRoot.path.hasSuffix("/")
+                ? resolved.canonicalRoot.path
+                : resolved.canonicalRoot.path + "/"
+            guard verifiedURL.path.hasPrefix(rootPrefix) else {
+                throw WorkspaceNameValidationError.escapesSandboxDirectory(
+                    resolvedPath: verifiedURL.path,
+                    baseDirectory: resolved.canonicalRoot.path
+                )
+            }
+            let data = Data(content.utf8)
+            try data.write(to: verifiedURL, options: .atomic)
+            return ACPToolExecutionOutput(
+                toolKind: .writeFile,
+                title: "Write \(resolved.relativePath)",
+                outputSummary: "Wrote \(data.count) bytes to \(resolved.relativePath)",
+                diffPatch: nil,
+                status: "completed"
+            )
+
         case .editFileHashline:
-            let path = (args["path"] as? String) ?? (args["relativePath"] as? String) ?? ""
+            guard canMutate else {
+                return ACPToolExecutionOutput(
+                    toolKind: .editFileHashline,
+                    title: toolCall.name,
+                    outputSummary: Self.readOnlyMutationMessage,
+                    diffPatch: nil,
+                    status: "failed"
+                )
+            }
+            let path = (args["path"] as? String)
+                ?? (args["relativePath"] as? String)
+                ?? (args["file"] as? String)
+                ?? ""
+            let resolved = try resolveContainedPath(path, inside: worktreeRoot)
+
+            if let oldText = args["oldText"] as? String,
+               let newText = args["newText"] as? String
+            {
+                guard !oldText.isEmpty else {
+                    return ACPToolExecutionOutput(
+                        toolKind: .editFileHashline,
+                        title: "Edit \(resolved.relativePath)",
+                        outputSummary: "oldText must not be empty.",
+                        diffPatch: nil,
+                        status: "failed"
+                    )
+                }
+                guard FileManager.default.fileExists(atPath: resolved.fileURL.path) else {
+                    return ACPToolExecutionOutput(
+                        toolKind: .editFileHashline,
+                        title: "Edit \(resolved.relativePath)",
+                        outputSummary: "File not found: \(resolved.relativePath)",
+                        diffPatch: nil,
+                        status: "failed"
+                    )
+                }
+                let original = try String(contentsOf: resolved.fileURL, encoding: .utf8)
+                guard let range = original.range(of: oldText) else {
+                    return ACPToolExecutionOutput(
+                        toolKind: .editFileHashline,
+                        title: "Edit \(resolved.relativePath)",
+                        outputSummary: "oldText not found in \(resolved.relativePath).",
+                        diffPatch: nil,
+                        status: "failed"
+                    )
+                }
+                var updated = original
+                updated.replaceSubrange(range, with: newText)
+                try Data(updated.utf8).write(to: resolved.fileURL, options: .atomic)
+                let diffPatch = compactUnifiedDiff(
+                    relativePath: resolved.relativePath,
+                    original: original,
+                    matchRange: range,
+                    oldText: oldText,
+                    newText: newText
+                )
+                return ACPToolExecutionOutput(
+                    toolKind: .editFileHashline,
+                    title: "Edit \(resolved.relativePath)",
+                    outputSummary: "Edited \(resolved.relativePath).",
+                    diffPatch: diffPatch,
+                    status: "completed"
+                )
+            }
+
             let editsJSON: String = {
                 if let str = args["editsJSON"] as? String { return str }
                 if let arr = args["edits"],
@@ -1343,21 +2116,85 @@ struct RootIDEView: View {
                 return "[]"
             }()
             let result = try await agentWorkerHost.hashLineApplyEdit(
-                worktreePath: worktreeRoot,
-                relativePath: path,
+                worktreePath: resolved.canonicalRoot.path,
+                relativePath: resolved.relativePath,
                 editsJSON: editsJSON
             )
             return ACPToolExecutionOutput(
                 toolKind: .editFileHashline,
-                title: "Edit \(path)",
+                title: "Edit \(resolved.relativePath)",
                 outputSummary: result.exitCode == 0 ? "Applied atomic hashline edit." : result.stderr,
                 diffPatch: result.exitCode == 0 ? result.stdout : nil,
                 status: result.exitCode == 0 ? "completed" : "failed"
             )
 
+        case .searchFiles:
+            let isFind = toolCall.name.lowercased() == "find"
+                || toolCall.name.lowercased() == "find_files"
+                || (args["query"] != nil && args["pattern"] == nil)
+            if isFind {
+                let query = ((args["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let allFiles = Self.listWorkspaceFilesSync(rootPath: worktreeRoot, limit: 500)
+                let matches: [String]
+                if query.isEmpty {
+                    matches = allFiles
+                } else if query.contains("*") || query.contains("?") {
+                    let regex = Self.globToRegex(query)
+                    matches = allFiles.filter { path in
+                        if path.localizedCaseInsensitiveContains(query) {
+                            return true
+                        }
+                        guard let regex else { return false }
+                        let range = NSRange(path.startIndex..<path.endIndex, in: path)
+                        return regex.firstMatch(in: path, options: [], range: range) != nil
+                    }
+                } else {
+                    matches = allFiles.filter { $0.localizedCaseInsensitiveContains(query) }
+                }
+                return ACPToolExecutionOutput(
+                    toolKind: .searchFiles,
+                    title: query.isEmpty ? "Find files" : "Find \(query)",
+                    outputSummary: matches.isEmpty ? "No matching files." : matches.joined(separator: "\n"),
+                    diffPatch: nil,
+                    status: "completed"
+                )
+            }
+
+            let pattern = ((args["pattern"] as? String) ?? (args["query"] as? String) ?? "")
+                .trimmingCharacters(in: .newlines)
+            guard !pattern.isEmpty else {
+                return ACPToolExecutionOutput(
+                    toolKind: .searchFiles,
+                    title: "Grep",
+                    outputSummary: "Missing required 'pattern' for grep.",
+                    diffPatch: nil,
+                    status: "failed"
+                )
+            }
+            let rawSubpath = ((args["path"] as? String) ?? (args["relativePath"] as? String) ?? ".")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let searchTarget = try resolveContainedPath(
+                rawSubpath.isEmpty ? "." : rawSubpath,
+                inside: worktreeRoot,
+                allowRoot: true
+            )
+            let matches = Self.grepWorkspace(pattern: pattern, searchTarget: searchTarget, maxMatches: 100)
+            return ACPToolExecutionOutput(
+                toolKind: .searchFiles,
+                title: "Grep \(pattern)",
+                outputSummary: matches.isEmpty ? "No matches found." : matches.joined(separator: "\n"),
+                diffPatch: nil,
+                status: "completed"
+            )
+
         case .gitCommand:
-            let command = (args["command"] as? String) ?? "status"
-            let rawArgv = command.split(whereSeparator: \.isWhitespace).map(String.init)
+            let rawArgv: [String]
+            if let explicitArgv = (args["argv"] as? [String]) ?? (args["args"] as? [String]) {
+                rawArgv = explicitArgv.isEmpty ? ["status"] : explicitArgv
+            } else {
+                let command = (args["command"] as? String) ?? "status"
+                rawArgv = command.split(whereSeparator: \.isWhitespace).map(String.init)
+            }
             let argv = rawArgv.first?.lowercased() == "git" ? Array(rawArgv.dropFirst()) : rawArgv
             let out = try await gitWorkerHost.runGitCLI(argv: argv, cwd: worktreeRoot)
             return ACPToolExecutionOutput(
@@ -1369,8 +2206,13 @@ struct RootIDEView: View {
             )
 
         case .bunCommand:
-            let command = (args["command"] as? String) ?? "--version"
-            let argv = command.split(whereSeparator: \.isWhitespace).map(String.init)
+            let argv: [String]
+            if let explicitArgv = (args["argv"] as? [String]) ?? (args["args"] as? [String]) {
+                argv = explicitArgv.isEmpty ? ["--version"] : explicitArgv
+            } else {
+                let command = (args["command"] as? String) ?? "--version"
+                argv = command.split(whereSeparator: \.isWhitespace).map(String.init)
+            }
             await bunWorkerHost.ensureWorkerRunning()
             if let out = await bunWorkerHost.runDiagnosticCommand(argv: argv, cwd: worktreeRoot, env: [:]) {
                 return ACPToolExecutionOutput(
@@ -1383,14 +2225,29 @@ struct RootIDEView: View {
             }
             return ACPToolExecutionOutput(
                 toolKind: .bunCommand,
-                title: command,
+                title: argv.joined(separator: " "),
                 outputSummary: "Bun worker unavailable.",
                 diffPatch: nil,
                 status: "failed"
             )
 
         default:
-            let command = (args["command"] as? String) ?? ""
+            if toolCall.name.lowercased() == "varbor",
+               let explicitArgv = (args["argv"] as? [String]) ?? (args["args"] as? [String])
+            {
+                let argv = explicitArgv.first?.lowercased() == "varbor"
+                    ? explicitArgv
+                    : (["varbor"] + explicitArgv)
+                let out = await externalRouter.executeExternalCommand(argv: argv, cwd: worktreeRoot, stdin: nil)
+                return ACPToolExecutionOutput(
+                    toolKind: kind,
+                    title: argv.joined(separator: " "),
+                    outputSummary: out.stdout + out.stderr,
+                    diffPatch: nil,
+                    status: out.exitCode == 0 ? "completed" : "failed"
+                )
+            }
+            let command = (args["command"] as? String) ?? (args["cmd"] as? String) ?? ""
             let scopedBridge = NativeShellRuntimeBridge(
                 initialCwd: worktreeRoot,
                 sandboxRoot: worktreeRoot,
@@ -3246,6 +4103,36 @@ struct RootIDEView: View {
         await M5SmokeRunner.runIfRequested(context: context)
     }
 
+    // MARK: - M6 Automated Simulator Smoke Hook
+
+    private func runAutoM6SmokeIfRequested() async {
+        #if os(iOS)
+        let context = M6SmokeContext(
+            appGroupContainer: appGroupContainer,
+            entitlementGate: entitlementGate,
+            acpOrchestrator: acpOrchestrator,
+            ompHost: ompHost,
+            executeExternalCommand: { argv, cwd in
+                if let router = externalCommandRouter {
+                    return await router.executeExternalCommand(argv: argv, cwd: cwd, stdin: nil)
+                }
+                if let cliRouter = internalCLIRouter {
+                    let res = await cliRouter.execute(argv: argv, cwd: cwd)
+                    return (res.exitCode, res.stdout, res.stderr)
+                }
+                return (1, "", "No command router initialized.\n")
+            },
+            setSelectedSection: { destination in
+                selectedSection = destination
+            },
+            setActiveSmokeStatus: { status in
+                activeSmokeStatus = status
+            }
+        )
+        await M6SmokeRunner.runIfRequested(context: context)
+        #endif
+    }
+
     private enum SmokeFailure: LocalizedError {
         case step(String)
         var errorDescription: String? {
@@ -3709,10 +4596,150 @@ private final class GatedShellRuntimeBridge: ShellRuntimeBridge, @unchecked Send
     }
 }
 
+@MainActor
+private final class OmpTUIRoutingSink {
+    private var dedicatedToken: UUID?
+    private var dedicatedOnOutput: (@MainActor (String) -> Void)?
+    private var dedicatedOnExit: (@MainActor () -> Void)?
+
+    private var shellToken: UUID?
+    private var shellOnOutput: (@MainActor (String) -> Void)?
+    private var shellOnExit: (@MainActor () -> Void)?
+
+    private var activeToken: UUID?
+
+    func registerDedicated(
+        token: UUID,
+        onOutput: @escaping @MainActor (String) -> Void,
+        onExit: @escaping @MainActor () -> Void
+    ) {
+        let displacedDedicatedExit = (dedicatedToken != nil && dedicatedToken != token) ? dedicatedOnExit : nil
+        let displacedShellExit = (shellToken != nil) ? shellOnExit : nil
+        shellToken = nil
+        shellOnOutput = nil
+        shellOnExit = nil
+        dedicatedToken = token
+        dedicatedOnOutput = onOutput
+        dedicatedOnExit = onExit
+        activeToken = token
+        displacedDedicatedExit?()
+        displacedShellExit?()
+    }
+
+    func registerShell(
+        token: UUID,
+        onOutput: @escaping @MainActor (String) -> Void,
+        onExit: @escaping @MainActor () -> Void
+    ) {
+        let displacedShellExit = (shellToken != nil && shellToken != token) ? shellOnExit : nil
+        let displacedDedicatedExit = (dedicatedToken != nil) ? dedicatedOnExit : nil
+        dedicatedToken = nil
+        dedicatedOnOutput = nil
+        dedicatedOnExit = nil
+        shellToken = token
+        shellOnOutput = onOutput
+        shellOnExit = onExit
+        activeToken = token
+        displacedShellExit?()
+        displacedDedicatedExit?()
+    }
+
+    @discardableResult
+    func unregister(isDedicated: Bool, token: UUID) -> Bool {
+        let shouldStopBackend = (activeToken == token)
+        if shouldStopBackend {
+            activeToken = nil
+        }
+
+        if isDedicated {
+            if dedicatedToken == token {
+                dedicatedToken = nil
+                dedicatedOnOutput = nil
+                dedicatedOnExit = nil
+            }
+        } else {
+            if shellToken == token {
+                shellToken = nil
+                shellOnOutput = nil
+                shellOnExit = nil
+            }
+            if shouldStopBackend, let dedicatedExit = dedicatedOnExit {
+                dedicatedToken = nil
+                dedicatedOnOutput = nil
+                dedicatedOnExit = nil
+                dedicatedExit()
+            }
+        }
+        return shouldStopBackend
+    }
+
+    func emitOutput(_ ansi: String) {
+        if let activeToken, activeToken == shellToken, let shellOnOutput {
+            shellOnOutput(ansi)
+        } else if let activeToken, activeToken == dedicatedToken, let dedicatedOnOutput {
+            dedicatedOnOutput(ansi)
+        } else if let shellOnOutput {
+            shellOnOutput(ansi)
+        } else {
+            dedicatedOnOutput?(ansi)
+        }
+    }
+
+    func emitExit() {
+        let shellExit = shellOnExit
+        let dedicatedExit = dedicatedOnExit
+        if let shellExit {
+            if activeToken == shellToken {
+                activeToken = nil
+            }
+            shellToken = nil
+            shellOnOutput = nil
+            shellOnExit = nil
+            shellExit()
+
+            if let dedicatedExit {
+                if activeToken == dedicatedToken {
+                    activeToken = nil
+                }
+                dedicatedToken = nil
+                dedicatedOnOutput = nil
+                dedicatedOnExit = nil
+                dedicatedExit()
+            }
+        } else if let dedicatedExit {
+            if activeToken == dedicatedToken {
+                activeToken = nil
+            }
+            dedicatedToken = nil
+            dedicatedOnOutput = nil
+            dedicatedOnExit = nil
+            dedicatedExit()
+        }
+    }
+
+    func emitAllTerminated() {
+        let shellExit = shellOnExit
+        let dedicatedExit = dedicatedOnExit
+        shellToken = nil
+        shellOnOutput = nil
+        shellOnExit = nil
+        dedicatedToken = nil
+        dedicatedOnOutput = nil
+        dedicatedOnExit = nil
+        activeToken = nil
+        shellExit?()
+        dedicatedExit?()
+    }
+}
+
 private struct RootExternalCommandRouter: ExternalCommandRouting {
     let composite: CompositeExternalCommandRouter
     let agentWorkerHost: AgentWorkerHost
-    let orchestratorProvider: @MainActor () -> (AgentSessionState, AgentInteractionMode)
+    let orchestratorBox: LiveOrchestratorBox
+    #if os(iOS)
+    let ompHost: OmpWebKitHost
+    #endif
+    let providerResolver: @MainActor @Sendable () -> (LLMProviderConfig?, String?)
     let canExecute: @Sendable () async -> Bool
 
     func executeExternalCommand(
@@ -3728,16 +4755,86 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
         }
 
         if command == "omp" {
-            let sub = argv.dropFirst().first?.lowercased() ?? "status"
+            let args = Array(argv.dropFirst())
+            let sub = args.first?.lowercased() ?? ""
             switch sub {
             case "version", "--version", "-v":
-                return (0, "\(ToolchainRegistry.ompAgent.id) \(ToolchainRegistry.ompAgent.version)\n", "")
+                return (0, "oh-my-pi 19.8.15 (pi_natives wasm32-wasip1, VibeArbor B2)\n", "")
+
+            case "--help", "-h", "help":
+                let usage = """
+                oh-my-pi 19.8.15 (VibeArbor B2)
+                Usage:
+                  omp                    Launch interactive oh-my-pi TUI in Terminal
+                  omp tui                Launch interactive oh-my-pi TUI in Terminal
+                  omp -p "<prompt>"      Run a prompt turn via oh-my-pi
+                  omp ask "<prompt>"     Run a prompt turn via oh-my-pi
+                  omp status             Show oh-my-pi Wasm/WKWebView & session status
+                  omp version            Show oh-my-pi version
+                """ + "\n"
+                return (0, usage, "")
+
             case "status":
-                let (state, mode) = await orchestratorProvider()
-                let workerState = await MainActor.run { String(describing: agentWorkerHost.state) }
-                return (0, "omp mode=\(mode.rawValue) session=\(state.rawValue) worker=\(workerState)\n", "")
+                let (state, mode, messageCount) = await MainActor.run {
+                    let orch = orchestratorBox.current
+                    return (orch.state, orch.mode, orch.messages.count)
+                }
+                #if os(iOS)
+                let runtimeStatus = await ompHost.refreshStatus()
+                let ompVersion = runtimeStatus?.ompVersion ?? "19.8.15"
+                let wasmLoaded = runtimeStatus?.wasmLoaded ?? false
+                #else
+                let ompVersion = "19.8.15"
+                let wasmLoaded = false
+                #endif
+                let targetTag = wasmLoaded ? "wasm32-wasip1" : "unloaded"
+                return (
+                    0,
+                    "ompVersion=\(ompVersion) wasmLoaded=\(wasmLoaded) wasmTarget=\(targetTag) engine=WKWebView JIT session=\(state.rawValue) mode=\(mode.rawValue) messages=\(messageCount)\n",
+                    ""
+                )
+
+            case "-p", "ask":
+                guard await canExecute() else {
+                    return (1, "", RootIDEView.readOnlyExecuteMessage)
+                }
+                let prompt = args.dropFirst()
+                    .joined(separator: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !prompt.isEmpty else {
+                    return (1, "", "Usage: omp \(sub) \"<prompt>\"\n")
+                }
+                let (provider, _) = await providerResolver()
+                guard let provider else {
+                    return (1, "", "No LLM provider configured. Add one in Settings → LLM Providers.\n")
+                }
+                #if os(iOS)
+                let isReady = await MainActor.run { ompHost.isReady }
+                if !isReady {
+                    _ = await ompHost.waitUntilReady(timeoutSeconds: 15)
+                }
+                do {
+                    let reply = try await ompHost.sendPrompt(
+                        prompt: prompt,
+                        providerID: provider.id.uuidString,
+                        modelID: provider.defaultModel,
+                        worktreeRoot: cwd,
+                        systemPrompt: nil
+                    )
+                    let output = (reply?.isEmpty == false ? reply! : "No text response.") + "\n"
+                    return (0, output, "")
+                } catch {
+                    return (1, "", "omp error: \(error.localizedDescription)\n")
+                }
+                #else
+                return (1, "", "oh-my-pi WKWebView runtime is only available on iOS/iPadOS.\n")
+                #endif
+
+            case "", "tui":
+                return (0, "Run 'omp tui' in Terminal or switch to Agent → Terminal TUI (oh-my-pi 19.8.15 wasm32-wasip1).\n", "")
+
             default:
-                return (0, "Oh My Pi (omp acp): switch to the Agent pane or pass `omp status` / `omp version`.\n", "")
+                return (0, "Run 'omp tui' in Terminal or switch to Agent → Terminal TUI (oh-my-pi 19.8.15 wasm32-wasip1).\n", "")
             }
         }
         return await composite.executeExternalCommand(argv: argv, cwd: cwd, stdin: stdin)

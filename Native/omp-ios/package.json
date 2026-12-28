@@ -1,0 +1,10 @@
+{
+  "name": "@vibearbor/omp-ios",
+  "version": "19.8.15",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build-omp-ios.ts",
+    "test": "bun test-bundle.ts"
+  }
+}

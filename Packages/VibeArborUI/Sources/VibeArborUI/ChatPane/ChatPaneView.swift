@@ -36,26 +36,38 @@ public struct ChatPaneView<TUIContent: View>: View {
             headerToolbar
             Divider()
 
-            if orchestrator.mode == .terminalTUI {
+            let isTUI = orchestrator.mode == .terminalTUI
+            ZStack {
+                VStack(spacing: 0) {
+                    chatTimeline
+                    if let pending = orchestrator.pendingPermission {
+                        Divider()
+                        PermissionApprovalCard(request: pending) { response in
+                            orchestrator.respondToPermission(response)
+                        }
+                        .padding(12)
+                        .background(Color(.secondarySystemBackground))
+                    }
+                    if !orchestrator.queuedPrompts.isEmpty {
+                        Divider()
+                        queuedPromptsStrip
+                    }
+                    Divider()
+                    composerBar
+                }
+                .opacity(isTUI ? 0 : 1)
+                .allowsHitTesting(!isTUI)
+                .accessibilityHidden(isTUI)
+                .zIndex(isTUI ? 0 : 1)
+
                 tuiContent()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                chatTimeline
-                if let pending = orchestrator.pendingPermission {
-                    Divider()
-                    PermissionApprovalCard(request: pending) { response in
-                        orchestrator.respondToPermission(response)
-                    }
-                    .padding(12)
-                    .background(Color(.secondarySystemBackground))
-                }
-                if !orchestrator.queuedPrompts.isEmpty {
-                    Divider()
-                    queuedPromptsStrip
-                }
-                Divider()
-                composerBar
+                    .opacity(isTUI ? 1 : 0)
+                    .allowsHitTesting(isTUI)
+                    .accessibilityHidden(!isTUI)
+                    .zIndex(isTUI ? 1 : 0)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(Color(.systemBackground))
         .onAppear {
@@ -77,11 +89,17 @@ public struct ChatPaneView<TUIContent: View>: View {
                 Picker("Provider", selection: $selectedProviderID) {
                     ForEach(providers) { provider in
                         Text("\(provider.displayName) · \(provider.defaultModel)")
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                             .tag(Optional(provider.id))
                     }
                 }
                 .pickerStyle(.menu)
                 .labelsHidden()
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 280, alignment: .leading)
             }
 
             Spacer()
@@ -124,6 +142,16 @@ public struct ChatPaneView<TUIContent: View>: View {
 
     // MARK: - Timeline
 
+    private var scrollTrigger: String {
+        let lastMessage = orchestrator.messages.last
+        let lastID = lastMessage?.id.uuidString ?? ""
+        let contentCount = lastMessage?.content.count ?? 0
+        let toolCallCount = lastMessage?.toolCalls.count ?? 0
+        let toolOutputCount = lastMessage?.toolCalls.last?.outputSummary?.count ?? 0
+        let permissionID = orchestrator.pendingPermission?.id.uuidString ?? ""
+        return "\(orchestrator.messages.count)-\(lastID)-\(contentCount)-\(toolCallCount)-\(toolOutputCount)-\(permissionID)"
+    }
+
     private var chatTimeline: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -140,15 +168,26 @@ public struct ChatPaneView<TUIContent: View>: View {
                             ChatMessageRow(message: message)
                                 .id(message.id)
                         }
+                        Color.clear
+                            .frame(height: 1)
+                            .id("chat-bottom-anchor")
                     }
                     .padding(14)
                 }
             }
-            .onChange(of: orchestrator.messages.last?.content) { _, _ in
-                if let lastID = orchestrator.messages.last?.id {
-                    proxy.scrollTo(lastID, anchor: .bottom)
-                }
+            .defaultScrollAnchor(.bottom)
+            .onAppear {
+                scrollToBottom(proxy: proxy)
             }
+            .onChange(of: scrollTrigger) { _, _ in
+                scrollToBottom(proxy: proxy)
+            }
+        }
+    }
+
+    private func scrollToBottom(proxy: ScrollViewProxy) {
+        DispatchQueue.main.async {
+            proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
         }
     }
 

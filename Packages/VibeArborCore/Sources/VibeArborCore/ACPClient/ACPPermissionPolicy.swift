@@ -316,15 +316,6 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
         }
 
-        // Subshells, command substitution, and I/O redirections always require confirmation.
-        if trimmed.contains("$(") || trimmed.contains("`") || trimmed.contains(">>") || trimmed.contains(">") || trimmed.contains("<") {
-            return ACPPolicyEvaluation(
-                decision: .requireUserConfirmation(reason: "Shell command using subshells or redirections requires confirmation."),
-                isDestructive: false,
-                resolvedTargetPath: resolvedTarget?.path
-            )
-        }
-
         let segments = splitShellSegments(trimmed)
         var strictestConfirmation: ACPPolicyEvaluation?
 
@@ -339,6 +330,34 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
                 }
             case .autoApprove:
                 continue
+            }
+        }
+
+        // Command substitutions / subshells always require explicit confirmation even when
+        // `.runShell` is approved for the worktree, because nested commands bypass segment checks.
+        if trimmed.contains("$(") || trimmed.contains("`") {
+            if let existing = strictestConfirmation, existing.isDestructive {
+                return existing
+            }
+            return ACPPolicyEvaluation(
+                decision: .requireUserConfirmation(reason: "Shell command using subshells or command substitution requires confirmation."),
+                isDestructive: false,
+                resolvedTargetPath: resolvedTarget?.path
+            )
+        }
+
+        // Simple I/O redirections require confirmation until `.runShell` is approved for the worktree
+        // (destructive segment checks and redirection-target path checks above still win).
+        if trimmed.contains(">>") || trimmed.contains(">") || trimmed.contains("<") {
+            if let existing = strictestConfirmation, existing.isDestructive {
+                return existing
+            }
+            if !isToolApproved(.runShell, forWorktree: worktree.path) {
+                return ACPPolicyEvaluation(
+                    decision: .requireUserConfirmation(reason: "Shell command using redirections requires confirmation."),
+                    isDestructive: false,
+                    resolvedTargetPath: resolvedTarget?.path
+                )
             }
         }
 
@@ -489,14 +508,20 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
 
     private func checkCommandLinePathViolations(tokens: [String], worktree: URL) -> String? {
         for rawToken in tokens {
-            let candidates: [String] = if let eqIdx = rawToken.firstIndex(of: "=") {
-                [String(rawToken[rawToken.index(after: eqIdx)...])]
-            } else {
-                [rawToken]
+            let redirParts = rawToken.split(whereSeparator: { $0 == ">" || $0 == "<" }).map(String.init)
+            var candidates: [String] = []
+            for part in redirParts where !part.isEmpty {
+                if let eqIdx = part.firstIndex(of: "=") {
+                    candidates.append(String(part[part.index(after: eqIdx)...]))
+                } else {
+                    candidates.append(part)
+                }
             }
 
-            for token in candidates where !token.isEmpty {
-                if token.contains("://") { continue }
+            for rawCandidate in candidates {
+                let token = rawCandidate.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`()"))
+                guard !token.isEmpty else { continue }
+                if token.contains("://") || token == "/dev/null" { continue }
                 if token.contains("VibeArborInternal.noindex/db") {
                     return "Command references protected database directory ('\(token)')."
                 }

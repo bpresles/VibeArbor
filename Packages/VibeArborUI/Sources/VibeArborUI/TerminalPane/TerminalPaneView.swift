@@ -6,27 +6,59 @@ import UIKit
 import VibeArborContracts
 import VibeArborCore
 
+/// Bridges a SwiftTerm `TerminalPaneView` to the live `oh-my-pi` TUI runtime (`OmpWebKitHost`).
+@MainActor
+public final class TerminalTUIBridge {
+    public let isDedicatedTUI: Bool
+    public let start: @MainActor (_ cols: Int, _ rows: Int, _ dark: Bool, _ onOutput: @escaping @MainActor (String) -> Void, _ onExit: @escaping @MainActor () -> Void) async -> Bool
+    public let sendRawInput: @MainActor (_ data: String) -> Void
+    public let resize: @MainActor (_ cols: Int, _ rows: Int) -> Void
+    public let setDark: @MainActor (_ dark: Bool) -> Void
+    public let stop: @MainActor () -> Void
+
+    public init(
+        isDedicatedTUI: Bool = false,
+        start: @escaping @MainActor (_ cols: Int, _ rows: Int, _ dark: Bool, _ onOutput: @escaping @MainActor (String) -> Void, _ onExit: @escaping @MainActor () -> Void) async -> Bool,
+        sendRawInput: @escaping @MainActor (_ data: String) -> Void,
+        resize: @escaping @MainActor (_ cols: Int, _ rows: Int) -> Void,
+        setDark: @escaping @MainActor (_ dark: Bool) -> Void = { _ in },
+        stop: @escaping @MainActor () -> Void
+    ) {
+        self.isDedicatedTUI = isDedicatedTUI
+        self.start = start
+        self.sendRawInput = sendRawInput
+        self.resize = resize
+        self.setDark = setDark
+        self.stop = stop
+    }
+}
+
 /// Interactive SwiftTerm terminal pane paired with a native iPadOS keyboard accessory bar.
 public struct TerminalPaneView: View {
     private let title: String
     private let initialCwd: String
     private let shellBridge: ShellRuntimeBridge
+    private let tuiBridge: TerminalTUIBridge?
     private let onCwdChanged: @MainActor (String) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var currentCwd: String
     @State private var controlActive: Bool = false
+    @State private var isInTUIPassthrough: Bool = false
+    @State private var dedicatedTUIExited: Bool = false
     @State private var controller = TerminalPaneController()
 
     public init(
         title: String = "Shell",
         initialCwd: String,
         shellBridge: ShellRuntimeBridge,
+        tuiBridge: TerminalTUIBridge? = nil,
         onCwdChanged: @escaping @MainActor (String) -> Void = { _ in }
     ) {
         self.title = title
         self.initialCwd = initialCwd
         self.shellBridge = shellBridge
+        self.tuiBridge = tuiBridge
         self.onCwdChanged = onCwdChanged
         self._currentCwd = State(initialValue: initialCwd)
     }
@@ -38,6 +70,7 @@ public struct TerminalPaneView: View {
             SwiftTermRepresentable(
                 initialCwd: initialCwd,
                 shellBridge: shellBridge,
+                tuiBridge: tuiBridge,
                 controller: controller,
                 colorScheme: colorScheme,
                 onCwdChanged: { updatedCwd in
@@ -47,6 +80,16 @@ public struct TerminalPaneView: View {
                 onControlStateChanged: { active in
                     if controlActive != active {
                         controlActive = active
+                    }
+                },
+                onTUIPassthroughChanged: { active in
+                    if isInTUIPassthrough != active {
+                        isInTUIPassthrough = active
+                    }
+                },
+                onDedicatedTUIExitedChanged: { exited in
+                    if dedicatedTUIExited != exited {
+                        dedicatedTUIExited = exited
                     }
                 }
             )
@@ -71,15 +114,43 @@ public struct TerminalPaneView: View {
                 .lineLimit(1)
                 .truncationMode(.head)
             Spacer()
-            Button {
-                controller.sendBytes([0x0C]) // Ctrl+L clear
-            } label: {
-                Label("Clear", systemImage: "trash")
-                    .labelStyle(.iconOnly)
+            if tuiBridge?.isDedicatedTUI == true {
+                Text("oh-my-pi TUI")
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .foregroundStyle(SwiftUI.Color.accentColor)
+                    .background(SwiftUI.Color.accentColor.opacity(0.14), in: Capsule())
+
+                if dedicatedTUIExited {
+                    Button {
+                        controller.restartDedicatedTUI()
+                    } label: {
+                        Label("Restart", systemImage: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Restart oh-my-pi TUI")
+                }
+            } else if isInTUIPassthrough {
+                Text("oh-my-pi TUI · /exit or Ctrl+D")
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .foregroundStyle(SwiftUI.Color.accentColor)
+                    .background(SwiftUI.Color.accentColor.opacity(0.14), in: Capsule())
+            } else {
+                Button {
+                    controller.sendBytes([0x0C]) // Ctrl+L clear
+                } label: {
+                    Label("Clear", systemImage: "trash")
+                        .labelStyle(.iconOnly)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Clear Terminal (Ctrl+L)")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help("Clear Terminal (Ctrl+L)")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -198,22 +269,32 @@ private final class TerminalPaneController {
         view.controlModifier.toggle()
         coordinator?.notifyControlState(view.controlModifier)
     }
+
+    func restartDedicatedTUI() {
+        coordinator?.restartDedicatedTUI()
+    }
 }
 
 private struct SwiftTermRepresentable: UIViewRepresentable {
     let initialCwd: String
     let shellBridge: ShellRuntimeBridge
+    let tuiBridge: TerminalTUIBridge?
     let controller: TerminalPaneController
     let colorScheme: ColorScheme
     let onCwdChanged: @MainActor (String) -> Void
     let onControlStateChanged: @MainActor (Bool) -> Void
+    let onTUIPassthroughChanged: @MainActor (Bool) -> Void
+    let onDedicatedTUIExitedChanged: @MainActor (Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             initialCwd: initialCwd,
             shellBridge: shellBridge,
+            tuiBridge: tuiBridge,
             onCwdChanged: onCwdChanged,
-            onControlStateChanged: onControlStateChanged
+            onControlStateChanged: onControlStateChanged,
+            onTUIPassthroughChanged: onTUIPassthroughChanged,
+            onDedicatedTUIExitedChanged: onDedicatedTUIExitedChanged
         )
     }
 
@@ -233,6 +314,8 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
     func updateUIView(_ uiView: TerminalHostView, context: Context) {
         context.coordinator.onCwdChanged = onCwdChanged
         context.coordinator.onControlStateChanged = onControlStateChanged
+        context.coordinator.onTUIPassthroughChanged = onTUIPassthroughChanged
+        context.coordinator.onDedicatedTUIExitedChanged = onDedicatedTUIExitedChanged
         context.coordinator.applyTheme(colorScheme: colorScheme, to: uiView)
         context.coordinator.updateCwdIfNeeded(initialCwd, on: uiView)
     }
@@ -254,8 +337,11 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, TerminalViewDelegate {
         private let shellBridge: ShellRuntimeBridge
+        private let tuiBridge: TerminalTUIBridge?
         var onCwdChanged: @MainActor (String) -> Void
         var onControlStateChanged: @MainActor (Bool) -> Void
+        var onTUIPassthroughChanged: @MainActor (Bool) -> Void
+        var onDedicatedTUIExitedChanged: @MainActor (Bool) -> Void
 
         private weak var terminalView: TerminalHostView?
         private var currentCwd: String
@@ -272,23 +358,49 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         private var bannerTask: Task<Void, Never>?
         private var evalTask: Task<Void, Never>?
         private var interruptTask: Task<Void, Never>?
+        private var tuiStartTask: Task<Void, Never>?
+
+        private var isInTUIPassthrough = false
+        private var hasStartedDedicatedTUI = false
+        private var isDedicatedTUIActive = false
+        private var dedicatedStartGeneration: Int = 0
+        private var lastCols: Int = 80
+        private var lastRows: Int = 24
+
+        private var activeGhostSuffix: String = ""
+        private var tabCompletionSeed: (line: String, cursor: Int, tokenStart: Int, tokenEnd: Int)?
+        private var tabCandidates: [String] = []
+        private var tabIndex: Int = -1
+
+        private var isDedicatedTUI: Bool { tuiBridge?.isDedicatedTUI == true }
+        private var isForwardingRawTUI: Bool { isDedicatedTUI || isInTUIPassthrough }
 
         init(
             initialCwd: String,
             shellBridge: ShellRuntimeBridge,
+            tuiBridge: TerminalTUIBridge?,
             onCwdChanged: @escaping @MainActor (String) -> Void,
-            onControlStateChanged: @escaping @MainActor (Bool) -> Void
+            onControlStateChanged: @escaping @MainActor (Bool) -> Void,
+            onTUIPassthroughChanged: @escaping @MainActor (Bool) -> Void,
+            onDedicatedTUIExitedChanged: @escaping @MainActor (Bool) -> Void
         ) {
             self.currentCwd = initialCwd
             self.lastExternalCwd = initialCwd
             self.shellBridge = shellBridge
+            self.tuiBridge = tuiBridge
             self.onCwdChanged = onCwdChanged
             self.onControlStateChanged = onControlStateChanged
+            self.onTUIPassthroughChanged = onTUIPassthroughChanged
+            self.onDedicatedTUIExitedChanged = onDedicatedTUIExitedChanged
         }
 
         func applyTheme(colorScheme: ColorScheme, to view: TerminalHostView) {
             guard lastAppliedColorScheme != colorScheme else { return }
             lastAppliedColorScheme = colorScheme
+
+            if isForwardingRawTUI {
+                tuiBridge?.setDark(colorScheme == .dark)
+            }
 
             if colorScheme == .dark {
                 let bg = UIColor(red: 0.04, green: 0.05, blue: 0.07, alpha: 1.0)
@@ -362,6 +474,13 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             evalTask = nil
             interruptTask?.cancel()
             interruptTask = nil
+            tuiStartTask?.cancel()
+            tuiStartTask = nil
+            if isInTUIPassthrough || isDedicatedTUIActive {
+                tuiBridge?.stop()
+                isInTUIPassthrough = false
+                isDedicatedTUIActive = false
+            }
         }
 
         func updateCwdIfNeeded(_ newExternalCwd: String, on view: TerminalHostView) {
@@ -369,13 +488,24 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             lastExternalCwd = newExternalCwd
             guard newExternalCwd != currentCwd, !newExternalCwd.isEmpty else { return }
             currentCwd = newExternalCwd
-            guard !isEvaluating, lineBuffer.isEmpty, hasSeededBanner else { return }
+            guard !isForwardingRawTUI, !isEvaluating, lineBuffer.isEmpty, hasSeededBanner else { return }
             view.feed(text: "\r\n")
             renderPrompt(on: view)
         }
 
         func attach(terminalView: TerminalHostView) {
             self.terminalView = terminalView
+            if isDedicatedTUI {
+                guard !hasStartedDedicatedTUI else { return }
+                hasStartedDedicatedTUI = true
+                let cols = lastCols > 0 ? lastCols : 80
+                let rows = lastRows > 0 ? lastRows : 24
+                lastCols = cols
+                lastRows = rows
+                startDedicatedTUI(cols: cols, rows: rows, on: terminalView)
+                return
+            }
+
             guard !hasSeededBanner else { return }
             hasSeededBanner = true
 
@@ -385,8 +515,58 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                 let version = await self.shellBridge.version()
                 guard !Task.isCancelled else { return }
                 terminalView.feed(text: "\u{1B}[1;36mVibeArbor Terminal\u{1B}[0m · \(version)\r\n")
-                terminalView.feed(text: "Type `help` or `varbor help`. Use Ctrl+C to interrupt.\r\n")
+                terminalView.feed(text: "Type `help`, `varbor help`, or `omp` for oh-my-pi TUI. Use Ctrl+C to interrupt.\r\n")
                 self.renderPrompt(on: terminalView)
+            }
+        }
+
+        func restartDedicatedTUI() {
+            guard isDedicatedTUI, let view = terminalView else { return }
+            hasStartedDedicatedTUI = true
+            isDedicatedTUIActive = false
+            let cols = lastCols > 0 ? lastCols : 80
+            let rows = lastRows > 0 ? lastRows : 24
+            startDedicatedTUI(cols: cols, rows: rows, on: view)
+        }
+
+        private func startDedicatedTUI(cols: Int, rows: Int, on view: TerminalHostView) {
+            guard let tuiBridge else { return }
+            let isDark = (lastAppliedColorScheme ?? .dark) == .dark
+            dedicatedStartGeneration += 1
+            let generation = dedicatedStartGeneration
+            tuiStartTask?.cancel()
+            tuiStartTask = Task { @MainActor [weak self, weak view] in
+                guard let self, let view, !Task.isCancelled else { return }
+                self.isDedicatedTUIActive = true
+                self.onDedicatedTUIExitedChanged(false)
+                let started = await tuiBridge.start(
+                    cols,
+                    rows,
+                    isDark,
+                    { [weak self, weak view] ansi in
+                        guard let self,
+                              self.dedicatedStartGeneration == generation,
+                              self.isDedicatedTUIActive
+                        else { return }
+                        view?.feed(text: ansi)
+                    },
+                    { [weak self, weak view] in
+                        guard let self, self.dedicatedStartGeneration == generation else { return }
+                        self.isDedicatedTUIActive = false
+                        self.onDedicatedTUIExitedChanged(true)
+                        view?.feed(text: "\r\n\u{1B}[90m[oh-my-pi TUI exited — tap Restart to relaunch]\u{1B}[0m\r\n")
+                    }
+                )
+                guard !Task.isCancelled, self.dedicatedStartGeneration == generation else { return }
+                if !started {
+                    self.isDedicatedTUIActive = false
+                    self.onDedicatedTUIExitedChanged(true)
+                    view.feed(text: "\r\n\u{1B}[31mUnable to start oh-my-pi TUI.\u{1B}[0m\r\n")
+                    return
+                }
+                if self.lastCols > 0 && self.lastRows > 0 && (self.lastCols != cols || self.lastRows != rows) {
+                    tuiBridge.resize(self.lastCols, self.lastRows)
+                }
             }
         }
 
@@ -398,6 +578,17 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
 
         func send(source: TerminalView, data: ArraySlice<UInt8>) {
             onControlStateChanged(source.controlModifier)
+
+            if isForwardingRawTUI, let tuiBridge {
+                let rawData = Data(data)
+                let decoded = String(data: rawData, encoding: .utf8)
+                    ?? String(data: rawData, encoding: .isoLatin1)
+                    ?? String(decoding: data, as: UTF8.self)
+                if !decoded.isEmpty {
+                    tuiBridge.sendRawInput(decoded)
+                }
+                return
+            }
 
             for byte in data {
                 if byte >= 0x80 {
@@ -435,16 +626,17 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                     clearScreen(on: source)
                 case 0x01: // Ctrl+A (Home)
                     moveCursorToStart(on: source)
-                case 0x05: // Ctrl+E (End)
+                case 0x05: // Ctrl+E (End / accept autosuggestion)
                     moveCursorToEnd(on: source)
                 case 0x15: // Ctrl+U (Clear line)
+                    resetTabCompletionState()
                     replaceLineBuffer(with: "", on: source)
                 case 0x0D, 0x0A: // Enter / Return
                     submitCurrentLine(on: source)
                 case 0x7F, 0x08: // Backspace / Delete
                     handleBackspace(on: source)
-                case 0x09: // Tab
-                    insertString("  ", on: source)
+                case 0x09: // Tab (zsh completion)
+                    handleTabCompletion(on: source)
                 default:
                     if byte >= 0x20 {
                         let scalar = UnicodeScalar(byte)
@@ -505,18 +697,24 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             guard !isEvaluating, bytes.count == 3, bytes[0] == 0x1B, bytes[1] == 0x5B else {
                 return
             }
+            resetTabCompletionState()
             switch bytes[2] {
             case 0x41: // Up arrow
                 navigateHistory(delta: -1, on: source)
             case 0x42: // Down arrow
                 navigateHistory(delta: 1, on: source)
             case 0x43: // Right arrow
-                if cursorIndex < lineBuffer.count {
+                if cursorIndex == lineBuffer.count, !activeGhostSuffix.isEmpty {
+                    acceptGhostSuffix(on: source)
+                } else if cursorIndex < lineBuffer.count {
+                    clearGhostSuffix(on: source)
                     cursorIndex += 1
                     source.feed(text: "\u{1B}[C")
+                    updateGhostSuffix(on: source)
                 }
             case 0x44: // Left arrow
                 if cursorIndex > 0 {
+                    clearGhostSuffix(on: source)
                     cursorIndex -= 1
                     source.feed(text: "\u{1B}[D")
                 }
@@ -526,6 +724,8 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         }
 
         private func handleInterrupt(on source: TerminalView) {
+            resetTabCompletionState()
+            clearGhostSuffix(on: source)
             lineBuffer = ""
             cursorIndex = 0
             historyCursor = nil
@@ -541,45 +741,65 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         }
 
         private func clearScreen(on source: TerminalView) {
+            resetTabCompletionState()
+            clearGhostSuffix(on: source)
             source.feed(text: "\u{1B}[2J\u{1B}[H")
             if !isEvaluating {
                 renderPrompt(on: source)
                 if !lineBuffer.isEmpty {
                     source.feed(text: lineBuffer)
                     moveTerminalCursorFromEnd(to: cursorIndex, on: source)
+                    updateGhostSuffix(on: source)
                 }
             }
         }
 
         private func moveCursorToStart(on source: TerminalView) {
-            guard !isEvaluating, cursorIndex > 0 else { return }
+            guard !isEvaluating else { return }
+            resetTabCompletionState()
+            clearGhostSuffix(on: source)
+            guard cursorIndex > 0 else { return }
             source.feed(text: "\u{1B}[\(cursorIndex)D")
             cursorIndex = 0
         }
 
         private func moveCursorToEnd(on source: TerminalView) {
-            guard !isEvaluating, cursorIndex < lineBuffer.count else { return }
+            guard !isEvaluating else { return }
+            resetTabCompletionState()
+            if cursorIndex == lineBuffer.count, !activeGhostSuffix.isEmpty {
+                acceptGhostSuffix(on: source)
+                return
+            }
+            clearGhostSuffix(on: source)
+            guard cursorIndex < lineBuffer.count else { return }
             let delta = lineBuffer.count - cursorIndex
             source.feed(text: "\u{1B}[\(delta)C")
             cursorIndex = lineBuffer.count
+            updateGhostSuffix(on: source)
         }
 
         private func handleBackspace(on source: TerminalView) {
-            guard !isEvaluating, cursorIndex > 0 else { return }
+            guard !isEvaluating else { return }
+            resetTabCompletionState()
+            clearGhostSuffix(on: source)
+            guard cursorIndex > 0 else { return }
             let removeIdx = lineBuffer.index(lineBuffer.startIndex, offsetBy: cursorIndex - 1)
             lineBuffer.remove(at: removeIdx)
             cursorIndex -= 1
 
             let suffix = String(lineBuffer[removeIdx...])
-            source.feed(text: "\u{08}\(suffix) ")
+            source.feed(text: "\u{08}\(suffix) \u{1B}[K")
             let stepsBack = suffix.count + 1
             if stepsBack > 0 {
                 source.feed(text: "\u{1B}[\(stepsBack)D")
             }
+            updateGhostSuffix(on: source)
         }
 
         private func insertString(_ text: String, on source: TerminalView) {
             guard !isEvaluating else { return }
+            resetTabCompletionState()
+            clearGhostSuffix(on: source)
             let insertIdx = lineBuffer.index(lineBuffer.startIndex, offsetBy: cursorIndex)
             lineBuffer.insert(contentsOf: text, at: insertIdx)
             cursorIndex += text.count
@@ -590,10 +810,12 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             if !tail.isEmpty {
                 source.feed(text: "\u{1B}[\(tail.count)D")
             }
+            updateGhostSuffix(on: source)
         }
 
         private func navigateHistory(delta: Int, on source: TerminalView) {
             guard !history.isEmpty else { return }
+            resetTabCompletionState()
             let nextIndex: Int
             if let current = historyCursor {
                 nextIndex = current + delta
@@ -616,12 +838,25 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         }
 
         private func replaceLineBuffer(with newText: String, on source: TerminalView) {
+            clearGhostSuffix(on: source)
             if cursorIndex > 0 {
                 source.feed(text: "\u{1B}[\(cursorIndex)D")
             }
             source.feed(text: "\u{1B}[K\(newText)")
             lineBuffer = newText
             cursorIndex = newText.count
+            updateGhostSuffix(on: source)
+        }
+
+        private func redrawLineBuffer(with newText: String, newCursor: Int, on source: TerminalView) {
+            clearGhostSuffix(on: source)
+            if cursorIndex > 0 {
+                source.feed(text: "\u{1B}[\(cursorIndex)D")
+            }
+            source.feed(text: "\u{1B}[K\(newText)")
+            lineBuffer = newText
+            cursorIndex = max(0, min(newText.count, newCursor))
+            moveTerminalCursorFromEnd(to: cursorIndex, on: source)
         }
 
         private func moveTerminalCursorFromEnd(to index: Int, on source: TerminalView) {
@@ -631,8 +866,162 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             }
         }
 
+        // MARK: - zsh Tab Completion & Autosuggestions
+
+        private func clearGhostSuffix(on source: TerminalView) {
+            guard !activeGhostSuffix.isEmpty else { return }
+            activeGhostSuffix = ""
+            source.feed(text: "\u{1B}[K")
+        }
+
+        private var currentPromptDisplay: String {
+            let folder = URL(fileURLWithPath: currentCwd).lastPathComponent
+            return folder.isEmpty ? currentCwd : folder
+        }
+
+        private var currentPromptLength: Int {
+            currentPromptDisplay.count + 3 // "<display> $ "
+        }
+
+        private func updateGhostSuffix(on source: TerminalView) {
+            guard !isEvaluating,
+                  !isForwardingRawTUI,
+                  cursorIndex == lineBuffer.count,
+                  !lineBuffer.isEmpty,
+                  let suffix = ShellTabCompleter.historyAutosuggestion(line: lineBuffer, history: history),
+                  !suffix.isEmpty
+            else {
+                clearGhostSuffix(on: source)
+                return
+            }
+            let promptAndLineCol = currentPromptLength + lineBuffer.count
+            let remainingCols = max(0, lastCols - promptAndLineCol - 1)
+            let visibleSuffix = String(suffix.prefix(remainingCols))
+            guard !visibleSuffix.isEmpty else {
+                clearGhostSuffix(on: source)
+                return
+            }
+            activeGhostSuffix = visibleSuffix
+            source.feed(text: "\u{1B}[K\u{1B}[90m\(visibleSuffix)\u{1B}[0m\u{1B}[\(visibleSuffix.count)D")
+        }
+
+        private func acceptGhostSuffix(on source: TerminalView) {
+            let accepted = activeGhostSuffix
+            guard !accepted.isEmpty else { return }
+            clearGhostSuffix(on: source)
+            lineBuffer.append(contentsOf: accepted)
+            cursorIndex = lineBuffer.count
+            source.feed(text: accepted)
+            updateGhostSuffix(on: source)
+        }
+
+        private func resetTabCompletionState() {
+            tabCompletionSeed = nil
+            tabCandidates = []
+            tabIndex = -1
+        }
+
+        private func handleTabCompletion(on source: TerminalView) {
+            guard !isEvaluating else { return }
+            clearGhostSuffix(on: source)
+
+            if let seed = tabCompletionSeed, !tabCandidates.isEmpty {
+                let nextIndex = (tabIndex + 1) % tabCandidates.count
+                tabIndex = nextIndex
+                let candidate = tabCandidates[nextIndex]
+                let safeStart = max(0, min(lineBuffer.count, seed.tokenStart))
+                let safeEnd = max(safeStart, min(lineBuffer.count, seed.tokenEnd))
+                let startIdx = lineBuffer.index(lineBuffer.startIndex, offsetBy: safeStart)
+                let endIdx = lineBuffer.index(lineBuffer.startIndex, offsetBy: safeEnd)
+                var updated = lineBuffer
+                updated.replaceSubrange(startIdx..<endIdx, with: candidate)
+                let newEnd = safeStart + candidate.count
+                tabCompletionSeed = (line: updated, cursor: newEnd, tokenStart: safeStart, tokenEnd: newEnd)
+                redrawLineBuffer(with: updated, newCursor: newEnd, on: source)
+                return
+            }
+
+            let result = ShellTabCompleter.complete(
+                line: lineBuffer,
+                cursorOffset: cursorIndex,
+                cwd: currentCwd
+            )
+            guard !result.candidates.isEmpty else { return }
+
+            let safeStart = max(0, min(lineBuffer.count, result.replacementStart))
+            let safeEnd = max(safeStart, min(lineBuffer.count, result.replacementEnd))
+            let startIdx = lineBuffer.index(lineBuffer.startIndex, offsetBy: safeStart)
+            let endIdx = lineBuffer.index(lineBuffer.startIndex, offsetBy: safeEnd)
+            let currentToken = String(lineBuffer[startIdx..<endIdx])
+
+            if result.isUniqueMatch {
+                var updated = lineBuffer
+                updated.replaceSubrange(startIdx..<endIdx, with: result.insertedText)
+                let newCursor = safeStart + result.insertedText.count
+                redrawLineBuffer(with: updated, newCursor: newCursor, on: source)
+                resetTabCompletionState()
+                updateGhostSuffix(on: source)
+                return
+            }
+
+            let prefixToInsert: String = {
+                if !result.commonPrefix.isEmpty && result.commonPrefix.count > currentToken.count {
+                    return result.commonPrefix
+                }
+                if !result.insertedText.isEmpty && result.insertedText.count > currentToken.count {
+                    return result.insertedText
+                }
+                return ""
+            }()
+
+            if !prefixToInsert.isEmpty {
+                var updated = lineBuffer
+                updated.replaceSubrange(startIdx..<endIdx, with: prefixToInsert)
+                let newCursor = safeStart + prefixToInsert.count
+                redrawLineBuffer(with: updated, newCursor: newCursor, on: source)
+                tabCompletionSeed = (line: updated, cursor: newCursor, tokenStart: safeStart, tokenEnd: newCursor)
+            } else {
+                tabCompletionSeed = (line: lineBuffer, cursor: cursorIndex, tokenStart: safeStart, tokenEnd: safeEnd)
+            }
+
+            tabCandidates = result.candidates
+            tabIndex = -1
+            printCompletionCandidates(result.candidates, on: source)
+        }
+
+        private func printCompletionCandidates(_ candidates: [String], on source: TerminalView) {
+            guard !candidates.isEmpty else { return }
+            let maxShown = 48
+            let visible = Array(candidates.prefix(maxShown))
+            let maxLen = visible.map(\.count).max() ?? 8
+            let colWidth = min(max(maxLen + 2, 10), 40)
+            let terminalWidth = max(lastCols, 40)
+            let columns = max(1, terminalWidth / colWidth)
+
+            var output = "\r\n"
+            for (index, item) in visible.enumerated() {
+                if columns == 1 || (index + 1) % columns == 0 || index == visible.count - 1 {
+                    output += item + "\r\n"
+                } else {
+                    let padding = max(1, colWidth - item.count)
+                    output += item + String(repeating: " ", count: padding)
+                }
+            }
+            if candidates.count > maxShown {
+                output += "\u{1B}[90m... (\(candidates.count - maxShown) more)\u{1B}[0m\r\n"
+            }
+            source.feed(text: output)
+            renderPrompt(on: source)
+            if !lineBuffer.isEmpty {
+                source.feed(text: lineBuffer)
+                moveTerminalCursorFromEnd(to: cursorIndex, on: source)
+            }
+        }
+
         private func submitCurrentLine(on source: TerminalView) {
             guard !isEvaluating else { return }
+            resetTabCompletionState()
+            clearGhostSuffix(on: source)
             let command = lineBuffer
             lineBuffer = ""
             cursorIndex = 0
@@ -651,6 +1040,11 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
 
             if trimmed == "clear" {
                 clearScreen(on: source)
+                return
+            }
+
+            if (trimmed == "omp" || trimmed == "omp tui"), let tuiBridge {
+                enterTUIPassthrough(bridge: tuiBridge, on: source)
                 return
             }
 
@@ -683,10 +1077,51 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             }
         }
 
+        private func enterTUIPassthrough(bridge: TerminalTUIBridge, on source: TerminalView) {
+            isInTUIPassthrough = true
+            onTUIPassthroughChanged(true)
+            let cols = lastCols > 0 ? lastCols : 80
+            let rows = lastRows > 0 ? lastRows : 24
+            let isDark = (lastAppliedColorScheme ?? .dark) == .dark
+
+            tuiStartTask?.cancel()
+            tuiStartTask = Task { @MainActor [weak self, weak source] in
+                guard let self, let source, !Task.isCancelled else { return }
+                let started = await bridge.start(
+                    cols,
+                    rows,
+                    isDark,
+                    { [weak source] ansi in
+                        source?.feed(text: ansi)
+                    },
+                    { [weak self, weak source] in
+                        guard let self, let source else { return }
+                        self.exitTUIPassthrough(on: source)
+                    }
+                )
+                guard !Task.isCancelled else { return }
+                if !started {
+                    self.exitTUIPassthrough(on: source, errorMessage: "Unable to start oh-my-pi TUI.")
+                } else if self.lastCols > 0 && self.lastRows > 0 && (self.lastCols != cols || self.lastRows != rows) {
+                    bridge.resize(self.lastCols, self.lastRows)
+                }
+            }
+        }
+
+        private func exitTUIPassthrough(on source: TerminalView, errorMessage: String? = nil) {
+            guard isInTUIPassthrough else { return }
+            isInTUIPassthrough = false
+            onTUIPassthroughChanged(false)
+            if let errorMessage, !errorMessage.isEmpty {
+                source.feed(text: "\u{1B}[31m\(errorMessage)\u{1B}[0m\r\n")
+            } else {
+                source.feed(text: "\u{1B}[0m\r\n")
+            }
+            renderPrompt(on: source)
+        }
+
         private func renderPrompt(on source: TerminalView) {
-            let folder = URL(fileURLWithPath: currentCwd).lastPathComponent
-            let display = folder.isEmpty ? currentCwd : folder
-            source.feed(text: "\u{1B}[1;32m\(display)\u{1B}[0m $ ")
+            source.feed(text: "\u{1B}[1;32m\(currentPromptDisplay)\u{1B}[0m $ ")
         }
 
         private static func normalizeLineEndings(_ text: String) -> String {
@@ -696,7 +1131,21 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
 
         // MARK: - Required TerminalViewDelegate Methods
 
-        func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {}
+        func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
+            guard newCols > 0, newRows > 0 else { return }
+            lastCols = newCols
+            lastRows = newRows
+            if isDedicatedTUI {
+                if !hasStartedDedicatedTUI, let hostView = source as? TerminalHostView {
+                    hasStartedDedicatedTUI = true
+                    startDedicatedTUI(cols: newCols, rows: newRows, on: hostView)
+                } else if isDedicatedTUIActive {
+                    tuiBridge?.resize(newCols, newRows)
+                }
+            } else if isInTUIPassthrough {
+                tuiBridge?.resize(newCols, newRows)
+            }
+        }
         func setTerminalTitle(source: TerminalView, title: String) {}
         func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
         func scrolled(source: TerminalView, position: Double) {}

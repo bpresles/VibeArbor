@@ -29,6 +29,9 @@ targets:
     deploymentTarget: "26.0"
     sources:
       - Apps/VibeArborApp
+      - path: Native/build/OmpRuntime
+        type: folder
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(PRODUCT_BUNDLE_IDENTIFIER_PREFIX)
