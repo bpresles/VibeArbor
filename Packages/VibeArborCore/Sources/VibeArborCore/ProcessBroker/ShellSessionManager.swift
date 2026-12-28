@@ -176,6 +176,8 @@ public struct CompositeExternalCommandRouter: ExternalCommandRouting {
             return await gitHandler(Array(argv.dropFirst()), cwd, stdin)
         case "bun", "bunx":
             return await bunHandler(Array(argv.dropFirst()), cwd, stdin)
+        case "node", "npx", "vite", "vitest", "tsc":
+            return await bunHandler(argv, cwd, stdin)
         case "ssh-keygen":
             return await sshKeygenHandler(Array(argv.dropFirst()), cwd, stdin)
         case "ssh":
@@ -188,7 +190,7 @@ public struct CompositeExternalCommandRouter: ExternalCommandRouting {
             return (
                 127,
                 "",
-                "\(command): command not available in sandboxed iPadOS shell (supported external tools: git, bun, varbor, paradev, superset, ssh-keygen).\n"
+                "\(command): command not available in sandboxed iPadOS shell (supported external tools: git, bun, bunx, node, npx, vite, vitest, tsc, varbor, paradev, superset, ssh-keygen).\n"
             )
         }
     }

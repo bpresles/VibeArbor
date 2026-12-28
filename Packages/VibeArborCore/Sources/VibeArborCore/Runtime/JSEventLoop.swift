@@ -1,0 +1,1598 @@
+import Darwin
+import Foundation
+import JavaScriptCore
+import Security
+
+/// Outcome of draining the cooperative `JSEventLoop`.
+enum JSEventLoopDrainOutcome: Sendable, Equatable {
+    case idle
+    case exited(Int32)
+    case timedOut
+    case cancelled
+}
+
+/// Thread-safe atomic cancellation flag shared across `JSEventLoop` and async tasks.
+final class JSCancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() {
+        lock.withLock {
+            cancelled = true
+        }
+    }
+
+    var isCancelled: Bool {
+        lock.withLock { cancelled }
+    }
+}
+
+/// Single-threaded cooperative event loop executing all `JSContext` work on one dedicated worker thread.
+final class JSEventLoop: @unchecked Sendable {
+    private struct TimerEntry {
+        let id: Int
+        var fireTimeNs: UInt64
+        let intervalNs: UInt64?
+        let callback: JSValue
+        let args: [JSValue]
+        var isRef: Bool
+    }
+
+    private struct ImmediateEntry {
+        let id: Int
+        let callback: JSValue
+        let args: [JSValue]
+    }
+
+    private struct FetchEntry {
+        let id: Int
+        let resolve: JSValue
+        let reject: JSValue
+        let requestURL: String
+        var task: URLSessionDataTask?
+        var redirectDelegate: FetchRedirectDelegate?
+        var settled: Bool
+    }
+
+    private final class WorkerThread: Thread {
+        private let condition = NSCondition()
+        private var queue: [() -> Void] = []
+        private var stopped = false
+        private var loopExited = false
+
+        override func main() {
+            while true {
+                var batch: [() -> Void] = []
+                condition.lock()
+                while queue.isEmpty && !stopped {
+                    condition.wait()
+                }
+                if stopped && queue.isEmpty {
+                    loopExited = true
+                    condition.broadcast()
+                    condition.unlock()
+                    return
+                }
+                batch = queue
+                queue.removeAll(keepingCapacity: true)
+                condition.unlock()
+
+                for task in batch {
+                    autoreleasepool {
+                        task()
+                    }
+                }
+            }
+        }
+
+        @discardableResult
+        func enqueue(_ work: @escaping () -> Void) -> Bool {
+            condition.lock()
+            guard !stopped else {
+                condition.unlock()
+                return false
+            }
+            queue.append(work)
+            condition.signal()
+            condition.unlock()
+            return true
+        }
+
+        func performSync<T>(_ work: @escaping () -> T) -> T? {
+            if Thread.current === self {
+                return autoreleasepool {
+                    work()
+                }
+            }
+            var result: T?
+            let done = NSCondition()
+            var isDone = false
+
+            let enqueued = enqueue {
+                let outcome = work()
+                done.lock()
+                result = outcome
+                isDone = true
+                done.signal()
+                done.unlock()
+            }
+            guard enqueued else {
+                return nil
+            }
+
+            done.lock()
+            while !isDone {
+                done.wait()
+            }
+            done.unlock()
+
+            return result
+        }
+
+        func stopAndWait() {
+            condition.lock()
+            stopped = true
+            condition.broadcast()
+            while !loopExited && isExecuting {
+                condition.wait(until: Date().addingTimeInterval(0.05))
+            }
+            condition.unlock()
+        }
+    }
+
+    private let workerThread: WorkerThread
+    private let wakeupCondition = NSCondition()
+    private var wakeupPending = false
+
+    private weak var context: JSContext?
+    private weak var session: JSSession?
+    private let urlSession: URLSession
+    private let cancelFlag: JSCancelFlag
+    private let startTimeNs: UInt64
+
+    // Only accessed on `workerThread`
+    private var timers: [Int: TimerEntry] = [:]
+    private var immediates: [ImmediateEntry] = []
+    private var fetches: [Int: FetchEntry] = [:]
+    private var nextTimerID = 1
+    private var nextFetchID = 1
+    private var pendingAsyncCount = 0
+    private var stopped = false
+
+    init(urlSession: URLSession, cancelFlag: JSCancelFlag = JSCancelFlag()) {
+        self.urlSession = urlSession
+        self.cancelFlag = cancelFlag
+        self.startTimeNs = Self.monotonicNowNs()
+        self.workerThread = WorkerThread()
+        self.workerThread.name = "app.vibearbor.js-event-loop"
+        self.workerThread.qualityOfService = .userInitiated
+        self.workerThread.start()
+    }
+
+    deinit {
+        stop()
+    }
+
+    func stop() {
+        let alreadyStopped: Bool = wakeupCondition.withLock {
+            if stopped { return true }
+            stopped = true
+            return false
+        }
+        guard !alreadyStopped else { return }
+
+        workerThread.performSync {
+            for (_, entry) in self.fetches {
+                entry.task?.cancel()
+            }
+            self.fetches.removeAll()
+            self.timers.removeAll()
+            self.immediates.removeAll()
+            self.pendingAsyncCount = 0
+            self.context = nil
+            self.session = nil
+        }
+        workerThread.stopAndWait()
+        signalWakeup()
+    }
+
+    @discardableResult
+    func performSync<T>(_ body: @escaping () -> T) -> T? {
+        workerThread.performSync(body)
+    }
+
+    func enqueueAsync(_ body: @escaping @Sendable () -> Void) {
+        workerThread.enqueue {
+            body()
+        }
+        signalWakeup()
+    }
+
+    func incrementPendingAsync() {
+        performSync {
+            self.pendingAsyncCount += 1
+        }
+        signalWakeup()
+    }
+
+    func decrementPendingAsync() {
+        performSync {
+            self.pendingAsyncCount = max(0, self.pendingAsyncCount - 1)
+        }
+        signalWakeup()
+    }
+
+    func signalWakeup() {
+        wakeupCondition.lock()
+        wakeupPending = true
+        wakeupCondition.broadcast()
+        wakeupCondition.unlock()
+    }
+
+    func installGlobals(on context: JSContext, session: JSSession) {
+        performSync {
+            self.context = context
+            self.session = session
+
+            self.installTimerBindings(on: context)
+            self.installPlatformHelpers(on: context)
+            self.installFetchBindings(on: context)
+            _ = context.evaluateScript(Self.webGlobalsJS)
+        }
+    }
+
+    func drainMicrotasks() {
+        performSync {
+            guard let ctx = self.context else { return }
+            _ = ctx.evaluateScript("__vaDrainMicrotasks();")
+        }
+    }
+
+    func drainUntilIdle(
+        timeout: TimeInterval,
+        cancelCheck: (@Sendable () -> Bool)? = nil
+    ) -> JSEventLoopDrainOutcome {
+        let timeoutNs = UInt64(max(0.01, timeout) * 1_000_000_000)
+        let deadlineNs = Self.monotonicNowNs() &+ timeoutNs
+
+        while true {
+            if cancelFlag.isCancelled || (cancelCheck?() == true) {
+                return .cancelled
+            }
+
+            enum TickResult {
+                case idle
+                case exited(Int32)
+                case wait(untilNs: UInt64)
+            }
+
+            let tickResult: TickResult = performSync {
+                guard let ctx = self.context, let session = self.session else {
+                    return .idle
+                }
+
+                if let code = session.exitCode {
+                    return .exited(code)
+                }
+
+                // 1. Drain microtasks
+                _ = ctx.evaluateScript("__vaDrainMicrotasks();")
+                if let code = session.exitCode {
+                    return .exited(code)
+                }
+
+                // 2. Drain currently queued immediates
+                if !self.immediates.isEmpty {
+                    let batch = self.immediates
+                    self.immediates.removeAll(keepingCapacity: true)
+                    for imm in batch {
+                        if self.cancelFlag.isCancelled || (cancelCheck?() == true) {
+                            break
+                        }
+                        _ = imm.callback.call(withArguments: imm.args)
+                        _ = ctx.evaluateScript("__vaDrainMicrotasks();")
+                        if let code = session.exitCode {
+                            return .exited(code)
+                        }
+                    }
+                }
+
+                // 3. Fire due timers (sorted by fireTimeNs, then id)
+                let now = Self.monotonicNowNs()
+                let dueTimers = self.timers.values
+                    .filter { $0.fireTimeNs <= now }
+                    .sorted {
+                        if $0.fireTimeNs != $1.fireTimeNs {
+                            return $0.fireTimeNs < $1.fireTimeNs
+                        }
+                        return $0.id < $1.id
+                    }
+
+                for timer in dueTimers {
+                    // May have been cleared by a previous callback in this tick
+                    guard self.timers[timer.id] != nil else { continue }
+                    if self.cancelFlag.isCancelled || (cancelCheck?() == true) {
+                        break
+                    }
+
+                    if let intervalNs = timer.intervalNs {
+                        var nextFire = timer.fireTimeNs &+ intervalNs
+                        let currentNow = Self.monotonicNowNs()
+                        if nextFire <= currentNow {
+                            nextFire = currentNow &+ intervalNs
+                        }
+                        self.timers[timer.id]?.fireTimeNs = nextFire
+                    } else {
+                        self.timers.removeValue(forKey: timer.id)
+                    }
+
+                    _ = timer.callback.call(withArguments: timer.args)
+                    _ = ctx.evaluateScript("__vaDrainMicrotasks();")
+                    if let code = session.exitCode {
+                        return .exited(code)
+                    }
+                }
+
+                // Check if any microtasks or immediates or pending async ops or ref'd timers remain
+                let hasImmediates = !self.immediates.isEmpty
+                let hasMicrotasks = ctx.evaluateScript("(__vaMicrotasks && __vaMicrotasks.length > 0)")?.toBool() ?? false
+                if hasImmediates || hasMicrotasks {
+                    return .wait(untilNs: Self.monotonicNowNs())
+                }
+
+                let hasRefTimers = self.timers.values.contains(where: { $0.isRef })
+                if !hasRefTimers && self.pendingAsyncCount == 0 {
+                    return .idle
+                }
+
+                let nextTimerNs = self.timers.values
+                    .filter { $0.isRef || self.pendingAsyncCount > 0 }
+                    .map(\.fireTimeNs)
+                    .min()
+                let nextWake = min(nextTimerNs ?? deadlineNs, deadlineNs)
+                return .wait(untilNs: nextWake)
+            } ?? .idle
+
+            switch tickResult {
+            case .idle:
+                return .idle
+            case let .exited(code):
+                return .exited(code)
+            case let .wait(untilNs):
+                if cancelFlag.isCancelled || (cancelCheck?() == true) {
+                    return .cancelled
+                }
+                let now = Self.monotonicNowNs()
+                if now >= deadlineNs {
+                    return .timedOut
+                }
+                let targetNs = min(untilNs, deadlineNs)
+                if targetNs <= now {
+                    continue
+                }
+                let waitSeconds = min(Double(targetNs - now) / 1_000_000_000.0, 0.05)
+                wakeupCondition.lock()
+                if !wakeupPending {
+                    wakeupCondition.wait(until: Date().addingTimeInterval(waitSeconds))
+                }
+                wakeupPending = false
+                wakeupCondition.unlock()
+            }
+        }
+    }
+
+    // MARK: - Bindings Installation
+
+    private func installTimerBindings(on context: JSContext) {
+        let scheduleTimer: @convention(block) (JSValue, Double, JSValue, Bool) -> Int = { [weak self] callback, delayMs, argsVal, isInterval in
+            guard let self else { return -1 }
+            guard callback.isObject else { return -1 }
+            let id = self.nextTimerID
+            self.nextTimerID += 1
+            let clampedMs = max(0, delayMs.isFinite ? delayMs : 0)
+            let delayNs = UInt64(clampedMs * 1_000_000)
+            let now = Self.monotonicNowNs()
+            let args = Self.extractArrayElements(argsVal)
+            self.timers[id] = TimerEntry(
+                id: id,
+                fireTimeNs: now &+ delayNs,
+                intervalNs: isInterval ? max(1_000_000, delayNs) : nil,
+                callback: callback,
+                args: args,
+                isRef: true
+            )
+            self.signalWakeup()
+            return id
+        }
+
+        let clearTimer: @convention(block) (Int) -> Void = { [weak self] id in
+            self?.timers.removeValue(forKey: id)
+        }
+
+        let setTimerRef: @convention(block) (Int, Bool) -> Void = { [weak self] id, isRef in
+            self?.timers[id]?.isRef = isRef
+        }
+
+        let scheduleImmediate: @convention(block) (JSValue, JSValue) -> Int = { [weak self] callback, argsVal in
+            guard let self else { return -1 }
+            guard callback.isObject else { return -1 }
+            let id = self.nextTimerID
+            self.nextTimerID += 1
+            let args = Self.extractArrayElements(argsVal)
+            self.immediates.append(ImmediateEntry(id: id, callback: callback, args: args))
+            self.signalWakeup()
+            return id
+        }
+
+        let clearImmediate: @convention(block) (Int) -> Void = { [weak self] id in
+            self?.immediates.removeAll { $0.id == id }
+        }
+
+        context.setObject(scheduleTimer, forKeyedSubscript: "__vaScheduleTimer" as NSString)
+        context.setObject(clearTimer, forKeyedSubscript: "__vaClearTimer" as NSString)
+        context.setObject(setTimerRef, forKeyedSubscript: "__vaSetTimerRef" as NSString)
+        context.setObject(scheduleImmediate, forKeyedSubscript: "__vaScheduleImmediate" as NSString)
+        context.setObject(clearImmediate, forKeyedSubscript: "__vaClearImmediate" as NSString)
+    }
+
+    private func installPlatformHelpers(on context: JSContext) {
+        let perfNow: @convention(block) () -> Double = { [weak self] in
+            guard let self else { return 0 }
+            let elapsed = Self.monotonicNowNs() &- self.startTimeNs
+            return Double(elapsed) / 1_000_000.0
+        }
+
+        let nanosecondsNow: @convention(block) () -> Double = { [weak self] in
+            guard let self else { return 0 }
+            return Double(Self.monotonicNowNs() &- self.startTimeNs)
+        }
+
+        let randomUUID: @convention(block) () -> String = {
+            UUID().uuidString.lowercased()
+        }
+
+        let getRandomValues: @convention(block) (JSValue) -> JSValue = { [weak context] typedArrayVal in
+            guard let ctx = context else { return typedArrayVal }
+            guard let ptrAndLen = Self.typedArrayMutableBytes(value: typedArrayVal, in: ctx) else {
+                ctx.exception = JSValue(newErrorFromMessage: "TypeError: Failed to execute 'getRandomValues' on 'Crypto': parameter 1 is not of type 'ArrayBufferView'.", in: ctx)
+                return typedArrayVal
+            }
+            if ptrAndLen.byteLength > 65_536 {
+                ctx.exception = JSValue(newErrorFromMessage: "QuotaExceededError: The ArrayBufferView's byte length (\(ptrAndLen.byteLength)) exceeds the number of bytes of entropy available via this API (65536).", in: ctx)
+                return typedArrayVal
+            }
+            if ptrAndLen.byteLength > 0 {
+                let status = SecRandomCopyBytes(kSecRandomDefault, ptrAndLen.byteLength, ptrAndLen.pointer)
+                if status != errSecSuccess {
+                    ctx.exception = JSValue(newErrorFromMessage: "CryptoError: SecRandomCopyBytes failed (\(status))", in: ctx)
+                }
+            }
+            return typedArrayVal
+        }
+
+        let utf8Encode: @convention(block) (String) -> JSValue = { [weak context] str in
+            guard let ctx = context else { return JSValue() }
+            let data = Data(str.utf8)
+            return Self.makeUint8Array(from: data, in: ctx)
+        }
+
+        let utf8Decode: @convention(block) (JSValue) -> String = { [weak context] val in
+            guard let ctx = context else { return "" }
+            guard let data = Self.extractBytes(from: val, in: ctx) else {
+                return ""
+            }
+            return String(decoding: data, as: UTF8.self)
+        }
+
+        let base64Encode: @convention(block) (String) -> String = { [weak context] str in
+            var bytes: [UInt8] = []
+            bytes.reserveCapacity(str.utf16.count)
+            for scalar in str.unicodeScalars {
+                if scalar.value > 0xFF {
+                    if let ctx = context {
+                        ctx.exception = JSValue(newErrorFromMessage: "InvalidCharacterError: String contains characters outside the Latin1 range.", in: ctx)
+                    }
+                    return ""
+                }
+                bytes.append(UInt8(scalar.value))
+            }
+            return Data(bytes).base64EncodedString()
+        }
+
+        let base64Decode: @convention(block) (String) -> String = { [weak context] encoded in
+            let cleaned = encoded.filter { !$0.isWhitespace }
+            guard let data = Data(base64Encoded: cleaned) else {
+                if let ctx = context {
+                    ctx.exception = JSValue(newErrorFromMessage: "InvalidCharacterError: The string to be decoded is not correctly encoded.", in: ctx)
+                }
+                return ""
+            }
+            return String(data.map { Character(UnicodeScalar($0)) })
+        }
+
+        let parseURLComponents: @convention(block) (String, JSValue) -> Any = { raw, baseVal in
+            let baseURL: URL?
+            if let baseStr = baseVal.isString ? baseVal.toString() : nil, !baseStr.isEmpty {
+                baseURL = URL(string: baseStr)
+            } else {
+                baseURL = nil
+            }
+            guard let parsed = URL(string: raw, relativeTo: baseURL)?.absoluteURL,
+                  let scheme = parsed.scheme, !scheme.isEmpty
+            else {
+                return NSNull()
+            }
+            let comps = URLComponents(url: parsed, resolvingAgainstBaseURL: true)
+            let proto = scheme.lowercased() + ":"
+            let username = comps?.user ?? ""
+            let password = comps?.password ?? ""
+            let hostname = comps?.host?.lowercased() ?? ""
+            let port = comps?.port.map(String.init) ?? ""
+            let host = port.isEmpty ? hostname : "\(hostname):\(port)"
+            let pathname = comps?.percentEncodedPath.isEmpty == false ? (comps?.percentEncodedPath ?? "/") : (proto == "http:" || proto == "https:" || proto == "file:" ? "/" : "")
+            let search = comps?.percentEncodedQuery.map { $0.isEmpty ? "" : "?\($0)" } ?? ""
+            let hash = comps?.percentEncodedFragment.map { $0.isEmpty ? "" : "#\($0)" } ?? ""
+            let origin: String
+            if proto == "http:" || proto == "https:" {
+                origin = "\(proto)//\(host)"
+            } else {
+                origin = "null"
+            }
+            return [
+                "href": parsed.absoluteString,
+                "protocol": proto,
+                "username": username,
+                "password": password,
+                "hostname": hostname,
+                "port": port,
+                "host": host,
+                "origin": origin,
+                "pathname": pathname,
+                "search": search,
+                "hash": hash,
+            ]
+        }
+
+        context.setObject(perfNow, forKeyedSubscript: "__vaPerfNow" as NSString)
+        context.setObject(nanosecondsNow, forKeyedSubscript: "__vaNanoseconds" as NSString)
+        context.setObject(randomUUID, forKeyedSubscript: "__vaRandomUUID" as NSString)
+        context.setObject(getRandomValues, forKeyedSubscript: "__vaGetRandomValues" as NSString)
+        context.setObject(utf8Encode, forKeyedSubscript: "__vaUTF8Encode" as NSString)
+        context.setObject(utf8Decode, forKeyedSubscript: "__vaUTF8Decode" as NSString)
+        context.setObject(base64Encode, forKeyedSubscript: "__vaBase64Encode" as NSString)
+        context.setObject(base64Decode, forKeyedSubscript: "__vaBase64Decode" as NSString)
+        context.setObject(parseURLComponents, forKeyedSubscript: "__vaParseURL" as NSString)
+    }
+
+    private func installFetchBindings(on context: JSContext) {
+        let startFetch: @convention(block) (String, String, JSValue, JSValue, String, JSValue, JSValue) -> Int = {
+            [weak self] urlStr, method, headersVal, bodyVal, redirectMode, resolveFn, rejectFn in
+            guard let self, let ctx = self.context else { return -1 }
+
+            guard let url = URL(string: urlStr) else {
+                _ = rejectFn.call(withArguments: [JSValue(newErrorFromMessage: "TypeError: Invalid URL: \(urlStr)", in: ctx) as Any])
+                return -1
+            }
+
+            if let validationError = Self.validateFetchURL(url) {
+                _ = rejectFn.call(withArguments: [JSValue(newErrorFromMessage: validationError, in: ctx) as Any])
+                return -1
+            }
+
+            var request = URLRequest(url: url)
+            request.httpMethod = method.isEmpty ? "GET" : method.uppercased()
+
+            if let headerPairs = headersVal.toArray() as? [[String]] {
+                for pair in headerPairs where pair.count >= 2 {
+                    request.addValue(pair[1], forHTTPHeaderField: pair[0])
+                }
+            }
+
+            if bodyVal.isString {
+                request.httpBody = Data((bodyVal.toString() ?? "").utf8)
+            } else if !bodyVal.isNull && !bodyVal.isUndefined {
+                if let bodyData = Self.extractBytes(from: bodyVal, in: ctx) {
+                    request.httpBody = bodyData
+                }
+            }
+
+            let fetchID = self.nextFetchID
+            self.nextFetchID += 1
+            self.pendingAsyncCount += 1
+
+            let redirectDelegate = FetchRedirectDelegate(mode: redirectMode)
+            self.fetches[fetchID] = FetchEntry(
+                id: fetchID,
+                resolve: resolveFn,
+                reject: rejectFn,
+                requestURL: url.absoluteString,
+                task: nil,
+                redirectDelegate: redirectDelegate,
+                settled: false
+            )
+
+            let task = self.urlSession.dataTask(with: request) { [weak self] data, response, error in
+                guard let self else { return }
+                self.enqueueAsync {
+                    self.completeFetch(
+                        fetchID: fetchID,
+                        data: data,
+                        response: response,
+                        error: error
+                    )
+                }
+            }
+            task.delegate = redirectDelegate
+            self.fetches[fetchID]?.task = task
+            task.resume()
+            self.signalWakeup()
+            return fetchID
+        }
+
+        let abortFetch: @convention(block) (Int, String) -> Void = { [weak self] fetchID, reason in
+            guard let self else { return }
+            guard var entry = self.fetches[fetchID], !entry.settled else { return }
+            entry.settled = true
+            self.fetches[fetchID] = entry
+            entry.task?.cancel()
+            self.pendingAsyncCount = max(0, self.pendingAsyncCount - 1)
+            if let ctx = self.context {
+                let err = ctx.evaluateScript("new DOMException(\(Self.jsonStringLiteral(reason) ?? "\"Aborted\""), 'AbortError')")
+                    ?? JSValue(newErrorFromMessage: reason, in: ctx)
+                _ = entry.reject.call(withArguments: [err as Any])
+                _ = ctx.evaluateScript("__vaDrainMicrotasks();")
+            }
+            self.fetches.removeValue(forKey: fetchID)
+            self.signalWakeup()
+        }
+
+        context.setObject(startFetch, forKeyedSubscript: "__vaStartFetch" as NSString)
+        context.setObject(abortFetch, forKeyedSubscript: "__vaAbortFetch" as NSString)
+    }
+
+    private func completeFetch(
+        fetchID: Int,
+        data: Data?,
+        response: URLResponse?,
+        error: Error?
+    ) {
+        guard var entry = fetches[fetchID], !entry.settled else { return }
+        entry.settled = true
+        fetches.removeValue(forKey: fetchID)
+        pendingAsyncCount = max(0, pendingAsyncCount - 1)
+
+        guard let ctx = context else { return }
+
+        if let redirectErr = entry.redirectDelegate?.rejectedError {
+            let err = JSValue(newErrorFromMessage: "TypeError: \(redirectErr)", in: ctx)
+            _ = entry.reject.call(withArguments: [err as Any])
+            _ = ctx.evaluateScript("__vaDrainMicrotasks();")
+            return
+        }
+
+        if let error {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                let err = ctx.evaluateScript("new DOMException('The operation was aborted.', 'AbortError')")
+                    ?? JSValue(newErrorFromMessage: "AbortError", in: ctx)
+                _ = entry.reject.call(withArguments: [err as Any])
+            } else {
+                let err = JSValue(newErrorFromMessage: "TypeError: fetch failed: \(error.localizedDescription)", in: ctx)
+                _ = entry.reject.call(withArguments: [err as Any])
+            }
+            _ = ctx.evaluateScript("__vaDrainMicrotasks();")
+            return
+        }
+
+        guard let httpResp = response as? HTTPURLResponse else {
+            let err = JSValue(newErrorFromMessage: "TypeError: fetch did not receive an HTTP response", in: ctx)
+            _ = entry.reject.call(withArguments: [err as Any])
+            _ = ctx.evaluateScript("__vaDrainMicrotasks();")
+            return
+        }
+
+        if let finalURL = httpResp.url, let validationErr = Self.validateFetchURL(finalURL) {
+            let err = JSValue(newErrorFromMessage: "TypeError: \(validationErr)", in: ctx)
+            _ = entry.reject.call(withArguments: [err as Any])
+            _ = ctx.evaluateScript("__vaDrainMicrotasks();")
+            return
+        }
+
+        let bodyData = data ?? Data()
+        let bytesVal = Self.makeUint8Array(from: bodyData, in: ctx)
+        var headerPairs: [[String]] = []
+        for (k, v) in httpResp.allHeaderFields {
+            headerPairs.append([String(describing: k), String(describing: v)])
+        }
+
+        let statusText = HTTPURLResponse.localizedString(forStatusCode: httpResp.statusCode)
+        let finalURLStr = httpResp.url?.absoluteString ?? entry.requestURL
+        let redirected = (entry.redirectDelegate?.didRedirect ?? false)
+
+        if let makeResp = ctx.objectForKeyedSubscript("__vaMakeFetchResponse") {
+            let respObj = makeResp.call(withArguments: [
+                httpResp.statusCode,
+                statusText,
+                headerPairs,
+                bytesVal,
+                finalURLStr,
+                redirected,
+            ])
+            _ = entry.resolve.call(withArguments: [respObj as Any])
+        }
+        _ = ctx.evaluateScript("__vaDrainMicrotasks();")
+    }
+
+    // MARK: - TypedArray & URL Helpers
+
+    static func makeUint8Array(from data: Data, in context: JSContext) -> JSValue {
+        let ctxRef = context.jsGlobalContextRef
+        var exc: JSValueRef?
+        let obj = JSObjectMakeTypedArray(ctxRef, kJSTypedArrayTypeUint8Array, data.count, &exc)
+        guard let obj, exc == nil else {
+            return context.evaluateScript("new Uint8Array(0)") ?? JSValue(undefinedIn: context)
+        }
+        if !data.isEmpty, let dest = JSObjectGetTypedArrayBytesPtr(ctxRef, obj, &exc), exc == nil {
+            data.withUnsafeBytes { raw in
+                if let src = raw.baseAddress {
+                    memcpy(dest, src, data.count)
+                }
+            }
+        }
+        return JSValue(jsValueRef: obj, in: context)
+    }
+
+    static func extractBytes(from value: JSValue, in context: JSContext) -> Data? {
+        guard !value.isNull && !value.isUndefined else { return nil }
+        let ctxRef = context.jsGlobalContextRef
+        guard let objRef = JSValueToObject(ctxRef, value.jsValueRef, nil) else { return nil }
+
+        var exc: JSValueRef?
+        let type = JSValueGetTypedArrayType(ctxRef, objRef, &exc)
+        guard exc == nil else { return nil }
+
+        if type == kJSTypedArrayTypeArrayBuffer {
+            let len = JSObjectGetArrayBufferByteLength(ctxRef, objRef, &exc)
+            guard exc == nil else { return nil }
+            if len == 0 { return Data() }
+            guard let ptr = JSObjectGetArrayBufferBytesPtr(ctxRef, objRef, &exc), exc == nil else { return nil }
+            return Data(bytes: ptr, count: len)
+        }
+
+        if type != kJSTypedArrayTypeNone {
+            let len = JSObjectGetTypedArrayByteLength(ctxRef, objRef, &exc)
+            guard exc == nil else { return nil }
+            if len == 0 { return Data() }
+            let offset = JSObjectGetTypedArrayByteOffset(ctxRef, objRef, &exc)
+            guard exc == nil else { return nil }
+            if let bufObj = JSObjectGetTypedArrayBuffer(ctxRef, objRef, &exc),
+               exc == nil,
+               let bufPtr = JSObjectGetArrayBufferBytesPtr(ctxRef, bufObj, &exc),
+               exc == nil
+            {
+                return Data(bytes: bufPtr.advanced(by: offset), count: len)
+            }
+            if let ptr = JSObjectGetTypedArrayBytesPtr(ctxRef, objRef, &exc), exc == nil {
+                return Data(bytes: ptr, count: len)
+            }
+        }
+
+        // Fallback: array-like bytes
+        if value.isArray, let arr = value.toArray() {
+            let bytes = arr.compactMap { ($0 as? NSNumber).map { UInt8(truncating: $0) } }
+            return Data(bytes)
+        }
+        return nil
+    }
+
+    private static func typedArrayMutableBytes(
+        value: JSValue,
+        in context: JSContext
+    ) -> (pointer: UnsafeMutableRawPointer, byteLength: Int)? {
+        let ctxRef = context.jsGlobalContextRef
+        guard !value.isNull && !value.isUndefined,
+              let objRef = JSValueToObject(ctxRef, value.jsValueRef, nil)
+        else {
+            return nil
+        }
+        var exc: JSValueRef?
+        let type = JSValueGetTypedArrayType(ctxRef, objRef, &exc)
+        guard exc == nil, type != kJSTypedArrayTypeNone, type != kJSTypedArrayTypeArrayBuffer else {
+            return nil
+        }
+        let len = JSObjectGetTypedArrayByteLength(ctxRef, objRef, &exc)
+        guard exc == nil else { return nil }
+        let offset = JSObjectGetTypedArrayByteOffset(ctxRef, objRef, &exc)
+        guard exc == nil else { return nil }
+        if let bufObj = JSObjectGetTypedArrayBuffer(ctxRef, objRef, &exc),
+           exc == nil,
+           let bufPtr = JSObjectGetArrayBufferBytesPtr(ctxRef, bufObj, &exc),
+           exc == nil
+        {
+            return (bufPtr.advanced(by: offset), len)
+        }
+        guard let ptr = JSObjectGetTypedArrayBytesPtr(ctxRef, objRef, &exc), exc == nil else {
+            return nil
+        }
+        return (ptr, len)
+    }
+
+    static func validateFetchURL(_ url: URL) -> String? {
+        guard let scheme = url.scheme?.lowercased(), !scheme.isEmpty else {
+            return "Fetch blocked: missing URL scheme"
+        }
+        if scheme == "file" {
+            return "Fetch blocked: file:// URLs are forbidden"
+        }
+        guard scheme == "https" || scheme == "http" else {
+            return "Fetch blocked: unsupported URL scheme '\(scheme)'"
+        }
+        guard let host = url.host?.lowercased(), !host.isEmpty else {
+            return "Fetch blocked: missing host"
+        }
+        if isBlockedPrivateOrMetadataIP(host) {
+            return "Fetch blocked: private, link-local, or metadata IP address '\(host)' is forbidden"
+        }
+        if scheme == "http" && !isLoopbackHost(host) {
+            return "Fetch blocked: insecure http:// URL '\(url.absoluteString)' is only allowed for loopback hosts"
+        }
+        return nil
+    }
+
+    private static func isBlockedPrivateOrMetadataIP(_ rawHost: String) -> Bool {
+        var host = rawHost
+        if host.hasPrefix("[") && host.hasSuffix("]") && host.count >= 2 {
+            host = String(host.dropFirst().dropLast())
+        }
+        while host.hasSuffix(".") { host.removeLast() }
+        if let zoneIdx = host.firstIndex(of: "%") {
+            host = String(host[..<zoneIdx])
+        }
+
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, host, &addr4) == 1 || inet_aton(host, &addr4) == 1 {
+            return isBlockedIPv4(UInt32(bigEndian: addr4.s_addr))
+        }
+
+        var addr6 = in6_addr()
+        if inet_pton(AF_INET6, host, &addr6) == 1 {
+            return withUnsafeBytes(of: addr6) { raw -> Bool in
+                let b = Array(raw.bindMemory(to: UInt8.self))
+                guard b.count == 16 else { return true }
+                // Allow IPv6 loopback ::1
+                if b[0..<15].allSatisfy({ $0 == 0 }) && b[15] == 1 {
+                    return false
+                }
+                // Block unspecified ::
+                if b.allSatisfy({ $0 == 0 }) {
+                    return true
+                }
+                // IPv4-mapped IPv6 ::ffff:0:0/96 or IPv4-compatible ::/96
+                let isV4Mapped = b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xFF && b[11] == 0xFF
+                let isV4Compat = b[0..<12].allSatisfy({ $0 == 0 })
+                if isV4Mapped || isV4Compat {
+                    let v4 = (UInt32(b[12]) << 24) | (UInt32(b[13]) << 16) | (UInt32(b[14]) << 8) | UInt32(b[15])
+                    return isBlockedIPv4(v4)
+                }
+                // Unique local fc00::/7
+                if (b[0] & 0xFE) == 0xFC {
+                    return true
+                }
+                // Link-local fe80::/10
+                if b[0] == 0xFE && (b[1] & 0xC0) == 0x80 {
+                    return true
+                }
+                // Multicast ff00::/8
+                if b[0] == 0xFF {
+                    return true
+                }
+                return false
+            }
+        }
+        return false
+    }
+
+    private static func isBlockedIPv4(_ ip: UInt32) -> Bool {
+        // Loopback 127.0.0.0/8 is explicitly permitted for local dev-server tests
+        if (ip & 0xFF00_0000) == 0x7F00_0000 { return false }
+        // Unspecified 0.0.0.0/8
+        if (ip & 0xFF00_0000) == 0x0000_0000 { return true }
+        // Private 10.0.0.0/8
+        if (ip & 0xFF00_0000) == 0x0A00_0000 { return true }
+        // CGNAT 100.64.0.0/10
+        if (ip & 0xFFC0_0000) == 0x6440_0000 { return true }
+        // Link-local / cloud metadata 169.254.0.0/16
+        if (ip & 0xFFFF_0000) == 0xA9FE_0000 { return true }
+        // Private 172.16.0.0/12
+        if (ip & 0xFFF0_0000) == 0xAC10_0000 { return true }
+        // Private 192.168.0.0/16
+        if (ip & 0xFFFF_0000) == 0xC0A8_0000 { return true }
+        // Multicast & reserved 224.0.0.0/4
+        if (ip & 0xF000_0000) >= 0xE000_0000 { return true }
+        return false
+    }
+
+    private static func isLoopbackHost(_ rawHost: String) -> Bool {
+        var host = rawHost
+        while host.hasSuffix(".") { host.removeLast() }
+        if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" {
+            return true
+        }
+        return false
+    }
+
+    private static func extractArrayElements(_ val: JSValue) -> [JSValue] {
+        guard !val.isNull && !val.isUndefined else { return [] }
+        let len = Int(val.objectForKeyedSubscript("length")?.toInt32() ?? 0)
+        guard len > 0 else { return [] }
+        var out: [JSValue] = []
+        out.reserveCapacity(len)
+        for i in 0..<len {
+            if let item = val.atIndex(i) {
+                out.append(item)
+            }
+        }
+        return out
+    }
+
+    static func monotonicNowNs() -> UInt64 {
+        clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+    }
+
+    private static func jsonStringLiteral(_ value: String) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+              let str = String(data: data, encoding: .utf8),
+              str.count >= 2
+        else { return nil }
+        return String(str.dropFirst().dropLast())
+    }
+
+    // MARK: - Web Platform Globals JS Bootstrap
+
+    private static let webGlobalsJS = """
+    var globalThis = this;
+    var global = globalThis;
+    var self = globalThis;
+
+    var __vaMicrotasks = [];
+    function queueMicrotask(fn) {
+        if (typeof fn !== "function") throw new TypeError("queueMicrotask requires a function");
+        __vaMicrotasks.push(fn);
+    }
+    function __vaDrainMicrotasks() {
+        var guard = 0;
+        while (__vaMicrotasks.length > 0 && guard < 100000) {
+            guard++;
+            var batch = __vaMicrotasks.splice(0, __vaMicrotasks.length);
+            for (var i = 0; i < batch.length; i++) {
+                batch[i]();
+            }
+        }
+    }
+
+    function TimeoutHandle(id) {
+        this._id = id;
+        this._isTimer = true;
+    }
+    TimeoutHandle.prototype.ref = function() {
+        __vaSetTimerRef(this._id, true);
+        return this;
+    };
+    TimeoutHandle.prototype.unref = function() {
+        __vaSetTimerRef(this._id, false);
+        return this;
+    };
+    TimeoutHandle.prototype.hasRef = function() { return true; };
+    TimeoutHandle.prototype[Symbol.toPrimitive] = function() { return this._id; };
+
+    function setTimeout(fn, delay) {
+        if (typeof fn !== "function") throw new TypeError("setTimeout requires a function");
+        var args = Array.prototype.slice.call(arguments, 2);
+        var id = __vaScheduleTimer(fn, Number(delay) || 0, args, false);
+        return new TimeoutHandle(id);
+    }
+    function clearTimeout(handle) {
+        if (handle === null || handle === undefined) return;
+        var id = (typeof handle === "object" && handle._id !== undefined) ? handle._id : Number(handle);
+        if (!isNaN(id)) __vaClearTimer(id);
+    }
+    function setInterval(fn, delay) {
+        if (typeof fn !== "function") throw new TypeError("setInterval requires a function");
+        var args = Array.prototype.slice.call(arguments, 2);
+        var id = __vaScheduleTimer(fn, Number(delay) || 0, args, true);
+        return new TimeoutHandle(id);
+    }
+    function clearInterval(handle) {
+        clearTimeout(handle);
+    }
+    function setImmediate(fn) {
+        if (typeof fn !== "function") throw new TypeError("setImmediate requires a function");
+        var args = Array.prototype.slice.call(arguments, 1);
+        var id = __vaScheduleImmediate(fn, args);
+        return { _id: id, ref: function() { return this; }, unref: function() { return this; } };
+    }
+    function clearImmediate(handle) {
+        if (handle === null || handle === undefined) return;
+        var id = (typeof handle === "object" && handle._id !== undefined) ? handle._id : Number(handle);
+        if (!isNaN(id)) __vaClearImmediate(id);
+    }
+
+    function __vaFormatArg(v) {
+        if (v === null) return "null";
+        if (v === undefined) return "undefined";
+        if (typeof v === "string") return v;
+        if (typeof v === "bigint") return v.toString() + "n";
+        if (typeof v === "symbol") return String(v);
+        if (typeof v === "function") return "[Function: " + (v.name || "anonymous") + "]";
+        if (v instanceof Error) return v.stack ? String(v.name + ": " + v.message + "\\n" + v.stack) : (v.name + ": " + v.message);
+        if (typeof v === "object") {
+            try { return JSON.stringify(v); } catch (_) { return String(v); }
+        }
+        return String(v);
+    }
+
+    var __vaConsoleTimers = Object.create(null);
+    var console = {
+        log: function() {
+            var parts = [];
+            for (var i = 0; i < arguments.length; i++) parts.push(__vaFormatArg(arguments[i]));
+            __vaStdout(parts.join(" "));
+        },
+        info: function() { console.log.apply(console, arguments); },
+        debug: function() { console.log.apply(console, arguments); },
+        warn: function() {
+            var parts = [];
+            for (var i = 0; i < arguments.length; i++) parts.push(__vaFormatArg(arguments[i]));
+            __vaStderr(parts.join(" "));
+        },
+        error: function() {
+            var parts = [];
+            for (var i = 0; i < arguments.length; i++) parts.push(__vaFormatArg(arguments[i]));
+            __vaStderr(parts.join(" "));
+        },
+        table: function(data) {
+            __vaStdout(__vaFormatArg(data));
+        },
+        time: function(label) {
+            var key = label === undefined ? "default" : String(label);
+            __vaConsoleTimers[key] = __vaPerfNow();
+        },
+        timeEnd: function(label) {
+            var key = label === undefined ? "default" : String(label);
+            if (__vaConsoleTimers[key] !== undefined) {
+                var elapsed = __vaPerfNow() - __vaConsoleTimers[key];
+                delete __vaConsoleTimers[key];
+                __vaStdout(key + ": " + elapsed.toFixed(3) + "ms");
+            }
+        },
+        assert: function(cond) {
+            if (!cond) {
+                var args = Array.prototype.slice.call(arguments, 1);
+                var msg = args.length > 0 ? args.map(__vaFormatArg).join(" ") : "Assertion failed";
+                __vaStderr("Assertion failed: " + msg);
+            }
+        },
+        trace: function() {
+            var args = Array.prototype.slice.call(arguments);
+            var msg = args.length > 0 ? args.map(__vaFormatArg).join(" ") : "Trace";
+            __vaStderr("Trace: " + msg + "\\n" + (new Error().stack || ""));
+        }
+    };
+
+    var performance = {
+        now: function() { return __vaPerfNow(); },
+        timeOrigin: Date.now()
+    };
+
+    var crypto = {
+        randomUUID: function() { return __vaRandomUUID(); },
+        getRandomValues: function(typedArray) { return __vaGetRandomValues(typedArray); }
+    };
+
+    function atob(str) { return __vaBase64Decode(String(str)); }
+    function btoa(str) { return __vaBase64Encode(String(str)); }
+
+    function TextEncoder() {
+        this.encoding = "utf-8";
+    }
+    TextEncoder.prototype.encode = function(input) {
+        return __vaUTF8Encode(input === undefined ? "" : String(input));
+    };
+    TextEncoder.prototype.encodeInto = function(source, destination) {
+        var bytes = this.encode(source);
+        var count = Math.min(bytes.length, destination.length);
+        destination.set(bytes.subarray(0, count));
+        return { read: String(source).length, written: count };
+    };
+
+    function TextDecoder(label) {
+        this.encoding = (label ? String(label).toLowerCase() : "utf-8");
+        this.fatal = false;
+        this.ignoreBOM = false;
+    }
+    TextDecoder.prototype.decode = function(input) {
+        if (input === undefined || input === null) return "";
+        return __vaUTF8Decode(input);
+    };
+
+    function DOMException(message, name) {
+        var err = new Error(message || "");
+        err.name = name || "Error";
+        Object.setPrototypeOf(err, DOMException.prototype);
+        return err;
+    }
+    DOMException.prototype = Object.create(Error.prototype);
+    DOMException.prototype.constructor = DOMException;
+
+    function AbortSignal() {
+        this.aborted = false;
+        this.reason = undefined;
+        this.onabort = null;
+        this._listeners = [];
+    }
+    AbortSignal.prototype.addEventListener = function(type, fn) {
+        if (type === "abort" && typeof fn === "function") this._listeners.push(fn);
+    };
+    AbortSignal.prototype.removeEventListener = function(type, fn) {
+        if (type === "abort") this._listeners = this._listeners.filter(function(f) { return f !== fn; });
+    };
+    AbortSignal.prototype.throwIfAborted = function() {
+        if (this.aborted) throw this.reason;
+    };
+    AbortSignal.prototype._triggerAbort = function(reason) {
+        if (this.aborted) return;
+        this.aborted = true;
+        this.reason = reason !== undefined ? reason : new DOMException("The operation was aborted.", "AbortError");
+        var ev = { type: "abort", target: this };
+        if (typeof this.onabort === "function") this.onabort(ev);
+        var list = this._listeners.slice();
+        for (var i = 0; i < list.length; i++) list[i](ev);
+    };
+    AbortSignal.abort = function(reason) {
+        var s = new AbortSignal();
+        s._triggerAbort(reason);
+        return s;
+    };
+    AbortSignal.timeout = function(ms) {
+        var c = new AbortController();
+        var h = setTimeout(function() {
+            c.abort(new DOMException("The operation timed out.", "TimeoutError"));
+        }, ms);
+        if (h && h.unref) h.unref();
+        return c.signal;
+    };
+
+    function AbortController() {
+        this.signal = new AbortSignal();
+    }
+    AbortController.prototype.abort = function(reason) {
+        this.signal._triggerAbort(reason);
+    };
+
+    function URLSearchParams(init) {
+        this._entries = [];
+        if (typeof init === "string") {
+            var q = init.charAt(0) === "?" ? init.slice(1) : init;
+            if (q.length > 0) {
+                var pairs = q.split("&");
+                for (var i = 0; i < pairs.length; i++) {
+                    var idx = pairs[i].indexOf("=");
+                    var k = idx >= 0 ? pairs[i].slice(0, idx) : pairs[i];
+                    var v = idx >= 0 ? pairs[i].slice(idx + 1) : "";
+                    this._entries.push([
+                        decodeURIComponent(k.replace(/\\+/g, " ")),
+                        decodeURIComponent(v.replace(/\\+/g, " "))
+                    ]);
+                }
+            }
+        } else if (Array.isArray(init)) {
+            for (var j = 0; j < init.length; j++) {
+                this._entries.push([String(init[j][0]), String(init[j][1])]);
+            }
+        } else if (init && typeof init === "object") {
+            var keys = Object.keys(init);
+            for (var m = 0; m < keys.length; m++) {
+                this._entries.push([keys[m], String(init[keys[m]])]);
+            }
+        }
+    }
+    URLSearchParams.prototype.append = function(name, value) {
+        this._entries.push([String(name), String(value)]);
+        if (this._onChange) this._onChange();
+    };
+    URLSearchParams.prototype.delete = function(name) {
+        var key = String(name);
+        this._entries = this._entries.filter(function(e) { return e[0] !== key; });
+        if (this._onChange) this._onChange();
+    };
+    URLSearchParams.prototype.get = function(name) {
+        var key = String(name);
+        for (var i = 0; i < this._entries.length; i++) {
+            if (this._entries[i][0] === key) return this._entries[i][1];
+        }
+        return null;
+    };
+    URLSearchParams.prototype.getAll = function(name) {
+        var key = String(name);
+        var out = [];
+        for (var i = 0; i < this._entries.length; i++) {
+            if (this._entries[i][0] === key) out.push(this._entries[i][1]);
+        }
+        return out;
+    };
+    URLSearchParams.prototype.has = function(name) {
+        return this.get(name) !== null;
+    };
+    URLSearchParams.prototype.set = function(name, value) {
+        var key = String(name);
+        var val = String(value);
+        var replaced = false;
+        var next = [];
+        for (var i = 0; i < this._entries.length; i++) {
+            if (this._entries[i][0] === key) {
+                if (!replaced) {
+                    next.push([key, val]);
+                    replaced = true;
+                }
+            } else {
+                next.push(this._entries[i]);
+            }
+        }
+        if (!replaced) next.push([key, val]);
+        this._entries = next;
+        if (this._onChange) this._onChange();
+    };
+    URLSearchParams.prototype.sort = function() {
+        this._entries.sort(function(a, b) { return a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0); });
+        if (this._onChange) this._onChange();
+    };
+    URLSearchParams.prototype.toString = function() {
+        return this._entries.map(function(e) {
+            return encodeURIComponent(e[0]).replace(/%20/g, "+") + "=" + encodeURIComponent(e[1]).replace(/%20/g, "+");
+        }).join("&");
+    };
+    URLSearchParams.prototype.forEach = function(cb, thisArg) {
+        for (var i = 0; i < this._entries.length; i++) cb.call(thisArg, this._entries[i][1], this._entries[i][0], this);
+    };
+    URLSearchParams.prototype.entries = function() { return this._entries[Symbol.iterator](); };
+    URLSearchParams.prototype.keys = function() { return this._entries.map(function(e) { return e[0]; })[Symbol.iterator](); };
+    URLSearchParams.prototype.values = function() { return this._entries.map(function(e) { return e[1]; })[Symbol.iterator](); };
+    URLSearchParams.prototype[Symbol.iterator] = function() { return this.entries(); };
+
+    function URL(input, base) {
+        var parsed = __vaParseURL(String(input), base !== undefined ? String(base) : null);
+        if (!parsed) throw new TypeError("Invalid URL: " + input);
+        this.href = parsed.href;
+        this.protocol = parsed.protocol;
+        this.username = parsed.username;
+        this.password = parsed.password;
+        this.hostname = parsed.hostname;
+        this.port = parsed.port;
+        this.host = parsed.host;
+        this.origin = parsed.origin;
+        this.pathname = parsed.pathname;
+        this.search = parsed.search;
+        this.hash = parsed.hash;
+        this.searchParams = new URLSearchParams(parsed.search);
+        var self = this;
+        this.searchParams._onChange = function() {
+            var serialized = self.searchParams.toString();
+            self.search = serialized ? ("?" + serialized) : "";
+            var auth = "";
+            if (self.username || self.password) {
+                auth = self.username + (self.password ? (":" + self.password) : "") + "@";
+            }
+            var authority = (self.protocol === "http:" || self.protocol === "https:" || self.protocol === "file:" || self.host || auth)
+                ? ("//" + auth + self.host)
+                : "";
+            self.href = self.protocol + authority + self.pathname + self.search + self.hash;
+        };
+    }
+    URL.prototype.toString = function() { return this.href; };
+    URL.prototype.toJSON = function() { return this.href; };
+
+    function Headers(init) {
+        this._map = Object.create(null);
+        if (init instanceof Headers) {
+            init.forEach(function(v, k) { this.append(k, v); }, this);
+        } else if (Array.isArray(init)) {
+            for (var i = 0; i < init.length; i++) {
+                if (init[i] && init[i].length >= 2) this.append(init[i][0], init[i][1]);
+            }
+        } else if (init && typeof init === "object") {
+            var keys = Object.keys(init);
+            for (var j = 0; j < keys.length; j++) this.set(keys[j], init[keys[j]]);
+        }
+    }
+    Headers.prototype.append = function(name, value) {
+        var k = String(name).toLowerCase();
+        var v = String(value);
+        this._map[k] = this._map[k] !== undefined ? (this._map[k] + ", " + v) : v;
+    };
+    Headers.prototype.set = function(name, value) {
+        this._map[String(name).toLowerCase()] = String(value);
+    };
+    Headers.prototype.get = function(name) {
+        var k = String(name).toLowerCase();
+        return this._map[k] !== undefined ? this._map[k] : null;
+    };
+    Headers.prototype.has = function(name) {
+        return this._map[String(name).toLowerCase()] !== undefined;
+    };
+    Headers.prototype.delete = function(name) {
+        delete this._map[String(name).toLowerCase()];
+    };
+    Headers.prototype.forEach = function(cb, thisArg) {
+        var keys = Object.keys(this._map);
+        for (var i = 0; i < keys.length; i++) cb.call(thisArg, this._map[keys[i]], keys[i], this);
+    };
+    Headers.prototype.entries = function() {
+        var selfMap = this._map;
+        return Object.keys(selfMap).map(function(k) { return [k, selfMap[k]]; })[Symbol.iterator]();
+    };
+    Headers.prototype.keys = function() { return Object.keys(this._map)[Symbol.iterator](); };
+    Headers.prototype.values = function() {
+        var selfMap = this._map;
+        return Object.keys(selfMap).map(function(k) { return selfMap[k]; })[Symbol.iterator]();
+    };
+    Headers.prototype[Symbol.iterator] = function() { return this.entries(); };
+    Headers.prototype._toPairs = function() {
+        var selfMap = this._map;
+        return Object.keys(selfMap).map(function(k) { return [k, selfMap[k]]; });
+    };
+
+    function __vaBodyToBytes(body) {
+        if (body === null || body === undefined) return new Uint8Array(0);
+        if (body instanceof Uint8Array) return new Uint8Array(body);
+        if (body instanceof ArrayBuffer) return new Uint8Array(body.slice(0));
+        return __vaUTF8Encode(String(body));
+    }
+
+    function Request(input, init) {
+        init = init || {};
+        if (input instanceof Request) {
+            this.url = input.url;
+            this.method = (init.method || input.method || "GET").toUpperCase();
+            this.headers = new Headers(init.headers || input.headers);
+            this._bodyBytes = init.body !== undefined ? __vaBodyToBytes(init.body) : input._bodyBytes;
+            this.signal = init.signal || input.signal || null;
+            this.redirect = init.redirect || input.redirect || "follow";
+        } else {
+            this.url = String(input);
+            this.method = (init.method || "GET").toUpperCase();
+            this.headers = new Headers(init.headers);
+            this._bodyBytes = init.body !== undefined && init.body !== null ? __vaBodyToBytes(init.body) : null;
+            this.signal = init.signal || null;
+            this.redirect = init.redirect || "follow";
+        }
+        this.bodyUsed = false;
+    }
+    Request.prototype.text = function() {
+        this.bodyUsed = true;
+        return Promise.resolve(this._bodyBytes ? __vaUTF8Decode(this._bodyBytes) : "");
+    };
+    Request.prototype.json = function() {
+        return this.text().then(function(t) { return JSON.parse(t); });
+    };
+    Request.prototype.arrayBuffer = function() {
+        this.bodyUsed = true;
+        var bytes = this._bodyBytes || new Uint8Array(0);
+        return Promise.resolve(bytes.slice().buffer);
+    };
+    Request.prototype.clone = function() {
+        return new Request(this);
+    };
+
+    function Response(body, init) {
+        init = init || {};
+        this.status = init.status !== undefined ? Number(init.status) : 200;
+        this.statusText = init.statusText !== undefined ? String(init.statusText) : "";
+        this.ok = this.status >= 200 && this.status <= 299;
+        this.headers = new Headers(init.headers);
+        this.url = init.url || "";
+        this.redirected = Boolean(init.redirected);
+        this.bodyUsed = false;
+        this._bodyBytes = __vaBodyToBytes(body);
+    }
+    Response.prototype.text = function() {
+        this.bodyUsed = true;
+        return Promise.resolve(__vaUTF8Decode(this._bodyBytes));
+    };
+    Response.prototype.json = function() {
+        return this.text().then(function(t) { return JSON.parse(t); });
+    };
+    Response.prototype.arrayBuffer = function() {
+        this.bodyUsed = true;
+        return Promise.resolve(this._bodyBytes.slice().buffer);
+    };
+    Response.prototype.bytes = function() {
+        this.bodyUsed = true;
+        return Promise.resolve(new Uint8Array(this._bodyBytes));
+    };
+    Response.prototype.clone = function() {
+        return new Response(new Uint8Array(this._bodyBytes), {
+            status: this.status,
+            statusText: this.statusText,
+            headers: this.headers,
+            url: this.url,
+            redirected: this.redirected
+        });
+    };
+    Response.json = function(data, init) {
+        init = init || {};
+        var headers = new Headers(init.headers);
+        if (!headers.has("content-type")) headers.set("content-type", "application/json");
+        return new Response(JSON.stringify(data), {
+            status: init.status !== undefined ? init.status : 200,
+            statusText: init.statusText || "",
+            headers: headers
+        });
+    };
+    Response.redirect = function(url, status) {
+        return new Response(null, {
+            status: status || 302,
+            headers: { location: String(url) }
+        });
+    };
+
+    function __vaMakeFetchResponse(status, statusText, headerPairs, bytes, url, redirected) {
+        return new Response(bytes, {
+            status: status,
+            statusText: statusText,
+            headers: headerPairs,
+            url: url,
+            redirected: redirected
+        });
+    }
+
+    function fetch(input, init) {
+        var req = (input instanceof Request) ? new Request(input, init) : new Request(input, init);
+        if (req.signal && req.signal.aborted) {
+            return Promise.reject(req.signal.reason || new DOMException("The operation was aborted.", "AbortError"));
+        }
+        return new Promise(function(resolve, reject) {
+            var fetchId = __vaStartFetch(
+                req.url,
+                req.method,
+                req.headers._toPairs(),
+                req._bodyBytes,
+                req.redirect || "follow",
+                resolve,
+                reject
+            );
+            if (fetchId >= 0 && req.signal && typeof req.signal.addEventListener === "function") {
+                req.signal.addEventListener("abort", function() {
+                    var msg = (req.signal.reason && req.signal.reason.message) ? req.signal.reason.message : "The operation was aborted.";
+                    __vaAbortFetch(fetchId, msg);
+                });
+            }
+        });
+    }
+
+    function structuredClone(value) {
+        var seen = new WeakMap();
+        function cloneInner(v) {
+            if (v === null || typeof v !== "object") return v;
+            if (seen.has(v)) return seen.get(v);
+            if (v instanceof Date) return new Date(v.getTime());
+            if (v instanceof RegExp) return new RegExp(v.source, v.flags);
+            if (v instanceof ArrayBuffer) return v.slice(0);
+            if (ArrayBuffer.isView(v)) return new v.constructor(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength));
+            if (Array.isArray(v)) {
+                var arr = new Array(v.length);
+                seen.set(v, arr);
+                for (var i = 0; i < v.length; i++) arr[i] = cloneInner(v[i]);
+                return arr;
+            }
+            if (v instanceof Map) {
+                var map = new Map();
+                seen.set(v, map);
+                v.forEach(function(val, key) { map.set(cloneInner(key), cloneInner(val)); });
+                return map;
+            }
+            if (v instanceof Set) {
+                var set = new Set();
+                seen.set(v, set);
+                v.forEach(function(val) { set.add(cloneInner(val)); });
+                return set;
+            }
+            var obj = {};
+            seen.set(v, obj);
+            var keys = Object.keys(v);
+            for (var k = 0; k < keys.length; k++) {
+                obj[keys[k]] = cloneInner(v[keys[k]]);
+            }
+            return obj;
+        }
+        return cloneInner(value);
+    }
+    """
+}
+
+// MARK: - Redirect Validation Delegate for Fetch
+
+private final class FetchRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    let mode: String
+    private let lock = NSLock()
+    private var _rejectedError: String?
+    private var _didRedirect = false
+
+    init(mode: String) {
+        self.mode = mode
+    }
+
+    var rejectedError: String? {
+        lock.withLock { _rejectedError }
+    }
+
+    var didRedirect: Bool {
+        lock.withLock { _didRedirect }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        if mode == "manual" {
+            completionHandler(nil)
+            return
+        }
+        if mode == "error" {
+            lock.withLock { _rejectedError = "Redirect blocked by redirect: 'error' mode" }
+            completionHandler(nil)
+            return
+        }
+        guard let newURL = request.url else {
+            lock.withLock { _rejectedError = "Invalid redirect URL" }
+            completionHandler(nil)
+            return
+        }
+        if let err = JSEventLoop.validateFetchURL(newURL) {
+            lock.withLock { _rejectedError = err }
+            completionHandler(nil)
+            return
+        }
+
+        lock.withLock { _didRedirect = true }
+
+        var sanitized = request
+        if !Self.isSameOrigin(task.originalRequest?.url, newURL)
+            || !Self.isSameOrigin(task.currentRequest?.url, newURL)
+        {
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+        }
+        completionHandler(sanitized)
+    }
+
+    private static func isSameOrigin(_ lhs: URL?, _ rhs: URL) -> Bool {
+        guard let lhs,
+              let lhsScheme = lhs.scheme?.lowercased(),
+              let rhsScheme = rhs.scheme?.lowercased(),
+              lhsScheme == rhsScheme,
+              let lhsHost = lhs.host?.lowercased(),
+              let rhsHost = rhs.host?.lowercased(),
+              lhsHost == rhsHost
+        else { return false }
+        return effectivePort(for: lhs, scheme: lhsScheme) == effectivePort(for: rhs, scheme: rhsScheme)
+    }
+
+    private static func effectivePort(for url: URL, scheme: String) -> Int? {
+        if let port = url.port { return port }
+        switch scheme {
+        case "https": return 443
+        case "http": return 80
+        default: return nil
+        }
+    }
+}
+
+private extension NSCondition {
+    func withLock<T>(_ body: () -> T) -> T {
+        lock()
+        defer { unlock() }
+        return body()
+    }
+}

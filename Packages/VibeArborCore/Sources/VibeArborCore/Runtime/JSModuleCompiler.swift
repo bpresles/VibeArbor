@@ -55,7 +55,10 @@ public struct NoOpJSModuleCompiler: JSModuleCompiling {
         case .check:
             return JSTransformOutput(exitCode: 0, code: "")
         case .browserESM, .workerCJS:
-            return JSTransformOutput(exitCode: 0, code: TypeScriptStripper.strip(source))
+            return JSTransformOutput(
+                exitCode: 0,
+                code: FallbackScriptTransformer.transformToWorkerCJS(source: source, filename: filename)
+            )
         case .svgr:
             return JSTransformOutput(
                 exitCode: 1,

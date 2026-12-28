@@ -1,0 +1,1956 @@
+import CryptoKit
+import Darwin
+import Foundation
+import JavaScriptCore
+import Security
+import SQLite3
+
+/// Installs sandboxed Node.js built-ins, `Bun` globals, and the upgraded `bun:sqlite` / `node:sqlite` bridge.
+enum NodeBuiltins {
+    static let builtinSpecifiers: Set<String> = [
+        "bun",
+        "bun:sqlite", "node:sqlite", "better-sqlite3", "sqlite3",
+        "node:fs", "fs",
+        "node:fs/promises", "fs/promises",
+        "node:path", "path", "node:path/posix", "path/posix",
+        "node:url", "url",
+        "node:buffer", "buffer",
+        "node:crypto", "crypto",
+        "node:process", "process",
+        "node:os", "os",
+        "node:events", "events",
+        "node:util", "util",
+        "node:assert", "assert", "node:assert/strict", "assert/strict",
+        "node:module", "module",
+    ]
+
+    static func install(on context: JSContext, session: JSSession) {
+        installFilesystemBindings(on: context, session: session)
+        installPathAndProcessBindings(on: context, session: session)
+        installCryptoBindings(on: context)
+        installSQLiteBindings(on: context, session: session)
+        installBunBindings(on: context, session: session)
+        _ = context.evaluateScript(builtinsJS)
+    }
+
+    static func resolveBuiltinModule(
+        specifier: String,
+        session: JSSession,
+        createRequireFn: @escaping @convention(block) (String) -> JSValue
+    ) -> JSValue? {
+        guard let ctx = session.context else { return nil }
+        ctx.setObject(createRequireFn, forKeyedSubscript: "__vaCreateRequireHook" as NSString)
+        return ctx.evaluateScript("__vaGetBuiltinModule(\(jsonStringLiteral(specifier) ?? "\"\""))")
+    }
+
+    // MARK: - Filesystem Bindings
+
+    private static func installFilesystemBindings(on context: JSContext, session: JSSession) {
+        let resolveSafe: (String) -> String? = { [weak session] rawPath in
+            guard let session else { return nil }
+            switch session.sandbox.resolvePath(rawPath, relativeTo: session.cwd) {
+            case let .success(safe):
+                return safe
+            case let .failure(err):
+                session.throwJS(err.localizedDescription)
+                return nil
+            }
+        }
+
+        let readFileText: @convention(block) (String) -> Any = { [weak session] path in
+            guard let session, let safe = resolveSafe(path) else { return NSNull() }
+            do {
+                return try String(contentsOfFile: safe, encoding: .utf8)
+            } catch {
+                session.throwJS("ENOENT: no such file or directory, open '\(path)': \(error.localizedDescription)")
+                return NSNull()
+            }
+        }
+
+        let readFileBytes: @convention(block) (String) -> JSValue = { [weak session, weak context] path in
+            guard let session, let ctx = context, let safe = resolveSafe(path) else {
+                return JSValue(nullIn: context)
+            }
+            do {
+                let data = try Data(contentsOf: URL(fileURLWithPath: safe))
+                return JSEventLoop.makeUint8Array(from: data, in: ctx)
+            } catch {
+                session.throwJS("ENOENT: no such file or directory, open '\(path)': \(error.localizedDescription)")
+                return JSValue(nullIn: ctx)
+            }
+        }
+
+        let writeFileBytes: @convention(block) (String, JSValue, Bool) -> Int = { [weak session, weak context] path, dataVal, append in
+            guard let session, let ctx = context, let safe = resolveSafe(path) else { return -1 }
+            let data: Data
+            if dataVal.isString {
+                data = Data((dataVal.toString() ?? "").utf8)
+            } else if let bytes = JSEventLoop.extractBytes(from: dataVal, in: ctx) {
+                data = bytes
+            } else {
+                session.throwJS("TypeError: The \"data\" argument must be of type string or Uint8Array/Buffer")
+                return -1
+            }
+
+            let parent = (safe as NSString).deletingLastPathComponent
+            do {
+                try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
+                if append && FileManager.default.fileExists(atPath: safe) {
+                    let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: safe))
+                    defer { try? handle.close() }
+                    try handle.seekToEnd()
+                    try handle.write(contentsOf: data)
+                } else {
+                    try data.write(to: URL(fileURLWithPath: safe), options: .atomic)
+                }
+                return data.count
+            } catch {
+                session.throwJS("EIO: write failed for '\(path)': \(error.localizedDescription)")
+                return -1
+            }
+        }
+
+        let fileExists: @convention(block) (String) -> Bool = { [weak session] path in
+            guard let session else { return false }
+            guard case let .success(safe) = session.sandbox.resolvePath(path, relativeTo: session.cwd) else {
+                return false
+            }
+            return FileManager.default.fileExists(atPath: safe)
+        }
+
+        let mkdirSync: @convention(block) (String, Bool) -> Bool = { [weak session] path, recursive in
+            guard let session, let safe = resolveSafe(path) else { return false }
+            do {
+                try FileManager.default.createDirectory(atPath: safe, withIntermediateDirectories: recursive)
+                return true
+            } catch {
+                session.throwJS("mkdir failed for '\(path)': \(error.localizedDescription)")
+                return false
+            }
+        }
+
+        let rmSync: @convention(block) (String, Bool, Bool) -> Bool = { [weak session] path, recursive, force in
+            guard let session, let safe = resolveSafe(path) else { return false }
+            if safe == session.sandbox.resolvedRoot {
+                session.throwJS("sandbox error: refusing to remove sandbox root")
+                return false
+            }
+            let fm = FileManager.default
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: safe, isDirectory: &isDir) else {
+                if force { return true }
+                session.throwJS("ENOENT: no such file or directory, rm '\(path)'")
+                return false
+            }
+            if isDir.boolValue && !recursive {
+                session.throwJS("EISDIR: illegal operation on a directory, rm '\(path)'")
+                return false
+            }
+            do {
+                try fm.removeItem(atPath: safe)
+                return true
+            } catch {
+                if force { return true }
+                session.throwJS("rm failed for '\(path)': \(error.localizedDescription)")
+                return false
+            }
+        }
+
+        let unlinkSync: @convention(block) (String) -> Bool = { [weak session] path in
+            guard let session, let safe = resolveSafe(path) else { return false }
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: safe, isDirectory: &isDir) else {
+                session.throwJS("ENOENT: no such file or directory, unlink '\(path)'")
+                return false
+            }
+            if isDir.boolValue {
+                session.throwJS("EPERM: operation not permitted, unlink '\(path)'")
+                return false
+            }
+            do {
+                try FileManager.default.removeItem(atPath: safe)
+                return true
+            } catch {
+                session.throwJS("unlink failed for '\(path)': \(error.localizedDescription)")
+                return false
+            }
+        }
+
+        let readdirSync: @convention(block) (String, Bool, Bool) -> Any = { [weak session] path, withFileTypes, recursive in
+            guard let session, let safe = resolveSafe(path) else { return NSNull() }
+            let fm = FileManager.default
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: safe, isDirectory: &isDir), isDir.boolValue else {
+                session.throwJS("ENOENT: no such directory, scandir '\(path)'")
+                return NSNull()
+            }
+            do {
+                let items: [String]
+                if recursive {
+                    items = try fm.subpathsOfDirectory(atPath: safe).sorted()
+                } else {
+                    items = try fm.contentsOfDirectory(atPath: safe).sorted()
+                }
+                if !withFileTypes {
+                    return items
+                }
+                return items.map { name -> [String: Any] in
+                    let full = (safe as NSString).appendingPathComponent(name)
+                    var st = stat()
+                    var isFile = false
+                    var isSubdir = false
+                    var isSymlink = false
+                    if lstat(full, &st) == 0 {
+                        let mode = st.st_mode & S_IFMT
+                        isFile = mode == S_IFREG
+                        isSubdir = mode == S_IFDIR
+                        isSymlink = mode == S_IFLNK
+                    }
+                    return [
+                        "name": name,
+                        "_isFile": isFile,
+                        "_isDirectory": isSubdir,
+                        "_isSymbolicLink": isSymlink,
+                    ]
+                }
+            } catch {
+                session.throwJS("scandir failed for '\(path)': \(error.localizedDescription)")
+                return NSNull()
+            }
+        }
+
+        let statSync: @convention(block) (String, Bool) -> Any = { [weak session] path, followSymlinks in
+            guard let session, let safe = resolveSafe(path) else { return NSNull() }
+            var st = stat()
+            let rc = followSymlinks ? stat(safe, &st) : lstat(safe, &st)
+            guard rc == 0 else {
+                session.throwJS("ENOENT: no such file or directory, stat '\(path)'")
+                return NSNull()
+            }
+            let mode = st.st_mode & S_IFMT
+            let mtimeMs = Double(st.st_mtimespec.tv_sec) * 1000.0 + Double(st.st_mtimespec.tv_nsec) / 1_000_000.0
+            let birthtimeMs = Double(st.st_birthtimespec.tv_sec) * 1000.0 + Double(st.st_birthtimespec.tv_nsec) / 1_000_000.0
+            return [
+                "size": Int64(st.st_size),
+                "mode": Int(st.st_mode),
+                "mtimeMs": mtimeMs,
+                "birthtimeMs": birthtimeMs,
+                "_isFile": mode == S_IFREG,
+                "_isDirectory": mode == S_IFDIR,
+                "_isSymbolicLink": mode == S_IFLNK,
+            ]
+        }
+
+        let copyFileSync: @convention(block) (String, String) -> Bool = { [weak session] src, dest in
+            guard let session, let safeSrc = resolveSafe(src), let safeDest = resolveSafe(dest) else { return false }
+            do {
+                let parent = (safeDest as NSString).deletingLastPathComponent
+                try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
+                if FileManager.default.fileExists(atPath: safeDest) {
+                    try FileManager.default.removeItem(atPath: safeDest)
+                }
+                try FileManager.default.copyItem(atPath: safeSrc, toPath: safeDest)
+                return true
+            } catch {
+                session.throwJS("copyFile failed '\(src)' -> '\(dest)': \(error.localizedDescription)")
+                return false
+            }
+        }
+
+        let renameSync: @convention(block) (String, String) -> Bool = { [weak session] oldPath, newPath in
+            guard let session, let safeOld = resolveSafe(oldPath), let safeNew = resolveSafe(newPath) else { return false }
+            do {
+                let parent = (safeNew as NSString).deletingLastPathComponent
+                try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
+                if FileManager.default.fileExists(atPath: safeNew) {
+                    try FileManager.default.removeItem(atPath: safeNew)
+                }
+                try FileManager.default.moveItem(atPath: safeOld, toPath: safeNew)
+                return true
+            } catch {
+                session.throwJS("rename failed '\(oldPath)' -> '\(newPath)': \(error.localizedDescription)")
+                return false
+            }
+        }
+
+        let realpathSync: @convention(block) (String) -> Any = { [weak session] path in
+            guard let session, let safe = resolveSafe(path) else { return NSNull() }
+            guard FileManager.default.fileExists(atPath: safe) else {
+                session.throwJS("ENOENT: no such file or directory, realpath '\(path)'")
+                return NSNull()
+            }
+            return safe
+        }
+
+        context.setObject(readFileText, forKeyedSubscript: "__vaReadFile" as NSString)
+        context.setObject(readFileBytes, forKeyedSubscript: "__vaFSReadBytes" as NSString)
+        context.setObject(writeFileBytes, forKeyedSubscript: "__vaFSWriteBytes" as NSString)
+        context.setObject(fileExists, forKeyedSubscript: "__vaFileExists" as NSString)
+        context.setObject(mkdirSync, forKeyedSubscript: "__vaFSMkdir" as NSString)
+        context.setObject(rmSync, forKeyedSubscript: "__vaFSRm" as NSString)
+        context.setObject(unlinkSync, forKeyedSubscript: "__vaFSUnlink" as NSString)
+        context.setObject(readdirSync, forKeyedSubscript: "__vaFSReaddir" as NSString)
+        context.setObject(statSync, forKeyedSubscript: "__vaFSStat" as NSString)
+        context.setObject(copyFileSync, forKeyedSubscript: "__vaFSCopy" as NSString)
+        context.setObject(renameSync, forKeyedSubscript: "__vaFSRename" as NSString)
+        context.setObject(realpathSync, forKeyedSubscript: "__vaFSRealpath" as NSString)
+    }
+
+    // MARK: - Process & OS Bindings
+
+    private static func installPathAndProcessBindings(on context: JSContext, session: JSSession) {
+        let getCwd: @convention(block) () -> String = { [weak session] in
+            session?.cwd ?? "/"
+        }
+
+        let chdir: @convention(block) (String) -> Bool = { [weak session] dir in
+            guard let session else { return false }
+            switch session.sandbox.resolvePath(dir, relativeTo: session.cwd) {
+            case let .success(safe):
+                var isDir: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: safe, isDirectory: &isDir), isDir.boolValue else {
+                    session.throwJS("ENOENT: no such file or directory, chdir '\(dir)'")
+                    return false
+                }
+                session.cwd = safe
+                return true
+            case let .failure(err):
+                session.throwJS(err.localizedDescription)
+                return false
+            }
+        }
+
+        let processExit: @convention(block) (Int32) -> Void = { [weak session] code in
+            guard let session else { return }
+            session.exitCode = code
+            session.throwJS("\(JSSession.processExitSentinelPrefix)\(code)")
+        }
+
+        let osTmpdir: @convention(block) () -> String = { [weak session] in
+            guard let session else { return "/tmp" }
+            let tmp = (session.sandbox.resolvedRoot as NSString).appendingPathComponent(".vibearbor-tmp")
+            try? FileManager.default.createDirectory(atPath: tmp, withIntermediateDirectories: true)
+            return tmp
+        }
+
+        let osTotalmem: @convention(block) () -> Double = {
+            Double(ProcessInfo.processInfo.physicalMemory)
+        }
+
+        let osFreemem: @convention(block) () -> Double = {
+            #if os(iOS) || os(tvOS) || os(watchOS)
+            return Double(os_proc_available_memory())
+            #else
+            return Double(ProcessInfo.processInfo.physicalMemory / 2)
+            #endif
+        }
+
+        let osCPUCount: @convention(block) () -> Int = {
+            max(1, ProcessInfo.processInfo.activeProcessorCount)
+        }
+
+        context.setObject(getCwd, forKeyedSubscript: "__vaGetCwd" as NSString)
+        context.setObject(chdir, forKeyedSubscript: "__vaChdir" as NSString)
+        context.setObject(processExit, forKeyedSubscript: "__vaProcessExit" as NSString)
+        context.setObject(osTmpdir, forKeyedSubscript: "__vaOSTmpdir" as NSString)
+        context.setObject(osTotalmem, forKeyedSubscript: "__vaOSTotalmem" as NSString)
+        context.setObject(osFreemem, forKeyedSubscript: "__vaOSFreemem" as NSString)
+        context.setObject(osCPUCount, forKeyedSubscript: "__vaOSCPUCount" as NSString)
+    }
+
+    // MARK: - CryptoKit Bindings
+
+    private static func installCryptoBindings(on context: JSContext) {
+        let randomBytes: @convention(block) (Int) -> JSValue = { [weak context] size in
+            guard let ctx = context else { return JSValue() }
+            guard size >= 0 else {
+                ctx.exception = JSValue(newErrorFromMessage: "RangeError: The value of \"size\" is out of range.", in: ctx)
+                return JSValue(undefinedIn: ctx)
+            }
+            var bytes = Data(count: size)
+            if size > 0 {
+                let status = bytes.withUnsafeMutableBytes { raw in
+                    SecRandomCopyBytes(kSecRandomDefault, size, raw.baseAddress!)
+                }
+                if status != errSecSuccess {
+                    ctx.exception = JSValue(newErrorFromMessage: "CryptoError: SecRandomCopyBytes failed (\(status))", in: ctx)
+                    return JSValue(undefinedIn: ctx)
+                }
+            }
+            return JSEventLoop.makeUint8Array(from: bytes, in: ctx)
+        }
+
+        let digestHash: @convention(block) (String, JSValue) -> JSValue = { [weak context] algo, dataVal in
+            guard let ctx = context else { return JSValue() }
+            let input = extractData(from: dataVal, in: ctx)
+            let normalized = algo.lowercased().replacingOccurrences(of: "-", with: "")
+            let digestData: Data
+            switch normalized {
+            case "sha256":
+                digestData = Data(SHA256.hash(data: input))
+            case "sha512":
+                digestData = Data(SHA512.hash(data: input))
+            case "sha1":
+                digestData = Data(Insecure.SHA1.hash(data: input))
+            case "md5":
+                digestData = Data(Insecure.MD5.hash(data: input))
+            default:
+                ctx.exception = JSValue(newErrorFromMessage: "Error: Digest method not supported: \(algo)", in: ctx)
+                return JSValue(undefinedIn: ctx)
+            }
+            return JSEventLoop.makeUint8Array(from: digestData, in: ctx)
+        }
+
+        let digestHmac: @convention(block) (String, JSValue, JSValue) -> JSValue = { [weak context] algo, keyVal, dataVal in
+            guard let ctx = context else { return JSValue() }
+            let keyData = extractData(from: keyVal, in: ctx)
+            let input = extractData(from: dataVal, in: ctx)
+            let key = SymmetricKey(data: keyData)
+            let normalized = algo.lowercased().replacingOccurrences(of: "-", with: "")
+            let macData: Data
+            switch normalized {
+            case "sha256":
+                macData = Data(HMAC<SHA256>.authenticationCode(for: input, using: key))
+            case "sha512":
+                macData = Data(HMAC<SHA512>.authenticationCode(for: input, using: key))
+            case "sha1":
+                macData = Data(HMAC<Insecure.SHA1>.authenticationCode(for: input, using: key))
+            case "md5":
+                macData = Data(HMAC<Insecure.MD5>.authenticationCode(for: input, using: key))
+            default:
+                ctx.exception = JSValue(newErrorFromMessage: "Error: HMAC algorithm not supported: \(algo)", in: ctx)
+                return JSValue(undefinedIn: ctx)
+            }
+            return JSEventLoop.makeUint8Array(from: macData, in: ctx)
+        }
+
+        context.setObject(randomBytes, forKeyedSubscript: "__vaCryptoRandomBytes" as NSString)
+        context.setObject(digestHash, forKeyedSubscript: "__vaCryptoDigest" as NSString)
+        context.setObject(digestHmac, forKeyedSubscript: "__vaCryptoHmac" as NSString)
+    }
+
+    // MARK: - SQLite3 Bindings
+
+    private static func installSQLiteBindings(on context: JSContext, session: JSSession) {
+        let sqliteOpenBlock: @convention(block) (String) -> Int = { [weak session] path in
+            guard let session else { return -1 }
+            let targetPath: String
+            if path == ":memory:" || path.isEmpty {
+                targetPath = ":memory:"
+            } else {
+                switch session.sandbox.resolvePath(path, relativeTo: session.cwd) {
+                case let .success(safe):
+                    let parent = (safe as NSString).deletingLastPathComponent
+                    try? FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
+                    targetPath = safe
+                case let .failure(err):
+                    session.throwJS(err.localizedDescription)
+                    return -1
+                }
+            }
+            var dbPtr: OpaquePointer?
+            let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+            let rc = sqlite3_open_v2(targetPath, &dbPtr, flags, nil)
+            if rc != SQLITE_OK || dbPtr == nil {
+                let msg = dbPtr.flatMap { sqlite3_errmsg($0) }.map { String(cString: $0) } ?? "sqlite3_open failed (\(rc))"
+                if let dbPtr { sqlite3_close_v2(dbPtr) }
+                session.throwJS(msg)
+                return -1
+            }
+            if let dbPtr {
+                let authRC = sqlite3_set_authorizer(dbPtr, { _, action, _, arg2, _, _ -> Int32 in
+                    switch action {
+                    case SQLITE_ATTACH, SQLITE_DETACH:
+                        return SQLITE_DENY
+                    case SQLITE_FUNCTION:
+                        if let arg2, Darwin.strcasecmp(arg2, "load_extension") == 0 {
+                            return SQLITE_DENY
+                        }
+                        return SQLITE_OK
+                    default:
+                        return SQLITE_OK
+                    }
+                }, nil)
+                if authRC != SQLITE_OK {
+                    let msg = sqlite3_errmsg(dbPtr).map { String(cString: $0) } ?? "sqlite3_set_authorizer failed (\(authRC))"
+                    sqlite3_close_v2(dbPtr)
+                    session.throwJS(msg)
+                    return -1
+                }
+            }
+            let id = session.nextDBID
+            session.nextDBID += 1
+            session.databases[id] = SQLiteHandle(db: dbPtr)
+            return id
+        }
+
+        let sqliteExecBlock: @convention(block) (Int, String) -> Bool = { [weak session] dbId, sql in
+            guard let session else { return false }
+            guard let db = session.databases[dbId]?.db else {
+                session.throwJS("SQLite database is closed")
+                return false
+            }
+            var errMsgPtr: UnsafeMutablePointer<CChar>?
+            let rc = sqlite3_exec(db, sql, nil, nil, &errMsgPtr)
+            if rc != SQLITE_OK {
+                let msg = errMsgPtr.map { String(cString: $0) } ?? "sqlite3_exec failed (\(rc))"
+                if let errMsgPtr { sqlite3_free(errMsgPtr) }
+                session.throwJS(msg)
+                return false
+            }
+            return true
+        }
+
+        let sqliteQueryBlock: @convention(block) (Int, String, JSValue, Bool) -> Any = { [weak session, weak context] dbId, sql, paramsVal, asValues in
+            guard let session, let ctx = context else { return NSNull() }
+            guard let db = session.databases[dbId]?.db else {
+                session.throwJS("SQLite database is closed")
+                return NSNull()
+            }
+            var stmt: OpaquePointer?
+            let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+            guard rc == SQLITE_OK, let stmt else {
+                let msg = String(cString: sqlite3_errmsg(db))
+                session.throwJS(msg)
+                return NSNull()
+            }
+            defer { sqlite3_finalize(stmt) }
+
+            if let bindErr = bindSQLiteParameters(stmt: stmt, paramsVal: paramsVal, in: ctx) {
+                session.throwJS(bindErr)
+                return NSNull()
+            }
+
+            let colCount = Int(sqlite3_column_count(stmt))
+            if asValues {
+                var rows: [[Any]] = []
+                while true {
+                    let stepRC = sqlite3_step(stmt)
+                    if stepRC == SQLITE_ROW {
+                        var row: [Any] = []
+                        row.reserveCapacity(colCount)
+                        for col in 0..<colCount {
+                            row.append(columnValue(stmt: stmt, index: Int32(col)))
+                        }
+                        rows.append(row)
+                    } else if stepRC == SQLITE_DONE {
+                        break
+                    } else {
+                        session.throwJS(String(cString: sqlite3_errmsg(db)))
+                        return NSNull()
+                    }
+                }
+                return rows
+            } else {
+                var rows: [[String: Any]] = []
+                while true {
+                    let stepRC = sqlite3_step(stmt)
+                    if stepRC == SQLITE_ROW {
+                        var row: [String: Any] = [:]
+                        for col in 0..<colCount {
+                            let colIndex = Int32(col)
+                            let colName = sqlite3_column_name(stmt, colIndex).map { String(cString: $0) } ?? "col\(col)"
+                            row[colName] = columnValue(stmt: stmt, index: colIndex)
+                        }
+                        rows.append(row)
+                    } else if stepRC == SQLITE_DONE {
+                        break
+                    } else {
+                        session.throwJS(String(cString: sqlite3_errmsg(db)))
+                        return NSNull()
+                    }
+                }
+                return rows
+            }
+        }
+
+        let sqliteRunBlock: @convention(block) (Int, String, JSValue) -> Any = { [weak session, weak context] dbId, sql, paramsVal in
+            guard let session, let ctx = context else { return NSNull() }
+            guard let db = session.databases[dbId]?.db else {
+                session.throwJS("SQLite database is closed")
+                return NSNull()
+            }
+            var stmt: OpaquePointer?
+            let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+            guard rc == SQLITE_OK, let stmt else {
+                session.throwJS(String(cString: sqlite3_errmsg(db)))
+                return NSNull()
+            }
+            defer { sqlite3_finalize(stmt) }
+
+            if let bindErr = bindSQLiteParameters(stmt: stmt, paramsVal: paramsVal, in: ctx) {
+                session.throwJS(bindErr)
+                return NSNull()
+            }
+
+            while true {
+                let stepRC = sqlite3_step(stmt)
+                if stepRC == SQLITE_ROW {
+                    continue
+                } else if stepRC == SQLITE_DONE {
+                    break
+                } else {
+                    session.throwJS(String(cString: sqlite3_errmsg(db)))
+                    return NSNull()
+                }
+            }
+            return [
+                "changes": Int(sqlite3_changes(db)),
+                "lastInsertRowid": sqlite3_last_insert_rowid(db),
+            ]
+        }
+
+        let sqliteInTransaction: @convention(block) (Int) -> Bool = { [weak session] dbId in
+            guard let db = session?.databases[dbId]?.db else { return false }
+            return sqlite3_get_autocommit(db) == 0
+        }
+
+        let sqliteCloseBlock: @convention(block) (Int) -> Void = { [weak session] dbId in
+            session?.databases.removeValue(forKey: dbId)?.close()
+        }
+
+        context.setObject(sqliteOpenBlock, forKeyedSubscript: "__vaSQLiteOpen" as NSString)
+        context.setObject(sqliteExecBlock, forKeyedSubscript: "__vaSQLiteExec" as NSString)
+        context.setObject(sqliteQueryBlock, forKeyedSubscript: "__vaSQLiteQuery" as NSString)
+        context.setObject(sqliteRunBlock, forKeyedSubscript: "__vaSQLiteRun" as NSString)
+        context.setObject(sqliteInTransaction, forKeyedSubscript: "__vaSQLiteInTx" as NSString)
+        context.setObject(sqliteCloseBlock, forKeyedSubscript: "__vaSQLiteClose" as NSString)
+    }
+
+    private static func columnValue(stmt: OpaquePointer, index colIndex: Int32) -> Any {
+        switch sqlite3_column_type(stmt, colIndex) {
+        case SQLITE_INTEGER:
+            return sqlite3_column_int64(stmt, colIndex)
+        case SQLITE_FLOAT:
+            return sqlite3_column_double(stmt, colIndex)
+        case SQLITE_TEXT:
+            if let ptr = sqlite3_column_text(stmt, colIndex) {
+                return String(cString: ptr)
+            }
+            return ""
+        case SQLITE_BLOB:
+            let bytesLen = Int(sqlite3_column_bytes(stmt, colIndex))
+            if let ptr = sqlite3_column_blob(stmt, colIndex), bytesLen > 0 {
+                return [UInt8](Data(bytes: ptr, count: bytesLen))
+            }
+            return [UInt8]()
+        default:
+            return NSNull()
+        }
+    }
+
+    private static func bindSQLiteParameters(stmt: OpaquePointer, paramsVal: JSValue, in ctx: JSContext) -> String? {
+        if paramsVal.isNull || paramsVal.isUndefined {
+            return nil
+        }
+
+        if paramsVal.isArray {
+            let count = Int(paramsVal.objectForKeyedSubscript("length")?.toInt32() ?? 0)
+            for idx in 0..<count {
+                let bindIdx = Int32(idx + 1)
+                let val = paramsVal.atIndex(idx) ?? JSValue(nullIn: ctx)!
+                if let err = bindSingleJSValue(stmt: stmt, index: bindIdx, value: val, in: ctx) {
+                    return err
+                }
+            }
+            return nil
+        }
+
+        if paramsVal.isObject {
+            let paramCount = sqlite3_bind_parameter_count(stmt)
+            if paramCount <= 0 { return nil }
+            for bindIdx in 1...paramCount {
+                guard let cName = sqlite3_bind_parameter_name(stmt, bindIdx) else { continue }
+                let rawName = String(cString: cName)
+                var chosen: JSValue?
+                if paramsVal.hasProperty(rawName) {
+                    chosen = paramsVal.forProperty(rawName)
+                } else if rawName.hasPrefix("$") || rawName.hasPrefix(":") || rawName.hasPrefix("@") {
+                    let stripped = String(rawName.dropFirst())
+                    if paramsVal.hasProperty(stripped) {
+                        chosen = paramsVal.forProperty(stripped)
+                    }
+                }
+                if let chosen {
+                    if let err = bindSingleJSValue(stmt: stmt, index: bindIdx, value: chosen, in: ctx) {
+                        return err
+                    }
+                }
+            }
+            return nil
+        }
+
+        return nil
+    }
+
+    private static func bindSingleJSValue(
+        stmt: OpaquePointer,
+        index bindIdx: Int32,
+        value: JSValue,
+        in ctx: JSContext
+    ) -> String? {
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        let rc: Int32
+        if value.isNull || value.isUndefined {
+            rc = sqlite3_bind_null(stmt, bindIdx)
+        } else if value.isBoolean {
+            rc = sqlite3_bind_int64(stmt, bindIdx, value.toBool() ? 1 : 0)
+        } else if value.isNumber {
+            let num = value.toNumber()!
+            if CFNumberIsFloatType(num) {
+                rc = sqlite3_bind_double(stmt, bindIdx, num.doubleValue)
+            } else {
+                rc = sqlite3_bind_int64(stmt, bindIdx, num.int64Value)
+            }
+        } else if value.isString {
+            let str = value.toString() ?? ""
+            rc = sqlite3_bind_text(stmt, bindIdx, str, -1, transient)
+        } else if let data = JSEventLoop.extractBytes(from: value, in: ctx) {
+            if data.isEmpty {
+                rc = sqlite3_bind_blob(stmt, bindIdx, nil, 0, transient)
+            } else {
+                rc = data.withUnsafeBytes { raw in
+                    sqlite3_bind_blob(stmt, bindIdx, raw.baseAddress, Int32(data.count), transient)
+                }
+            }
+        } else {
+            let str = value.toString() ?? ""
+            rc = sqlite3_bind_text(stmt, bindIdx, str, -1, transient)
+        }
+
+        if rc != SQLITE_OK {
+            return "sqlite3_bind failed at index \(bindIdx) (code \(rc))"
+        }
+        return nil
+    }
+
+    // MARK: - Bun Globals & Glob Bindings
+
+    private static func installBunBindings(on context: JSContext, session: JSSession) {
+        let globMatch: @convention(block) (String, String) -> Bool = { pattern, candidate in
+            GlobMatcher.matches(pattern: pattern, path: candidate)
+        }
+
+        let globScan: @convention(block) (String, String, Bool, Bool, Bool) -> Any = { [weak session] pattern, rawCwd, dot, onlyFiles, absolute in
+            guard let session else { return [String]() }
+            let targetCwd = rawCwd.isEmpty ? session.cwd : rawCwd
+            let scanRoot: String
+            switch session.sandbox.resolvePath(targetCwd, relativeTo: session.cwd) {
+            case let .success(safe):
+                scanRoot = safe
+            case let .failure(err):
+                session.throwJS(err.localizedDescription)
+                return [String]()
+            }
+
+            let fm = FileManager.default
+            guard let enumerator = fm.enumerator(atPath: scanRoot) else {
+                return [String]()
+            }
+
+            let patternAllowsDot = dot || pattern.hasPrefix(".") || pattern.contains("/.")
+            var matches: [String] = []
+            while let rel = enumerator.nextObject() as? String {
+                let normalizedRel = rel.replacingOccurrences(of: "\\", with: "/")
+                let segments = normalizedRel.split(separator: "/")
+                if !patternAllowsDot && segments.contains(where: { $0.hasPrefix(".") }) {
+                    continue
+                }
+                let fullPath = (scanRoot as NSString).appendingPathComponent(normalizedRel)
+                if case .failure = session.sandbox.resolvePath(fullPath, relativeTo: session.cwd) {
+                    continue
+                }
+                var isDir: ObjCBool = false
+                let exists = fm.fileExists(atPath: fullPath, isDirectory: &isDir)
+                guard exists else { continue }
+                if onlyFiles && isDir.boolValue {
+                    continue
+                }
+                if GlobMatcher.matches(pattern: pattern, path: normalizedRel) {
+                    matches.append(absolute ? fullPath : normalizedRel)
+                }
+            }
+            return matches.sorted()
+        }
+
+        let bunHash: @convention(block) (JSValue) -> Double = { [weak context] input in
+            guard let ctx = context else { return 0 }
+            let data = extractData(from: input, in: ctx)
+            // FNV-1a 53-bit safe integer hash (deterministic and fast)
+            var hash: UInt64 = 14_695_981_039_346_656_037
+            for byte in data {
+                hash ^= UInt64(byte)
+                hash = hash &* 1_099_511_628_211
+            }
+            return Double(hash & 0x001F_FFFF_FFFF_FFFF)
+        }
+
+        let registerServe: @convention(block) (UInt16, String, JSValue) -> Any = { [weak session] port, hostname, fetchFn in
+            guard let session else { return NSNull() }
+            let effectiveHost = hostname.isEmpty ? "127.0.0.1" : hostname
+            let id = session.nextServeID
+            session.nextServeID += 1
+            session.serveHandlers[id] = fetchFn
+
+            let registration = BunServeRegistration(port: port, hostname: effectiveHost)
+            if let bridgeErr = session.onServeRequest?(registration) {
+                session.serveHandlers.removeValue(forKey: id)
+                session.throwJS(bridgeErr)
+                return NSNull()
+            }
+
+            let resolvedPort = port == 0 ? UInt16(3000) : port
+            return [
+                "id": id,
+                "port": Int(resolvedPort),
+                "hostname": effectiveHost,
+                "url": "http://\(effectiveHost):\(resolvedPort)/",
+                "bridgeAttached": session.onServeRequest != nil,
+            ]
+        }
+
+        let unregisterServe: @convention(block) (Int) -> Void = { [weak session] id in
+            session?.serveHandlers.removeValue(forKey: id)
+        }
+
+        context.setObject(globMatch, forKeyedSubscript: "__vaGlobMatch" as NSString)
+        context.setObject(globScan, forKeyedSubscript: "__vaGlobScan" as NSString)
+        context.setObject(bunHash, forKeyedSubscript: "__vaBunHash" as NSString)
+        context.setObject(registerServe, forKeyedSubscript: "__vaRegisterServe" as NSString)
+        context.setObject(unregisterServe, forKeyedSubscript: "__vaUnregisterServe" as NSString)
+    }
+
+    private static func extractData(from val: JSValue, in ctx: JSContext) -> Data {
+        if val.isString {
+            return Data((val.toString() ?? "").utf8)
+        }
+        if let bytes = JSEventLoop.extractBytes(from: val, in: ctx) {
+            return bytes
+        }
+        return Data((val.toString() ?? "").utf8)
+    }
+
+    private static func jsonStringLiteral(_ value: String) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+              let str = String(data: data, encoding: .utf8),
+              str.count >= 2
+        else { return nil }
+        return String(str.dropFirst().dropLast())
+    }
+
+    // MARK: - Built-in Node & Bun JS Library
+
+    private static let builtinsJS = """
+    // ---- Buffer ----
+    var Buffer = (function() {
+        function BufferImpl(arg, encodingOrOffset, length) {
+            if (typeof arg === "number") {
+                return BufferImpl.alloc(arg);
+            }
+            return BufferImpl.from(arg, encodingOrOffset, length);
+        }
+
+        function attachBufferMethods(u8) {
+            Object.setPrototypeOf(u8, BufferImpl.prototype);
+            return u8;
+        }
+
+        BufferImpl.prototype = Object.create(Uint8Array.prototype);
+        BufferImpl.prototype.constructor = BufferImpl;
+
+        BufferImpl.isBuffer = function(obj) {
+            return obj instanceof BufferImpl || (obj instanceof Uint8Array && obj._isVABuffer === true);
+        };
+
+        BufferImpl.byteLength = function(str, encoding) {
+            if (str instanceof Uint8Array || str instanceof ArrayBuffer) return str.byteLength;
+            var enc = (encoding || "utf8").toLowerCase();
+            if (enc === "hex") return Math.floor(String(str).length / 2);
+            if (enc === "base64" || enc === "base64url") {
+                var clean = String(str).replace(/[^A-Za-z0-9+/=_-]/g, "");
+                var pad = clean.endsWith("==") ? 2 : (clean.endsWith("=") ? 1 : 0);
+                return Math.floor((clean.length * 3) / 4) - pad;
+            }
+            if (enc === "latin1" || enc === "binary" || enc === "ascii") return String(str).length;
+            return __vaUTF8Encode(String(str)).length;
+        };
+
+        BufferImpl.alloc = function(size, fill) {
+            var buf = new Uint8Array(Math.max(0, Number(size) || 0));
+            if (fill !== undefined) {
+                var f = typeof fill === "number" ? (fill & 0xff) : 0;
+                buf.fill(f);
+            }
+            buf._isVABuffer = true;
+            return attachBufferMethods(buf);
+        };
+
+        BufferImpl.allocUnsafe = function(size) {
+            return BufferImpl.alloc(size);
+        };
+
+        BufferImpl.from = function(value, encodingOrOffset, length) {
+            var out;
+            if (typeof value === "string") {
+                var enc = (encodingOrOffset || "utf8").toLowerCase();
+                if (enc === "hex") {
+                    var cleanHex = value.replace(/\\s+/g, "");
+                    var arr = new Uint8Array(Math.floor(cleanHex.length / 2));
+                    for (var i = 0; i < arr.length; i++) {
+                        arr[i] = parseInt(cleanHex.substr(i * 2, 2), 16) || 0;
+                    }
+                    out = arr;
+                } else if (enc === "base64" || enc === "base64url") {
+                    var norm = value.replace(/-/g, "+").replace(/_/g, "/");
+                    while (norm.length % 4 !== 0) norm += "=";
+                    var bin = __vaBase64Decode(norm);
+                    var bArr = new Uint8Array(bin.length);
+                    for (var j = 0; j < bin.length; j++) bArr[j] = bin.charCodeAt(j) & 0xff;
+                    out = bArr;
+                } else if (enc === "latin1" || enc === "binary" || enc === "ascii") {
+                    var lArr = new Uint8Array(value.length);
+                    for (var k = 0; k < value.length; k++) lArr[k] = value.charCodeAt(k) & 0xff;
+                    out = lArr;
+                } else {
+                    out = __vaUTF8Encode(value);
+                }
+            } else if (value instanceof ArrayBuffer) {
+                var off = Number(encodingOrOffset) || 0;
+                var len = length !== undefined ? Number(length) : (value.byteLength - off);
+                out = new Uint8Array(value, off, len);
+            } else if (ArrayBuffer.isView(value)) {
+                out = new Uint8Array(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
+            } else if (Array.isArray(value)) {
+                out = new Uint8Array(value);
+            } else {
+                throw new TypeError("The first argument must be one of type string, Buffer, ArrayBuffer, Array, or Array-like Object.");
+            }
+            out._isVABuffer = true;
+            return attachBufferMethods(out);
+        };
+
+        BufferImpl.concat = function(list, totalLength) {
+            var total = 0;
+            if (totalLength !== undefined) {
+                total = Number(totalLength) || 0;
+            } else {
+                for (var i = 0; i < list.length; i++) total += list[i].length;
+            }
+            var res = BufferImpl.alloc(total);
+            var offset = 0;
+            for (var j = 0; j < list.length && offset < total; j++) {
+                var item = list[j];
+                var copyLen = Math.min(item.length, total - offset);
+                res.set(item.subarray(0, copyLen), offset);
+                offset += copyLen;
+            }
+            return res;
+        };
+
+        BufferImpl.prototype.toString = function(encoding, start, end) {
+            var s = start !== undefined ? Math.max(0, start) : 0;
+            var e = end !== undefined ? Math.min(this.length, end) : this.length;
+            var view = (s === 0 && e === this.length) ? this : this.subarray(s, e);
+            var enc = (encoding || "utf8").toLowerCase();
+            if (enc === "hex") {
+                var hex = "";
+                for (var i = 0; i < view.length; i++) {
+                    var h = view[i].toString(16);
+                    hex += h.length === 1 ? ("0" + h) : h;
+                }
+                return hex;
+            }
+            if (enc === "base64" || enc === "base64url") {
+                var bin = "";
+                for (var j = 0; j < view.length; j++) bin += String.fromCharCode(view[j]);
+                var b64 = __vaBase64Encode(bin);
+                if (enc === "base64url") return b64.replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
+                return b64;
+            }
+            if (enc === "latin1" || enc === "binary" || enc === "ascii") {
+                var out = "";
+                for (var k = 0; k < view.length; k++) out += String.fromCharCode(view[k]);
+                return out;
+            }
+            return __vaUTF8Decode(view);
+        };
+
+        BufferImpl.prototype.subarray = function(start, end) {
+            var view = Uint8Array.prototype.subarray.call(this, start, end);
+            view._isVABuffer = true;
+            return attachBufferMethods(view);
+        };
+
+        BufferImpl.prototype.slice = function(start, end) {
+            return this.subarray(start, end);
+        };
+
+        BufferImpl.prototype.equals = function(other) {
+            if (!other || this.length !== other.length) return false;
+            for (var i = 0; i < this.length; i++) if (this[i] !== other[i]) return false;
+            return true;
+        };
+
+        BufferImpl.prototype.copy = function(target, targetStart, sourceStart, sourceEnd) {
+            var ts = targetStart || 0;
+            var ss = sourceStart || 0;
+            var se = sourceEnd !== undefined ? sourceEnd : this.length;
+            var count = Math.min(se - ss, target.length - ts);
+            if (count <= 0) return 0;
+            target.set(this.subarray(ss, ss + count), ts);
+            return count;
+        };
+
+        BufferImpl.prototype.write = function(str, offset, length, encoding) {
+            var off = typeof offset === "number" ? offset : 0;
+            var enc = typeof offset === "string" ? offset : (typeof length === "string" ? length : encoding);
+            var encoded = BufferImpl.from(str, enc);
+            var maxLen = typeof length === "number" ? Math.min(length, this.length - off) : (this.length - off);
+            var count = Math.max(0, Math.min(encoded.length, maxLen));
+            this.set(encoded.subarray(0, count), off);
+            return count;
+        };
+
+        BufferImpl.prototype.toJSON = function() {
+            return { type: "Buffer", data: Array.prototype.slice.call(this) };
+        };
+
+        return BufferImpl;
+    })();
+
+    // ---- Process ----
+    var process = {
+        env: __vaEnv,
+        cwd: function() { return __vaGetCwd(); },
+        chdir: function(dir) { __vaChdir(String(dir)); },
+        argv: __vaArgv,
+        platform: "ios",
+        arch: "arm64",
+        version: "v22.0.0",
+        versions: { node: "22.0.0", bun: "1.5.0", v8: "0.0.0" },
+        pid: __vaPid,
+        exit: function(code) { __vaProcessExit(code === undefined ? 0 : (code | 0)); },
+        nextTick: function(fn) {
+            var args = Array.prototype.slice.call(arguments, 1);
+            queueMicrotask(function() { fn.apply(undefined, args); });
+        },
+        stdout: {
+            write: function(chunk) { __vaRawStdout(String(chunk)); return true; }
+        },
+        stderr: {
+            write: function(chunk) { __vaRawStderr(String(chunk)); return true; }
+        },
+        hrtime: (function() {
+            function hrtime(prev) {
+                var ns = __vaNanoseconds();
+                var sec = Math.floor(ns / 1e9);
+                var rem = Math.floor(ns - sec * 1e9);
+                if (Array.isArray(prev)) {
+                    var dSec = sec - prev[0];
+                    var dRem = rem - prev[1];
+                    if (dRem < 0) { dSec -= 1; dRem += 1e9; }
+                    return [dSec, dRem];
+                }
+                return [sec, rem];
+            }
+            hrtime.bigint = function() {
+                return BigInt(Math.floor(__vaNanoseconds()));
+            };
+            return hrtime;
+        })()
+    };
+
+    // ---- Path (POSIX) ----
+    var __vaPathModule = (function() {
+        function normalizeParts(parts, allowAboveRoot) {
+            var res = [];
+            for (var i = 0; i < parts.length; i++) {
+                var p = parts[i];
+                if (!p || p === ".") continue;
+                if (p === "..") {
+                    if (res.length > 0 && res[res.length - 1] !== "..") res.pop();
+                    else if (allowAboveRoot) res.push("..");
+                } else {
+                    res.push(p);
+                }
+            }
+            return res;
+        }
+        function normalize(path) {
+            if (typeof path !== "string") throw new TypeError("Path must be a string");
+            if (path.length === 0) return ".";
+            var isAbs = path.charCodeAt(0) === 47;
+            var trailingSlash = path.charCodeAt(path.length - 1) === 47;
+            var parts = normalizeParts(path.split("/"), !isAbs);
+            var out = parts.join("/");
+            if (!out && !isAbs) out = ".";
+            if (out && trailingSlash && out !== ".") out += "/";
+            return (isAbs ? "/" : "") + out;
+        }
+        function join() {
+            var joined = "";
+            for (var i = 0; i < arguments.length; i++) {
+                var arg = arguments[i];
+                if (typeof arg !== "string") throw new TypeError("Path must be a string");
+                if (arg.length > 0) joined = joined.length === 0 ? arg : (joined + "/" + arg);
+            }
+            return joined.length === 0 ? "." : normalize(joined);
+        }
+        function resolve() {
+            var resolved = "";
+            var resolvedAbs = false;
+            for (var i = arguments.length - 1; i >= -1 && !resolvedAbs; i--) {
+                var path = i >= 0 ? arguments[i] : process.cwd();
+                if (typeof path !== "string") throw new TypeError("Path must be a string");
+                if (path.length === 0) continue;
+                resolved = path + "/" + resolved;
+                resolvedAbs = path.charCodeAt(0) === 47;
+            }
+            var parts = normalizeParts(resolved.split("/"), !resolvedAbs);
+            var out = parts.join("/");
+            return (resolvedAbs ? "/" : "") + out || (resolvedAbs ? "/" : ".");
+        }
+        function isAbsolute(path) {
+            return typeof path === "string" && path.length > 0 && path.charCodeAt(0) === 47;
+        }
+        function dirname(path) {
+            if (typeof path !== "string" || path.length === 0) return ".";
+            var hasRoot = path.charCodeAt(0) === 47;
+            var end = path.length;
+            while (end > 1 && path.charCodeAt(end - 1) === 47) end--;
+            var idx = path.lastIndexOf("/", end - 1);
+            if (idx === -1) return hasRoot ? "/" : ".";
+            if (idx === 0) return "/";
+            var out = path.slice(0, idx);
+            while (out.length > 1 && out.charCodeAt(out.length - 1) === 47) out = out.slice(0, -1);
+            return out;
+        }
+        function basename(path, ext) {
+            if (typeof path !== "string" || path.length === 0) return "";
+            var end = path.length;
+            while (end > 1 && path.charCodeAt(end - 1) === 47) end--;
+            if (end === 1 && path.charCodeAt(0) === 47) return "";
+            var start = path.lastIndexOf("/", end - 1) + 1;
+            var base = path.slice(start, end);
+            if (ext && base.length > ext.length && base.endsWith(ext)) {
+                return base.slice(0, base.length - ext.length);
+            }
+            return base;
+        }
+        function extname(path) {
+            var base = basename(path);
+            if (!base || base === "." || base === "..") return "";
+            var dot = base.lastIndexOf(".");
+            if (dot <= 0) return "";
+            return base.slice(dot);
+        }
+        function relative(from, to) {
+            var fromAbs = resolve(from);
+            var toAbs = resolve(to);
+            if (fromAbs === toAbs) return "";
+            var fromParts = fromAbs.split("/").filter(Boolean);
+            var toParts = toAbs.split("/").filter(Boolean);
+            var len = Math.min(fromParts.length, toParts.length);
+            var same = 0;
+            while (same < len && fromParts[same] === toParts[same]) same++;
+            var out = [];
+            for (var i = same; i < fromParts.length; i++) out.push("..");
+            for (var j = same; j < toParts.length; j++) out.push(toParts[j]);
+            return out.join("/");
+        }
+        function parse(path) {
+            var root = isAbsolute(path) ? "/" : "";
+            var dir = dirname(path);
+            if (dir === "." && !path.startsWith(".")) dir = "";
+            var base = basename(path);
+            var ext = extname(path);
+            var name = ext ? base.slice(0, base.length - ext.length) : base;
+            return { root: root, dir: dir, base: base, ext: ext, name: name };
+        }
+        function format(obj) {
+            var dir = obj.dir || obj.root || "";
+            var base = obj.base || ((obj.name || "") + (obj.ext || ""));
+            if (!dir) return base;
+            return dir === obj.root ? (dir + base) : (dir + "/" + base);
+        }
+        var posix = {
+            sep: "/",
+            delimiter: ":",
+            normalize: normalize,
+            join: join,
+            resolve: resolve,
+            isAbsolute: isAbsolute,
+            dirname: dirname,
+            basename: basename,
+            extname: extname,
+            relative: relative,
+            parse: parse,
+            format: format
+        };
+        posix.posix = posix;
+        posix.default = posix;
+        return posix;
+    })();
+
+    // ---- FS ----
+    function __vaMakeDirent(raw) {
+        return {
+            name: raw.name,
+            isFile: function() { return Boolean(raw._isFile); },
+            isDirectory: function() { return Boolean(raw._isDirectory); },
+            isSymbolicLink: function() { return Boolean(raw._isSymbolicLink); },
+            isBlockDevice: function() { return false; },
+            isCharacterDevice: function() { return false; },
+            isFIFO: function() { return false; },
+            isSocket: function() { return false; }
+        };
+    }
+    function __vaMakeStats(raw) {
+        return {
+            size: raw.size,
+            mode: raw.mode,
+            mtimeMs: raw.mtimeMs,
+            mtime: new Date(raw.mtimeMs),
+            birthtimeMs: raw.birthtimeMs,
+            birthtime: new Date(raw.birthtimeMs),
+            isFile: function() { return Boolean(raw._isFile); },
+            isDirectory: function() { return Boolean(raw._isDirectory); },
+            isSymbolicLink: function() { return Boolean(raw._isSymbolicLink); }
+        };
+    }
+    var __vaFSModule = {
+        constants: { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 },
+        readFileSync: function(path, options) {
+            var enc = typeof options === "string" ? options : (options && options.encoding);
+            var bytes = __vaFSReadBytes(String(path));
+            var buf = Buffer.from(bytes);
+            if (enc) return buf.toString(enc);
+            return buf;
+        },
+        writeFileSync: function(path, data) {
+            __vaFSWriteBytes(String(path), data, false);
+        },
+        appendFileSync: function(path, data) {
+            __vaFSWriteBytes(String(path), data, true);
+        },
+        existsSync: function(path) {
+            return __vaFileExists(String(path));
+        },
+        mkdirSync: function(path, options) {
+            var recursive = typeof options === "boolean" ? options : Boolean(options && options.recursive);
+            __vaFSMkdir(String(path), recursive);
+        },
+        rmSync: function(path, options) {
+            var recursive = Boolean(options && options.recursive);
+            var force = Boolean(options && options.force);
+            __vaFSRm(String(path), recursive, force);
+        },
+        unlinkSync: function(path) {
+            __vaFSUnlink(String(path));
+        },
+        readdirSync: function(path, options) {
+            var withFileTypes = Boolean(options && options.withFileTypes);
+            var recursive = Boolean(options && options.recursive);
+            var raw = __vaFSReaddir(String(path), withFileTypes, recursive);
+            if (withFileTypes && Array.isArray(raw)) {
+                return raw.map(__vaMakeDirent);
+            }
+            return raw;
+        },
+        statSync: function(path) {
+            return __vaMakeStats(__vaFSStat(String(path), true));
+        },
+        lstatSync: function(path) {
+            return __vaMakeStats(__vaFSStat(String(path), false));
+        },
+        copyFileSync: function(src, dest) {
+            __vaFSCopy(String(src), String(dest));
+        },
+        renameSync: function(oldPath, newPath) {
+            __vaFSRename(String(oldPath), String(newPath));
+        },
+        realpathSync: function(path) {
+            return __vaFSRealpath(String(path));
+        }
+    };
+    var __vaFSPromisesModule = {
+        readFile: function(path, options) { return new Promise(function(res, rej) { try { res(__vaFSModule.readFileSync(path, options)); } catch (e) { rej(e); } }); },
+        writeFile: function(path, data) { return new Promise(function(res, rej) { try { __vaFSModule.writeFileSync(path, data); res(); } catch (e) { rej(e); } }); },
+        appendFile: function(path, data) { return new Promise(function(res, rej) { try { __vaFSModule.appendFileSync(path, data); res(); } catch (e) { rej(e); } }); },
+        mkdir: function(path, options) { return new Promise(function(res, rej) { try { __vaFSModule.mkdirSync(path, options); res(); } catch (e) { rej(e); } }); },
+        rm: function(path, options) { return new Promise(function(res, rej) { try { __vaFSModule.rmSync(path, options); res(); } catch (e) { rej(e); } }); },
+        unlink: function(path) { return new Promise(function(res, rej) { try { __vaFSModule.unlinkSync(path); res(); } catch (e) { rej(e); } }); },
+        readdir: function(path, options) { return new Promise(function(res, rej) { try { res(__vaFSModule.readdirSync(path, options)); } catch (e) { rej(e); } }); },
+        stat: function(path) { return new Promise(function(res, rej) { try { res(__vaFSModule.statSync(path)); } catch (e) { rej(e); } }); },
+        lstat: function(path) { return new Promise(function(res, rej) { try { res(__vaFSModule.lstatSync(path)); } catch (e) { rej(e); } }); },
+        copyFile: function(src, dest) { return new Promise(function(res, rej) { try { __vaFSModule.copyFileSync(src, dest); res(); } catch (e) { rej(e); } }); },
+        rename: function(o, n) { return new Promise(function(res, rej) { try { __vaFSModule.renameSync(o, n); res(); } catch (e) { rej(e); } }); },
+        realpath: function(path) { return new Promise(function(res, rej) { try { res(__vaFSModule.realpathSync(path)); } catch (e) { rej(e); } }); },
+        access: function(path) {
+            return new Promise(function(res, rej) {
+                if (__vaFSModule.existsSync(path)) res();
+                else rej(new Error("ENOENT: no such file or directory, access '" + path + "'"));
+            });
+        }
+    };
+    __vaFSModule.promises = __vaFSPromisesModule;
+    __vaFSModule.default = __vaFSModule;
+    __vaFSPromisesModule.default = __vaFSPromisesModule;
+
+    // ---- URL ----
+    var __vaURLModule = {
+        URL: URL,
+        URLSearchParams: URLSearchParams,
+        fileURLToPath: function(input) {
+            var u = input instanceof URL ? input : new URL(String(input));
+            if (u.protocol !== "file:") throw new TypeError("The URL must be of scheme file");
+            return decodeURIComponent(u.pathname);
+        },
+        pathToFileURL: function(path) {
+            var abs = __vaPathModule.resolve(String(path));
+            return new URL("file://" + abs.split("/").map(encodeURIComponent).join("/"));
+        }
+    };
+    __vaURLModule.default = __vaURLModule;
+
+    // ---- Crypto ----
+    function __vaHashObject(algo, keyBytes) {
+        var chunks = [];
+        var obj = {
+            update: function(data, inputEncoding) {
+                if (typeof data === "string") {
+                    chunks.push(Buffer.from(data, inputEncoding || "utf8"));
+                } else {
+                    chunks.push(Buffer.from(data));
+                }
+                return obj;
+            },
+            digest: function(encoding) {
+                var combined = Buffer.concat(chunks);
+                var raw = keyBytes !== undefined
+                    ? __vaCryptoHmac(algo, keyBytes, combined)
+                    : __vaCryptoDigest(algo, combined);
+                var buf = Buffer.from(raw);
+                if (encoding) return buf.toString(encoding);
+                return buf;
+            }
+        };
+        return obj;
+    }
+    var __vaCryptoModule = {
+        randomUUID: function() { return __vaRandomUUID(); },
+        randomBytes: function(size) { return Buffer.from(__vaCryptoRandomBytes(size | 0)); },
+        getRandomValues: function(typedArray) { return __vaGetRandomValues(typedArray); },
+        createHash: function(algo) { return __vaHashObject(String(algo), undefined); },
+        createHmac: function(algo, key) {
+            var keyBuf = typeof key === "string" ? Buffer.from(key, "utf8") : Buffer.from(key);
+            return __vaHashObject(String(algo), keyBuf);
+        }
+    };
+    __vaCryptoModule.default = __vaCryptoModule;
+
+    // ---- OS ----
+    var __vaOSModule = {
+        platform: function() { return "ios"; },
+        arch: function() { return "arm64"; },
+        tmpdir: function() { return __vaOSTmpdir(); },
+        homedir: function() { return __vaSandboxRoot; },
+        EOL: "\\n",
+        cpus: function() {
+            var count = __vaOSCPUCount();
+            var arr = [];
+            for (var i = 0; i < count; i++) arr.push({ model: "Apple Silicon", speed: 3000 });
+            return arr;
+        },
+        totalmem: function() { return __vaOSTotalmem(); },
+        freemem: function() { return __vaOSFreemem(); }
+    };
+    __vaOSModule.default = __vaOSModule;
+
+    // ---- Events ----
+    function EventEmitter() {
+        this._events = Object.create(null);
+    }
+    EventEmitter.prototype.on = function(event, listener) {
+        if (typeof listener !== "function") throw new TypeError("listener must be a function");
+        if (!this._events[event]) this._events[event] = [];
+        this._events[event].push(listener);
+        return this;
+    };
+    EventEmitter.prototype.addListener = EventEmitter.prototype.on;
+    EventEmitter.prototype.once = function(event, listener) {
+        if (typeof listener !== "function") throw new TypeError("listener must be a function");
+        var self = this;
+        function wrapped() {
+            self.off(event, wrapped);
+            return listener.apply(self, arguments);
+        }
+        wrapped._original = listener;
+        return this.on(event, wrapped);
+    };
+    EventEmitter.prototype.off = function(event, listener) {
+        var list = this._events[event];
+        if (!list) return this;
+        this._events[event] = list.filter(function(fn) { return fn !== listener && fn._original !== listener; });
+        return this;
+    };
+    EventEmitter.prototype.removeListener = EventEmitter.prototype.off;
+    EventEmitter.prototype.removeAllListeners = function(event) {
+        if (event === undefined) this._events = Object.create(null);
+        else delete this._events[event];
+        return this;
+    };
+    EventEmitter.prototype.emit = function(event) {
+        var list = this._events[event];
+        if (!list || list.length === 0) return false;
+        var args = Array.prototype.slice.call(arguments, 1);
+        var snapshot = list.slice();
+        for (var i = 0; i < snapshot.length; i++) {
+            snapshot[i].apply(this, args);
+        }
+        return true;
+    };
+    EventEmitter.prototype.listenerCount = function(event) {
+        return this._events[event] ? this._events[event].length : 0;
+    };
+    EventEmitter.prototype.listeners = function(event) {
+        return this._events[event] ? this._events[event].slice() : [];
+    };
+    EventEmitter.prototype.eventNames = function() {
+        return Object.keys(this._events);
+    };
+    EventEmitter.EventEmitter = EventEmitter;
+    EventEmitter.default = EventEmitter;
+
+    // ---- Util ----
+    var __vaUtilModule = {
+        format: function(fmt) {
+            var args = Array.prototype.slice.call(arguments);
+            if (typeof fmt !== "string") return args.map(__vaFormatArg).join(" ");
+            var idx = 1;
+            var out = fmt.replace(/%([sdifj%])/g, function(m, spec) {
+                if (spec === "%") return "%";
+                if (idx >= args.length) return m;
+                var v = args[idx++];
+                if (spec === "s") return String(v);
+                if (spec === "d" || spec === "i") return String(parseInt(v, 10));
+                if (spec === "f") return String(parseFloat(v));
+                if (spec === "j") { try { return JSON.stringify(v); } catch (_) { return "[Circular]"; } }
+                return m;
+            });
+            for (; idx < args.length; idx++) out += " " + __vaFormatArg(args[idx]);
+            return out;
+        },
+        inspect: function(v) { return __vaFormatArg(v); },
+        promisify: function(fn) {
+            return function() {
+                var args = Array.prototype.slice.call(arguments);
+                var self = this;
+                return new Promise(function(resolve, reject) {
+                    args.push(function(err, res) {
+                        if (err) reject(err);
+                        else resolve(res);
+                    });
+                    fn.apply(self, args);
+                });
+            };
+        },
+        TextEncoder: TextEncoder,
+        TextDecoder: TextDecoder,
+        types: {
+            isDate: function(v) { return v instanceof Date; },
+            isRegExp: function(v) { return v instanceof RegExp; },
+            isPromise: function(v) { return v instanceof Promise; },
+            isUint8Array: function(v) { return v instanceof Uint8Array; },
+            isArrayBuffer: function(v) { return v instanceof ArrayBuffer; },
+            isMap: function(v) { return v instanceof Map; },
+            isSet: function(v) { return v instanceof Set; }
+        }
+    };
+    __vaUtilModule.default = __vaUtilModule;
+
+    // ---- Assert ----
+    function __vaDeepEquals(a, b, strict) {
+        if (Object.is(a, b)) return true;
+        if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+        if (a instanceof Date && b instanceof Date) return a.getTime() === b.getTime();
+        if (a instanceof RegExp && b instanceof RegExp) return a.source === b.source && a.flags === b.flags;
+        if (ArrayBuffer.isView(a) && ArrayBuffer.isView(b)) {
+            if (strict && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+            if (a.byteLength !== b.byteLength) return false;
+            var ua = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+            var ub = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+            for (var x = 0; x < ua.length; x++) if (ua[x] !== ub[x]) return false;
+            return true;
+        }
+        if (a instanceof Map && b instanceof Map) {
+            if (a.size !== b.size) return false;
+            var mOk = true;
+            a.forEach(function(v, k) { if (!b.has(k) || !__vaDeepEquals(v, b.get(k), strict)) mOk = false; });
+            return mOk;
+        }
+        if (a instanceof Set && b instanceof Set) {
+            if (a.size !== b.size) return false;
+            var sOk = true;
+            a.forEach(function(v) { if (!b.has(v)) sOk = false; });
+            return sOk;
+        }
+        if (Array.isArray(a) !== Array.isArray(b)) return false;
+        if (strict && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+        if (Array.isArray(a)) {
+            if (a.length !== b.length) return false;
+            for (var idx = 0; idx < a.length; idx++) {
+                if (!__vaDeepEquals(a[idx], b[idx], strict)) return false;
+            }
+            return true;
+        }
+        var keysA = Object.keys(a).filter(function(k) { return strict || a[k] !== undefined; });
+        var keysB = Object.keys(b).filter(function(k) { return strict || b[k] !== undefined; });
+        if (keysA.length !== keysB.length) return false;
+        for (var i = 0; i < keysA.length; i++) {
+            var k = keysA[i];
+            if (!Object.prototype.hasOwnProperty.call(b, k) || !__vaDeepEquals(a[k], b[k], strict)) return false;
+        }
+        return true;
+    }
+    function __vaDeepStrictEqual(a, b) {
+        return __vaDeepEquals(a, b, true);
+    }
+    function __vaAssertionError(message) {
+        var err = new Error(message);
+        err.name = "AssertionError";
+        return err;
+    }
+    function __vaAssert(value, message) {
+        if (!value) throw __vaAssertionError(message || "The expression evaluated to a falsy value");
+    }
+    __vaAssert.ok = __vaAssert;
+    __vaAssert.strictEqual = function(actual, expected, message) {
+        if (!Object.is(actual, expected)) throw __vaAssertionError(message || ("Expected " + __vaFormatArg(actual) + " === " + __vaFormatArg(expected)));
+    };
+    __vaAssert.notStrictEqual = function(actual, expected, message) {
+        if (Object.is(actual, expected)) throw __vaAssertionError(message || ("Expected values not to be strictly equal: " + __vaFormatArg(actual)));
+    };
+    __vaAssert.deepStrictEqual = function(actual, expected, message) {
+        if (!__vaDeepStrictEqual(actual, expected)) throw __vaAssertionError(message || ("Expected " + __vaFormatArg(actual) + " deepStrictEqual " + __vaFormatArg(expected)));
+    };
+    __vaAssert.notDeepStrictEqual = function(actual, expected, message) {
+        if (__vaDeepStrictEqual(actual, expected)) throw __vaAssertionError(message || "Expected values not to be deepStrictEqual");
+    };
+    __vaAssert.equal = function(actual, expected, message) {
+        if (actual != expected) throw __vaAssertionError(message || ("Expected " + __vaFormatArg(actual) + " == " + __vaFormatArg(expected)));
+    };
+    __vaAssert.notEqual = function(actual, expected, message) {
+        if (actual == expected) throw __vaAssertionError(message || ("Expected " + __vaFormatArg(actual) + " != " + __vaFormatArg(expected)));
+    };
+    __vaAssert.throws = function(fn, expected, message) {
+        var threw = false;
+        var caught;
+        try { fn(); } catch (e) { threw = true; caught = e; }
+        if (!threw) throw __vaAssertionError(message || "Missing expected exception");
+        if (expected instanceof RegExp && !expected.test(caught && caught.message ? caught.message : String(caught))) {
+            throw __vaAssertionError(message || ("Error did not match " + expected));
+        } else if (typeof expected === "function" && !(caught instanceof expected)) {
+            throw __vaAssertionError(message || "Error is not an instance of expected constructor");
+        }
+    };
+    __vaAssert.doesNotThrow = function(fn, message) {
+        try { fn(); } catch (e) { throw __vaAssertionError(message || ("Got unwanted exception: " + e)); }
+    };
+    __vaAssert.rejects = function(promiseOrFn, expected, message) {
+        var p = typeof promiseOrFn === "function" ? promiseOrFn() : promiseOrFn;
+        return Promise.resolve(p).then(
+            function() { throw __vaAssertionError(message || "Missing expected rejection"); },
+            function(err) {
+                if (expected instanceof RegExp && !expected.test(err && err.message ? err.message : String(err))) {
+                    throw __vaAssertionError(message || ("Rejection did not match " + expected));
+                }
+            }
+        );
+    };
+    __vaAssert.match = function(str, regex, message) {
+        if (!regex.test(String(str))) throw __vaAssertionError(message || ("Expected " + str + " to match " + regex));
+    };
+    __vaAssert.fail = function(message) {
+        throw __vaAssertionError(message || "Failed");
+    };
+    __vaAssert.strict = __vaAssert;
+    __vaAssert.default = __vaAssert;
+
+    // ---- SQLite ----
+    function __vaSQLiteNormalizeArgs(args) {
+        if (args.length === 0) return [];
+        if (args.length === 1) {
+            var first = args[0];
+            if (Array.isArray(first)) return first;
+            if (first !== null && typeof first === "object" && !(first instanceof Uint8Array)) return first;
+            return [first];
+        }
+        return Array.prototype.slice.call(args);
+    }
+    function SQLiteStatement(dbId, sql) {
+        this._dbId = dbId;
+        this._sql = sql;
+    }
+    SQLiteStatement.prototype.all = function() {
+        return __vaSQLiteQuery(this._dbId, this._sql, __vaSQLiteNormalizeArgs(arguments), false);
+    };
+    SQLiteStatement.prototype.values = function() {
+        return __vaSQLiteQuery(this._dbId, this._sql, __vaSQLiteNormalizeArgs(arguments), true);
+    };
+    SQLiteStatement.prototype.get = function() {
+        var rows = this.all.apply(this, arguments);
+        return (rows && rows.length > 0) ? rows[0] : null;
+    };
+    SQLiteStatement.prototype.run = function() {
+        return __vaSQLiteRun(this._dbId, this._sql, __vaSQLiteNormalizeArgs(arguments));
+    };
+    SQLiteStatement.prototype.finalize = function() {};
+
+    function SQLiteDatabase(path) {
+        this._id = __vaSQLiteOpen(path || ":memory:");
+        this._savepointCounter = 0;
+    }
+    SQLiteDatabase.prototype.exec = function(sql) {
+        __vaSQLiteExec(this._id, sql);
+        return this;
+    };
+    SQLiteDatabase.prototype.run = function(sql) {
+        var params = Array.prototype.slice.call(arguments, 1);
+        return __vaSQLiteRun(this._id, sql, __vaSQLiteNormalizeArgs(params));
+    };
+    SQLiteDatabase.prototype.query = function(sql) {
+        return new SQLiteStatement(this._id, sql);
+    };
+    SQLiteDatabase.prototype.prepare = function(sql) {
+        return new SQLiteStatement(this._id, sql);
+    };
+    SQLiteDatabase.prototype.transaction = function(fn) {
+        if (typeof fn !== "function") throw new TypeError("transaction requires a function");
+        var db = this;
+        function runWithMode(mode, args) {
+            var nested = __vaSQLiteInTx(db._id);
+            if (nested) {
+                var sp = "va_sp_" + (++db._savepointCounter);
+                __vaSQLiteExec(db._id, "SAVEPOINT " + sp);
+                try {
+                    var res = fn.apply(undefined, args);
+                    __vaSQLiteExec(db._id, "RELEASE SAVEPOINT " + sp);
+                    return res;
+                } catch (err) {
+                    try { __vaSQLiteExec(db._id, "ROLLBACK TO SAVEPOINT " + sp); } catch (_) {}
+                    try { __vaSQLiteExec(db._id, "RELEASE SAVEPOINT " + sp); } catch (_) {}
+                    throw err;
+                }
+            } else {
+                var beginSQL = mode ? ("BEGIN " + mode) : "BEGIN";
+                __vaSQLiteExec(db._id, beginSQL);
+                try {
+                    var out = fn.apply(undefined, args);
+                    __vaSQLiteExec(db._id, "COMMIT");
+                    return out;
+                } catch (err) {
+                    try { __vaSQLiteExec(db._id, "ROLLBACK"); } catch (_) {}
+                    throw err;
+                }
+            }
+        }
+        function wrapper() {
+            return runWithMode(null, arguments);
+        }
+        wrapper.deferred = function() { return runWithMode("DEFERRED", arguments); };
+        wrapper.immediate = function() { return runWithMode("IMMEDIATE", arguments); };
+        wrapper.exclusive = function() { return runWithMode("EXCLUSIVE", arguments); };
+        return wrapper;
+    };
+    SQLiteDatabase.prototype.close = function() {
+        if (this._id >= 0) {
+            __vaSQLiteClose(this._id);
+            this._id = -1;
+        }
+    };
+
+    // ---- Bun Global ----
+    function __vaBunGlob(pattern) {
+        if (!(this instanceof __vaBunGlob)) return new __vaBunGlob(pattern);
+        this._pattern = String(pattern);
+    }
+    __vaBunGlob.prototype.match = function(str) {
+        return __vaGlobMatch(this._pattern, String(str));
+    };
+    __vaBunGlob.prototype.scanSync = function(opts) {
+        opts = opts || {};
+        var results = __vaGlobScan(
+            this._pattern,
+            opts.cwd ? String(opts.cwd) : "",
+            Boolean(opts.dot),
+            opts.onlyFiles !== undefined ? Boolean(opts.onlyFiles) : true,
+            Boolean(opts.absolute)
+        );
+        return (function*() {
+            for (var i = 0; i < results.length; i++) yield results[i];
+        })();
+    };
+    __vaBunGlob.prototype.scan = function(opts) {
+        var syncIter = this.scanSync(opts);
+        return {
+            next: function() { return Promise.resolve(syncIter.next()); },
+            [Symbol.asyncIterator]: function() { return this; }
+        };
+    };
+
+    var Bun = {
+        version: __vaVersion,
+        env: __vaEnv,
+        Database: SQLiteDatabase,
+        Glob: __vaBunGlob,
+        file: function(path) {
+            var p = String(path);
+            return {
+                name: p,
+                get size() {
+                    if (!__vaFileExists(p)) return 0;
+                    return __vaFSStat(p, true).size;
+                },
+                text: function() { return Promise.resolve(__vaReadFile(p)); },
+                json: function() { return Promise.resolve(JSON.parse(__vaReadFile(p))); },
+                arrayBuffer: function() {
+                    var bytes = __vaFSReadBytes(p);
+                    return Promise.resolve(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+                },
+                bytes: function() { return Promise.resolve(__vaFSReadBytes(p)); },
+                exists: function() { return Promise.resolve(__vaFileExists(p)); }
+            };
+        },
+        write: function(path, content) {
+            var p = String(path);
+            if (content && typeof content === "object" && typeof content.arrayBuffer === "function" && !(content instanceof Uint8Array)) {
+                return content.arrayBuffer().then(function(ab) {
+                    return __vaFSWriteBytes(p, new Uint8Array(ab), false);
+                });
+            }
+            return Promise.resolve(__vaFSWriteBytes(p, content, false));
+        },
+        sleep: function(ms) {
+            return new Promise(function(resolve) { setTimeout(resolve, Number(ms) || 0); });
+        },
+        nanoseconds: function() {
+            return Math.floor(__vaNanoseconds());
+        },
+        hash: function(input) {
+            return __vaBunHash(input);
+        },
+        deepEquals: function(a, b, strict) {
+            return __vaDeepEquals(a, b, Boolean(strict));
+        },
+        escapeHTML: function(str) {
+            return String(str)
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;")
+                .replace(/"/g, "&quot;")
+                .replace(/'/g, "&#x27;");
+        },
+        resolveSync: function(specifier, parent) {
+            return __vaResolveModule(String(specifier), parent ? String(parent) : (__vaGetCwd() + "/index.js"));
+        },
+        serve: function(options) {
+            if (!options || typeof options !== "object" || typeof options.fetch !== "function") {
+                throw new TypeError("Bun.serve requires an options object with a fetch(request) function");
+            }
+            var port = options.port !== undefined ? Number(options.port) : 3000;
+            var hostname = options.hostname ? String(options.hostname) : "127.0.0.1";
+            var info = __vaRegisterServe(port, hostname, options.fetch);
+            var server = {
+                port: info.port,
+                hostname: info.hostname,
+                url: new URL(info.url),
+                pendingRequests: 0,
+                fetch: options.fetch,
+                reload: function(nextOpts) {
+                    if (nextOpts && typeof nextOpts.fetch === "function") {
+                        options.fetch = nextOpts.fetch;
+                        server.fetch = nextOpts.fetch;
+                    }
+                },
+                stop: function() {
+                    __vaUnregisterServe(info.id);
+                }
+            };
+            return server;
+        }
+    };
+
+    function __vaGetBuiltinModule(specifier) {
+        switch (specifier) {
+            case "bun":
+                return Bun;
+            case "bun:sqlite":
+            case "better-sqlite3":
+            case "sqlite3":
+                return { Database: SQLiteDatabase, default: SQLiteDatabase };
+            case "node:sqlite":
+                return { DatabaseSync: SQLiteDatabase, Database: SQLiteDatabase, default: SQLiteDatabase };
+            case "node:fs":
+            case "fs":
+                return __vaFSModule;
+            case "node:fs/promises":
+            case "fs/promises":
+                return __vaFSPromisesModule;
+            case "node:path":
+            case "path":
+            case "node:path/posix":
+            case "path/posix":
+                return __vaPathModule;
+            case "node:url":
+            case "url":
+                return __vaURLModule;
+            case "node:buffer":
+            case "buffer":
+                return { Buffer: Buffer, SlowBuffer: Buffer, default: { Buffer: Buffer } };
+            case "node:crypto":
+            case "crypto":
+                return __vaCryptoModule;
+            case "node:process":
+            case "process":
+                return process;
+            case "node:os":
+            case "os":
+                return __vaOSModule;
+            case "node:events":
+            case "events":
+                return EventEmitter;
+            case "node:util":
+            case "util":
+                return __vaUtilModule;
+            case "node:assert":
+            case "assert":
+            case "node:assert/strict":
+            case "assert/strict":
+                return __vaAssert;
+            case "node:module":
+            case "module":
+                return {
+                    createRequire: function(filename) {
+                        return __vaCreateRequireHook(String(filename));
+                    }
+                };
+            default:
+                return undefined;
+        }
+    }
+    """
+}
+
+// MARK: - Glob Matcher
+
+enum GlobMatcher {
+    static func matches(pattern: String, path: String) -> Bool {
+        let normalizedPath = path.replacingOccurrences(of: "\\", with: "/")
+        let expanded = expandBraces(pattern.replacingOccurrences(of: "\\", with: "/"))
+        for variant in expanded {
+            if let regex = compileGlobRegex(variant) {
+                let range = NSRange(location: 0, length: normalizedPath.utf16.count)
+                if regex.firstMatch(in: normalizedPath, range: range) != nil {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func expandBraces(_ pattern: String) -> [String] {
+        guard let openIdx = pattern.firstIndex(of: "{") else {
+            return [pattern]
+        }
+        var depth = 0
+        var closeIdx: String.Index?
+        var commas: [String.Index] = []
+        var idx = openIdx
+        while idx < pattern.endIndex {
+            let ch = pattern[idx]
+            if ch == "{" { depth += 1 }
+            else if ch == "}" {
+                depth -= 1
+                if depth == 0 {
+                    closeIdx = idx
+                    break
+                }
+            } else if ch == "," && depth == 1 {
+                commas.append(idx)
+            }
+            idx = pattern.index(after: idx)
+        }
+        guard let closeIdx else { return [pattern] }
+
+        let prefix = String(pattern[..<openIdx])
+        let suffix = String(pattern[pattern.index(after: closeIdx)...])
+        let bodyStart = pattern.index(after: openIdx)
+        var options: [String] = []
+        var segStart = bodyStart
+        for cIdx in commas {
+            options.append(String(pattern[segStart..<cIdx]))
+            segStart = pattern.index(after: cIdx)
+        }
+        options.append(String(pattern[segStart..<closeIdx]))
+
+        var result: [String] = []
+        for opt in options {
+            for tail in expandBraces(suffix) {
+                result.append(contentsOf: expandBraces(prefix + opt + tail))
+            }
+        }
+        return result
+    }
+
+    private static func compileGlobRegex(_ pattern: String) -> NSRegularExpression? {
+        let chars = Array(pattern)
+        var regex = "^"
+        var i = 0
+        let n = chars.count
+
+        while i < n {
+            let c = chars[i]
+            if c == "*" {
+                if i + 1 < n && chars[i + 1] == "*" {
+                    if i + 2 < n && chars[i + 2] == "/" {
+                        regex += "(?:.*/)?"
+                        i += 3
+                        continue
+                    } else {
+                        regex += ".*"
+                        i += 2
+                        continue
+                    }
+                } else {
+                    regex += "[^/]*"
+                    i += 1
+                    continue
+                }
+            } else if c == "?" {
+                regex += "[^/]"
+                i += 1
+            } else if c == "[" {
+                if let close = chars[(i + 1)...].firstIndex(of: "]") {
+                    var inner = String(chars[(i + 1)..<close])
+                    if inner.hasPrefix("!") {
+                        inner = "^" + String(inner.dropFirst())
+                    }
+                    regex += "[\(inner)]"
+                    i = close + 1
+                } else {
+                    regex += "\\["
+                    i += 1
+                }
+            } else if "\\^$.|+(){}".contains(c) {
+                regex += "\\\(c)"
+                i += 1
+            } else {
+                regex.append(c)
+                i += 1
+            }
+        }
+        regex += "$"
+        return try? NSRegularExpression(pattern: regex)
+    }
+}
