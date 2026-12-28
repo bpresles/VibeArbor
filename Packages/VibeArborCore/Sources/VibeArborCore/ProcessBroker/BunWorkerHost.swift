@@ -11,32 +11,22 @@ public final class BunWorkerHost {
     public static let extensionPointIdentifier: StaticString = "app.vibearbor.ios.bun-worker"
     public static let expectedWorkerBundleIdentifier = "app.vibearbor.ios.bun-worker"
 
-    public enum WorkerState: Sendable, Equatable {
-        case idle
-        case discovering
-        case noExtensionFound(String)
-        case connecting
-        case running(runtimeVersion: String, workerPID: Int32, availableMemoryBytes: UInt64)
-        case terminated(exitDetected: Bool, message: String)
-        case failed(String)
-    }
+    public typealias WorkerState = WorkerLifecycleState
 
     public let memoryGovernor: MemoryGovernor
-    public private(set) var state: WorkerState = .idle
+    public var state: WorkerState { stateMachine.state }
     public private(set) var discoveredBundleIDs: [String] = []
     public private(set) var boundServerPort: UInt16?
     public private(set) var allowLAN: Bool = false
     public private(set) var lastCommandOutput: String = ""
     public private(set) var eventLogs: [String] = []
 
+    private var stateMachine = WorkerLifecycleStateMachine()
     private var monitor: AppExtensionPoint.Monitor?
     private var selectedIdentity: AppExtensionIdentity?
     private var activeProcessBox: ProcessBox?
     private var xpcBox: XPCConnectionBox?
-    private var activeSlotID: String?
-    private var workerGeneration: UInt64 = 0
-    private var terminatedGeneration: UInt64 = 0
-    private var awaitingIntentionalExit = false
+    private var activeSpawnTask: Task<Void, Never>?
 
     private let logTimeFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -50,7 +40,7 @@ public final class BunWorkerHost {
 
     /// Discovers `app.vibearbor.ios.bun-worker` extensions via `AppExtensionPoint.Monitor`.
     public func discoverWorkers() async {
-        state = .discovering
+        stateMachine.setState(.discovering)
         appendLog("Discovering extensions for \(Self.extensionPointIdentifier)…")
 
         do {
@@ -68,47 +58,73 @@ public final class BunWorkerHost {
                 selectedIdentity = matched
                 appendLog("Discovered \(identities.count) extension(s): \(discoveredBundleIDs.joined(separator: ", "))")
                 if case .discovering = state {
-                    state = .idle
+                    stateMachine.setState(.idle)
                 }
             } else {
                 selectedIdentity = nil
                 let detail = "No BunRuntimeWorker extension found for \(Self.extensionPointIdentifier) " +
                     "(unapproved: \(snapshot.unapprovedCount), disabled: \(snapshot.disabledCount)). " +
                     "On Simulator or unsigned builds, ExtensionKit may not register embedded .appex extensions."
-                state = .noExtensionFound(detail)
+                stateMachine.setState(.noExtensionFound(detail))
                 appendLog(detail)
             }
         } catch {
             selectedIdentity = nil
             discoveredBundleIDs = []
             let message = "Extension discovery error: \(error.localizedDescription) [\(String(describing: error))]"
-            state = .failed(message)
+            stateMachine.setState(.failed(message))
             appendLog(message)
         }
     }
 
+    /// Ensures `BunRuntimeWorker` is running without tearing down an active worker or loopback server.
+    public func ensureWorkerRunning() async {
+        if case .running = state, xpcBox != nil {
+            return
+        }
+        await spawnWorker()
+    }
+
     /// Launches `BunRuntimeWorker` out-of-process, connects via `NSXPCConnection`, and verifies via `ping()`.
+    /// Concurrent callers share the same in-flight spawn task.
     public func spawnWorker() async {
+        if let existingTask = activeSpawnTask {
+            await existingTask.value
+            return
+        }
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.activeSpawnTask = nil }
+            await self.performSpawnWorker()
+        }
+        activeSpawnTask = task
+        await task.value
+    }
+
+    private func performSpawnWorker() async {
         if selectedIdentity == nil {
             await discoverWorkers()
         }
 
         guard let identity = selectedIdentity else {
             if case .idle = state {
-                state = .noExtensionFound("No extension identity available to spawn.")
+                stateMachine.setState(.noExtensionFound("No extension identity available to spawn."))
             }
             return
         }
 
         await tearDownActiveWorkerAsync(reason: "Replacing previous worker prior to spawn", clearLogs: false)
-        state = .connecting
-        awaitingIntentionalExit = false
-        workerGeneration &+= 1
-        let generation = workerGeneration
+        let prepared = stateMachine.prepareForSpawn()
+        if let previousSlot = prepared.previousSlotID {
+            await memoryGovernor.releaseSlot(for: previousSlot)
+        }
+
+        let generation = prepared.generation
         let slotID = "\(identity.bundleIdentifier)#\(generation)"
 
         let acquired = await memoryGovernor.acquireSlot(for: slotID)
-        guard generation == workerGeneration, terminatedGeneration != generation else {
+        guard stateMachine.isActive(generation: generation) else {
             if acquired {
                 await memoryGovernor.releaseSlot(for: slotID)
             }
@@ -118,11 +134,11 @@ public final class BunWorkerHost {
             let snapshot = await memoryGovernor.currentSnapshot()
             let message = "MemoryGovernor denied worker slot for \(identity.bundleIdentifier) " +
                 "(limit: \(snapshot.recommendedMaxHeavyWorkers) for \(snapshot.tier.rawValue))."
-            state = .failed(message)
+            _ = stateMachine.markFailed(generation: generation, message: message)
             appendLog(message)
             return
         }
-        activeSlotID = slotID
+        _ = stateMachine.attachSlot(slotID, for: generation)
 
         appendLog("Spawning out-of-process worker \(identity.bundleIdentifier)…")
 
@@ -155,7 +171,7 @@ public final class BunWorkerHost {
                 }
             )
 
-            guard generation == workerGeneration, terminatedGeneration != generation else {
+            guard stateMachine.isActive(generation: generation) else {
                 launched.xpcBox.invalidate()
                 launched.processBox.invalidate()
                 await releaseSlotIfMatching(slotID)
@@ -168,12 +184,12 @@ public final class BunWorkerHost {
             await pingWorker()
         } catch {
             await releaseSlotIfMatching(slotID)
-            guard generation == workerGeneration, terminatedGeneration != generation else {
+            guard stateMachine.isActive(generation: generation) else {
                 return
             }
             tearDownActiveWorker(reason: "Spawn cleanup after error", clearLogs: false)
             let message = "Failed to spawn worker \(identity.bundleIdentifier): \(error.localizedDescription) [\(String(describing: error))]"
-            state = .failed(message)
+            stateMachine.setState(.failed(message))
             appendLog(message)
         }
     }
@@ -182,31 +198,30 @@ public final class BunWorkerHost {
     public func pingWorker() async {
         guard let box = xpcBox else {
             let message = "Cannot ping: no active worker XPC connection."
-            state = .failed(message)
+            stateMachine.setState(.failed(message))
             appendLog(message)
             return
         }
 
-        let generation = workerGeneration
+        let generation = stateMachine.currentGeneration
         do {
             let response = try await box.ping()
-            guard generation == workerGeneration, terminatedGeneration != generation else {
-                return
-            }
-            state = .running(
+            guard stateMachine.markRunning(
+                generation: generation,
                 runtimeVersion: response.version,
                 workerPID: response.pid,
                 availableMemoryBytes: response.availableMemoryBytes
-            )
+            ) else {
+                return
+            }
             appendLog(
                 "Ping OK — PID: \(response.pid), availableRAM: \(response.availableMemoryBytes) B, version: \(response.version)"
             )
         } catch {
-            guard generation == workerGeneration, terminatedGeneration != generation else {
+            let message = "Ping failed: \(error.localizedDescription)"
+            guard stateMachine.markFailed(generation: generation, message: message) else {
                 return
             }
-            let message = "Ping failed: \(error.localizedDescription)"
-            state = .failed(message)
             appendLog(message)
         }
     }
@@ -216,18 +231,18 @@ public final class BunWorkerHost {
         guard let box = xpcBox else {
             let message = "Cannot start dev server: worker is not spawned."
             appendLog(message)
-            state = .failed(message)
+            stateMachine.setState(.failed(message))
             return
         }
 
-        let generation = workerGeneration
+        let generation = stateMachine.currentGeneration
         self.allowLAN = allowLAN
         let hostAddress = allowLAN ? "0.0.0.0" : "127.0.0.1"
         appendLog("Starting loopback dev server on \(hostAddress):\(port) (root: \(rootPath.isEmpty ? "<built-in>" : rootPath))…")
 
         do {
             let result = try await box.startLoopbackServer(port: port, rootPath: rootPath, allowLAN: allowLAN)
-            guard generation == workerGeneration, terminatedGeneration != generation else {
+            guard stateMachine.isActive(generation: generation) else {
                 return
             }
             if result.success {
@@ -239,7 +254,7 @@ public final class BunWorkerHost {
                 appendLog("Dev server failed to start: \(errorDetail)")
             }
         } catch {
-            guard generation == workerGeneration, terminatedGeneration != generation else {
+            guard stateMachine.isActive(generation: generation) else {
                 return
             }
             boundServerPort = nil
@@ -255,37 +270,37 @@ public final class BunWorkerHost {
             return
         }
 
-        let generation = workerGeneration
+        let generation = stateMachine.currentGeneration
         do {
             try await box.stopLoopbackServer()
-            guard generation == workerGeneration, terminatedGeneration != generation else {
+            guard stateMachine.isActive(generation: generation) else {
                 return
             }
             boundServerPort = nil
             appendLog("Loopback dev server stopped.")
         } catch {
-            guard generation == workerGeneration, terminatedGeneration != generation else {
+            guard stateMachine.isActive(generation: generation) else {
                 return
             }
             appendLog("XPC stopLoopbackServer error: \(error.localizedDescription)")
         }
     }
 
-    /// Executes a diagnostic command (e.g. `["--version"]`) inside the worker via `VibeArborRuntimeFFI`.
-    public func runDiagnosticCommand(argv: [String], cwd: String) async {
+    /// Executes a command inside the worker via `VibeArborRuntimeFFI`.
+    public func runDiagnosticCommand(argv: [String], cwd: String, env: [String: String] = [:]) async -> (exitCode: Int32, stdout: String, stderr: String)? {
         guard let box = xpcBox else {
             let message = "Cannot run command \(argv.joined(separator: " ")): worker is not spawned."
             lastCommandOutput = message
             appendLog(message)
-            return
+            return nil
         }
 
-        let generation = workerGeneration
+        let generation = stateMachine.currentGeneration
         appendLog("Running worker command: \(argv.joined(separator: " "))")
         do {
-            let result = try await box.runCommand(argv: argv, cwd: cwd, env: [:])
-            guard generation == workerGeneration, terminatedGeneration != generation else {
-                return
+            let result = try await box.runCommand(argv: argv, cwd: cwd, env: env)
+            guard stateMachine.isActive(generation: generation) else {
+                return nil
             }
             let formatted = [
                 "exit_code=\(result.exitCode)",
@@ -297,16 +312,24 @@ public final class BunWorkerHost {
 
             lastCommandOutput = formatted
             appendLog("Command result: \(formatted)")
+            return result
         } catch {
-            guard generation == workerGeneration, terminatedGeneration != generation else {
-                return
+            guard stateMachine.isActive(generation: generation) else {
+                return nil
             }
             let message = "XPC runCommand error: \(error.localizedDescription)"
             lastCommandOutput = message
             appendLog(message)
+            return nil
         }
     }
 
+    /// Fire-and-forget convenience overload preserving existing call sites.
+    public func runDiagnosticCommand(argv: [String], cwd: String) async {
+        _ = await runDiagnosticCommand(argv: argv, cwd: cwd, env: [:])
+    }
+
+#if DEBUG
     /// Instructs the worker to call `Darwin.exit(code)` to prove host process survival and interruption detection.
     public func triggerExitIsolationTest(code: Int32 = 1) {
         guard let box = xpcBox else {
@@ -314,22 +337,29 @@ public final class BunWorkerHost {
             return
         }
 
-        awaitingIntentionalExit = true
+        stateMachine.markAwaitingIntentionalExit()
         appendLog("Triggering intentional worker Darwin.exit(\(code)) isolation test…")
         box.triggerIntentionalExit(code: code)
     }
+#endif
 
     /// Tears down any previous worker and spawns a fresh `BunRuntimeWorker` process.
     public func respawnWorker() async {
         appendLog("Respawning worker…")
+        if let inFlight = activeSpawnTask {
+            inFlight.cancel()
+            await inFlight.value
+        }
         await tearDownActiveWorkerAsync(reason: "Respawn requested", clearLogs: false)
         await spawnWorker()
     }
 
     /// Invalidates the active XPC connection and `AppExtensionProcess`.
     public func invalidate() {
+        activeSpawnTask?.cancel()
+        activeSpawnTask = nil
         tearDownActiveWorker(reason: "Manual invalidation", clearLogs: false)
-        state = .idle
+        stateMachine.setState(.idle)
         appendLog("Worker host invalidated.")
     }
 
@@ -339,31 +369,21 @@ public final class BunWorkerHost {
     }
 
     private func handleWorkerTermination(generation: UInt64, source: String) {
-        guard generation == workerGeneration, terminatedGeneration != generation else {
+        guard let outcome = stateMachine.markTerminated(generation: generation, source: source) else {
             return
         }
-        terminatedGeneration = generation
 
-        let wasIntentionalExit = awaitingIntentionalExit
-        awaitingIntentionalExit = false
         boundServerPort = nil
-
         xpcBox?.invalidate()
         xpcBox = nil
         activeProcessBox?.invalidate()
         activeProcessBox = nil
-        if let slotID = activeSlotID {
-            activeSlotID = nil
+        if let slotID = outcome.releasedSlotID {
             Task { [memoryGovernor] in
                 await memoryGovernor.releaseSlot(for: slotID)
             }
         }
-
-        let message = wasIntentionalExit
-            ? "Isolated worker exit detected via \(source); host app survived intact."
-            : "Worker process interrupted unexpectedly via \(source)."
-        state = .terminated(exitDetected: true, message: message)
-        appendLog(message)
+        appendLog(outcome.message)
     }
 
     private func tearDownActiveWorker(reason: String, clearLogs: Bool) {
@@ -381,9 +401,7 @@ public final class BunWorkerHost {
     }
 
     private func tearDownActiveWorkerReturningSlot(reason: String, clearLogs: Bool) -> String? {
-        workerGeneration &+= 1
-        terminatedGeneration = workerGeneration
-        awaitingIntentionalExit = false
+        let slotToRelease = stateMachine.beginTeardown()
         boundServerPort = nil
 
         if let box = xpcBox {
@@ -394,9 +412,6 @@ public final class BunWorkerHost {
             processBox.invalidate()
             activeProcessBox = nil
         }
-        let slotToRelease = activeSlotID
-        activeSlotID = nil
-
         if clearLogs {
             eventLogs.removeAll()
         }
@@ -407,9 +422,7 @@ public final class BunWorkerHost {
     }
 
     private func releaseSlotIfMatching(_ slotID: String) async {
-        if activeSlotID == slotID {
-            activeSlotID = nil
-        }
+        stateMachine.clearSlotIfMatching(slotID)
         await memoryGovernor.releaseSlot(for: slotID)
     }
 
@@ -604,6 +617,7 @@ private final class XPCConnectionBox: @unchecked Sendable {
         }
     }
 
+#if DEBUG
     func triggerIntentionalExit(code: Int32) {
         lock.lock()
         let conn = connection
@@ -613,5 +627,6 @@ private final class XPCConnectionBox: @unchecked Sendable {
         }
         proxy.triggerIntentionalExit(code: code)
     }
+#endif
 }
 #endif

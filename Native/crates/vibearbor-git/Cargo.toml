@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "vibearbor-git"
+version = "0.1.0"
+edition = "2021"
+description = "In-process Git + Worktrees C ABI static library for VibeArbor iOS (M1-B)"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2", "https"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[patch.crates-io]
+openssl-sys = { path = "vendor/openssl-sys-stub" }

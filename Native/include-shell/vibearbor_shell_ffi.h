@@ -1,0 +1,65 @@
+#ifndef VIBEARBOR_SHELL_FFI_H
+#define VIBEARBOR_SHELL_FFI_H
+
+#include <stdint.h>
+
+#if !defined(__clang__)
+#  ifndef _Nonnull
+#    define _Nonnull
+#  endif
+#  ifndef _Nullable
+#    define _Nullable
+#  endif
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct VibeArborShellHandle VibeArborShellHandle;
+
+typedef struct {
+    int32_t exit_code;
+    char *_Nullable stdout_utf8;
+    char *_Nullable stderr_utf8;
+    char *_Nullable cwd_utf8;
+} VibeArborShellEvalResult;
+
+/**
+ * Callback invoked for delegated external commands (git, bun, node, etc.).
+ * Any non-NULL strings written to `out_stdout_utf8` or `out_stderr_utf8`
+ * MUST be allocated via `vibearbor_shell_alloc_string` so Rust owns both
+ * allocation and deallocation cleanly.
+ */
+typedef int32_t (*VibeArborExternalCmdFn)(
+    void *_Nullable context,
+    int32_t argc,
+    const char *_Nonnull const *_Nonnull argv,
+    const char *_Nonnull cwd,
+    const char *_Nullable stdin_utf8,
+    char *_Nullable *_Nonnull out_stdout_utf8,
+    char *_Nullable *_Nonnull out_stderr_utf8
+);
+
+const char *_Nonnull vibearbor_shell_version(void);
+VibeArborShellHandle *_Nullable vibearbor_shell_create(
+    const char *_Nonnull initial_cwd,
+    const char *_Nullable env_json,
+    VibeArborExternalCmdFn _Nullable ext_cb,
+    void *_Nullable ext_ctx
+);
+void vibearbor_shell_destroy(VibeArborShellHandle *_Nullable handle);
+VibeArborShellEvalResult vibearbor_shell_eval(
+    VibeArborShellHandle *_Nullable handle,
+    const char *_Nonnull command_line
+);
+void vibearbor_shell_interrupt(VibeArborShellHandle *_Nullable handle);
+void vibearbor_shell_eval_result_free(VibeArborShellEvalResult result);
+char *_Nullable vibearbor_shell_alloc_string(const char *_Nonnull s);
+void vibearbor_shell_free_string(char *_Nullable s);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* VIBEARBOR_SHELL_FFI_H */

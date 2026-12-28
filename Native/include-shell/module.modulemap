@@ -1,0 +1,4 @@
+module VibeArborShellFFI {
+    header "vibearbor_shell_ffi.h"
+    export *
+}

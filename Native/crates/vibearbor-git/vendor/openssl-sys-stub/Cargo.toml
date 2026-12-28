@@ -1,0 +1,9 @@
+[package]
+name = "openssl-sys"
+version = "0.9.119"
+edition = "2021"
+description = "Apple SecureTransport no-op stub for openssl-sys (libgit2 uses Security.framework on Apple targets)"
+
+[lib]
+name = "openssl_sys"
+path = "src/lib.rs"

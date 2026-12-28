@@ -7,7 +7,9 @@ public protocol BunWorkerXPCProtocol {
     func startLoopbackServer(port: UInt16, rootPath: String, allowLAN: Bool, reply: @escaping @Sendable (Bool, UInt16, String?) -> Void)
     func stopLoopbackServer(reply: @escaping @Sendable () -> Void)
     func runCommand(argv: [String], cwd: String, env: [String: String], reply: @escaping @Sendable (Int32, String, String) -> Void)
+#if DEBUG
     func triggerIntentionalExit(code: Int32)
+#endif
 }
 
 /// Builds a configured `NSXPCInterface` for `BunWorkerXPCProtocol` with explicit collection class whitelisting.

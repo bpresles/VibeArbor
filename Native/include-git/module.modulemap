@@ -1,0 +1,4 @@
+module VibeArborGitFFI {
+    header "vibearbor_git_ffi.h"
+    export *
+}

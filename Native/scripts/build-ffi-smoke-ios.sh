@@ -36,24 +36,29 @@ if [[ ! -f "${SIM_LIB}" ]]; then
   exit 1
 fi
 
+STAGED_HEADERS="$(mktemp -d)"
+trap 'rm -rf "${STAGED_HEADERS}"' EXIT
+mkdir -p "${STAGED_HEADERS}/VibeArborRuntimeFFI"
+cp "${INCLUDE_DIR}/vibearbor_ffi.h" "${INCLUDE_DIR}/module.modulemap" "${STAGED_HEADERS}/VibeArborRuntimeFFI/"
+
 rm -rf "${XCFRAMEWORK_PATH}"
 mkdir -p "$(dirname "${XCFRAMEWORK_PATH}")"
 
 echo "==> Creating ${XCFRAMEWORK_PATH}"
 xcodebuild -create-xcframework \
-  -library "${IOS_LIB}" -headers "${INCLUDE_DIR}" \
-  -library "${SIM_LIB}" -headers "${INCLUDE_DIR}" \
+  -library "${IOS_LIB}" -headers "${STAGED_HEADERS}" \
+  -library "${SIM_LIB}" -headers "${STAGED_HEADERS}" \
   -output "${XCFRAMEWORK_PATH}"
 
 echo "==> Verifying XCFramework structure"
 REQUIRED_PATHS=(
   "${XCFRAMEWORK_PATH}/Info.plist"
   "${XCFRAMEWORK_PATH}/ios-arm64/libvibearbor_ffi_smoke.a"
-  "${XCFRAMEWORK_PATH}/ios-arm64/Headers/vibearbor_ffi.h"
-  "${XCFRAMEWORK_PATH}/ios-arm64/Headers/module.modulemap"
+  "${XCFRAMEWORK_PATH}/ios-arm64/Headers/VibeArborRuntimeFFI/vibearbor_ffi.h"
+  "${XCFRAMEWORK_PATH}/ios-arm64/Headers/VibeArborRuntimeFFI/module.modulemap"
   "${XCFRAMEWORK_PATH}/ios-arm64-simulator/libvibearbor_ffi_smoke.a"
-  "${XCFRAMEWORK_PATH}/ios-arm64-simulator/Headers/vibearbor_ffi.h"
-  "${XCFRAMEWORK_PATH}/ios-arm64-simulator/Headers/module.modulemap"
+  "${XCFRAMEWORK_PATH}/ios-arm64-simulator/Headers/VibeArborRuntimeFFI/vibearbor_ffi.h"
+  "${XCFRAMEWORK_PATH}/ios-arm64-simulator/Headers/VibeArborRuntimeFFI/module.modulemap"
 )
 
 for path in "${REQUIRED_PATHS[@]}"; do

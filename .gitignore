@@ -14,6 +14,8 @@ Config/Local.xcconfig
 
 # Native / Rust / Vendored sources & build outputs
 Native/target/
+Native/target-*/
+Native/crates/*/target/
 Native/build/
 Native/vendor/
 

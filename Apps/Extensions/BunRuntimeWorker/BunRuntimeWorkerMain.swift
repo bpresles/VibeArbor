@@ -109,7 +109,9 @@ final class BunWorkerXPCService: NSObject, BunWorkerXPCProtocol, @unchecked Send
         reply(result.exit_code, stdout, stderr)
     }
 
+#if DEBUG
     func triggerIntentionalExit(code: Int32) {
         Darwin.exit(code)
     }
+#endif
 }

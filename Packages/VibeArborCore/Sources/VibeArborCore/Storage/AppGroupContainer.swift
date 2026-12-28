@@ -151,3 +151,66 @@ public struct AppGroupContainer: Sendable {
         }
     }
 }
+
+public enum WorkspaceNameValidationError: Error, LocalizedError, Sendable, Equatable {
+    case emptyName(kind: String)
+    case invalidCharacters(kind: String, name: String)
+    case escapesSandboxDirectory(resolvedPath: String, baseDirectory: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .emptyName(kind):
+            return "The \(kind) cannot be empty."
+        case let .invalidCharacters(kind, name):
+            return "Invalid \(kind) '\(name)': must not contain '/', '\\', '..', '.', NUL, or control characters."
+        case let .escapesSandboxDirectory(resolvedPath, baseDirectory):
+            return "Resolved path '\(resolvedPath)' escapes allowed directory '\(baseDirectory)'."
+        }
+    }
+}
+
+/// Validates repository/worktree directory names and verifies resolved URLs stay within their sandbox directory.
+public enum WorkspacePathValidator {
+    public static func validateDirectoryComponent(
+        _ rawName: String,
+        kind: String = "directory name"
+    ) throws -> String {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw WorkspaceNameValidationError.emptyName(kind: kind)
+        }
+        guard trimmed != ".", trimmed != ".." else {
+            throw WorkspaceNameValidationError.invalidCharacters(kind: kind, name: trimmed)
+        }
+        if trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains("\0") {
+            throw WorkspaceNameValidationError.invalidCharacters(kind: kind, name: trimmed)
+        }
+        if trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) {
+            throw WorkspaceNameValidationError.invalidCharacters(kind: kind, name: trimmed)
+        }
+        return trimmed
+    }
+
+    public static func resolveValidatedChildDirectory(
+        named rawName: String,
+        inside baseDirectoryURL: URL,
+        kind: String = "directory name"
+    ) throws -> URL {
+        let cleanName = try validateDirectoryComponent(rawName, kind: kind)
+        let baseStandardized = baseDirectoryURL.standardizedFileURL
+        let basePrefix = baseStandardized.path.hasSuffix("/")
+            ? baseStandardized.path
+            : baseStandardized.path + "/"
+        let candidate = baseStandardized
+            .appendingPathComponent(cleanName, isDirectory: true)
+            .standardizedFileURL
+
+        guard candidate.path.hasPrefix(basePrefix) else {
+            throw WorkspaceNameValidationError.escapesSandboxDirectory(
+                resolvedPath: candidate.path,
+                baseDirectory: baseStandardized.path
+            )
+        }
+        return candidate
+    }
+}

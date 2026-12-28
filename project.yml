@@ -16,6 +16,11 @@ packages:
     path: Packages/VibeArborContracts
   VibeArborCore:
     path: Packages/VibeArborCore
+  VibeArborUI:
+    path: Packages/VibeArborUI
+  SwiftTerm:
+    url: https://github.com/migueldeicaza/SwiftTerm.git
+    from: "1.99.6"
 
 targets:
   VibeArborApp:
@@ -57,10 +62,23 @@ targets:
     dependencies:
       - package: VibeArborContracts
       - package: VibeArborCore
+      - package: VibeArborUI
       - sdk: ExtensionFoundation.framework
       - sdk: ExtensionKit.framework
       - sdk: WebKit.framework
+      - sdk: libz.tbd
+      - sdk: libiconv.tbd
+      - sdk: Security.framework
+      - sdk: CoreFoundation.framework
+      - framework: Native/build/VibeArborShell.xcframework
+        embed: false
+      - framework: Native/build/VibeArborGit.xcframework
+        embed: false
       - target: BunRuntimeWorker
+        embed: true
+        codeSign: true
+        link: false
+      - target: GitCommandWorker
         embed: true
         codeSign: true
         link: false
@@ -95,12 +113,47 @@ targets:
       - framework: Native/build/VibeArborRuntime.xcframework
         embed: false
 
+  GitCommandWorker:
+    type: extensionkit-extension
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - Apps/Extensions/GitCommandWorker
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(PRODUCT_BUNDLE_IDENTIFIER_PREFIX).git-worker
+        CODE_SIGN_ENTITLEMENTS: Config/WorkerExtension.entitlements
+        TARGETED_DEVICE_FAMILY: "2"
+        SWIFT_VERSION: "6.0"
+        SWIFT_APPROACHABLE_CONCURRENCY: "YES"
+        SKIP_INSTALL: "YES"
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+    info:
+      path: Apps/Extensions/GitCommandWorker/Info.plist
+      properties:
+        CFBundleDisplayName: GitCommandWorker
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        EXAppExtensionAttributes:
+          EXExtensionPointIdentifier: app.vibearbor.ios.git-worker
+          EXPresentsUserInterface: false
+    dependencies:
+      - package: VibeArborContracts
+      - sdk: ExtensionFoundation.framework
+      - framework: Native/build/VibeArborGit.xcframework
+        embed: false
+      - sdk: libz.tbd
+      - sdk: libiconv.tbd
+      - sdk: Security.framework
+      - sdk: CoreFoundation.framework
+
 schemes:
   VibeArborApp:
     build:
       targets:
         VibeArborApp: all
         BunRuntimeWorker: all
+        GitCommandWorker: all
     run:
       config: Debug
       storeKitConfiguration: Config/VibeArbor.storekit

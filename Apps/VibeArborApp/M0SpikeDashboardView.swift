@@ -291,6 +291,7 @@ struct M0SpikeDashboardView: View {
                         }
                     }
 
+                    #if DEBUG
                     ActionButton(
                         title: "Trigger exit(1) Isolation Test",
                         systemImage: "bolt.slash.fill",
@@ -300,6 +301,7 @@ struct M0SpikeDashboardView: View {
                         workerHost.triggerExitIsolationTest(code: 1)
                         await refreshHostTelemetrySnapshot()
                     }
+                    #endif
 
                     ActionButton(title: "Respawn Worker", systemImage: "arrow.clockwise", isDisabled: isRunningAction) {
                         await runHostAction {

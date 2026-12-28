@@ -1,0 +1,877 @@
+//! Embedded zero-fork POSIX shell C ABI implementation matching `vibearbor_shell_ffi.h`.
+
+mod builtins;
+mod eval;
+mod gitignore;
+mod jq;
+mod parser;
+mod regex_engine;
+mod sandbox;
+mod search;
+
+use std::collections::BTreeMap;
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use eval::{eval_script, ShellSession, VibeArborExternalCmdFn};
+use sandbox::{canonicalize_or_normalize, SandboxPolicy};
+
+const SHELL_VERSION: &[u8] = b"vibearbor-shell 0.1.0 (zero-fork pure-Rust POSIX)\0";
+
+/// Opaque handle representing an isolated shell session.
+pub struct VibeArborShellHandle {
+    interrupt_flag: Arc<AtomicBool>,
+    session: Mutex<ShellSession>,
+}
+
+/// C-compatible command evaluation result matching `VibeArborShellEvalResult`.
+#[repr(C)]
+pub struct VibeArborShellEvalResult {
+    pub exit_code: i32,
+    pub stdout_utf8: *mut c_char,
+    pub stderr_utf8: *mut c_char,
+    pub cwd_utf8: *mut c_char,
+}
+
+fn into_c_string_ptr(s: &str) -> *mut c_char {
+    let sanitized = if s.contains('\0') {
+        s.replace('\0', "")
+    } else {
+        s.to_owned()
+    };
+    match CString::new(sanitized) {
+        Ok(cstr) => cstr.into_raw(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+fn make_eval_result(
+    exit_code: i32,
+    stdout: &str,
+    stderr: &str,
+    cwd: &str,
+) -> VibeArborShellEvalResult {
+    VibeArborShellEvalResult {
+        exit_code,
+        stdout_utf8: into_c_string_ptr(stdout),
+        stderr_utf8: into_c_string_ptr(stderr),
+        cwd_utf8: into_c_string_ptr(cwd),
+    }
+}
+
+/// Returns a static NUL-terminated shell runtime version string.
+#[no_mangle]
+pub extern "C" fn vibearbor_shell_version() -> *const c_char {
+    SHELL_VERSION.as_ptr().cast()
+}
+
+/// Creates a new isolated shell session handle.
+///
+/// # Safety
+/// - `initial_cwd` must be a valid NUL-terminated UTF-8 string.
+/// - `env_json`, if non-null, must be a valid NUL-terminated UTF-8 string.
+/// - `ext_ctx` is stored opaquely and passed verbatim to `ext_cb`.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_shell_create(
+    initial_cwd: *const c_char,
+    env_json: *const c_char,
+    ext_cb: Option<VibeArborExternalCmdFn>,
+    ext_ctx: *mut c_void,
+) -> *mut VibeArborShellHandle {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if initial_cwd.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: Caller guarantees `initial_cwd` is a valid NUL-terminated C string.
+        let Ok(cwd_str) = unsafe { CStr::from_ptr(initial_cwd) }.to_str() else {
+            return ptr::null_mut();
+        };
+        if cwd_str.is_empty() {
+            return ptr::null_mut();
+        }
+
+        let raw_path = PathBuf::from(cwd_str);
+        let cwd = canonicalize_or_normalize(&raw_path);
+
+        let mut env = BTreeMap::new();
+        if !env_json.is_null() {
+            // SAFETY: Caller guarantees `env_json` is a valid NUL-terminated C string when non-null.
+            if let Ok(json_str) = unsafe { CStr::from_ptr(env_json) }.to_str() {
+                if !json_str.trim().is_empty() {
+                    if let Ok(serde_json::Value::Object(map)) =
+                        serde_json::from_str::<serde_json::Value>(json_str)
+                    {
+                        for (k, v) in map {
+                            let val_str = match v {
+                                serde_json::Value::String(s) => s,
+                                serde_json::Value::Number(n) => n.to_string(),
+                                serde_json::Value::Bool(b) => b.to_string(),
+                                serde_json::Value::Null => String::new(),
+                                other => other.to_string(),
+                            };
+                            env.insert(k, val_str);
+                        }
+                    }
+                }
+            }
+        }
+
+        let sandbox = SandboxPolicy::from_session_init(&cwd, &env);
+        if !cwd.starts_with(&sandbox.root) || sandbox.is_protected_db_path(&cwd) {
+            return ptr::null_mut();
+        }
+
+        let cwd_display = cwd.to_string_lossy().into_owned();
+        env.entry("PWD".to_string())
+            .or_insert_with(|| cwd_display.clone());
+        env.entry("OLDPWD".to_string()).or_insert(cwd_display);
+        env.entry("HOME".to_string())
+            .or_insert_with(|| cwd.to_string_lossy().into_owned());
+        env.entry("PATH".to_string())
+            .or_insert_with(|| "/usr/local/bin:/usr/bin:/bin".to_string());
+        env.entry("SHELL".to_string())
+            .or_insert_with(|| "vibearbor-shell".to_string());
+        env.entry("TERM".to_string())
+            .or_insert_with(|| "xterm-256color".to_string());
+
+        let handle = VibeArborShellHandle {
+            interrupt_flag: Arc::new(AtomicBool::new(false)),
+            session: Mutex::new(ShellSession {
+                cwd,
+                sandbox,
+                env,
+                last_exit_code: 0,
+                ext_cb,
+                ext_ctx: ext_ctx as usize,
+            }),
+        };
+
+        Box::into_raw(Box::new(handle))
+    }));
+
+    result.unwrap_or(ptr::null_mut())
+}
+
+/// Destroys a shell handle previously created by `vibearbor_shell_create`.
+///
+/// # Safety
+/// `handle` must be null or a valid pointer returned by `vibearbor_shell_create`
+/// that has not already been destroyed.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_shell_destroy(handle: *mut VibeArborShellHandle) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !handle.is_null() {
+            // SAFETY: Caller guarantees `handle` is uniquely owned and allocated via Box::into_raw.
+            unsafe {
+                let _ = Box::from_raw(handle);
+            }
+        }
+    }));
+}
+
+/// Evaluates a POSIX shell command line in the isolated session.
+///
+/// # Safety
+/// - `handle` must be null or a valid pointer returned by `vibearbor_shell_create`.
+/// - `command_line` must be null or a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_shell_eval(
+    handle: *mut VibeArborShellHandle,
+    command_line: *const c_char,
+) -> VibeArborShellEvalResult {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return make_eval_result(1, "", "vibearbor-shell: null shell handle\n", "");
+        }
+        if command_line.is_null() {
+            return make_eval_result(2, "", "vibearbor-shell: null command_line\n", "");
+        }
+
+        // SAFETY: Caller guarantees `command_line` is a valid NUL-terminated string.
+        let Ok(cmd_str) = unsafe { CStr::from_ptr(command_line) }.to_str() else {
+            return make_eval_result(
+                2,
+                "",
+                "vibearbor-shell: command_line is not valid UTF-8\n",
+                "",
+            );
+        };
+
+        // SAFETY: Caller guarantees `handle` points to a live `VibeArborShellHandle`.
+        let handle_ref = unsafe { &*handle };
+        handle_ref.interrupt_flag.store(false, Ordering::SeqCst);
+
+        let mut session = handle_ref
+            .session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let out = eval_script(&mut session, cmd_str, &handle_ref.interrupt_flag);
+        let cwd_str = session.cwd.to_string_lossy();
+        make_eval_result(out.exit_code, &out.stdout, &out.stderr, &cwd_str)
+    }));
+
+    result.unwrap_or_else(|_| {
+        make_eval_result(1, "", "vibearbor-shell: internal panic recovered\n", "")
+    })
+}
+
+/// Signals interruption (`SIGINT` equivalent) to an in-flight `vibearbor_shell_eval` call.
+///
+/// # Safety
+/// `handle` must be null or a valid pointer returned by `vibearbor_shell_create`.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_shell_interrupt(handle: *mut VibeArborShellHandle) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !handle.is_null() {
+            // SAFETY: Caller guarantees `handle` points to a live `VibeArborShellHandle`.
+            let handle_ref = unsafe { &*handle };
+            handle_ref.interrupt_flag.store(true, Ordering::SeqCst);
+        }
+    }));
+}
+
+/// Frees the heap-allocated UTF-8 strings inside `VibeArborShellEvalResult`.
+///
+/// # Safety
+/// Each non-null string field must have been allocated by `vibearbor-shell` and not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_shell_eval_result_free(result: VibeArborShellEvalResult) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Each pointer is freed at most once via `vibearbor_shell_free_string`.
+        unsafe {
+            vibearbor_shell_free_string(result.stdout_utf8);
+            vibearbor_shell_free_string(result.stderr_utf8);
+            vibearbor_shell_free_string(result.cwd_utf8);
+        }
+    }));
+}
+
+/// Allocates a NUL-terminated UTF-8 string owned by Rust's allocator.
+///
+/// External command callbacks MUST allocate `out_stdout_utf8` and
+/// `out_stderr_utf8` via this function so `vibearbor-shell` can safely reclaim them.
+///
+/// # Safety
+/// `s` must be null or a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_shell_alloc_string(s: *const c_char) -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if s.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: Caller guarantees `s` is a valid NUL-terminated C string.
+        let bytes = unsafe { CStr::from_ptr(s) }.to_bytes();
+        match CString::new(bytes) {
+            Ok(cstr) => cstr.into_raw(),
+            Err(_) => ptr::null_mut(),
+        }
+    }));
+
+    result.unwrap_or(ptr::null_mut())
+}
+
+/// Frees a single heap-allocated UTF-8 string returned by `vibearbor-shell`.
+///
+/// # Safety
+/// `s` must be null or a pointer previously allocated by `CString::into_raw` and not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_shell_free_string(s: *mut c_char) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !s.is_null() {
+            // SAFETY: Allocated by `CString::into_raw`.
+            unsafe {
+                let _ = CString::from_raw(s);
+            }
+        }
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "vibearbor-shell-{prefix}-{}-{unique}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self {
+                path: fs::canonicalize(&path).unwrap_or(path),
+            }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct OwnedEval {
+        exit_code: i32,
+        stdout: String,
+        stderr: String,
+        cwd: String,
+    }
+
+    fn eval_c(handle: *mut VibeArborShellHandle, cmd: &str) -> OwnedEval {
+        let c_cmd = CString::new(cmd).unwrap();
+        let res = unsafe { vibearbor_shell_eval(handle, c_cmd.as_ptr()) };
+        let stdout = if res.stdout_utf8.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(res.stdout_utf8) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let stderr = if res.stderr_utf8.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(res.stderr_utf8) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let cwd = if res.cwd_utf8.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(res.cwd_utf8) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let exit_code = res.exit_code;
+        unsafe { vibearbor_shell_eval_result_free(res) };
+        OwnedEval {
+            exit_code,
+            stdout,
+            stderr,
+            cwd,
+        }
+    }
+
+    fn create_shell(
+        cwd: &Path,
+        env_json: Option<&str>,
+        ext_cb: Option<VibeArborExternalCmdFn>,
+        ext_ctx: *mut c_void,
+    ) -> *mut VibeArborShellHandle {
+        let c_cwd = CString::new(cwd.to_str().unwrap()).unwrap();
+        let c_env = env_json.map(|s| CString::new(s).unwrap());
+        let env_ptr = c_env.as_ref().map(|c| c.as_ptr()).unwrap_or(ptr::null());
+        let h = unsafe { vibearbor_shell_create(c_cwd.as_ptr(), env_ptr, ext_cb, ext_ctx) };
+        assert!(!h.is_null());
+        h
+    }
+
+    #[test]
+    fn version_and_null_pointer_safety() {
+        let v_ptr = vibearbor_shell_version();
+        assert!(!v_ptr.is_null());
+        let v = unsafe { CStr::from_ptr(v_ptr) }.to_str().unwrap();
+        assert!(v.contains("vibearbor-shell"));
+
+        assert!(
+            unsafe { vibearbor_shell_create(ptr::null(), ptr::null(), None, ptr::null_mut()) }
+                .is_null()
+        );
+
+        let empty = CString::new("").unwrap();
+        assert!(unsafe {
+            vibearbor_shell_create(empty.as_ptr(), ptr::null(), None, ptr::null_mut())
+        }
+        .is_null());
+
+        unsafe { vibearbor_shell_destroy(ptr::null_mut()) };
+        unsafe { vibearbor_shell_interrupt(ptr::null_mut()) };
+        unsafe { vibearbor_shell_free_string(ptr::null_mut()) };
+
+        let res_null_h = unsafe { vibearbor_shell_eval(ptr::null_mut(), empty.as_ptr()) };
+        assert_ne!(res_null_h.exit_code, 0);
+        unsafe { vibearbor_shell_eval_result_free(res_null_h) };
+
+        let tmp = TempDir::new("null-safety");
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+        let res_null_cmd = unsafe { vibearbor_shell_eval(h, ptr::null()) };
+        assert_ne!(res_null_cmd.exit_code, 0);
+        unsafe { vibearbor_shell_eval_result_free(res_null_cmd) };
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn pipelines_jq_sort_uniq_cut_tr_wc() {
+        let tmp = TempDir::new("pipelines");
+        let h = create_shell(
+            &tmp.path,
+            Some(r#"{"GREETING":"hi"}"#),
+            None,
+            ptr::null_mut(),
+        );
+
+        let r1 = eval_c(h, r#"echo '{"ok":true,"n":42}' | jq -r .ok"#);
+        assert_eq!(r1.exit_code, 0);
+        assert_eq!(r1.stdout, "true\n");
+
+        let r2 = eval_c(h, r#"echo '{"a":{"b":"val"}}' | jq -r .a.b"#);
+        assert_eq!(r2.exit_code, 0);
+        assert_eq!(r2.stdout, "val\n");
+
+        let r3 = eval_c(h, r#"printf "b\na\nb\n" | sort | uniq"#);
+        assert_eq!(r3.exit_code, 0);
+        assert_eq!(r3.stdout, "a\nb\n");
+
+        let r4 = eval_c(h, r#"printf "a:b:c\n" | cut -d : -f 2 | tr 'a-z' 'A-Z'"#);
+        assert_eq!(r4.exit_code, 0);
+        assert_eq!(r4.stdout, "B\n");
+
+        let r5 = eval_c(h, r#"printf "one two\nthree\n" | wc -l"#);
+        assert_eq!(r5.exit_code, 0);
+        assert_eq!(r5.stdout.trim(), "2");
+
+        let r6 = eval_c(h, r#"echo "$GREETING world""#);
+        assert_eq!(r6.exit_code, 0);
+        assert_eq!(r6.stdout, "hi world\n");
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn logical_operators_redirections_and_assignments() {
+        let tmp = TempDir::new("logic-redir");
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        let r1 = eval_c(h, "true && echo yes || echo no");
+        assert_eq!(r1.exit_code, 0);
+        assert_eq!(r1.stdout, "yes\n");
+
+        let r2 = eval_c(h, "false && echo yes || echo fallback");
+        assert_eq!(r2.exit_code, 0);
+        assert_eq!(r2.stdout, "fallback\n");
+
+        let r3 = eval_c(
+            h,
+            "echo first > out.txt; echo second >> out.txt; cat out.txt",
+        );
+        assert_eq!(r3.exit_code, 0);
+        assert_eq!(r3.stdout, "first\nsecond\n");
+
+        // 2>&1 captures stderr into pipeline stdout
+        let r4 = eval_c(h, "ls missing_file_xyz 2>&1 | grep -i 'no such'");
+        assert_eq!(r4.exit_code, 0);
+        assert!(r4.stdout.to_lowercase().contains("no such"));
+        assert_eq!(r4.stderr, "");
+
+        // 2>/dev/null silences stderr
+        let r5 = eval_c(h, "ls missing_file_xyz 2>/dev/null");
+        assert_ne!(r5.exit_code, 0);
+        assert_eq!(r5.stderr, "");
+
+        // Session assignment vs inline command assignment
+        let r6 = eval_c(h, "FOO=session_val; BAR=inline env | grep -E 'FOO=|BAR='");
+        assert_eq!(r6.exit_code, 0);
+        assert!(r6.stdout.contains("FOO=session_val"));
+        assert!(r6.stdout.contains("BAR=inline"));
+
+        let r7 = eval_c(h, "echo \"[$FOO][$BAR]\"");
+        assert_eq!(r7.stdout, "[session_val][]\n");
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn isolated_cwd_across_concurrent_handles_and_subshells() {
+        let tmp1 = TempDir::new("iso1");
+        let tmp2 = TempDir::new("iso2");
+        let sub = tmp1.path.join("nested");
+        fs::create_dir_all(&sub).unwrap();
+
+        let h1 = create_shell(&tmp1.path, None, None, ptr::null_mut());
+        let h2 = create_shell(&tmp2.path, None, None, ptr::null_mut());
+
+        // Subshell cd does not mutate parent cwd or env
+        let sub_res = eval_c(h1, "(cd nested && pwd && X=sub); pwd; echo \"X=$X\"");
+        assert_eq!(sub_res.exit_code, 0);
+        let expected_lines = format!("{}\n{}\nX=\n", sub.display(), tmp1.path.display());
+        assert_eq!(sub_res.stdout, expected_lines);
+        assert_eq!(sub_res.cwd, tmp1.path.to_string_lossy());
+
+        // Mutate h1 cwd; h2 remains isolated
+        let cd1 = eval_c(h1, "cd nested && pwd");
+        assert_eq!(cd1.exit_code, 0);
+        assert_eq!(cd1.cwd, sub.to_string_lossy());
+
+        let pwd2 = eval_c(h2, "pwd");
+        assert_eq!(pwd2.exit_code, 0);
+        assert_eq!(pwd2.stdout, format!("{}\n", tmp2.path.display()));
+        assert_eq!(pwd2.cwd, tmp2.path.to_string_lossy());
+
+        unsafe {
+            vibearbor_shell_destroy(h1);
+            vibearbor_shell_destroy(h2);
+        }
+    }
+
+    #[test]
+    fn rg_respects_gitignore_and_flags() {
+        let tmp = TempDir::new("rg");
+        fs::write(tmp.path.join(".gitignore"), "*.log\nignored_dir/\n").unwrap();
+        fs::create_dir_all(tmp.path.join("src")).unwrap();
+        fs::create_dir_all(tmp.path.join("ignored_dir")).unwrap();
+        fs::write(
+            tmp.path.join("src/main.rs"),
+            "fn main() {\n    println!(\"Hello VibeArbor\");\n}\n",
+        )
+        .unwrap();
+        fs::write(tmp.path.join("app.log"), "Hello from ignored log\n").unwrap();
+        fs::write(
+            tmp.path.join("ignored_dir/secret.txt"),
+            "Hello from ignored dir\n",
+        )
+        .unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        let r_files = eval_c(h, "rg --files");
+        assert_eq!(r_files.exit_code, 0);
+        assert_eq!(r_files.stdout, "src/main.rs\n");
+
+        let r_match = eval_c(h, "rg -i -n vibearbor");
+        assert_eq!(r_match.exit_code, 0);
+        assert!(r_match.stdout.contains("src/main.rs:2:"));
+        assert!(!r_match.stdout.contains("app.log"));
+        assert!(!r_match.stdout.contains("secret.txt"));
+
+        let r_l = eval_c(h, "rg -l Hello");
+        assert_eq!(r_l.exit_code, 0);
+        assert_eq!(r_l.stdout, "src/main.rs\n");
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn docker_stub_explains_sandbox_and_alternatives() {
+        let tmp = TempDir::new("docker");
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        let r = eval_c(h, "docker compose up");
+        assert_eq!(r.exit_code, 1);
+        assert!(r.stderr.contains("bun:sqlite"));
+        assert!(r.stderr.contains("PGlite"));
+        assert!(r.stderr.contains(".env"));
+
+        let r2 = eval_c(h, "docker-compose ps");
+        assert_eq!(r2.exit_code, 1);
+        assert!(r2.stderr.contains("App Store"));
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    unsafe extern "C" fn mock_external_cb(
+        context: *mut c_void,
+        argc: i32,
+        argv: *const *const c_char,
+        cwd: *const c_char,
+        stdin_utf8: *const c_char,
+        out_stdout_utf8: *mut *mut c_char,
+        out_stderr_utf8: *mut *mut c_char,
+    ) -> i32 {
+        let tag = if context.is_null() {
+            "none".to_string()
+        } else {
+            unsafe { CStr::from_ptr(context.cast()) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let mut args = Vec::new();
+        for i in 0..(argc as usize) {
+            let p = unsafe { *argv.add(i) };
+            args.push(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned());
+        }
+        let cwd_s = unsafe { CStr::from_ptr(cwd) }.to_string_lossy();
+        let stdin_s = if stdin_utf8.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(stdin_utf8) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let out_msg = format!(
+            "ctx={tag};args={};cwd={cwd_s};stdin={stdin_s}",
+            args.join(",")
+        );
+        let out_cstr = CString::new(out_msg).unwrap();
+        unsafe {
+            *out_stdout_utf8 = vibearbor_shell_alloc_string(out_cstr.as_ptr());
+            *out_stderr_utf8 = ptr::null_mut();
+        }
+        0
+    }
+
+    #[test]
+    fn external_callback_delegation_and_stdin_piping() {
+        let tmp = TempDir::new("ext-cb");
+        let ctx_cstr = CString::new("swift-bridge").unwrap();
+        let h = create_shell(
+            &tmp.path,
+            None,
+            Some(mock_external_cb),
+            ctx_cstr.as_ptr().cast_mut().cast(),
+        );
+
+        let r1 = eval_c(h, "git status --short");
+        assert_eq!(r1.exit_code, 0);
+        assert!(r1
+            .stdout
+            .contains("ctx=swift-bridge;args=git,status,--short;"));
+        assert!(r1.stdout.contains(&format!("cwd={}", tmp.path.display())));
+
+        let r2 = eval_c(h, "echo piped-data | varbor apply");
+        assert_eq!(r2.exit_code, 0);
+        assert!(r2.stdout.contains("args=varbor,apply"));
+        assert!(r2.stdout.contains("stdin=piped-data\n"));
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn interrupt_and_zero_forbidden_process_apis() {
+        let tmp = TempDir::new("interrupt");
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // Set interrupt flag directly on the handle and verify next stage / eval behavior
+        let handle_ref = unsafe { &*h };
+        handle_ref.interrupt_flag.store(true, Ordering::SeqCst);
+        // `vibearbor_shell_eval` clears interrupt_flag at start, so eval succeeds cleanly:
+        let ok_res = eval_c(h, "echo recovered");
+        assert_eq!(ok_res.exit_code, 0);
+        assert_eq!(ok_res.stdout, "recovered\n");
+
+        // Concurrent interrupt test: call vibearbor_shell_interrupt while eval runs a pipeline
+        unsafe { vibearbor_shell_interrupt(h) };
+        assert!(handle_ref.interrupt_flag.load(Ordering::SeqCst));
+
+        // Direct eval_script with interrupt_flag already set aborts with 130
+        let flag = AtomicBool::new(true);
+        let mut session = handle_ref.session.lock().unwrap().clone();
+        let interrupted = eval_script(&mut session, "echo a | cat", &flag);
+        assert_eq!(interrupted.exit_code, 130);
+        assert!(interrupted.stderr.contains("Interrupted"));
+
+        unsafe { vibearbor_shell_destroy(h) };
+
+        // Static source scan ensuring zero forbidden process spawning APIs in src/.
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let forbidden = [
+            concat!("std::process", "::Command"),
+            concat!("posix_", "spawn"),
+            concat!("exec", "ve("),
+            concat!("libc::", "fork"),
+        ];
+        for entry in fs::read_dir(&src_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let text = fs::read_to_string(&path).unwrap();
+                for needle in &forbidden {
+                    assert!(
+                        !text.contains(needle),
+                        "forbidden API '{needle}' found in {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coreutils_filesystem_quoting_and_jq_collections() {
+        let tmp = TempDir::new("coreutils");
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // mkdir -p, touch, cp -r, mv, ls -a, find, rm -rf
+        let fs_res = eval_c(
+            h,
+            "mkdir -p a/b && touch a/b/one.rs a/b/two.txt && cp -r a a_copy && mv a_copy/b/two.txt a_copy/b/moved.txt && find a_copy -type f -name '*.txt'",
+        );
+        assert_eq!(fs_res.exit_code, 0);
+        assert_eq!(fs_res.stdout.trim(), "a_copy/b/moved.txt");
+
+        let ls_res = eval_c(h, "ls -1 a/b");
+        assert_eq!(ls_res.exit_code, 0);
+        assert_eq!(ls_res.stdout, "one.rs\ntwo.txt\n");
+
+        let rm_res = eval_c(h, "rm -rf a_copy && ls a_copy 2>/dev/null");
+        assert_ne!(rm_res.exit_code, 0);
+
+        // head -n, tail -n, export, unset, which, uname, date
+        let text_res = eval_c(
+            h,
+            "printf \"1\n2\n3\n4\n5\n\" > nums.txt && head -n 2 nums.txt && tail -n 2 nums.txt",
+        );
+        assert_eq!(text_res.exit_code, 0);
+        assert_eq!(text_res.stdout, "1\n2\n4\n5\n");
+
+        let env_res = eval_c(
+            h,
+            "export K=v1 && echo '$K' \"$K\" # trailing comment\nunset K && echo \"K=$K\"",
+        );
+        assert_eq!(env_res.exit_code, 0);
+        assert_eq!(env_res.stdout, "$K v1\nK=\n");
+
+        let sys_res = eval_c(
+            h,
+            "which rg git unknown_xyz 2>/dev/null; uname -m; date -u +%Y",
+        );
+        assert_eq!(sys_res.exit_code, 0);
+        assert!(sys_res.stdout.contains("rg: shell built-in command"));
+        assert!(sys_res.stdout.contains("/usr/local/bin/git"));
+        assert!(sys_res.stdout.contains("arm64"));
+
+        // jq array indexing, iteration, keys, length
+        let jq_res = eval_c(
+            h,
+            r#"echo '{"items":[{"id":1},{"id":2}]}' | jq -r '.items | .[] | .id'; echo '{"b":1,"a":2}' | jq -c 'keys'; echo '[10,20,30]' | jq 'length'"#,
+        );
+        assert_eq!(jq_res.exit_code, 0);
+        assert_eq!(jq_res.stdout, "1\n2\n[\"a\",\"b\"]\n3\n");
+
+        // rg -g glob filter & -F fixed string
+        let rg_res = eval_c(h, "echo 'a.b' > a/b/one.rs && rg -F -g '*.rs' 'a.b' a");
+        assert_eq!(rg_res.exit_code, 0);
+        assert!(rg_res.stdout.contains("a/b/one.rs:1:a.b"));
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn sandbox_confinement_protects_outside_and_internal_db() {
+        let tmp = TempDir::new("sandbox");
+        let internal = tmp.path.join("VibeArborInternal.noindex");
+        let db_dir = internal.join("db");
+        let repos_dir = internal.join("repos").join("app");
+        let worktrees_dir = internal.join("worktrees").join("wt1");
+        let tmp_dir = internal.join("tmp");
+        let bun_dir = internal.join("bun");
+
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&repos_dir).unwrap();
+        std::fs::create_dir_all(&worktrees_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::create_dir_all(&bun_dir).unwrap();
+
+        std::fs::write(db_dir.join("ssh-keys.json"), r#"{"secret":"PRIVATE_KEY"}"#).unwrap();
+        std::fs::write(
+            db_dir.join("forge-accounts.json"),
+            r#"{"token":"SECRET_TOKEN"}"#,
+        )
+        .unwrap();
+        std::fs::write(repos_dir.join("README.md"), "VibeArbor repo content\n").unwrap();
+
+        // Derived sandbox root from VibeArborInternal.noindex parent (`tmp.path`),
+        // starting inside `VibeArborInternal.noindex/repos/app`.
+        let h = create_shell(&repos_dir, None, None, ptr::null_mut());
+
+        // 1. Reading/writing inside repos/, worktrees/, tmp/, bun/ works, including non-existent targets.
+        let ok_create = eval_c(
+            h,
+            "touch newfile.txt && echo hello > ../../tmp/note.txt && cat ../../tmp/note.txt",
+        );
+        assert_eq!(ok_create.exit_code, 0);
+        assert_eq!(ok_create.stdout, "hello\n");
+
+        let ok_wt = eval_c(h, "cd ../../worktrees/wt1 && pwd");
+        assert_eq!(ok_wt.exit_code, 0);
+        assert_eq!(ok_wt.cwd, worktrees_dir.to_string_lossy());
+
+        // 2. Escaping above sandbox root is blocked for cd, cat, redirection, touch.
+        let esc_cd = eval_c(h, "cd ../../../..");
+        assert_eq!(esc_cd.exit_code, 1);
+        assert!(esc_cd
+            .stderr
+            .contains("Access denied: path outside VibeArbor sandbox"));
+
+        let esc_cat = eval_c(h, "cat /etc/hosts");
+        assert_eq!(esc_cat.exit_code, 1);
+        assert!(esc_cat
+            .stderr
+            .contains("Access denied: path outside VibeArbor sandbox"));
+
+        let esc_redir = eval_c(h, "echo pwn > ../../../../outside.txt");
+        assert_eq!(esc_redir.exit_code, 1);
+        assert!(esc_redir
+            .stderr
+            .contains("Access denied: path outside VibeArbor sandbox"));
+
+        // 3. Protected internal database directory cannot be deleted, read, or written.
+        let rm_db = eval_c(h, "rm -rf ../../db/ssh-keys.json");
+        assert_eq!(rm_db.exit_code, 1);
+        assert!(rm_db
+            .stderr
+            .contains("Access denied: protected internal database directory"));
+        assert!(db_dir.join("ssh-keys.json").exists());
+
+        let cat_db = eval_c(h, "cat ../../db/forge-accounts.json");
+        assert_eq!(cat_db.exit_code, 1);
+        assert!(cat_db
+            .stderr
+            .contains("Access denied: protected internal database directory"));
+
+        let write_db = eval_c(h, "echo x > ../../db/new.json");
+        assert_eq!(write_db.exit_code, 1);
+        assert!(write_db
+            .stderr
+            .contains("Access denied: protected internal database directory"));
+
+        // 4. `rg` stays inside sandbox and skips `VibeArborInternal.noindex/db` even from root.
+        let rg_escape = eval_c(h, "rg root ../../../..");
+        assert_eq!(rg_escape.exit_code, 2);
+        assert!(rg_escape
+            .stderr
+            .contains("Access denied: path outside VibeArbor sandbox"));
+
+        let rg_from_root = eval_c(h, "cd ../../.. && rg PRIVATE_KEY");
+        assert_eq!(rg_from_root.exit_code, 1);
+        assert_eq!(rg_from_root.stdout, "");
+
+        unsafe { vibearbor_shell_destroy(h) };
+
+        // 5. Explicit VIBEARBOR_SANDBOX_ROOT confines `cd ..` to that exact directory.
+        let env_json = format!(
+            r#"{{"VIBEARBOR_SANDBOX_ROOT":"{}"}}"#,
+            repos_dir.to_string_lossy()
+        );
+        let h_explicit = create_shell(&repos_dir, Some(&env_json), None, ptr::null_mut());
+        let cd_up = eval_c(h_explicit, "cd ..");
+        assert_eq!(cd_up.exit_code, 1);
+        assert!(cd_up
+            .stderr
+            .contains("Access denied: path outside VibeArbor sandbox"));
+        unsafe { vibearbor_shell_destroy(h_explicit) };
+
+        // 6. vibearbor_shell_alloc_string null-safety & manual free round-trip.
+        assert!(unsafe { vibearbor_shell_alloc_string(ptr::null()) }.is_null());
+        let sample = CString::new("allocated-via-ffi").unwrap();
+        let alloc_ptr = unsafe { vibearbor_shell_alloc_string(sample.as_ptr()) };
+        assert!(!alloc_ptr.is_null());
+        assert_eq!(
+            unsafe { CStr::from_ptr(alloc_ptr) }.to_str().unwrap(),
+            "allocated-via-ffi"
+        );
+        unsafe { vibearbor_shell_free_string(alloc_ptr) };
+    }
+}

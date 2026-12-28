@@ -8,13 +8,20 @@ extension AppExtensionPoint {
         Scope(restriction: .application)
         UserInterface(false)
     }
+
+    @Definition
+    static var gitWorker: AppExtensionPoint {
+        Name("git-worker")
+        Scope(restriction: .application)
+        UserInterface(false)
+    }
 }
 
 @main
 struct VibeArborApp: App {
     var body: some Scene {
         WindowGroup {
-            M0SpikeDashboardView()
+            RootIDEView()
         }
     }
 }

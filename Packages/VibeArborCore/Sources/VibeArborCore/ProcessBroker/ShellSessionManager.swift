@@ -1,0 +1,195 @@
+import Foundation
+import VibeArborContracts
+
+/// Bridge implemented by `NativeShellRuntimeBridge` (using `VibeArborShellFFI`) or mocked in unit tests.
+public protocol ShellRuntimeBridge: Sendable {
+    func eval(_ commandLine: String) async -> ShellExecutionResult
+    func interrupt() async
+    func version() async -> String
+}
+
+/// Routes external shell invocations (`git`, `bun`, `varbor`/`paradev`/`superset`, `ssh-keygen`, `ssh`)
+/// out of the embedded Rust shell into their respective handlers.
+public protocol ExternalCommandRouting: Sendable {
+    func executeExternalCommand(
+        argv: [String],
+        cwd: String,
+        stdin: String?
+    ) async -> (exitCode: Int32, stdout: String, stderr: String)
+}
+
+/// Per-tab shell session state tracked by `ShellSessionManager`.
+public struct ShellSessionState: Sendable, Equatable, Identifiable {
+    public let id: UUID
+    public var title: String
+    public var cwd: String
+    public var env: [String: String]
+    public var history: [String]
+
+    public init(
+        id: UUID = UUID(),
+        title: String,
+        cwd: String,
+        env: [String: String] = [:],
+        history: [String] = []
+    ) {
+        self.id = id
+        self.title = title
+        self.cwd = cwd
+        self.env = env
+        self.history = history
+    }
+}
+
+/// Coordinates multi-session terminal state (`cwd`, `env`, command history) and external command routing.
+public actor ShellSessionManager {
+    private var sessions: [UUID: ShellSessionState] = [:]
+    private var sessionOrder: [UUID] = []
+    private var bridges: [UUID: ShellRuntimeBridge] = [:]
+
+    public init() {}
+
+    @discardableResult
+    public func createSession(
+        title: String,
+        initialCwd: String,
+        env: [String: String] = [:],
+        bridge: ShellRuntimeBridge? = nil
+    ) -> ShellSessionState {
+        let session = ShellSessionState(title: title, cwd: initialCwd, env: env)
+        sessions[session.id] = session
+        sessionOrder.append(session.id)
+        if let bridge {
+            bridges[session.id] = bridge
+        }
+        return session
+    }
+
+    public func attachBridge(_ bridge: ShellRuntimeBridge, for sessionID: UUID) {
+        bridges[sessionID] = bridge
+    }
+
+    public func session(for id: UUID) -> ShellSessionState? {
+        sessions[id]
+    }
+
+    public func listSessions() -> [TerminalSessionSummary] {
+        sessionOrder.compactMap { id in
+            guard let session = sessions[id] else { return nil }
+            return TerminalSessionSummary(id: session.id, title: session.title, cwd: session.cwd)
+        }
+    }
+
+    public func closeSession(id: UUID) {
+        sessions.removeValue(forKey: id)
+        bridges.removeValue(forKey: id)
+        sessionOrder.removeAll { $0 == id }
+    }
+
+    public func updateEnvironment(_ env: [String: String], for sessionID: UUID) {
+        sessions[sessionID]?.env = env
+    }
+
+    /// Evaluates `commandLine` inside the session's `ShellRuntimeBridge`, updating `cwd` and command history.
+    public func evaluate(commandLine: String, in sessionID: UUID) async -> ShellExecutionResult {
+        guard var session = sessions[sessionID] else {
+            return ShellExecutionResult(
+                exitCode: 1,
+                stdout: "",
+                stderr: "Unknown shell session \(sessionID.uuidString)\n",
+                updatedCwd: "/"
+            )
+        }
+
+        let trimmed = commandLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            session.history.append(commandLine)
+            sessions[sessionID] = session
+        }
+
+        guard let bridge = bridges[sessionID] else {
+            return ShellExecutionResult(
+                exitCode: 127,
+                stdout: "",
+                stderr: "No shell runtime bridge attached for session '\(session.title)'.\n",
+                updatedCwd: session.cwd
+            )
+        }
+
+        let result = await bridge.eval(commandLine)
+        if var updated = sessions[sessionID], !result.updatedCwd.isEmpty {
+            updated.cwd = result.updatedCwd
+            sessions[sessionID] = updated
+        }
+        return result
+    }
+
+    public func interrupt(sessionID: UUID) async {
+        await bridges[sessionID]?.interrupt()
+    }
+}
+
+/// Reusable Swift router connecting external shell commands (`varbor`/`paradev`/`superset`, `git`, `bun`, `ssh-keygen`, `ssh`)
+/// to their iPadOS native/worker implementations.
+public struct CompositeExternalCommandRouter: ExternalCommandRouting {
+    public typealias CommandHandler = @Sendable (_ argv: [String], _ cwd: String, _ stdin: String?) async -> (exitCode: Int32, stdout: String, stderr: String)
+
+    private let internalCLIRouter: InternalCLIRouter
+    private let gitHandler: CommandHandler
+    private let bunHandler: CommandHandler
+    private let sshKeygenHandler: CommandHandler
+
+    public init(
+        internalCLIRouter: InternalCLIRouter = InternalCLIRouter(),
+        gitHandler: @escaping CommandHandler = { argv, _, _ in
+            (127, "", "git worker unavailable for command: git \(argv.joined(separator: " "))\n")
+        },
+        bunHandler: @escaping CommandHandler = { argv, _, _ in
+            (127, "", "bun worker unavailable for command: bun \(argv.joined(separator: " "))\n")
+        },
+        sshKeygenHandler: @escaping CommandHandler = { _, _, _ in
+            (0, "Use VibeArbor Settings > SSH Keys to generate and manage Keychain-backed SSH keys.\n", "")
+        }
+    ) {
+        self.internalCLIRouter = internalCLIRouter
+        self.gitHandler = gitHandler
+        self.bunHandler = bunHandler
+        self.sshKeygenHandler = sshKeygenHandler
+    }
+
+    public func executeExternalCommand(
+        argv: [String],
+        cwd: String,
+        stdin: String?
+    ) async -> (exitCode: Int32, stdout: String, stderr: String) {
+        guard let command = argv.first?.lowercased(), !command.isEmpty else {
+            return (127, "", "Empty external command.\n")
+        }
+
+        if InternalCLIRouter.handlesCommand(command) {
+            let result = await internalCLIRouter.execute(argv: argv, cwd: cwd)
+            return (result.exitCode, result.stdout, result.stderr)
+        }
+
+        switch command {
+        case "git":
+            return await gitHandler(Array(argv.dropFirst()), cwd, stdin)
+        case "bun", "bunx":
+            return await bunHandler(Array(argv.dropFirst()), cwd, stdin)
+        case "ssh-keygen":
+            return await sshKeygenHandler(Array(argv.dropFirst()), cwd, stdin)
+        case "ssh":
+            return (
+                1,
+                "",
+                "Interactive remote SSH login is unsupported in embedded shell; use `git` with Keychain SSH keys or Settings > SSH Keys.\n"
+            )
+        default:
+            return (
+                127,
+                "",
+                "\(command): command not available in sandboxed iPadOS shell (supported external tools: git, bun, varbor, paradev, superset, ssh-keygen).\n"
+            )
+        }
+    }
+}
