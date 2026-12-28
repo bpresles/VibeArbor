@@ -254,6 +254,7 @@ struct RootIDEView: View {
                 || launchArgs.contains("--auto-m5-smoke")
                 || launchArgs.contains("--auto-m6-smoke")
                 || launchArgs.contains("--auto-m7-smoke")
+                || launchArgs.contains("--auto-m8-smoke")
             if !isAutomatedSmoke && !launchArgs.contains("--debug-force-readonly") && entitlementGate.isReadOnly {
                 entitlementGate.setDebugOverrideStatus(.lifetimeUnlocked)
             }
@@ -272,6 +273,7 @@ struct RootIDEView: View {
             await runAutoM5SmokeIfRequested()
             await runAutoM6SmokeIfRequested()
             await runAutoM7SmokeIfRequested()
+            await runAutoM8SmokeIfRequested()
             if launchArgs.contains("--debug-open-omp-tui") {
                 selectedSection = .agent
                 acpOrchestrator.mode = .terminalTUI
@@ -5044,6 +5046,34 @@ struct RootIDEView: View {
             }
         )
         await M7SmokeRunner.runIfRequested(context: context)
+        #endif
+    }
+
+    // MARK: - M8 Automated Simulator Smoke Hook
+
+    private func runAutoM8SmokeIfRequested() async {
+        #if os(iOS)
+        let context = M8SmokeContext(
+            appGroupContainer: appGroupContainer,
+            entitlementGate: entitlementGate,
+            bunWorkerHost: bunWorkerHost,
+            browserBridge: browserBridge,
+            activeWorkspaceID: activeWorkspaceID,
+            primaryBrowserPaneID: primaryBrowserPaneID,
+            executeExternalCommand: { argv, cwd in
+                guard let router = externalCommandRouter else {
+                    return (1, "", "External command router is not initialized.\n")
+                }
+                return await router.executeExternalCommand(argv: argv, cwd: cwd, stdin: nil)
+            },
+            setSelectedSection: { destination in
+                selectedSection = destination
+            },
+            setActiveSmokeStatus: { status in
+                activeSmokeStatus = status
+            }
+        )
+        await M8SmokeRunner.runIfRequested(context: context)
         #endif
     }
 

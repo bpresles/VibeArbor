@@ -22,6 +22,7 @@ enum NodeBuiltins {
         "node:util", "util",
         "node:assert", "assert", "node:assert/strict", "assert/strict",
         "node:module", "module",
+        "node:child_process", "child_process",
     ]
 
     static func install(on context: JSContext, session: JSSession) {
@@ -787,19 +788,52 @@ enum NodeBuiltins {
 
         let registerServe: @convention(block) (UInt16, String, JSValue) -> Any = { [weak session] port, hostname, fetchFn in
             guard let session else { return NSNull() }
+            final class PortBox: @unchecked Sendable {
+                private let lock = NSLock()
+                var port: UInt16
+                init(_ port: UInt16) { self.port = port }
+                func set(_ value: UInt16) { lock.withLock { port = value } }
+                func get() -> UInt16 { lock.withLock { port } }
+            }
+
             let effectiveHost = hostname.isEmpty ? "127.0.0.1" : hostname
             let id = session.nextServeID
             session.nextServeID += 1
             session.serveHandlers[id] = fetchFn
+            let initialPort = port == 0 ? UInt16(3000) : port
+            let portBox = PortBox(initialPort)
+            session.serveEndpoints[id] = (effectiveHost, initialPort)
+            if session.onServeRequest != nil {
+                session.eventLoop.setActiveServeCountOnWorkerThread(session.serveHandlers.count)
+            }
 
-            let registration = BunServeRegistration(port: port, hostname: effectiveHost)
+            let registration = BunServeRegistration(
+                serverID: id,
+                port: port,
+                hostname: effectiveHost,
+                cwd: session.cwd,
+                dispatchRequest: { [weak session] request in
+                    session?.dispatchServeRequest(serverID: id, request: request)
+                },
+                stopSession: { [weak session] in
+                    session?.stopServeServer(serverID: id)
+                },
+                setBoundPort: { boundPort in
+                    portBox.set(boundPort)
+                }
+            )
             if let bridgeErr = session.onServeRequest?(registration) {
                 session.serveHandlers.removeValue(forKey: id)
+                session.serveEndpoints.removeValue(forKey: id)
+                if session.onServeRequest != nil {
+                    session.eventLoop.setActiveServeCountOnWorkerThread(session.serveHandlers.count)
+                }
                 session.throwJS(bridgeErr)
                 return NSNull()
             }
 
-            let resolvedPort = port == 0 ? UInt16(3000) : port
+            let resolvedPort = portBox.get()
+            session.serveEndpoints[id] = (effectiveHost, resolvedPort)
             return [
                 "id": id,
                 "port": Int(resolvedPort),
@@ -809,15 +843,48 @@ enum NodeBuiltins {
             ]
         }
 
+        let updateServe: @convention(block) (Int, JSValue) -> Void = { [weak session] id, fetchFn in
+            guard let session else { return }
+            if session.serveHandlers[id] != nil {
+                session.serveHandlers[id] = fetchFn
+            }
+        }
+
         let unregisterServe: @convention(block) (Int) -> Void = { [weak session] id in
-            session?.serveHandlers.removeValue(forKey: id)
+            guard let session else { return }
+            let removed = session.serveHandlers.removeValue(forKey: id) != nil
+            session.serveEndpoints.removeValue(forKey: id)
+            if session.onServeRequest != nil {
+                session.eventLoop.setActiveServeCountOnWorkerThread(session.serveHandlers.count)
+            }
+            if removed {
+                session.onServeStop?(id)
+            }
+        }
+
+        let serveComplete: @convention(block) (Int, Int, String, JSValue, JSValue) -> Void = { [weak session, weak context] reqID, status, headersJSON, textVal, bytesVal in
+            guard let session else { return }
+            var bodyBytes: Data?
+            if let ctx = context, !bytesVal.isNull && !bytesVal.isUndefined {
+                bodyBytes = JSEventLoop.extractBytes(from: bytesVal, in: ctx)
+            }
+            let textBody: String? = (!textVal.isNull && !textVal.isUndefined) ? textVal.toString() : nil
+            session.completeServeRequest(
+                reqID: reqID,
+                status: status,
+                headersJSON: headersJSON,
+                textBody: textBody,
+                bodyBytes: bodyBytes
+            )
         }
 
         context.setObject(globMatch, forKeyedSubscript: "__vaGlobMatch" as NSString)
         context.setObject(globScan, forKeyedSubscript: "__vaGlobScan" as NSString)
         context.setObject(bunHash, forKeyedSubscript: "__vaBunHash" as NSString)
         context.setObject(registerServe, forKeyedSubscript: "__vaRegisterServe" as NSString)
+        context.setObject(updateServe, forKeyedSubscript: "__vaUpdateServe" as NSString)
         context.setObject(unregisterServe, forKeyedSubscript: "__vaUnregisterServe" as NSString)
+        context.setObject(serveComplete, forKeyedSubscript: "__vaServeComplete" as NSString)
     }
 
     private static func extractData(from val: JSValue, in ctx: JSContext) -> Data {
@@ -1771,6 +1838,7 @@ enum NodeBuiltins {
                     if (nextOpts && typeof nextOpts.fetch === "function") {
                         options.fetch = nextOpts.fetch;
                         server.fetch = nextOpts.fetch;
+                        __vaUpdateServe(info.id, nextOpts.fetch);
                     }
                 },
                 stop: function() {
@@ -1778,8 +1846,116 @@ enum NodeBuiltins {
                 }
             };
             return server;
+        },
+        spawn: function(cmd) {
+            throw __vaUnsupportedSubprocessError(cmd);
+        },
+        spawnSync: function(cmd) {
+            throw __vaUnsupportedSubprocessError(cmd);
         }
     };
+
+    function __vaUnsupportedSubprocessError(cmdOrArgv) {
+        var rawHead = Array.isArray(cmdOrArgv) ? String(cmdOrArgv[0] || "") : String(cmdOrArgv || "");
+        var tokens = rawHead.trim().split(/\\s+/);
+        var bin = (tokens[0] || "").split("/").pop().toLowerCase();
+        if (bin === "remotion" || bin === "ffmpeg" || bin === "playwright" || bin === "docker" || bin === "docker-compose" || bin === "chromium" || bin === "puppeteer") {
+            return new Error("'" + bin + "' requires desktop native binaries, headless browsers, or containers and is outside the iPadOS sandbox runtime scope.");
+        }
+        return new Error("Subprocess execution ('" + (bin || rawHead) + "') is not permitted inside the iPadOS sandbox runtime scope (App Store Guideline 2.5.2).");
+    }
+
+    var __vaChildProcessModule = {
+        spawn: function(cmd) { throw __vaUnsupportedSubprocessError(cmd); },
+        spawnSync: function(cmd) { throw __vaUnsupportedSubprocessError(cmd); },
+        exec: function(cmd) { throw __vaUnsupportedSubprocessError(cmd); },
+        execSync: function(cmd) { throw __vaUnsupportedSubprocessError(cmd); },
+        execFile: function(file) { throw __vaUnsupportedSubprocessError(file); },
+        execFileSync: function(file) { throw __vaUnsupportedSubprocessError(file); },
+        fork: function(modulePath) { throw __vaUnsupportedSubprocessError(modulePath); }
+    };
+
+    function __vaInvokeServeHandler(handler, reqID, method, url, headerPairs, bodyBytes) {
+        try {
+            var init = { method: method, headers: headerPairs };
+            if (method !== "GET" && method !== "HEAD" && bodyBytes && bodyBytes.length > 0) {
+                init.body = bodyBytes;
+            }
+            var req = new Request(url, init);
+            Promise.resolve(handler(req)).then(function(resp) {
+                if (!resp || typeof resp !== "object") {
+                    __vaServeComplete(
+                        reqID,
+                        200,
+                        JSON.stringify({ "Content-Type": "text/plain; charset=utf-8" }),
+                        resp === undefined || resp === null ? "" : String(resp),
+                        null
+                    );
+                    return;
+                }
+                var status = typeof resp.status === "number" ? resp.status : 200;
+                var hdrs = {};
+                if (resp.headers && typeof resp.headers.forEach === "function") {
+                    resp.headers.forEach(function(v, k) { hdrs[String(k)] = String(v); });
+                } else if (resp.headers && typeof resp.headers === "object") {
+                    var keys = Object.keys(resp.headers);
+                    for (var i = 0; i < keys.length; i++) {
+                        hdrs[keys[i]] = String(resp.headers[keys[i]]);
+                    }
+                }
+                var hdrsJSON = JSON.stringify(hdrs);
+                if (typeof resp.arrayBuffer === "function") {
+                    Promise.resolve(resp.arrayBuffer()).then(function(ab) {
+                        __vaServeComplete(reqID, status, hdrsJSON, null, new Uint8Array(ab));
+                    }, function(err) {
+                        __vaServeComplete(
+                            reqID,
+                            500,
+                            JSON.stringify({ "Content-Type": "application/json; charset=utf-8" }),
+                            JSON.stringify({ error: String(err && err.message ? err.message : err) }),
+                            null
+                        );
+                    });
+                } else if (typeof resp.text === "function") {
+                    Promise.resolve(resp.text()).then(function(txt) {
+                        __vaServeComplete(reqID, status, hdrsJSON, String(txt), null);
+                    }, function(err) {
+                        __vaServeComplete(
+                            reqID,
+                            500,
+                            JSON.stringify({ "Content-Type": "application/json; charset=utf-8" }),
+                            JSON.stringify({ error: String(err && err.message ? err.message : err) }),
+                            null
+                        );
+                    });
+                } else {
+                    var rawBody = resp._bodyBytes ? resp._bodyBytes : (resp.body !== undefined && resp.body !== null ? String(resp.body) : "");
+                    if (rawBody instanceof Uint8Array) {
+                        __vaServeComplete(reqID, status, hdrsJSON, null, rawBody);
+                    } else {
+                        __vaServeComplete(reqID, status, hdrsJSON, String(rawBody), null);
+                    }
+                }
+            }, function(err) {
+                __vaServeComplete(
+                    reqID,
+                    500,
+                    JSON.stringify({ "Content-Type": "application/json; charset=utf-8" }),
+                    JSON.stringify({ error: String(err && err.message ? err.message : err) }),
+                    null
+                );
+            });
+        } catch (err) {
+            __vaServeComplete(
+                reqID,
+                500,
+                JSON.stringify({ "Content-Type": "application/json; charset=utf-8" }),
+                JSON.stringify({ error: String(err && err.message ? err.message : err) }),
+                null
+            );
+        }
+    }
+    globalThis.__vaInvokeServeHandler = __vaInvokeServeHandler;
 
     function __vaGetBuiltinModule(specifier) {
         switch (specifier) {
@@ -1835,6 +2011,9 @@ enum NodeBuiltins {
                         return __vaCreateRequireHook(String(filename));
                     }
                 };
+            case "node:child_process":
+            case "child_process":
+                return __vaChildProcessModule;
             default:
                 return undefined;
         }

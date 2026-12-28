@@ -25,6 +25,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
     public let archiveExtractor: any PackageArchiveExtracting
     public let urlSession: URLSession
     public let onServeRequest: (@Sendable (BunServeRegistration) -> String?)?
+    public let onServeStop: (@Sendable (Int) -> Void)?
     public let onStartDevServer: (@Sendable (DevServerLaunchRequest) async -> DevServerLaunchResult)?
     public let onShellStep: (@Sendable (String, String, [String: String]) async -> JSExecutionResult)?
 
@@ -33,6 +34,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         archiveExtractor: any PackageArchiveExtracting = NoOpPackageArchiveExtractor(),
         urlSession: URLSession = NpmInstaller.makeDefaultURLSession(),
         onServeRequest: (@Sendable (BunServeRegistration) -> String?)? = nil,
+        onServeStop: (@Sendable (Int) -> Void)? = nil,
         onStartDevServer: (@Sendable (DevServerLaunchRequest) async -> DevServerLaunchResult)? = nil,
         onShellStep: (@Sendable (String, String, [String: String]) async -> JSExecutionResult)? = nil
     ) {
@@ -40,6 +42,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         self.archiveExtractor = archiveExtractor
         self.urlSession = urlSession
         self.onServeRequest = onServeRequest
+        self.onServeStop = onServeStop
         self.onStartDevServer = onStartDevServer
         self.onShellStep = onShellStep
     }
@@ -297,7 +300,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             }
             return .syncResult(runCheck(path: target, cwd: effectiveCwd, sandbox: sandbox))
         case "tsc":
-            return .syncResult(runTsc(args: Array(args.dropFirst()), cwd: effectiveCwd, sandbox: sandbox))
+            return .syncResult(runTsc(args: Array(args.dropFirst()), cwd: effectiveCwd, env: env, sandbox: sandbox))
         case "vite":
             let viteArgs = Array(args.dropFirst())
             if viteArgs.contains("--version") || viteArgs.contains("-v") {
@@ -586,7 +589,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                 sandbox: sandbox,
                 urlSession: urlSession,
                 moduleCompiler: moduleCompiler,
-                onServeRequest: onServeRequest
+                onServeRequest: onServeRequest,
+                onServeStop: onServeStop
             ) else {
                 return JSExecutionResult(exitCode: 1, stdout: "", stderr: "error: failed to create JSContext\n")
             }
@@ -632,7 +636,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                 sandbox: sandbox,
                 urlSession: urlSession,
                 moduleCompiler: moduleCompiler,
-                onServeRequest: onServeRequest
+                onServeRequest: onServeRequest,
+                onServeStop: onServeStop
             ) else {
                 return JSExecutionResult(exitCode: 1, stdout: "", stderr: "error: failed to create JSContext\n")
             }
@@ -673,7 +678,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             return JSExecutionResult(exitCode: 1, stdout: snap.stdout, stderr: "\(snap.stderr)\(error)\n")
         }
 
-        let outcome = session.drainUntilIdle(timeout: Self.defaultScriptTimeoutSeconds, cancelCheck: cancelCheck)
+        let drainTimeout = session.hasActiveServeBridge ? TimeInterval.infinity : Self.defaultScriptTimeoutSeconds
+        let outcome = session.drainUntilIdle(timeout: drainTimeout, cancelCheck: cancelCheck)
         let snap = session.snapshotOutput()
 
         if let code = session.exitCode {
@@ -738,7 +744,15 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         }
     }
 
-    private func runTsc(args: [String], cwd: String, sandbox: SandboxPolicy) -> JSExecutionResult {
+    private func runTsc(args: [String], cwd: String, env: [String: String], sandbox: SandboxPolicy) -> JSExecutionResult {
+        if TypeScriptCheckerRunner.findTypeScriptLibrary(from: cwd, sandbox: sandbox) != nil {
+            return TypeScriptCheckerRunner.run(
+                args: args,
+                cwd: cwd,
+                env: env,
+                sandbox: sandbox
+            )
+        }
         if args.contains("--version") || args.contains("-v") {
             return JSExecutionResult(exitCode: 0, stdout: "Version 5.x (VibeArbor OXC Check)\n", stderr: "")
         }

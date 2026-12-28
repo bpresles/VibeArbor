@@ -100,6 +100,8 @@ final class DevServerCoordinator: @unchecked Sendable {
     private var trackedCSSURLs: [String: String] = [:] // canonical fsPath -> urlPath
     private var _onStatusChanged: (@Sendable (DevServerStatus) -> Void)?
     private var _bunServeHandler: (@Sendable (DynamicHTTPRequest) -> DynamicHTTPResponse?)?
+    private var _activeBunServeServerID: Int?
+    private var _activeBunServeStop: (@Sendable () -> Void)?
 
     private let logLock = NSLock()
     private var logRingBuffer: [String] = []
@@ -377,6 +379,143 @@ final class DevServerCoordinator: @unchecked Sendable {
         )
     }
 
+    /// Starts the Rust HTTP server in `"bun_serve"` mode forwarding every HTTP request to `Bun.serve`'s JS `fetch(Request)`.
+    func startBunServe(registration: BunServeRegistration) -> String? {
+        let outcome: (status: DevServerStatus, error: String?) = lifecycleLock.withLock {
+            stopServerLocked(emitUpdate: false)
+
+            let rawRoot = registration.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+            let candidateRoot = rawRoot.isEmpty ? FileManager.default.temporaryDirectory.path : rawRoot
+            let normalizedRoot = Self.canonicalizePath(candidateRoot)
+            var isDir: ObjCBool = false
+            let effectiveRoot: String
+            if FileManager.default.fileExists(atPath: normalizedRoot, isDirectory: &isDir), isDir.boolValue {
+                effectiveRoot = normalizedRoot
+            } else {
+                effectiveRoot = Self.canonicalizePath(FileManager.default.temporaryDirectory.path)
+            }
+
+            let trimmedHost = registration.hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+            let allowLAN = (trimmedHost == "0.0.0.0" || trimmedHost == "::" || trimmedHost == "[::]")
+
+            let rustConfig: [String: Any] = [
+                "mode": "bun_serve",
+                "port": Int(registration.port),
+                "allowLan": allowLAN,
+                "rootDir": effectiveRoot,
+                "publicDir": (effectiveRoot as NSString).appendingPathComponent("public"),
+                "outDir": ((effectiveRoot as NSString).appendingPathComponent("node_modules") as NSString)
+                    .appendingPathComponent(".vibearbor/deps"),
+                "workspaceRoots": [effectiveRoot],
+                "watch": false,
+            ]
+
+            guard let cfgData = try? JSONSerialization.data(withJSONObject: rustConfig, options: [.withoutEscapingSlashes]),
+                  let cfgJSON = String(data: cfgData, encoding: .utf8)
+            else {
+                let errMsg = "Failed to serialize bun_serve configuration JSON."
+                let errStatus = makeErrorStatus(allowLAN: allowLAN, rootPath: effectiveRoot, message: errMsg)
+                setStatus(errStatus)
+                return (errStatus, errMsg)
+            }
+
+            let ctxBox = CallbackContextBox(coordinator: self)
+            let retained = Unmanaged.passRetained(ctxBox)
+            retainedCallbackBox = retained
+
+            let serverState = ActiveServerState(
+                rootPath: effectiveRoot,
+                workspaceRoots: [effectiveRoot],
+                proxyRules: [],
+                serverEnv: [:],
+                allowLAN: allowLAN,
+                port: registration.port
+            )
+
+            stateLock.withLock {
+                activeServer = serverState
+                trackedCSSURLs.removeAll()
+                _activeBunServeServerID = registration.serverID
+                _activeBunServeStop = registration.stopSession
+                _bunServeHandler = { request in
+                    let payload = BunServeRequestPayload(
+                        method: request.method,
+                        path: request.path,
+                        query: request.query,
+                        headers: request.headers,
+                        body: request.body
+                    )
+                    guard let resp = registration.dispatchRequest(payload) else {
+                        return DynamicHTTPResponse.json(["error": "Bun.serve handler is not active"], status: 503)
+                    }
+                    return DynamicHTTPResponse(
+                        status: resp.status,
+                        headers: resp.headers,
+                        body: resp.body
+                    )
+                }
+            }
+
+            let startOutcome = ffiAdapter.startDevServer(
+                configJSON: cfgJSON,
+                dynamicCallback: Self.devServerDynamicCallback,
+                contextPointer: retained.toOpaque()
+            )
+
+            guard startOutcome.error == nil, startOutcome.boundPort > 0 else {
+                ffiAdapter.stopHTTPServer()
+                retainedCallbackBox?.release()
+                retainedCallbackBox = nil
+                stateLock.withLock {
+                    activeServer = nil
+                    _bunServeHandler = nil
+                    _activeBunServeServerID = nil
+                    _activeBunServeStop = nil
+                }
+                let message = startOutcome.error ?? "Failed to start Bun.serve HTTP server."
+                let errStatus = makeErrorStatus(allowLAN: allowLAN, rootPath: effectiveRoot, message: message)
+                setStatus(errStatus)
+                appendLog("Bun.serve failed: \(message)")
+                return (errStatus, message)
+            }
+
+            let boundPort = startOutcome.boundPort
+            registration.setBoundPort(boundPort)
+            stateLock.withLock {
+                activeServer = ActiveServerState(
+                    rootPath: effectiveRoot,
+                    workspaceRoots: [effectiveRoot],
+                    proxyRules: [],
+                    serverEnv: [:],
+                    allowLAN: allowLAN,
+                    port: boundPort
+                )
+            }
+
+            let runningStatus = makeRunningStatus(
+                port: boundPort,
+                allowLAN: allowLAN,
+                rootPath: effectiveRoot
+            )
+            setStatus(runningStatus)
+            appendLog("Bun.serve listening on \(runningStatus.urlString ?? "http://127.0.0.1:\(boundPort)") (root: \(effectiveRoot))")
+            return (runningStatus, nil)
+        }
+
+        emitStatus(outcome.status)
+        return outcome.error
+    }
+
+    func stopBunServeIfMatching(serverID: Int) {
+        let shouldStop = stateLock.withLock {
+            _activeBunServeServerID == serverID
+        }
+        guard shouldStop else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.stop()
+        }
+    }
+
     /// Preserves the M0 lightweight loopback server for `M0SpikeDashboardView` when running outside a Vite project.
     @discardableResult
     func startLoopbackServer(
@@ -430,6 +569,16 @@ final class DevServerCoordinator: @unchecked Sendable {
 
     @discardableResult
     private func stopServerLocked(emitUpdate: Bool) -> DevServerStatus {
+        let bunServeStop = stateLock.withLock { () -> (@Sendable () -> Void)? in
+            let stopFn = _activeBunServeStop
+            _bunServeHandler = nil
+            _activeBunServeServerID = nil
+            _activeBunServeStop = nil
+            return stopFn
+        }
+        // Wake any in-flight `Bun.serve` request waiters before joining Rust HTTP worker threads.
+        bunServeStop?()
+
         ffiAdapter.stopHTTPServer()
         // All Rust HTTP worker and stat-poll watcher threads have been joined before releasing `cb_ctx`.
         retainedCallbackBox?.release()

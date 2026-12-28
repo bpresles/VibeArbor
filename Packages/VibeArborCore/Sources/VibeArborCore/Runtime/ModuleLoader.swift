@@ -155,7 +155,11 @@ final class ModuleLoader {
         do {
             canonicalPath = try resolveSpecifier(specifier, fromFile: fromFile)
         } catch {
-            session.throwJS(error.localizedDescription)
+            if let scopeMessage = Self.unsupportedDesktopPackageMessage(for: specifier) {
+                session.throwJS(scopeMessage)
+            } else {
+                session.throwJS(error.localizedDescription)
+            }
             return JSValue(undefinedIn: ctx)
         }
 
@@ -770,6 +774,23 @@ final class ModuleLoader {
         };
     }
     """
+
+    private static func unsupportedDesktopPackageMessage(for specifier: String) -> String? {
+        let lower = specifier.lowercased()
+        if lower == "remotion" || lower.hasPrefix("@remotion/") {
+            return "'\(specifier)' requires desktop native Remotion/FFmpeg binaries and is outside the iPadOS sandbox runtime scope."
+        }
+        if lower == "ffmpeg" || lower == "ffmpeg-static" || lower == "fluent-ffmpeg" || lower == "@ffmpeg-installer/ffmpeg" {
+            return "'\(specifier)' requires desktop native ffmpeg binaries and is outside the iPadOS sandbox runtime scope."
+        }
+        if lower == "playwright" || lower == "@playwright/test" || lower == "playwright-core" || lower == "puppeteer" {
+            return "'\(specifier)' requires headless desktop browsers and is outside the iPadOS sandbox runtime scope."
+        }
+        if lower == "docker" || lower == "dockerode" {
+            return "'\(specifier)' requires Docker daemon / containers and is outside the iPadOS sandbox runtime scope."
+        }
+        return nil
+    }
 }
 
 enum ModuleResolutionError: Error, LocalizedError, Sendable {

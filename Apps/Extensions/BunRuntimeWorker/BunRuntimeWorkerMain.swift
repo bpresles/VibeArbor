@@ -60,6 +60,12 @@ final class BunWorkerXPCService: NSObject, BunWorkerXPCProtocol, @unchecked Send
         self.jsRuntime = VibeArborJSRuntime(
             moduleCompiler: adapter,
             archiveExtractor: adapter,
+            onServeRequest: { registration in
+                devCoordinator.startBunServe(registration: registration)
+            },
+            onServeStop: { serverID in
+                devCoordinator.stopBunServeIfMatching(serverID: serverID)
+            },
             onStartDevServer: { request in
                 await devCoordinator.start(request: request)
             }

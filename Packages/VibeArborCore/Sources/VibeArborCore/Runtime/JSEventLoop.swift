@@ -157,6 +157,7 @@ final class JSEventLoop: @unchecked Sendable {
     private var nextTimerID = 1
     private var nextFetchID = 1
     private var pendingAsyncCount = 0
+    private var activeServeCount = 0
     private var stopped = false
 
     init(urlSession: URLSession, cancelFlag: JSCancelFlag = JSCancelFlag()) {
@@ -189,6 +190,7 @@ final class JSEventLoop: @unchecked Sendable {
             self.timers.removeAll()
             self.immediates.removeAll()
             self.pendingAsyncCount = 0
+            self.activeServeCount = 0
             self.context = nil
             self.session = nil
         }
@@ -201,11 +203,15 @@ final class JSEventLoop: @unchecked Sendable {
         workerThread.performSync(body)
     }
 
-    func enqueueAsync(_ body: @escaping @Sendable () -> Void) {
-        workerThread.enqueue {
+    @discardableResult
+    func enqueueAsync(_ body: @escaping @Sendable () -> Void) -> Bool {
+        let enqueued = workerThread.enqueue {
             body()
         }
-        signalWakeup()
+        if enqueued {
+            signalWakeup()
+        }
+        return enqueued
     }
 
     func incrementPendingAsync() {
@@ -219,6 +225,12 @@ final class JSEventLoop: @unchecked Sendable {
         performSync {
             self.pendingAsyncCount = max(0, self.pendingAsyncCount - 1)
         }
+        signalWakeup()
+    }
+
+    /// Updates the active `Bun.serve` count (must be called on or dispatched to the worker thread).
+    func setActiveServeCountOnWorkerThread(_ count: Int) {
+        activeServeCount = max(0, count)
         signalWakeup()
     }
 
@@ -280,8 +292,10 @@ final class JSEventLoop: @unchecked Sendable {
         cancelCheck: (@Sendable () -> Bool)? = nil,
         until stopCondition: (@Sendable () -> Bool)? = nil
     ) -> JSEventLoopDrainOutcome {
-        let timeoutNs = UInt64(max(0.01, timeout) * 1_000_000_000)
-        let deadlineNs = Self.monotonicNowNs() &+ timeoutNs
+        let isInfinite = !timeout.isFinite
+        let deadlineNs: UInt64 = isInfinite
+            ? UInt64.max
+            : (Self.monotonicNowNs() &+ UInt64(max(0.01, timeout) * 1_000_000_000))
 
         while true {
             if cancelFlag.isCancelled || (cancelCheck?() == true) {
@@ -385,12 +399,12 @@ final class JSEventLoop: @unchecked Sendable {
                 }
 
                 let hasRefTimers = self.timers.values.contains(where: { $0.isRef })
-                if !hasRefTimers && self.pendingAsyncCount == 0 {
+                if !hasRefTimers && self.pendingAsyncCount == 0 && self.activeServeCount == 0 {
                     return .idle
                 }
 
                 let nextTimerNs = self.timers.values
-                    .filter { $0.isRef || self.pendingAsyncCount > 0 }
+                    .filter { $0.isRef || self.pendingAsyncCount > 0 || self.activeServeCount > 0 }
                     .map(\.fireTimeNs)
                     .min()
                 let nextWake = min(nextTimerNs ?? deadlineNs, deadlineNs)
@@ -407,7 +421,7 @@ final class JSEventLoop: @unchecked Sendable {
                     return .cancelled
                 }
                 let now = Self.monotonicNowNs()
-                if now >= deadlineNs {
+                if !isInfinite && now >= deadlineNs {
                     return .timedOut
                 }
                 let targetNs = min(untilNs, deadlineNs)
