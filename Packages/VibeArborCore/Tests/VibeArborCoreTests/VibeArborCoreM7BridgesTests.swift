@@ -1131,7 +1131,7 @@ struct VibeArborCoreM7BridgesTests {
         #expect(orchestrator.activeExternalTUIPermissionID == nil)
         #expect(orchestrator.state == .running)
 
-        // TUI-originated request resolved via ChatPaneView respondToPermission forwards decision to JS host.
+        // TUI-originated request resolved via ACPOrchestrator.respondToPermission forwards decision to JS host.
         let secondPermUUID = UUID()
         orchestrator.handleOmpAgentEvent([
             "eventType": "permission_request",

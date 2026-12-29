@@ -31,7 +31,7 @@ public enum ACPToolKind: String, Codable, Sendable, CaseIterable {
     case spawnSubAgent
 }
 
-/// Interactive permission prompt surfaced to the user via `ChatPane` or Live Activity.
+/// Interactive permission prompt surfaced to the user via `ACPOrchestrator` / Oh My Pi TUI or Live Activity.
 public struct ACPPermissionRequest: Codable, Sendable, Equatable, Identifiable {
     public let id: UUID
     public let sessionID: String
@@ -107,7 +107,7 @@ public struct ACPToolCallRecord: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
-/// Chat timeline entry rendered in `ChatPane`.
+/// Chat timeline entry recorded by `ACPOrchestrator`.
 public struct ACPChatMessage: Codable, Sendable, Equatable, Identifiable {
     public let id: UUID
     public let role: ACPMessageRole

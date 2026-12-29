@@ -110,10 +110,15 @@ struct RootIDEView: View {
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var selectedSection: SectionDestination = .agent
-    @State private var selectedWorkspacePath: String = ""
+    @State private var selectedWorkspacePath: String
+    @State private var activeShellCwd: String
+    @State private var lastActivatedWorkspacePath: String
     @State private var activeWorkspaceID: UUID
     @State private var workspaceLayout: WorkspaceLayoutState
     @State private var focusedPaneID: UUID?
+    @State private var layoutsByWorkspacePath: [String: WorkspaceLayoutState]
+    @State private var workspaceIDsByPath: [String: UUID]
+    @State private var vcsRefreshGeneration: UInt64 = 0
     @State private var detectedPorts: [PortConfig] = []
     @State private var primaryBrowserPaneID = UUID()
     @State private var database: VibeArborDatabase?
@@ -219,15 +224,17 @@ struct RootIDEView: View {
             initialValue: MultiSceneSyncCoordinator(sceneID: "ide-main-\(UUID().uuidString.prefix(8))")
         )
 
+        let initialWorkspacePath = layoutURLs.repos.path
         let initialWorkspaceID = UUID()
-        let initialPane = PaneDescriptor(kind: .terminal, title: "Terminal")
-        let initialLayout = SplitPaneTreeEngine.initialLayout(
-            workspaceID: initialWorkspaceID,
-            initialPane: initialPane
-        )
+        let initialLayout = SplitPaneTreeEngine.defaultOmpWorkspaceLayout(workspaceID: initialWorkspaceID)
+        self._selectedWorkspacePath = State(initialValue: initialWorkspacePath)
+        self._activeShellCwd = State(initialValue: initialWorkspacePath)
+        self._lastActivatedWorkspacePath = State(initialValue: initialWorkspacePath)
         self._activeWorkspaceID = State(initialValue: initialWorkspaceID)
         self._workspaceLayout = State(initialValue: initialLayout)
-        self._focusedPaneID = State(initialValue: initialPane.id)
+        self._focusedPaneID = State(initialValue: initialLayout.tabs.first?.panes.first?.id)
+        self._layoutsByWorkspacePath = State(initialValue: [initialWorkspacePath: initialLayout])
+        self._workspaceIDsByPath = State(initialValue: [initialWorkspacePath: initialWorkspaceID])
     }
 
     private struct OmpTUIAppearanceSyncKey: Equatable {
@@ -447,21 +454,8 @@ struct RootIDEView: View {
             entitlementExpiryTask = nil
             multiSceneSyncCoordinator.stopObserving()
         }
-        .onChange(of: selectedWorkspacePath) { oldPath, newPath in
-            reloadDetectedPorts(for: newPath)
-            if !oldPath.isEmpty, !newPath.isEmpty, oldPath != newPath, bunWorkerHost.boundServerPort != nil {
-                Task {
-                    await bunWorkerHost.stopDevServer()
-                }
-            }
-            #if os(iOS)
-            Task {
-                await ompHost.rehydrateWorkspace(worktreeRoot: newPath)
-                if let snap = await ompHost.vcsSnapshotCache.refresh(worktreeRoot: newPath) {
-                    await ompHost.pushVcsSnapshot(snap)
-                }
-            }
-            #endif
+        .onChange(of: selectedWorkspacePath) { _, newPath in
+            activateWorkspace(path: newPath)
         }
         .onChange(of: bunWorkerHost.boundServerPort) { _, newPort in
             Task {
@@ -813,15 +807,7 @@ struct RootIDEView: View {
                 .accessibilityHidden(!isTerminalVisible)
                 .zIndex(isTerminalVisible ? 2 : 0)
 
-                gatedChatPaneView {
-                    gatedOmpTUIPaneView
-                }
-                .opacity(isAgentVisible ? 1 : 0)
-                .allowsHitTesting(isAgentVisible)
-                .accessibilityHidden(!isAgentVisible)
-                .zIndex(isAgentVisible ? 2 : 0)
-
-                if !isTerminalVisible && !isAgentVisible {
+                if !isTerminalVisible {
                     nonTerminalDetailContent
                         .zIndex(1)
                 }
@@ -836,14 +822,10 @@ struct RootIDEView: View {
         selectedSection == .terminal
     }
 
-    private var isAgentVisible: Bool {
-        selectedSection == .agent
-    }
-
     @ViewBuilder
     private var nonTerminalDetailContent: some View {
         switch selectedSection {
-        case .workspace:
+        case .workspace, .agent:
             SplitPaneTreeView(
                 layout: $workspaceLayout,
                 focusedPaneID: $focusedPaneID,
@@ -854,9 +836,6 @@ struct RootIDEView: View {
                     splitPaneContent(for: descriptor)
                 }
             )
-
-        case .agent:
-            EmptyView()
 
         case .orchestration:
             OrchestrationMonitorView(
@@ -974,9 +953,7 @@ struct RootIDEView: View {
             gatedTerminalPaneView(title: descriptor.title, tuiBridge: makeShellOmpTUIBridge())
 
         case .chatACP:
-            gatedChatPaneView {
-                gatedOmpTUIPaneView
-            }
+            gatedOmpTUIPaneView(paneID: descriptor.id)
 
         case .editor:
             makeCodeEditorPaneView(initialFilePath: descriptor.filePath)
@@ -1022,11 +999,12 @@ struct RootIDEView: View {
     }
 
     @ViewBuilder
-    private var gatedOmpTUIPaneView: some View {
+    private func gatedOmpTUIPaneView(paneID: UUID) -> some View {
         gatedTerminalPaneView(
-            title: "Oh My Pi TUI · \(selectedWorkspaceTitle)",
+            title: "Oh My Pi · \(selectedWorkspaceTitle)",
             tuiBridge: makeDedicatedOmpTUIBridge()
         )
+        .id("omp-tui-\(paneID.uuidString)-\(selectedWorkspacePath)")
     }
 
     @ViewBuilder
@@ -1039,13 +1017,13 @@ struct RootIDEView: View {
                 if let shellBridge, !(tuiBridge?.isDedicatedTUI == true && entitlementGate.isReadOnly) {
                     TerminalPaneView(
                         title: title,
-                        initialCwd: selectedWorkspacePath,
+                        initialCwd: (tuiBridge?.isDedicatedTUI == true) ? selectedWorkspacePath : activeShellCwd,
                         shellBridge: shellBridge,
                         tuiBridge: tuiBridge,
                         fontChoice: preferencesStore.terminalFont,
                         fontSize: CGFloat(preferencesStore.terminalFontSize),
                         onCwdChanged: { updatedCwd in
-                            selectedWorkspacePath = updatedCwd
+                            activeShellCwd = updatedCwd
                         }
                     )
                 } else {
@@ -1057,40 +1035,13 @@ struct RootIDEView: View {
             .accessibilityHidden(entitlementGate.isReadOnly)
 
             if entitlementGate.isReadOnly {
+                let isDedicatedTUI = tuiBridge?.isDedicatedTUI == true
                 readOnlyExecutionLockOverlay(
-                    title: "Terminal Locked in Read & Export Only Mode",
+                    title: isDedicatedTUI
+                        ? "Oh My Pi Locked in Read & Export Only Mode"
+                        : "Terminal Locked in Read & Export Only Mode",
                     subtitle: "Interactive shell, Bun, Git, and Oh My Pi execution require an active VibeArbor Pro trial or subscription. Existing terminal scrollback stays preserved.",
-                    systemImage: "terminal.fill"
-                )
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func gatedChatPaneView<TUIContent: View>(
-        @ViewBuilder tuiContent: @escaping () -> TUIContent
-    ) -> some View {
-        let isLocked = !entitlementGate.canExecute || !entitlementGate.canMutate
-        ZStack {
-            ChatPaneView(
-                orchestrator: acpOrchestrator,
-                providers: llmProviders,
-                selectedProviderID: $selectedProviderID,
-                activeWorktreePath: selectedWorkspacePath,
-                loadAPIKey: { [llmProviderStore] provider in
-                    try? llmProviderStore.loadAPIKey(for: provider)
-                },
-                tuiContent: tuiContent
-            )
-            .opacity(isLocked ? 0.15 : 1)
-            .allowsHitTesting(!isLocked)
-            .accessibilityHidden(isLocked)
-
-            if isLocked {
-                readOnlyExecutionLockOverlay(
-                    title: "Oh My Pi Agent Locked in Read & Export Only Mode",
-                    subtitle: "Running AI agent turns and executing workspace tools require an active VibeArbor Pro trial or subscription.",
-                    systemImage: "sparkles"
+                    systemImage: isDedicatedTUI ? "sparkles" : "terminal.fill"
                 )
             }
         }
@@ -1426,7 +1377,7 @@ struct RootIDEView: View {
         case .terminal:
             return PaneDescriptor(kind: .terminal, title: "Terminal")
         case .chatACP:
-            return PaneDescriptor(kind: .chatACP, title: "Agent (Oh My Pi)")
+            return PaneDescriptor(kind: .chatACP, title: "Oh My Pi")
         case .editor:
             return PaneDescriptor(kind: .editor, title: "Code Editor")
         case .changes:
@@ -1800,6 +1751,9 @@ struct RootIDEView: View {
         let initialCwd = layout?.repos.path ?? appGroupContainer.rootURL.path
         if selectedWorkspacePath.isEmpty {
             selectedWorkspacePath = initialCwd
+        }
+        if activeShellCwd.isEmpty {
+            activeShellCwd = selectedWorkspacePath
         }
         reloadDetectedPorts(for: selectedWorkspacePath)
 
@@ -2777,11 +2731,16 @@ struct RootIDEView: View {
         return TerminalTUIBridge(
             isDedicatedTUI: isDedicatedTUI,
             start: { cols, rows, dark, onOutput, onExit in
-                guard entitlementGate.canExecute else {
+                guard entitlementGate.canExecute, !Task.isCancelled else {
                     return false
                 }
                 let ready = ompHost.isReady ? true : await ompHost.waitUntilReady(timeoutSeconds: 15)
-                guard ready else {
+                guard ready, !Task.isCancelled else {
+                    return false
+                }
+                let worktreeRoot = currentOmpWorktreeRoot()
+                let files = await Self.listWorkspaceRelativeFiles(at: worktreeRoot)
+                guard !Task.isCancelled else {
                     return false
                 }
                 if isDedicatedTUI {
@@ -2797,8 +2756,6 @@ struct RootIDEView: View {
                         onExit: onExit
                     )
                 }
-                let worktreeRoot = currentOmpWorktreeRoot()
-                let files = await Self.listWorkspaceRelativeFiles(at: worktreeRoot)
                 let provider = llmProviders.first { $0.id == selectedProviderID } ?? llmProviders.first
                 let modelID = activeModelID ?? provider?.defaultModel ?? "unconfigured"
                 let started = await ompHost.startTUI(
@@ -2811,6 +2768,13 @@ struct RootIDEView: View {
                 )
                 if !started {
                     _ = tuiRoutingSink.unregister(isDedicated: isDedicatedTUI, token: token)
+                    return false
+                }
+                if Task.isCancelled {
+                    let shouldStop = tuiRoutingSink.unregister(isDedicated: isDedicatedTUI, token: token)
+                    if shouldStop {
+                        await ompHost.stopTUI()
+                    }
                     return false
                 }
                 return true
@@ -3869,6 +3833,7 @@ struct RootIDEView: View {
                 userInfo: [NSLocalizedDescriptionKey: output.stderr.isEmpty ? output.stdout : output.stderr]
             )
         }
+        activateWorkspace(path: destinationURL.path, forceRefresh: true)
         await fileProviderSyncNotifier.scheduleWorkingSetSignal()
     }
 
@@ -3927,9 +3892,76 @@ struct RootIDEView: View {
                 userInfo: [NSLocalizedDescriptionKey: output.stderr.isEmpty ? output.stdout : output.stderr]
             )
         }
-        selectedWorkspacePath = wtURL.path
+        activateWorkspace(path: wtURL.path, forceRefresh: true)
         await fileProviderSyncNotifier.scheduleWorkingSetSignal()
         return wtURL.path
+    }
+
+    @MainActor
+    private func activateWorkspace(path newPath: String, forceRefresh: Bool = false) {
+        let oldPath = lastActivatedWorkspacePath
+        let pathChanged = oldPath != newPath
+
+        guard pathChanged || forceRefresh else { return }
+
+        if pathChanged {
+            if !oldPath.isEmpty {
+                layoutsByWorkspacePath[oldPath] = workspaceLayout
+                workspaceIDsByPath[oldPath] = activeWorkspaceID
+            }
+
+            if !newPath.isEmpty {
+                if let existingLayout = layoutsByWorkspacePath[newPath] {
+                    let restoredID = workspaceIDsByPath[newPath] ?? existingLayout.workspaceID
+                    workspaceIDsByPath[newPath] = restoredID
+                    activeWorkspaceID = restoredID
+                    workspaceLayout = existingLayout
+                    let activeTab = existingLayout.tabs.first(where: { $0.id == existingLayout.activeTabID })
+                        ?? existingLayout.tabs.first
+                    focusedPaneID = activeTab?.panes.first?.id
+                        ?? SplitPaneTreeEngine.allPanes(in: existingLayout).first?.id
+                } else {
+                    let nextWorkspaceID = workspaceIDsByPath[newPath] ?? UUID()
+                    let freshLayout = SplitPaneTreeEngine.defaultOmpWorkspaceLayout(workspaceID: nextWorkspaceID)
+                    workspaceIDsByPath[newPath] = nextWorkspaceID
+                    layoutsByWorkspacePath[newPath] = freshLayout
+                    activeWorkspaceID = nextWorkspaceID
+                    workspaceLayout = freshLayout
+                    focusedPaneID = freshLayout.tabs.first?.panes.first?.id
+                }
+            }
+
+            lastActivatedWorkspacePath = newPath
+            activeShellCwd = newPath
+            if selectedWorkspacePath != newPath {
+                selectedWorkspacePath = newPath
+            }
+            if !oldPath.isEmpty, !newPath.isEmpty, bunWorkerHost.boundServerPort != nil {
+                Task {
+                    await bunWorkerHost.stopDevServer()
+                }
+            }
+        }
+
+        reloadDetectedPorts(for: newPath)
+
+        #if os(iOS)
+        if !newPath.isEmpty, !isContainerRootWorkspacePath(newPath) {
+            vcsRefreshGeneration &+= 1
+            let generation = vcsRefreshGeneration
+            Task { @MainActor in
+                await ompHost.rehydrateWorkspace(worktreeRoot: newPath)
+                if let snap = await ompHost.vcsSnapshotCache.refresh(worktreeRoot: newPath) {
+                    guard generation == vcsRefreshGeneration,
+                          selectedWorkspacePath == newPath
+                    else {
+                        return
+                    }
+                    await ompHost.pushVcsSnapshot(snap)
+                }
+            }
+        }
+        #endif
     }
 
     private func checkoutPRAsWorktree(

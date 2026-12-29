@@ -36,7 +36,7 @@ public final class ACPOrchestrator {
     public private(set) var state: AgentSessionState = .idle
     public private(set) var pendingPermission: ACPPermissionRequest?
     public private(set) var queuedPrompts: [String] = []
-    public var mode: AgentInteractionMode = .chatACP
+    public var mode: AgentInteractionMode = .terminalTUI
     public private(set) var lastErrorMessage: String?
     public var useOmpHost: Bool = true
     public private(set) var lastThinkingText: String = ""

@@ -1,10 +1,53 @@
+import CoreGraphics
 import Foundation
 import VibeArborContracts
+
+/// Describes a computed split divider rect and its tree path for interactive resizing.
+public struct SplitDividerSpec: Sendable, Equatable, Identifiable {
+    public let id: String
+    public let path: [Bool]
+    public let direction: SplitDirection
+    public let ratio: Double
+    public let totalExtent: CGFloat
+    public let rect: CGRect
+
+    public init(
+        path: [Bool],
+        direction: SplitDirection,
+        ratio: Double,
+        totalExtent: CGFloat,
+        rect: CGRect
+    ) {
+        self.id = "split-" + path.map { $0 ? "1" : "0" }.joined(separator: ".")
+        self.path = path
+        self.direction = direction
+        self.ratio = ratio
+        self.totalExtent = totalExtent
+        self.rect = rect
+    }
+}
+
+/// Deterministic leaf pane rectangles and divider specs computed for a split tree.
+public struct ComputedSplitLayout: Sendable, Equatable {
+    public let paneRects: [UUID: CGRect]
+    public let dividers: [SplitDividerSpec]
+
+    public init(paneRects: [UUID: CGRect], dividers: [SplitDividerSpec]) {
+        self.paneRects = paneRects
+        self.dividers = dividers
+    }
+}
 
 /// Pure functional operations over `WorkspaceLayoutState` matching `paradev-panes` semantics.
 public struct SplitPaneTreeEngine: Sendable {
     public static let minimumSplitRatio: Double = 0.05
     public static let maximumSplitRatio: Double = 0.95
+
+    /// Pane kinds allowed in the primary workspace area (Oh My Pi TUI & Terminal).
+    public static let mainAreaPaneKinds: [PaneKind] = [.chatACP, .terminal]
+
+    /// Pane kinds allowed in the right sidebar area.
+    public static let rightSidebarPaneKinds: [PaneKind] = [.editor, .changes, .browser, .pages, .terminal]
 
     public init() {}
 
@@ -25,6 +68,15 @@ public struct SplitPaneTreeEngine: Sendable {
             activeTabID: tab.id,
             tabs: [tab],
             sidebar: SidebarLayoutState()
+        )
+    }
+
+    /// Creates the default Paradev Desktop workspace layout: one main tab running Oh My Pi
+    /// and a closed right sidebar.
+    public static func defaultOmpWorkspaceLayout(workspaceID: UUID) -> WorkspaceLayoutState {
+        initialLayout(
+            workspaceID: workspaceID,
+            initialPane: PaneDescriptor(kind: .chatACP, title: "Oh My Pi")
         )
     }
 
@@ -456,6 +508,132 @@ public struct SplitPaneTreeEngine: Sendable {
             }
         }
         return nil
+    }
+
+    /// Computes non-overlapping leaf pane frames and divider specs inside `rect`.
+    /// Used by `SplitPaneTreeView` to render panes in a flat `ForEach` so splitting or closing
+    /// sibling panes never tears down existing pane view identities.
+    public static func computeSplitLayout(
+        node: SplitNode,
+        rect: CGRect,
+        path: [Bool] = [],
+        dividerThickness: CGFloat = 8,
+        minInteractiveRatio: Double = 0.1,
+        maxInteractiveRatio: Double = 0.9
+    ) -> ComputedSplitLayout {
+        var paneRects: [UUID: CGRect] = [:]
+        var dividers: [SplitDividerSpec] = []
+        collectSplitLayout(
+            node: node,
+            rect: CGRect(
+                x: rect.minX,
+                y: rect.minY,
+                width: max(0, rect.width),
+                height: max(0, rect.height)
+            ),
+            path: path,
+            dividerThickness: max(0, dividerThickness),
+            minInteractiveRatio: minInteractiveRatio,
+            maxInteractiveRatio: maxInteractiveRatio,
+            paneRects: &paneRects,
+            dividers: &dividers
+        )
+        return ComputedSplitLayout(paneRects: paneRects, dividers: dividers)
+    }
+
+    private static func collectSplitLayout(
+        node: SplitNode,
+        rect: CGRect,
+        path: [Bool],
+        dividerThickness: CGFloat,
+        minInteractiveRatio: Double,
+        maxInteractiveRatio: Double,
+        paneRects: inout [UUID: CGRect],
+        dividers: inout [SplitDividerSpec]
+    ) {
+        switch node {
+        case let .pane(paneID):
+            paneRects[paneID] = rect
+
+        case let .split(direction, ratio, first, second):
+            let clampedRatio = min(maxInteractiveRatio, max(minInteractiveRatio, ratio))
+            let firstRect: CGRect
+            let dividerRect: CGRect
+            let secondRect: CGRect
+            let totalExtent: CGFloat
+
+            switch direction {
+            case .row:
+                let effectiveDivider = min(dividerThickness, rect.width)
+                let availableWidth = max(0, rect.width - effectiveDivider)
+                let firstWidth = availableWidth * clampedRatio
+                let secondWidth = max(0, availableWidth - firstWidth)
+                firstRect = CGRect(x: rect.minX, y: rect.minY, width: firstWidth, height: rect.height)
+                dividerRect = CGRect(
+                    x: rect.minX + firstWidth,
+                    y: rect.minY,
+                    width: effectiveDivider,
+                    height: rect.height
+                )
+                secondRect = CGRect(
+                    x: rect.minX + firstWidth + effectiveDivider,
+                    y: rect.minY,
+                    width: secondWidth,
+                    height: rect.height
+                )
+                totalExtent = availableWidth
+
+            case .column:
+                let effectiveDivider = min(dividerThickness, rect.height)
+                let availableHeight = max(0, rect.height - effectiveDivider)
+                let firstHeight = availableHeight * clampedRatio
+                let secondHeight = max(0, availableHeight - firstHeight)
+                firstRect = CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: firstHeight)
+                dividerRect = CGRect(
+                    x: rect.minX,
+                    y: rect.minY + firstHeight,
+                    width: rect.width,
+                    height: effectiveDivider
+                )
+                secondRect = CGRect(
+                    x: rect.minX,
+                    y: rect.minY + firstHeight + effectiveDivider,
+                    width: rect.width,
+                    height: secondHeight
+                )
+                totalExtent = availableHeight
+            }
+
+            dividers.append(
+                SplitDividerSpec(
+                    path: path,
+                    direction: direction,
+                    ratio: clampedRatio,
+                    totalExtent: totalExtent,
+                    rect: dividerRect
+                )
+            )
+            collectSplitLayout(
+                node: first,
+                rect: firstRect,
+                path: path + [false],
+                dividerThickness: dividerThickness,
+                minInteractiveRatio: minInteractiveRatio,
+                maxInteractiveRatio: maxInteractiveRatio,
+                paneRects: &paneRects,
+                dividers: &dividers
+            )
+            collectSplitLayout(
+                node: second,
+                rect: secondRect,
+                path: path + [true],
+                dividerThickness: dividerThickness,
+                minInteractiveRatio: minInteractiveRatio,
+                maxInteractiveRatio: maxInteractiveRatio,
+                paneRects: &paneRects,
+                dividers: &dividers
+            )
+        }
     }
 
     // MARK: - Private Tree Helpers
