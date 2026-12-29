@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VibeArbor — Terms of Service</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-alt: #f1f5f9;
+      --text: #0f172a;
+      --muted: #475569;
+      --border: #e2e8f0;
+      --accent: #0d9488;
+      --accent-soft: rgba(13, 148, 136, 0.12);
+      --accent-text: #0f766e;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1117;
+        --surface: #111822;
+        --surface-alt: #17212e;
+        --text: #e2e8f0;
+        --muted: #94a3b8;
+        --border: #243142;
+        --accent: #2dd4bf;
+        --accent-soft: rgba(45, 212, 191, 0.14);
+        --accent-text: #5eead4;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      line-height: 1.65;
+      background: var(--bg);
+      color: var(--text);
+      -webkit-font-smoothing: antialiased;
+    }
+    .container {
+      max-width: 820px;
+      margin: 0 auto;
+      padding: 2rem 1.25rem 4rem;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding-bottom: 1.5rem;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 2rem;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+      font-weight: 700;
+      font-size: 1.15rem;
+      letter-spacing: -0.01em;
+    }
+    .brand-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: var(--accent-soft);
+      color: var(--accent-text);
+      font-weight: 800;
+      font-size: 0.95rem;
+    }
+    nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+    nav a {
+      text-decoration: none;
+      color: var(--muted);
+      font-size: 0.9rem;
+      font-weight: 500;
+      padding: 0.35rem 0.7rem;
+      border-radius: 8px;
+      border: 1px solid transparent;
+    }
+    nav a:hover {
+      color: var(--text);
+      background: var(--surface-alt);
+    }
+    nav a[aria-current="page"] {
+      color: var(--accent-text);
+      background: var(--accent-soft);
+      border-color: var(--border);
+    }
+    h1 {
+      font-size: 2rem;
+      line-height: 1.2;
+      margin: 0 0 0.5rem;
+      letter-spacing: -0.02em;
+    }
+    .subtitle {
+      color: var(--muted);
+      margin: 0 0 1.75rem;
+      font-size: 1rem;
+    }
+    section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.35rem 1.4rem;
+      margin-bottom: 1.25rem;
+    }
+    h2 {
+      font-size: 1.15rem;
+      margin: 0 0 0.65rem;
+      letter-spacing: -0.01em;
+    }
+    p { margin: 0 0 0.75rem; }
+    p:last-child { margin-bottom: 0; }
+    ul {
+      margin: 0.4rem 0 0.25rem;
+      padding-left: 1.3rem;
+    }
+    li { margin-bottom: 0.45rem; }
+    .plan-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 0.85rem;
+      margin: 0.9rem 0;
+    }
+    .plan-box {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.9rem 1rem;
+    }
+    .plan-box h3 {
+      margin: 0 0 0.25rem;
+      font-size: 1rem;
+      color: var(--accent-text);
+    }
+    .plan-box p {
+      margin: 0;
+      font-size: 0.92rem;
+      color: var(--muted);
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.88em;
+      background: var(--surface-alt);
+      padding: 0.12rem 0.38rem;
+      border-radius: 5px;
+    }
+    footer {
+      margin-top: 2.5rem;
+      padding-top: 1.25rem;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.88rem;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+    a { color: var(--accent-text); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <span class="brand-badge">VA</span>
+        <span>VibeArbor</span>
+      </div>
+      <nav aria-label="Legal &amp; Support Navigation">
+        <a href="privacy-policy.html">Privacy Policy</a>
+        <a href="terms-of-service.html" aria-current="page">Terms of Service</a>
+        <a href="support.html">Support</a>
+      </nav>
+    </header>
+
+    <main>
+      <h1>Terms of Service</h1>
+      <p class="subtitle">VibeArbor 1.0 (iPadOS) &middot; Subscriptions, Free Trial, Read &amp; Export Only Guarantee &amp; BYOK Terms</p>
+
+      <section>
+        <h2>1. VibeArbor Pro Subscriptions &amp; Free Trial</h2>
+        <p>VibeArbor Pro unlocks full code editing, Git mutations/worktrees, native terminal &amp; Bun runtime execution, and Oh My Pi agent workflows through Apple StoreKit 2:</p>
+        <div class="plan-grid">
+          <div class="plan-box">
+            <h3>Pro Monthly</h3>
+            <p><strong>9 € / month</strong> (reference EUR price; localized automatically per App Store storefront currency). Includes a <strong>14-day free introductory trial</strong> for eligible accounts.</p>
+          </div>
+          <div class="plan-box">
+            <h3>Pro Yearly</h3>
+            <p><strong>90 € / year</strong> (reference EUR price; ~<strong>17% savings</strong> vs. 12 monthly payments, localized per App Store storefront currency). Includes a <strong>14-day free introductory trial</strong> for eligible accounts.</p>
+          </div>
+          <div class="plan-box">
+            <h3>Pro Lifetime (Promo Code)</h3>
+            <p>Available exclusively via official App Store offer or promo codes redeemed inside the app via <em>Redeem Offer / Promo Code</em>.</p>
+          </div>
+        </div>
+        <ul>
+          <li><strong>Auto-Renewal &amp; Cancellation:</strong> Payment is charged to your Apple Account upon confirmation or at the end of the 14-day free trial. Subscriptions renew automatically unless cancelled at least <strong>24 hours</strong> before the end of the current billing or trial period in your Apple Account Settings.</li>
+          <li><strong>Early Cancellation Protection:</strong> If you cancel during an active 14-day trial or billing period, you retain full VibeArbor Pro access until the expiration date.</li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>2. Graceful Read &amp; Export Only Mode</h2>
+        <p>VibeArbor never locks you out of your own work. If a trial or subscription expires without renewal, VibeArbor transitions gracefully to <strong>Read &amp; Export Only</strong> mode:</p>
+        <ul>
+          <li>You retain full access to browse repositories and worktrees, read source files, inspect Git diffs and Oh My Pi transcripts, search, and export your projects or agent profiles as ZIP archives.</li>
+          <li>Code mutations, Git writes, terminal sessions, and runtime execution remain disabled until an active subscription or lifetime entitlement is restored.</li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>3. Bring-Your-Own-Key (BYOK) Third-Party Services</h2>
+        <p>VibeArbor does not resell AI inference tokens or cloud compute. When you configure third-party LLM API keys, web search keys, Git forges, or remote MCP servers, you are responsible for complying with those third-party providers' terms of service and billing limits.</p>
+      </section>
+
+      <section>
+        <h2>4. Apple Standard EULA &amp; App Store Terms</h2>
+        <p>Your use of VibeArbor on iPadOS is also governed by Apple's Standard Licensed Application End User License Agreement (Standard EULA) and the App Store Terms and Conditions. In the event of any conflict regarding StoreKit billing, refunds, or platform licensing, Apple's App Store terms apply.</p>
+      </section>
+
+      <section>
+        <h2>5. Open-Source Notices</h2>
+        <p>VibeArbor incorporates open-source components compiled ahead of time and bundled in accordance with their respective licenses, including:</p>
+        <ul>
+          <li><strong>Hack Nerd Font Mono</strong> (MIT / Bitstream Vera / DejaVu / Nerd Fonts MIT — full notice bundled in <code>LICENSE-HackNerdFont.txt</code>)</li>
+          <li><strong>Oh My Pi</strong> coding agent runtime, <strong>oxc</strong> Rust JS/TS parser &amp; transformer, <strong>libgit2</strong>, <strong>libssh2</strong>, <strong>OpenSSL</strong>, and <strong>SwiftTerm</strong>.</li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>6. Contact</h2>
+        <p>Questions regarding these terms or subscriptions may be directed to: <a href="mailto:[INSERT_SUPPORT_EMAIL]">[INSERT_SUPPORT_EMAIL]</a></p>
+      </section>
+    </main>
+
+    <footer>
+      <span>VibeArbor &middot; Local-First iPadOS IDE</span>
+      <span><a href="privacy-policy.html">Privacy Policy</a> &middot; <a href="support.html">Support</a></span>
+    </footer>
+  </div>
+</body>
+</html>

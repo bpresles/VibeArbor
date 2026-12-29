@@ -877,52 +877,54 @@ struct RootIDEView: View {
                 }
 
                 #if DEBUG
-                Menu {
-                    Button {
-                        isShowingPaywallSheet = true
-                    } label: {
-                        Label("Open Paywall Sheet", systemImage: "creditcard")
-                    }
-                    Divider()
-                    Button {
-                        entitlementGate.setDebugOverrideStatus(.lifetimeUnlocked)
-                    } label: {
-                        Label("Dev: Unlock Pro (Lifetime)", systemImage: "checkmark.seal.fill")
-                    }
-                    Button {
-                        entitlementGate.setDebugOverrideStatus(
-                            .activeTrial(
-                                productID: VibeArborProductID.yearly.rawValue,
-                                expirationDate: Date().addingTimeInterval(14 * 86_400),
-                                willAutoRenew: true
+                if !ProcessInfo.processInfo.arguments.contains("--debug-screenshot-mode") {
+                    Menu {
+                        Button {
+                            isShowingPaywallSheet = true
+                        } label: {
+                            Label("Open Paywall Sheet", systemImage: "creditcard")
+                        }
+                        Divider()
+                        Button {
+                            entitlementGate.setDebugOverrideStatus(.lifetimeUnlocked)
+                        } label: {
+                            Label("Dev: Unlock Pro (Lifetime)", systemImage: "checkmark.seal.fill")
+                        }
+                        Button {
+                            entitlementGate.setDebugOverrideStatus(
+                                .activeTrial(
+                                    productID: VibeArborProductID.yearly.rawValue,
+                                    expirationDate: Date().addingTimeInterval(14 * 86_400),
+                                    willAutoRenew: true
+                                )
                             )
+                        } label: {
+                            Label("Dev: 14-Day Trial", systemImage: "clock.badge.checkmark")
+                        }
+                        Button {
+                            entitlementGate.setDebugOverrideStatus(.readAndExportOnly(reason: .subscriptionExpired))
+                        } label: {
+                            Label("Dev: Read & Export Only", systemImage: "lock.fill")
+                        }
+                        Button {
+                            entitlementGate.setDebugOverrideStatus(nil)
+                        } label: {
+                            Label("Dev: Live StoreKit", systemImage: "arrow.clockwise")
+                        }
+                    } label: {
+                        PaneIconMenuLabel(
+                            systemImage: entitlementGate.isReadOnly ? "crown" : "checkmark.seal.fill",
+                            variant: entitlementGate.isReadOnly ? .warning : .active
                         )
-                    } label: {
-                        Label("Dev: 14-Day Trial", systemImage: "clock.badge.checkmark")
                     }
-                    Button {
-                        entitlementGate.setDebugOverrideStatus(.readAndExportOnly(reason: .subscriptionExpired))
-                    } label: {
-                        Label("Dev: Read & Export Only", systemImage: "lock.fill")
-                    }
-                    Button {
-                        entitlementGate.setDebugOverrideStatus(nil)
-                    } label: {
-                        Label("Dev: Live StoreKit", systemImage: "arrow.clockwise")
-                    }
-                } label: {
-                    PaneIconMenuLabel(
-                        systemImage: entitlementGate.isReadOnly ? "crown" : "checkmark.seal.fill",
-                        variant: entitlementGate.isReadOnly ? .warning : .active
+                    .menuIndicator(.hidden)
+                    .accessibilityLabel(
+                        entitlementGate.isReadOnly ? "VibeArbor Pro" : entitlementGate.status.badgeText
+                    )
+                    .help(
+                        entitlementGate.isReadOnly ? "VibeArbor Pro" : entitlementGate.status.badgeText
                     )
                 }
-                .menuIndicator(.hidden)
-                .accessibilityLabel(
-                    entitlementGate.isReadOnly ? "VibeArbor Pro" : entitlementGate.status.badgeText
-                )
-                .help(
-                    entitlementGate.isReadOnly ? "VibeArbor Pro" : entitlementGate.status.badgeText
-                )
                 #else
                 PaneIconButton(
                     systemImage: entitlementGate.isReadOnly ? "crown" : "checkmark.seal.fill",

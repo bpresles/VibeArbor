@@ -24,7 +24,7 @@ let package = Package(
                 .product(name: "VibeArborContracts", package: "VibeArborContracts"),
             ],
             resources: [
-                .copy("OmpStats/Resources"),
+                .copy("OmpStats/StatsWeb"),
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v6),

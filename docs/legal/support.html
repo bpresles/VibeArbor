@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VibeArbor — Support &amp; FAQ</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-alt: #f1f5f9;
+      --text: #0f172a;
+      --muted: #475569;
+      --border: #e2e8f0;
+      --accent: #0d9488;
+      --accent-soft: rgba(13, 148, 136, 0.12);
+      --accent-text: #0f766e;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1117;
+        --surface: #111822;
+        --surface-alt: #17212e;
+        --text: #e2e8f0;
+        --muted: #94a3b8;
+        --border: #243142;
+        --accent: #2dd4bf;
+        --accent-soft: rgba(45, 212, 191, 0.14);
+        --accent-text: #5eead4;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      line-height: 1.65;
+      background: var(--bg);
+      color: var(--text);
+      -webkit-font-smoothing: antialiased;
+    }
+    .container {
+      max-width: 820px;
+      margin: 0 auto;
+      padding: 2rem 1.25rem 4rem;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding-bottom: 1.5rem;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 2rem;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+      font-weight: 700;
+      font-size: 1.15rem;
+      letter-spacing: -0.01em;
+    }
+    .brand-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: var(--accent-soft);
+      color: var(--accent-text);
+      font-weight: 800;
+      font-size: 0.95rem;
+    }
+    nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+    nav a {
+      text-decoration: none;
+      color: var(--muted);
+      font-size: 0.9rem;
+      font-weight: 500;
+      padding: 0.35rem 0.7rem;
+      border-radius: 8px;
+      border: 1px solid transparent;
+    }
+    nav a:hover {
+      color: var(--text);
+      background: var(--surface-alt);
+    }
+    nav a[aria-current="page"] {
+      color: var(--accent-text);
+      background: var(--accent-soft);
+      border-color: var(--border);
+    }
+    h1 {
+      font-size: 2rem;
+      line-height: 1.2;
+      margin: 0 0 0.5rem;
+      letter-spacing: -0.02em;
+    }
+    .subtitle {
+      color: var(--muted);
+      margin: 0 0 1.75rem;
+      font-size: 1rem;
+    }
+    section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.35rem 1.4rem;
+      margin-bottom: 1.25rem;
+    }
+    h2 {
+      font-size: 1.15rem;
+      margin: 0 0 0.75rem;
+      letter-spacing: -0.01em;
+    }
+    details {
+      border-top: 1px solid var(--border);
+      padding: 0.75rem 0;
+    }
+    details:first-of-type {
+      border-top: none;
+      padding-top: 0.25rem;
+    }
+    details:last-of-type {
+      padding-bottom: 0;
+    }
+    summary {
+      cursor: pointer;
+      font-weight: 600;
+      list-style: none;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 1rem;
+    }
+    summary::-webkit-details-marker { display: none; }
+    summary::after {
+      content: "+";
+      color: var(--accent-text);
+      font-weight: 700;
+      font-size: 1.1rem;
+    }
+    details[open] summary::after {
+      content: "−";
+    }
+    details p, details ul {
+      margin-top: 0.55rem;
+      color: var(--muted);
+      font-size: 0.96rem;
+    }
+    p { margin: 0 0 0.75rem; }
+    p:last-child { margin-bottom: 0; }
+    ul {
+      margin: 0.4rem 0 0.25rem;
+      padding-left: 1.3rem;
+    }
+    li { margin-bottom: 0.45rem; }
+    code, pre {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.88em;
+      background: var(--surface-alt);
+      border-radius: 5px;
+    }
+    code { padding: 0.12rem 0.38rem; }
+    pre {
+      padding: 0.75rem 0.95rem;
+      overflow-x: auto;
+      border: 1px solid var(--border);
+    }
+    footer {
+      margin-top: 2.5rem;
+      padding-top: 1.25rem;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.88rem;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+    a { color: var(--accent-text); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <span class="brand-badge">VA</span>
+        <span>VibeArbor</span>
+      </div>
+      <nav aria-label="Legal &amp; Support Navigation">
+        <a href="privacy-policy.html">Privacy Policy</a>
+        <a href="terms-of-service.html">Terms of Service</a>
+        <a href="support.html" aria-current="page">Support</a>
+      </nav>
+    </header>
+
+    <main>
+      <h1>Support &amp; Getting Started</h1>
+      <p class="subtitle">VibeArbor 1.0 &middot; M-Series iPad (8 GB+ RAM) &middot; iPadOS 26+</p>
+
+      <section>
+        <h2>Getting Started</h2>
+        <ul>
+          <li><strong>System Requirements:</strong> Apple Silicon M-series iPad (M1 or newer, 8 GB RAM or more recommended) running <strong>iPadOS 26.0+</strong>.</li>
+          <li><strong>First Workspace:</strong> Clone a repository via HTTPS/SSH from the Projects sidebar (<code>+</code>) or create a local workspace, then open parallel branches with <em>New Worktree</em>.</li>
+          <li><strong>Keyboard Shortcuts:</strong> <code>⌘K</code> Command Palette, <code>⌘,</code> Settings, <code>⌘1</code>–<code>⌘3</code> Right Sidebar panes (Editor, Changes, Browser), <code>⌘T</code> Terminal, <code>⌘D</code> / <code>⌘⇧D</code> Split Right / Down.</li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>Frequently Asked Questions</h2>
+
+        <details open>
+          <summary>How are BYOK API keys stored and protected with Face ID?</summary>
+          <p>Open <strong>Settings → Oh My Pi (AI Agent) → Providers</strong> to add your own API key (Anthropic, OpenAI, Google Gemini, OpenRouter, Mistral, or LAN/Tailscale). Keys are saved strictly in the on-device Apple Keychain (<code>ThisDeviceOnly</code>) and can optionally require <strong>Face ID</strong> biometric verification before unlocking.</p>
+        </details>
+
+        <details>
+          <summary>How do SSH keys and TOFU known_hosts verification work?</summary>
+          <p>In <strong>Settings → Git &amp; Forges</strong>, generate an Ed25519/ECDSA SSH keypair stored in the device Keychain and copy the public key to GitHub/GitLab. On first connection to an SSH remote, VibeArbor records the server's host key fingerprint (Trust-On-First-Use) in local <code>known_hosts</code> and rejects any unexpected fingerprint change to protect against MITM attacks.</p>
+        </details>
+
+        <details>
+          <summary>How do I connect a Tailscale or LAN LLM server (Ollama / LM Studio)?</summary>
+          <p>iPadOS App Transport Security blocks plaintext HTTP to Tailscale CGNAT IPs (<code>100.64.0.0/10</code>). Expose your server over Tailscale HTTPS using <code>tailscale serve</code> and enter the <code>https://&lt;host&gt;.ts.net</code> URL in VibeArbor. For local RFC 1918 LAN servers (e.g., <code>http://192.168.x.y:11434/v1</code>), opt in to <em>Allow Plaintext LAN</em> and grant the iPadOS Local Network permission when prompted.</p>
+        </details>
+
+        <details>
+          <summary>How do bun install, bun run dev, and multi-project auto-port work?</summary>
+          <p>Inside the integrated terminal, run <code>bun install</code> to install pure-JS/TS npm packages into the workspace and <code>bun run dev</code> to start the in-process Vite/Bun dev server. If multiple worktrees run dev servers concurrently, VibeArbor automatically assigns distinct loopback ports and opens each preview inside the Right Sidebar <strong>Browser</strong> pane with Mini-DevTools.</p>
+        </details>
+
+        <details>
+          <summary>How do I open Oh My Pi TUI and the /stats dashboard?</summary>
+          <p>Select any project or worktree to open its split-pane workspace with the <strong>Oh My Pi</strong> TUI tab active. Run <code>/stats</code> inside Oh My Pi (or open the Stats dashboard) to inspect local token usage, RTK compression savings, and session history served locally on-device.</p>
+        </details>
+
+        <details>
+          <summary>How do I export my repositories in Read &amp; Export Only mode?</summary>
+          <p>Even if your trial or subscription expires, every project remains readable and exportable. Open the workspace context menu in the left sidebar and choose <strong>Export ZIP</strong> to save a standard ZIP archive of your repository to the Files app or Share Sheet.</p>
+        </details>
+
+        <details>
+          <summary>How do I restore purchases or redeem an Offer / Promo Code?</summary>
+          <p>Open the VibeArbor Pro paywall (from the header status icon or <strong>Settings → Subscription</strong>) and tap <strong>Restore Purchases</strong> to sync your Apple Account entitlements, or tap <strong>Redeem Offer / Promo Code</strong> to enter an App Store promo code.</p>
+        </details>
+      </section>
+
+      <section>
+        <h2>Troubleshooting &amp; Contact</h2>
+        <ul>
+          <li><strong>Local network prompt declined:</strong> Enable <em>VibeArbor → Local Network</em> in the iPadOS Settings app if LAN dev server previews or local LLM endpoints fail to connect.</li>
+          <li><strong>Runtime cache cleanup:</strong> If Bun cache or PGlite storage grows large, use <strong>Settings → Runtime &amp; Storage</strong> to inspect disk usage and purge caches safely without affecting your Git repositories.</li>
+          <li><strong>Diagnostics export:</strong> Generate a secret-free, path-free diagnostics JSON file in Settings before reaching out for support.</li>
+        </ul>
+        <p>Support Email: <a href="mailto:[INSERT_SUPPORT_EMAIL]">[INSERT_SUPPORT_EMAIL]</a><br />
+        Issue Tracker: <a href="[INSERT_GITHUB_ISSUES_URL]">[INSERT_GITHUB_ISSUES_URL]</a></p>
+      </section>
+    </main>
+
+    <footer>
+      <span>VibeArbor &middot; Local-First iPadOS IDE</span>
+      <span><a href="privacy-policy.html">Privacy Policy</a> &middot; <a href="terms-of-service.html">Terms of Service</a></span>
+    </footer>
+  </div>
+</body>
+</html>

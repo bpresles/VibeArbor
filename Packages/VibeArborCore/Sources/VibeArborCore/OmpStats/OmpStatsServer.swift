@@ -513,14 +513,14 @@ public final class OmpStatsServer: @unchecked Sendable {
     // MARK: - Static Asset Serving
 
     private static let resourcesRootURL: URL? = {
-        if let dir = Bundle.module.url(forResource: "index", withExtension: "html", subdirectory: "Resources")?.deletingLastPathComponent() {
+        if let dir = Bundle.module.url(forResource: "index", withExtension: "html", subdirectory: "StatsWeb")?.deletingLastPathComponent() {
             return dir.resolvingSymlinksInPath().standardizedFileURL
         }
-        if let dir = Bundle.module.url(forResource: "index", withExtension: "html", subdirectory: "OmpStats/Resources")?.deletingLastPathComponent() {
+        if let dir = Bundle.module.url(forResource: "index", withExtension: "html", subdirectory: "OmpStats/StatsWeb")?.deletingLastPathComponent() {
             return dir.resolvingSymlinksInPath().standardizedFileURL
         }
         if let resourceURL = Bundle.module.resourceURL {
-            for candidate in ["Resources", "OmpStats/Resources"] {
+            for candidate in ["StatsWeb", "OmpStats/StatsWeb"] {
                 let dir = resourceURL.appendingPathComponent(candidate, isDirectory: true)
                 if FileManager.default.fileExists(atPath: dir.appendingPathComponent("index.html").path) {
                     return dir.resolvingSymlinksInPath().standardizedFileURL

@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VibeArbor — Privacy Policy</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-alt: #f1f5f9;
+      --text: #0f172a;
+      --muted: #475569;
+      --border: #e2e8f0;
+      --accent: #0d9488;
+      --accent-soft: rgba(13, 148, 136, 0.12);
+      --accent-text: #0f766e;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1117;
+        --surface: #111822;
+        --surface-alt: #17212e;
+        --text: #e2e8f0;
+        --muted: #94a3b8;
+        --border: #243142;
+        --accent: #2dd4bf;
+        --accent-soft: rgba(45, 212, 191, 0.14);
+        --accent-text: #5eead4;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      line-height: 1.65;
+      background: var(--bg);
+      color: var(--text);
+      -webkit-font-smoothing: antialiased;
+    }
+    .container {
+      max-width: 820px;
+      margin: 0 auto;
+      padding: 2rem 1.25rem 4rem;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding-bottom: 1.5rem;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 2rem;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+      font-weight: 700;
+      font-size: 1.15rem;
+      letter-spacing: -0.01em;
+    }
+    .brand-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: var(--accent-soft);
+      color: var(--accent-text);
+      font-weight: 800;
+      font-size: 0.95rem;
+    }
+    nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+    nav a {
+      text-decoration: none;
+      color: var(--muted);
+      font-size: 0.9rem;
+      font-weight: 500;
+      padding: 0.35rem 0.7rem;
+      border-radius: 8px;
+      border: 1px solid transparent;
+    }
+    nav a:hover {
+      color: var(--text);
+      background: var(--surface-alt);
+    }
+    nav a[aria-current="page"] {
+      color: var(--accent-text);
+      background: var(--accent-soft);
+      border-color: var(--border);
+    }
+    h1 {
+      font-size: 2rem;
+      line-height: 1.2;
+      margin: 0 0 0.5rem;
+      letter-spacing: -0.02em;
+    }
+    .subtitle {
+      color: var(--muted);
+      margin: 0 0 1.75rem;
+      font-size: 1rem;
+    }
+    .summary-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent);
+      border-radius: 12px;
+      padding: 1.15rem 1.25rem;
+      margin-bottom: 2rem;
+    }
+    .summary-card strong {
+      color: var(--accent-text);
+    }
+    section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.35rem 1.4rem;
+      margin-bottom: 1.25rem;
+    }
+    h2 {
+      font-size: 1.15rem;
+      margin: 0 0 0.65rem;
+      letter-spacing: -0.01em;
+    }
+    p { margin: 0 0 0.75rem; }
+    p:last-child { margin-bottom: 0; }
+    ul {
+      margin: 0.4rem 0 0.25rem;
+      padding-left: 1.3rem;
+    }
+    li { margin-bottom: 0.45rem; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.88em;
+      background: var(--surface-alt);
+      padding: 0.12rem 0.38rem;
+      border-radius: 5px;
+    }
+    footer {
+      margin-top: 2.5rem;
+      padding-top: 1.25rem;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.88rem;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+    a { color: var(--accent-text); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <span class="brand-badge">VA</span>
+        <span>VibeArbor</span>
+      </div>
+      <nav aria-label="Legal &amp; Support Navigation">
+        <a href="privacy-policy.html" aria-current="page">Privacy Policy</a>
+        <a href="terms-of-service.html">Terms of Service</a>
+        <a href="support.html">Support</a>
+      </nav>
+    </header>
+
+    <main>
+      <h1>Privacy Policy</h1>
+      <p class="subtitle">Effective for VibeArbor 1.0 (iPadOS) &middot; Zero Telemetry &amp; Local-First BYOK Architecture</p>
+
+      <div class="summary-card">
+        <strong>Summary — Data Not Collected:</strong> VibeArbor collects <strong>zero</strong> telemetry, analytics, crash tracking, advertising identifiers, or usage profiles (<code>NSPrivacyTracking = false</code>; App Privacy label: <em>Data Not Collected</em>). Your source code, repositories, terminals, local web previews, and credentials stay on your iPad.
+      </div>
+
+      <section>
+        <h2>1. Local-First Workspace &amp; Zero Developer Backend</h2>
+        <p>VibeArbor is a local-first Bring-Your-Own-Key (BYOK) integrated development environment for iPadOS. VibeArbor does not operate developer cloud servers, user accounts, or remote sync backends for your code.</p>
+        <ul>
+          <li>All Git repositories, parallel worktrees, source files, terminal transcripts, Oh My Pi session histories, and local web previews are stored exclusively on your device inside the app sandbox and App Group container.</li>
+          <li>When you integrate VibeArbor with the iPadOS Files app, file access is handled locally on-device through the <code>VibeArborFileProvider</code> extension.</li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>2. Credential Storage, Apple Keychain &amp; Face ID</h2>
+        <p>All sensitive credentials you configure are stored exclusively in the Apple Keychain on your device using <code>ThisDeviceOnly</code> accessibility (they are never synced to iCloud Keychain or transmitted to VibeArbor):</p>
+        <ul>
+          <li><strong>LLM Provider API Keys</strong> (Anthropic, OpenAI, Google Gemini, OpenRouter, Mistral, or custom endpoints)</li>
+          <li><strong>BYOK Web Search Keys</strong> (Brave Search, Tavily, Exa)</li>
+          <li><strong>Git Forge Tokens &amp; SSH Private Keys</strong> (including Trust-On-First-Use host fingerprints in local <code>known_hosts</code>)</li>
+          <li><strong>Remote MCP HTTP/SSE Authorization Headers</strong></li>
+        </ul>
+        <p>You may optionally enable <strong>Face ID</strong> biometric gating (<code>NSFaceIDUsageDescription</code>) to protect access to stored SSH private keys and API keys. Biometric evaluation is performed strictly by iPadOS Secure Enclave / LocalAuthentication; VibeArbor never receives or stores biometric data.</p>
+      </section>
+
+      <section>
+        <h2>3. Direct User-Initiated Network Connections</h2>
+        <p>VibeArbor makes network connections <strong>only</strong> when initiated by you directly to services or hosts you explicitly configure:</p>
+        <ul>
+          <li><strong>Git Forges:</strong> Direct HTTPS/TLS or SSH connections to GitHub, GitLab, or your configured Git remotes.</li>
+          <li><strong>LLM &amp; Search Providers:</strong> Direct HTTPS connections to your chosen BYOK endpoints (API keys remain in native Swift and never enter embedded JavaScript memory).</li>
+          <li><strong>Opt-in Local LAN &amp; Tailscale:</strong> Optional connections to local network dev servers or LAN LLM hosts (<code>NSLocalNetworkUsageDescription</code>), or encrypted Tailscale MagicDNS endpoints (<code>https://*.ts.net</code> via <code>tailscale serve</code>).</li>
+          <li><strong>App Store Purchases:</strong> Subscription and promo-code transactions are processed directly by Apple StoreKit 2.</li>
+        </ul>
+        <p>No third-party analytics SDKs, ad networks, or tracking pixels are embedded in VibeArbor or any of its extensions.</p>
+      </section>
+
+      <section>
+        <h2>4. Local-Only Diagnostics Export</h2>
+        <p>VibeArbor includes an optional <em>Export Anonymized Diagnostics</em> action in Settings. Diagnostics JSON is generated strictly on-device and never uploaded automatically. Before export, VibeArbor strips API keys, authorization tokens, URL userinfo, query parameters, and local filesystem paths, retaining only sanitized hostnames, memory-tier metrics, and token-compression counts.</p>
+      </section>
+
+      <section>
+        <h2>5. Your Rights &amp; Contact</h2>
+        <p>Because VibeArbor does not collect or store personal data on remote servers, you have complete control over your local data at all times: you can inspect, export, or delete workspaces and Keychain credentials directly in the app or by uninstalling VibeArbor.</p>
+        <p>For privacy questions or inquiries, contact: <a href="mailto:[INSERT_SUPPORT_EMAIL]">[INSERT_SUPPORT_EMAIL]</a></p>
+      </section>
+    </main>
+
+    <footer>
+      <span>VibeArbor &middot; Local-First iPadOS IDE</span>
+      <span><a href="terms-of-service.html">Terms of Service</a> &middot; <a href="support.html">Support</a></span>
+    </footer>
+  </div>
+</body>
+</html>

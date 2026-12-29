@@ -8,7 +8,7 @@ const VENDOR_ROOT = path.join(REPO_ROOT, "Native/vendor/oh-my-pi");
 const STATS_CLIENT_DIR = path.join(VENDOR_ROOT, "packages/stats/src/client");
 const UTILS_SRC_DIR = path.join(VENDOR_ROOT, "packages/utils/src");
 const VENDOR_NODE_MODULES = path.join(VENDOR_ROOT, "node_modules");
-const OUT_DIR = path.join(REPO_ROOT, "Packages/VibeArborCore/Sources/VibeArborCore/OmpStats/Resources");
+const OUT_DIR = path.join(REPO_ROOT, "Packages/VibeArborCore/Sources/VibeArborCore/OmpStats/StatsWeb");
 
 const vendorRequire = createRequire(path.join(VENDOR_ROOT, "package.json"));
 

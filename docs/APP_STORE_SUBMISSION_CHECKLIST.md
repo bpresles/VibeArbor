@@ -3,7 +3,11 @@
 > [!IMPORTANT]
 > Ce document contient **exclusivement les actions que toi seul peux effectuer** (portail Apple Developer, App Store Connect, signature 2FA, hébergement web, clé de test, tests sur iPad physique et validation humaine).
 >
-> Toutes les tâches techniques réalisables directement dans le dépôt (`NSFaceIDUsageDescription`, audit Release 6 binaires, pages légales HTML statiques prêtes à héberger, gabarit de dépôt de démo, captures simulateur 13" / 11", `APP_STORE_REVIEW_NOTES.md`, etc.) sont planifiées dans le **Jalon M14** de [PLAN_IMPLEMENTATION_MVP.md](./PLAN_IMPLEMENTATION_MVP.md).
+> Tous les livrables techniques préparés dans le dépôt (**Jalon M14 — Livré & vérifié** dans [PLAN_IMPLEMENTATION_MVP.md](./PLAN_IMPLEMENTATION_MVP.md#68-jalon-m14--préparation-automatisée-de-la-release-app-store-10), audit **`FINAL_M14_RELEASE_AUDIT_PASS` 29/29 checks** via [audit-release-1.0.sh](../scripts/audit-release-1.0.sh)) sont prêts à être utilisés ci-dessous :
+> - Pages légales HTML statiques : [privacy-policy.html](./legal/privacy-policy.html), [terms-of-service.html](./legal/terms-of-service.html), [support.html](./legal/support.html)
+> - Gabarit du dépôt public de démo : [vibearbor-demo-app](./demo-repo/vibearbor-demo-app/)
+> - Captures d'écran iPad Pro 13" (`2064×2752`) & 11" (`1668×2420`) : [app-store-screenshots](./app-store-screenshots/) (8 PNGs mode sombre & clair sans bannière DEBUG)
+> - Notes de review prêtes à copier-coller : [APP_STORE_REVIEW_NOTES.md](./APP_STORE_REVIEW_NOTES.md)
 
 ---
 
@@ -23,10 +27,10 @@ Dans **Certificates, Identifiers & Profiles → Identifiers** :
 | `VibeArborWidgets` | `app.vibearbor.ios.widgets` | `group.app.vibearbor.ios` | Non | Non |
 
 > [!NOTE]
-> Apple restreint les entitlements noyau `com.apple.developer.kernel.increased-memory-limit` et `com.apple.developer.kernel.extended-virtual-addressing` à la cible **application principale** (`VibeArborApp` / `app.vibearbor.ios`, sous **Additional Capabilities**). Ils ont été retirés de `Config/WorkerExtension.entitlements` car les profils de provisioning `.appex` les rejettent.
+> Apple restreint les entitlements noyau `com.apple.developer.kernel.increased-memory-limit` et `com.apple.developer.kernel.extended-virtual-addressing` à la cible **application principale** (`VibeArborApp` / `app.vibearbor.ios`, sous **Additional Capabilities**). Ils sont présents uniquement dans [App.entitlements](../Config/App.entitlements) et exclus des `.entitlements` des 5 extensions.
 
 - [ ] Ne **pas** activer inutilement *Push Notifications*, *Network Extensions / VPN* (Tailscale passe par l’app VPN externe iPadOS), ni *Background Modes*.
-- [ ] Authentifier ton compte Apple (2FA) dans Xcode (`Team 5VQE5755TC`) pour générer les **6 profils de provisioning Distribution**.
+- [ ] Authentifier ton compte Apple (2FA) dans Xcode (`DEVELOPMENT_TEAM = 5VQE5755TC` dans [Local.xcconfig](../Config/Local.xcconfig), version `1.0 (1)` dans [Base.xcconfig](../Config/Base.xcconfig)) pour générer les **6 profils de provisioning Distribution**.
 
 ---
 
@@ -58,11 +62,11 @@ Dans **Certificates, Identifiers & Profiles → Identifiers** :
 
 ## 4. Fiche App Store, URLs publiques & Questionnaires
 
-- [ ] **Héberger publiquement en HTTPS** les 3 pages (générées en HTML statique par le **Jalon M14.3**) et renseigner leurs URLs dans App Store Connect :
-  - *Privacy Policy URL*
-  - *Terms of Use / EULA* (dans la description ou Custom EULA — requis par Guideline 3.1.2c)
-  - *Support URL*
-- [ ] Remplir les **App Privacy Nutrition Labels** : déclarer **« Data Not Collected »**.
+- [ ] Remplacer les placeholders `[INSERT_SUPPORT_EMAIL]` / `[INSERT_GITHUB_ISSUES_URL]` et **héberger publiquement en HTTPS** (GitHub Pages / Cloudflare Pages) les 3 pages prêtes dans `docs/legal/`, puis renseigner leurs URLs dans App Store Connect :
+  - *Privacy Policy URL* → [privacy-policy.html](./legal/privacy-policy.html)
+  - *Terms of Use / EULA* (dans la description ou Custom EULA — requis par Guideline 3.1.2c) → [terms-of-service.html](./legal/terms-of-service.html)
+  - *Support URL* → [support.html](./legal/support.html)
+- [ ] Remplir les **App Privacy Nutrition Labels** : déclarer **« Data Not Collected »** (conforme aux **6/6 `PrivacyInfo.xcprivacy`**).
 - [ ] Compléter le questionnaire **Age Rating** — vigilance sur la question **« Unrestricted Web Access »** (le navigateur intégré `BrowserPane` + appels LLM BYOK peuvent conduire à un classement **17+** si coché « Oui »).
 - [ ] Valider que le nom, les textes et les visuels de la fiche n’utilisent aucune marque tierce non autorisée.
 
@@ -70,16 +74,16 @@ Dans **Certificates, Identifiers & Profiles → Identifiers** :
 
 ## 5. Éléments de démonstration App Review (Guideline 2.1)
 
-- [ ] Créer une **clé API de test dédiée et plafonnée** (ex. OpenRouter plafonnée à **5 $** ou quota strict Gemini/Anthropic) et la coller dans *App Review Information → Notes* *(remplacer les placeholders `[INSERT_...]` de [APP_STORE_REVIEW_NOTES.md](./APP_STORE_REVIEW_NOTES.md))*.
-- [ ] Publier en **public** sur GitHub le dépôt Git HTTPS de démonstration préparé en **M14.3**.
-- [ ] Enregistrer et héberger une **vidéo de démonstration de 90 secondes** (lien HTTPS non répertorié) : paywall + *Read & Export Only*, clone + édition, `bun test` / dev server + Mini-DevTools, clé API → découverte des modèles → tour agent Oh My Pi.
+- [ ] Créer une **clé API de test dédiée et plafonnée** (ex. OpenRouter plafonnée à **5 $** ou quota strict Gemini/Anthropic) et la coller dans *App Review Information → Notes* (remplacer les placeholders `[INSERT_...]` de la Section 2 de [APP_STORE_REVIEW_NOTES.md](./APP_STORE_REVIEW_NOTES.md)).
+- [ ] Publier en **public** sur GitHub le dépôt Git HTTPS de démonstration prêt dans [docs/demo-repo/vibearbor-demo-app/](./demo-repo/vibearbor-demo-app/) (sans `node_modules/` ni lockfile).
+- [ ] Enregistrer et héberger une **vidéo de démonstration de 90 secondes** (lien HTTPS non répertorié) : paywall + *Read & Export Only*, clone `vibearbor-demo-app` + édition, `bun test` / dev server + Mini-DevTools, clé API → découverte des modèles → tour agent Oh My Pi.
 - [ ] **Après validation Apple** : révoquer immédiatement la clé API de test.
 
 ---
 
 ## 6. Archive Xcode, Tests sur iPad physique, TestFlight & Soumission
 
-- [ ] Archiver dans Xcode (*Product → Archive*, signature Distribution `5VQE5755TC`) et envoyer vers App Store Connect.
+- [ ] Archiver dans Xcode (*Product → Archive*, signature Distribution `5VQE5755TC`), lancer `./scripts/audit-release-1.0.sh <chemin_VibeArborApp.app>` si besoin sur l'archive exportée, puis envoyer vers App Store Connect.
 - [ ] Valider sur **un vrai iPad M-series** via **TestFlight Interne** :
   - [ ] Prompt **Réseau local** + serveur dev `0.0.0.0` + accès Ollama/LM Studio LAN (`http://192.168.x.y`).
   - [ ] Connexion **Tailscale HTTPS** (`https://<machine>.<tailnet>.ts.net` via `tailscale serve`).
@@ -89,4 +93,7 @@ Dans **Certificates, Identifiers & Profiles → Identifiers** :
   - [ ] Parcours **StoreKit 2 Sandbox** complet (essai 14j, annulation anticipée, expiration → *Read & Export Only*, *Restore Purchases*, Lifetime).
   - [ ] Test de charge **Jetsam** sur iPad **8 Go** (`footprint`, 2 workers lourds max).
 - [ ] Soumettre d’abord à **TestFlight Externe** (déclenche la Beta App Review humaine en amont).
-- [ ] Valider les captures iPad Pro 13" / 11" et cliquer sur **Soumettre pour examen** (App Store 1.0).
+- [ ] Téléverser et valider les **8 captures d'écran** prêtes dans [docs/app-store-screenshots/](./app-store-screenshots/) :
+  - **iPad Pro 13" (`2064×2752`)** : `ipad-13-01-workspace-dark.png`, `ipad-13-02-changes-light.png`, `ipad-13-03-settings-omp-dark.png`, `ipad-13-04-paywall-dark.png`
+  - **iPad Pro 11" (`1668×2420`)** : `ipad-11-01-workspace-dark.png`, `ipad-11-02-changes-light.png`, `ipad-11-03-settings-omp-dark.png`, `ipad-11-04-paywall-dark.png`
+- [ ] Cliquer sur **Soumettre pour examen** (App Store 1.0).

@@ -5,7 +5,7 @@
       "policies" : [
         {
           "locale" : "en_US",
-          "policyText" : "VibeArbor Privacy Policy: VibeArbor is a local-first, Bring-Your-Own-Key (BYOK) developer environment for iPadOS. We collect zero telemetry, analytics, crash tracking, or usage profiling. All source code, Git repositories, worktrees, terminals, and local web pages remain strictly on your device. Your LLM API keys, Git/forge credentials, and SSH private keys are stored exclusively in the Apple Keychain on this device (ThisDeviceOnly) and are never transmitted to VibeArbor servers. Network requests are initiated only by you directly to the Git forges, LLM endpoints, or local network hosts you explicitly configure."
+          "policyText" : "VibeArbor Privacy Policy: VibeArbor is a local-first, Bring-Your-Own-Key (BYOK) developer environment for iPadOS. We collect zero telemetry, analytics, crash tracking, or usage profiling. All source code, Git repositories, worktrees, terminals, and local web previews remain strictly on your device. Your LLM API keys, Git/forge credentials, and SSH private keys are stored exclusively in the Apple Keychain on this device (ThisDeviceOnly) and are never transmitted to VibeArbor servers. Network requests are initiated only by you directly to the Git forges, LLM endpoints, or local network hosts you explicitly configure."
         }
       ],
       "type" : "PrivacyPolicy"
