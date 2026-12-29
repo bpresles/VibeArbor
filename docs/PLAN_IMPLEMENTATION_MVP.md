@@ -268,15 +268,16 @@ Chaque jalon est structuré pour permettre à un agent **Orchestrateur** de rép
 
 ---
 
-## 6. Suivi d'avancement M0–M7 & Feuille de route Post-MVP (Jalons M8 à M11)
+## 6. Suivi d'avancement M0–M8 & Feuille de route Post-MVP (Jalons M9 à M13)
 
-### 6.1 Récapitulatif M0 → M7 (Livrés & vérifiés localement)
+### 6.1 Récapitulatif M0 → M8 (Livrés & vérifiés localement)
 
 - **Jalons M0 à M5 (MVP complet 100 % SwiftUI) :** Architecture `ExtensionKit` multi-workers (`BunRuntimeWorker`, `GitCommandWorker`, `AgentRuntimeWorker`), extension `VibeArborFileProvider`, Live Activities `VibeArborWidgets`, monétisation StoreKit 2 (essais gratuits 14j, Lifetime, `.offerCodeRedemption`), gouverneur mémoire adaptatif (`MemoryGovernor`), multi-fenêtrage `UIScene`, `Mini-DevTools` intégrés (`WKWebView`), et mode « Lecture & Export seul ».
 - **Jalon M6 (Git SSH & confort Shell/IDE) :** Transport Git SSH in-process (`libssh2` + OpenSSL `no-dso` statiques, `known_hosts` TOFU en `VibeArborInternal.noindex/db/known_hosts`), complétion interactive de type `zsh` (`ShellTabCompleter`), persistance des onglets Agent/Terminal, correction de l'approbation session `[S]`.
 - **Jalon M7 (`b05b6a4`..`7dfd103` — Vrai Oh My Pi v19.8.15) :** Intégration complète d'`@oh-my-pi/pi-coding-agent` v19.8.15 (`InteractiveMode`, `AppFrame`, `StatusLineHost`, 99 slash commands) servi via `OmpSchemeHandler` (`vibearbor-omp://local`) sous CSP stricte `'wasm-unsafe-eval'`, VFS 3 couches (`OmpVfsBridge`), persistance SQLite `omp_kv`, MCP Streamable HTTP / HTTP+SSE uniquement (rejet `stdio`), police terminal `HackNerdFontMono-Regular.ttf` embarquée, statusline pastel OpenRouter native (`OpenRouterKeyInfoClient` avec allowlist stricte et blocage des redirections), et audit Release 6 binaires **CLEAN** (`RELEASE_DEBUG_MENU_STRIPPED`, 6/6 `PrivacyInfo.xcprivacy` valides).
+- **Jalon M8 (`03f3f33`..`cecec2b` — Vrai runtime Bun & Vite dev local) :** Crate Rust `vibearbor-runtime` (`oxc` `0.165.1`, `oxc_resolver` `11.25.1`, `flate2`/`miniz_oxide`, `tar` sécurisé 2.5.2, patch `oxc-browserslist-ios` zéro-fork), `NpmInstaller` (SRI SHA-512 en streaming, `bun.lock` JSONC, `workspaces`, `CLONE_NOFOLLOW`), compilateurs pure-JS **Tailwind CSS v4.3.5 / v3.4.19** + `vite-client.js`, pré-bundler CJS→ESM singleton React 19, serveur HTTP/1.1 keep-alive 64 conn + HMR `/__vibearbor_hmr`, `TypeScriptCheckerRunner` (`JSContext` jetable), `Bun.serve` bout-en-bout. Validé : `cargo test` **41/41**, `VibeArborContracts` **19/19**, `VibeArborCore` **168/168**, `M8_SMOKE_ALL_PASS` **8/8** sur simulateur (`bun run dev` détaché en 0,07 s, `BunRuntimeWorker` 33 Mo), Release 6 binaires **CLEAN** (zéro `_fork`/`_execvp`/`_posix_spawnp`/`MAP_JIT`).
 
-### 6.2 Jalon M8 — Vrai runtime Bun & Vite dev local (100 % conforme App Store 2.5.2)
+### 6.2 Jalon M8 — Vrai runtime Bun & Vite dev local *(Livré & vérifié — `03f3f33`..`cecec2b`)*
 
 Le moteur JS/TS actuel (`VibeArborJSRuntime.swift`) ne résout pas les vrais tarballs npm et utilise un `TypeScriptStripper` regex mono-fichier. Le jalon M8 remplace cette couche par un runtime complet **zéro-fork, zéro-JIT hors `WKWebView`, zéro binaire natif téléchargé, zéro script `postinstall`**.
 
@@ -326,11 +327,21 @@ Le moteur JS/TS actuel (`VibeArborJSRuntime.swift`) ne résout pas les vrais tar
 | `bun test` / `vitest run` | ≤ 100 Mo | 160 Mo | `JSContext` isolé libéré à chaque fichier (`autoreleasepool`) |
 | `tsc -b --noEmit` (lazy) | — | 450 Mo | Garde-fou : refus/avertissement si RAM disponible < 700 Mo |
 
-### 6.3 Jalon M9 — Accès réseau sortant maîtrisé pour Oh My Pi & le shell (App Store 2.5.2)
+### 6.3 Jalon M9 — RTK in-process, compaction OMP & accès réseau sortant maîtrisé (App Store 2.5.2)
 
-- **Outil natif OMP `web_fetch` & builtin shell `curl` :** Exécutés exclusivement via `URLSession` natif Swift (zéro sous-processus), avec conversion HTML → texte/Markdown, support JSON/RSS, timeouts/plafonds de taille, et protection SSRF bloquant le réseau privé/LAN hors autorisation explicite.
-- **Médiation obligatoire par `ACPPermissionPolicy` :** Approbation tactile par domaine, par session ou refus, avec journal d'audit lisible dans l'IDE.
-- **Recherche web optionnelle (`web_search`) :** Intégration BYOK (Brave Search, Tavily ou Exa — clés API conservées strictement dans le Keychain `ThisDeviceOnly` côté Swift) et/ou serveurs MCP HTTP distants.
+Découpé en **3 phases** :
+
+- **M9.1 — Correctif compaction OMP, plafond anti-explosion & RTK (*Rust Token Killer*) activé par défaut :**
+  - Routage de `stream()` / `streamSimple()` / `complete()` / `completeSimple()` (`pi-ai-stream-stub.ts` + `pi-ai-barrel-shim.ts`) vers le `streamFn` du `HostBridge` afin de corriger l'erreur *« Direct provider streaming is disabled on iPadOS; configure HostBridge streamFn »* lors de la compaction / *handoff* / récupération de dépassement de contexte, avec repli propre si `@smol` n'est pas encore configuré.
+  - Intégration **in-process pur Rust** (zéro sous-processus, zéro crate externe supplémentaire) de **RTK** dans `Native/crates/vibearbor-shell/src/rtk.rs` (`VibeArborShell.xcframework`) : filtres `git status/diff/log`, `bun test`/`vitest`/`jest`/`cargo test`, `bun/npm install`, `tsc`/`eslint`/`bun check`, `ls`/`find`/`fd`/`rg`/`grep`, déduplication/compaction générique et JSON, plafond dur de sécurité (`24 000` car. shell/git/bun/grep/find, `48 000` car. `read` côté JS et Swift) rendant impossible une explosion à 3 M de tokens.
+  - **Activé par défaut** (`UserDefaults` default `true`) sur tous les retours d'outils renvoyés à Oh My Pi, avec commandes builtin terminal `rtk status`, `rtk gain`, `rtk on`, `rtk off`, `rtk reset` et délégation `"curl"` préparée pour M9.2.
+- **M9.2 — Outil OMP `web_fetch` & builtin shell `curl` natifs Swift `URLSession` :**
+  - `WebFetchService.swift` 100 % natif Swift (`URLSession`, zéro sous-processus) : protection SSRF stricte partagée (`FetchURLSecurityPolicy` bloquant `file://`, `data:`, IPs privées/CGNAT/link-local/metadata/loopback et redirections non sûres avec retrait `Authorization`/`Cookie` cross-origin), timeout 15–30 s, plafond téléchargement 2 Mio, convertisseur **HTML → Markdown**, formatage JSON, extraction RSS/Atom/XML et refus propre des binaires.
+  - `curl` natif dans `vibearbor-shell` → `URLSession` (`-s`, `-S`, `-i`, `-I`, `-L`, `-X`, `-H`, `-d`, `-o` confiné par `SandboxPolicy`, `-m`, `-f`, `-w` ; rejet `--config`/`-K`/`file://`/`--unix-socket`).
+  - Médiation obligatoire par `ACPPermissionPolicy` **par domaine** (`approveHost`/`denyHost`/`clearNetworkApprovals` par worktree) et journal d'audit `NetworkAuditLog` borné (200 entrées, secrets/query expurgés).
+- **M9.3 — Recherche web BYOK (`web_search`), smoke live & audit Release 6 binaires :**
+  - `WebSearchService.swift` BYOK (**Brave Search**, **Tavily**, **Exa**) avec clés stockées strictement dans le Keychain `ThisDeviceOnly`, redirections 3xx bloquées (zéro fuite de clé API), outil OMP `web_search` médié par `ACPPermissionPolicy` (`.webSearch`) et réglage temporaire dans `SettingsView.swift` (réorganisé en M10).
+  - Suite `#if DEBUG && os(iOS)` `M9SmokeRunner.swift` (`--auto-m9-smoke`), mesure `footprint`, mise à jour de `APP_STORE_REVIEW_NOTES.md` et audit Release 6 binaires (`nm -u -m`, `strings`, `plutil -lint`, intégrité `OmpRuntime/` & `BunRuntime/`).
 
 ### 6.4 Jalon M10 — Refonte des Réglages façon « Réglages iPadOS »
 
@@ -358,3 +369,23 @@ Source de vérité unique dans `ompConfigRoot` (`/workspace/.omp/agent/{config.y
   3. **Règles fines d'approbation & garde-fous de coût** (`session.warnCost` / `session.maxCost`, politiques allow/ask/deny par outil, commande ou domaine).
   4. **Presets de Statusline & TUI** (Pastel OpenRouter avec plafonds hebdo/mensuels éditables, Compact iPad Split, Minimal, thèmes `titanium`/`light`, `symbolPreset`, `hideThinkingBlock`).
   5. **Import / Export de profil Oh My Pi Mac ↔ iPad sans secrets** (archive `.omp-profile.zip` contenant `config.yml`, `agents/*.md`, `skills/`, expurgée de toute clé API — import en 1 tap via *Fichiers* / AirDrop).
+
+### 6.6 Jalon M12 — Simplification UI façon Paradev Desktop & Suppression du Chat ACP
+
+Objectif : aligner l'ergonomie d'iPadOS sur **Paradev Desktop** tout en restant pensé pour le tactile. Découpé en **2 sous-jalons** :
+
+- **M12.1 — Suppression du Chat ACP & session Agent Terminal unique par worktree :**
+  - Retrait de l'interface **Chat ACP** (`ChatPane` et bascule Chat/Terminal), afin de ne conserver que le mode **Terminal TUI Oh My Pi** (avec les paramètres/modèles/rôles configurés dans les Réglages).
+  - À la sélection ou création d'un worktree, ouverture automatique de l'onglet principal **Agent OMP (Terminal)** dans l'arbre `SplitPaneTree`.
+  - Conserver les capacités métier indispensables (`ACPPermissionPolicy`, `ApprovalDialog` TUI, `OmpWebKitHost`, orchestration/sessions) sans UI de chat dupliquée.
+- **M12.2 — Barre latérale « Projets & Worktrees » façon Paradev Desktop & Right Sidebar exclusif :**
+  - Simplification radicale de la sidebar de gauche : **uniquement les Projets et leurs Worktrees** (avec badge d'état discret, bouton `+` tactile pour créer un worktree, recherche/tri et bouton Réglages `⌘,` en pied de sidebar — suppression des entrées redondantes *Editor*, *Changes*, *Browser*, *Pages*, *Agent* de la colonne de gauche).
+  - Zone principale = **`Workspace (Split)`** directement à la sélection d'un worktree (divisable et personnalisable).
+  - **Navigateur Web, Changes, Éditeur de code, Pages, Terminals secondaires** accessibles **exclusivement depuis le Right Sidebar** (comme dans Paradev Desktop).
+  - Adaptation tactile iPadOS : cibles ≥ 44 pt, menus contextuels au tap long, troncature propre des noms longs, boutons `+` / actions accessibles sans survol souris.
+
+### 6.7 Jalon M13 — Polissage Tactile iPadOS & Barres d'Outils Icône Seule
+
+- **Audit complet des barres d'outils de tous les panneaux** (*Code Editor*, *Browser*, *Changes*, *Terminal*, *Pages*, *Split Pane*) aux largeurs étroites (Right Sidebar, iPad Split View 1/3, écran 11").
+- **Remplacement des boutons larges à libellé qui se coupent** (ex. `Fil/es`, `Se/arc/h`, `Sa/ve` dans la barre d'outils de `Code Editor`) par des **boutons compacts icône seule** (`36–40 pt`, SF Symbols nets, style cohérent, fond subtil au tap/état actif) accompagnés de `.accessibilityLabel` (VoiceOver) et `.help(...)` (survol trackpad / iPadOS pointer).
+- Vérification visuelle par captures d'écran simulateur en mode sombre et clair, à plusieurs largeurs de panneau.
