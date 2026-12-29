@@ -23,10 +23,10 @@
 
 ### 1.2 Monétisation StoreKit 2 & Mode « Lecture & Export seul »
 - **Modèle 100 % BYOK :** L'utilisateur fournit ses propres clés API LLM ; VibeArbor ne facture ni ne proxifie aucun token IA.
-- **Écran d'onboarding StoreKit 2 (3 formules) :**
-  1. **Abonnement Mensuel** (`app.vibearbor.pro.monthly`) — inclut une **offre d'introduction gratuite StoreKit 2 de 14 jours** (validation Face ID à 0 €).
-  2. **Abonnement Annuel** (`app.vibearbor.pro.yearly`) — inclut une **offre d'introduction gratuite StoreKit 2 de 14 jours** (validation Face ID à 0 €).
-  3. **Achat unique Lifetime** (`app.vibearbor.pro.lifetime`, Non-Consumable IAP) — déblocage perpétuel immédiat, sans période d'essai.
+- **Écran d'onboarding StoreKit 2 (2 formules publiques + Lifetime via code promo uniquement) :**
+  1. **Abonnement Mensuel** (`app.vibearbor.pro.monthly`) — **9 €/mois** (adapté automatiquement selon la devise du storefront Apple), inclut une **offre d'introduction gratuite StoreKit 2 de 14 jours** (validation Face ID à 0 €).
+  2. **Abonnement Annuel** (`app.vibearbor.pro.yearly`) — **90 €/an** (adapté selon la devise, affiche dynamiquement le **% de réduction** par rapport à 12 mois mensuels — soit **-17 %**), inclut une **offre d'introduction gratuite StoreKit 2 de 14 jours** (validation Face ID à 0 €).
+  3. **Déblocage Lifetime via code promo uniquement** (`app.vibearbor.pro.lifetime`, Non-Consumable IAP) — **absent du paywall public** ; activable exclusivement via le bouton *Redeem Offer / Promo Code* (`.offerCodeRedemption`).
 - **Règles strictes d'`EntitlementGate` (StoreKit 2 `Transaction.currentEntitlements`) :**
   - Tant qu'un entitlement vérifié `.verified(transaction)` est présent dans `Transaction.currentEntitlements` (y compris lorsqu'un utilisateur a **résilié le renouvellement automatique pendant sa fenêtre d'essai de 14 jours** mais que `transaction.expirationDate > Date.now`), **100 % des fonctionnalités restent débloquées jusqu'à l'échéance exacte**.
   - Une fois la date d'expiration dépassée sans abonnement actif ni achat Lifetime, l'application bascule en **mode « Lecture & Export seul »** :

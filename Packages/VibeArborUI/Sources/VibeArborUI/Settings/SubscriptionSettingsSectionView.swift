@@ -294,7 +294,7 @@ public struct SubscriptionSettingsSectionView: View {
         case let .readAndExportOnly(reason):
             switch reason {
             case .trialNotStarted:
-                return "Read & Export Only mode. Start your 14-day free trial or unlock Lifetime to edit and run."
+                return "Read & Export Only mode. Start your 14-day free trial or subscribe to edit and run."
             case .subscriptionExpired:
                 return "Subscription expired. Your files remain browsable and exportable in Read & Export Only mode."
             case .revoked:

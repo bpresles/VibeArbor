@@ -9,6 +9,7 @@ public struct EntitlementProductSummary: Sendable, Identifiable, Equatable {
     public let displayName: String
     public let description: String
     public let displayPrice: String
+    public let price: Decimal?
     public let introTrialLabel: String?
     public let isLifetime: Bool
 
@@ -17,6 +18,7 @@ public struct EntitlementProductSummary: Sendable, Identifiable, Equatable {
         displayName: String,
         description: String,
         displayPrice: String,
+        price: Decimal? = nil,
         introTrialLabel: String? = nil,
         isLifetime: Bool = false
     ) {
@@ -24,8 +26,31 @@ public struct EntitlementProductSummary: Sendable, Identifiable, Equatable {
         self.displayName = displayName
         self.description = description
         self.displayPrice = displayPrice
+        self.price = price
         self.introTrialLabel = introTrialLabel
         self.isLifetime = isLifetime
+    }
+
+    /// Computes the rounded annual savings percentage versus 12 monthly payments (`1...99`),
+    /// returning `nil` if either price is non-positive or if the yearly plan is not cheaper.
+    public static func annualSavingsPercent(monthlyPrice: Decimal, yearlyPrice: Decimal) -> Int? {
+        let zero = Decimal.zero
+        guard !monthlyPrice.isNaN, !yearlyPrice.isNaN, monthlyPrice > zero, yearlyPrice > zero else {
+            return nil
+        }
+        let annualizedMonthly = monthlyPrice * Decimal(12)
+        guard yearlyPrice < annualizedMonthly else {
+            return nil
+        }
+        let rawPercent = ((annualizedMonthly - yearlyPrice) / annualizedMonthly) * Decimal(100)
+        var source = rawPercent
+        var rounded = Decimal()
+        NSDecimalRound(&rounded, &source, 0, .plain)
+        let intValue = NSDecimalNumber(decimal: rounded).intValue
+        guard (1...99).contains(intValue) else {
+            return nil
+        }
+        return intValue
     }
 }
 
@@ -98,6 +123,7 @@ public struct LiveStoreKitEntitlementBacking: StoreKitEntitlementBacking {
                     displayName: product.displayName,
                     description: product.description,
                     displayPrice: product.displayPrice,
+                    price: product.price,
                     introTrialLabel: Self.formatIntroTrialLabel(for: product.subscription?.introductoryOffer),
                     isLifetime: product.id == VibeArborProductID.lifetime.rawValue || product.type == .nonConsumable
                 )
@@ -369,6 +395,19 @@ public final class EntitlementGate {
     public var canMutate: Bool { status.canMutate }
     public var canExecute: Bool { status.canExecute }
     public var isReadOnly: Bool { status.isReadOnly }
+
+    /// Annual discount percentage relative to 12 monthly payments, derived from loaded StoreKit prices.
+    public var annualSavingsPercent: Int? {
+        guard let monthlyPrice = products.first(where: { $0.id == VibeArborProductID.monthly.rawValue })?.price,
+              let yearlyPrice = products.first(where: { $0.id == VibeArborProductID.yearly.rawValue })?.price
+        else {
+            return nil
+        }
+        return EntitlementProductSummary.annualSavingsPercent(
+            monthlyPrice: monthlyPrice,
+            yearlyPrice: yearlyPrice
+        )
+    }
 
     private let backing: any StoreKitEntitlementBacking
     private var listenerTask: Task<Void, Never>?

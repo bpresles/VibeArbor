@@ -14,7 +14,8 @@ struct VibeArborCoreM3EntitlementTests {
                 id: VibeArborProductID.yearly.rawValue,
                 displayName: "VibeArbor Pro Yearly",
                 description: "Annual subscription with a 14-day free introductory trial.",
-                displayPrice: "$79.99",
+                displayPrice: "90,00 €",
+                price: Decimal(90),
                 introTrialLabel: "14-day free trial",
                 isLifetime: false
             ),
@@ -22,15 +23,17 @@ struct VibeArborCoreM3EntitlementTests {
                 id: VibeArborProductID.monthly.rawValue,
                 displayName: "VibeArbor Pro Monthly",
                 description: "Monthly subscription with a 14-day free introductory trial.",
-                displayPrice: "$9.99",
+                displayPrice: "9,00 €",
+                price: Decimal(9),
                 introTrialLabel: "14-day free trial",
                 isLifetime: false
             ),
             EntitlementProductSummary(
                 id: VibeArborProductID.lifetime.rawValue,
                 displayName: "VibeArbor Pro Lifetime",
-                description: "Unlock all VibeArbor Pro features permanently.",
-                displayPrice: "$79.99",
+                description: "Promo-code-only perpetual unlock.",
+                displayPrice: "90,00 €",
+                price: Decimal(90),
                 introTrialLabel: nil,
                 isLifetime: true
             ),
@@ -456,6 +459,33 @@ struct VibeArborCoreM3EntitlementTests {
         #expect(gate.status == .lifetimeUnlocked)
         #expect(gate.canMutate == true)
         #endif
+    }
+
+    @Test("Annual savings percentage computes accurately across valid and edge-case pricing")
+    @MainActor
+    func annualSavingsPercentageCalculation() async {
+        // 9 €/mo * 12 = 108 €; (108 - 90) / 108 = 16.666...% -> 17%
+        #expect(EntitlementProductSummary.annualSavingsPercent(monthlyPrice: Decimal(9), yearlyPrice: Decimal(90)) == 17)
+        // 9.99 * 12 = 119.88; (119.88 - 89.99) / 119.88 = 24.933...% -> 25%
+        #expect(
+            EntitlementProductSummary.annualSavingsPercent(
+                monthlyPrice: Decimal(string: "9.99")!,
+                yearlyPrice: Decimal(string: "89.99")!
+            ) == 25
+        )
+        // Edge cases returning nil
+        #expect(EntitlementProductSummary.annualSavingsPercent(monthlyPrice: 0, yearlyPrice: 90) == nil)
+        #expect(EntitlementProductSummary.annualSavingsPercent(monthlyPrice: -9, yearlyPrice: 90) == nil)
+        #expect(EntitlementProductSummary.annualSavingsPercent(monthlyPrice: 9, yearlyPrice: 0) == nil)
+        #expect(EntitlementProductSummary.annualSavingsPercent(monthlyPrice: 9, yearlyPrice: -10) == nil)
+        #expect(EntitlementProductSummary.annualSavingsPercent(monthlyPrice: 9, yearlyPrice: 108) == nil)
+        #expect(EntitlementProductSummary.annualSavingsPercent(monthlyPrice: 9, yearlyPrice: 120) == nil)
+
+        let backing = MockStoreKitBacking()
+        let gate = EntitlementGate(backing: backing)
+        #expect(gate.annualSavingsPercent == nil)
+        await gate.refreshAll()
+        #expect(gate.annualSavingsPercent == 17)
     }
 
     // MARK: - WorkspaceExporter Tests

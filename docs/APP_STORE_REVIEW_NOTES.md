@@ -102,11 +102,11 @@ VibeArbor is a local-first software development IDE built specifically for M-ser
 - VibeArbor does NOT download, patch, or execute any external native binaries, plugins, or executable code over the air.
 - VibeArbor application and extension source code contains zero calls to fork, exec, posix_spawn, or dlopen (Release `nm -u -m` on `build/DerivedData-M10Release` shows zero restricted symbols in `GitCommandWorker`, `AgentRuntimeWorker`, and `VibeArborWidgets`; only libSystem `_dlopen`/`_dlsym` and libsqlite3 `_sqlite3_exec` appear in `VibeArborApp`, `BunRuntimeWorker`, and `VibeArborFileProvider`). All execution operates strictly on user-owned, user-editable local workspace files.
 
-3. Guideline 3.1.1 & 3.1.2 Compliance (StoreKit 2 Subscriptions & Lifetime)
-- Subscriptions and purchases are handled exclusively via Apple StoreKit 2:
-  * VibeArbor Pro Monthly (app.vibearbor.pro.monthly) — includes a 14-day free introductory trial.
-  * VibeArbor Pro Yearly (app.vibearbor.pro.yearly) — includes a 14-day free introductory trial.
-  * VibeArbor Pro Lifetime (app.vibearbor.pro.lifetime) — one-time non-consumable purchase.
+3. Guideline 3.1.1 & 3.1.2 Compliance (StoreKit 2 Subscriptions & Promo-Code Lifetime)
+- Subscriptions and entitlements are handled exclusively via Apple StoreKit 2:
+  * VibeArbor Pro Monthly (app.vibearbor.pro.monthly) — 9 €/month (localized per App Store storefront currency), includes a 14-day free introductory trial.
+  * VibeArbor Pro Yearly (app.vibearbor.pro.yearly) — 90 €/year (localized per App Store storefront currency; paywall dynamically displays the savings percentage vs. 12 monthly payments, e.g., 17%), includes a 14-day free introductory trial.
+  * VibeArbor Pro Lifetime (app.vibearbor.pro.lifetime) — not sold publicly on the paywall; redeemable exclusively via App Store offer / promo codes (.offerCodeRedemption).
 - Cancelling early during the 14-day free trial or an active billing period preserves full Pro access until the expiration date.
 - When a trial or subscription expires without renewal, VibeArbor transitions cleanly to "Read & Export Only" mode: users keep full access to browse files, view diffs/transcripts, search, and export their local repositories as ZIP archives, while code mutation and runtime execution remain locked until an active entitlement is restored.
 - Includes native StoreKit "Redeem Offer / Promo Code" support (.offerCodeRedemption) and standard Restore Purchases.

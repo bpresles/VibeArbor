@@ -43,14 +43,16 @@ public struct OnboardingPaywallView: View {
         ("chevron.left.forwardslash.chevron.right", "Editor & Mini-DevTools", "Code editing, diffs, previews, and local inspection."),
     ]
 
+    private static let fallbackAnnualSavingsPercent = 17
+
     private static let planDescriptors: [PlanDescriptor] = [
         PlanDescriptor(
             productID: .yearly,
             title: "VibeArbor Pro Yearly",
             subtitle: "14-day free trial",
-            badge: "Best Value — 14-day free trial",
-            fallbackPrice: "$79.99/yr",
-            fallbackBasePrice: "$79.99",
+            badge: nil,
+            fallbackPrice: "90 €/yr",
+            fallbackBasePrice: "90 €",
             periodSuffix: "/yr",
             periodWord: "year"
         ),
@@ -59,20 +61,10 @@ public struct OnboardingPaywallView: View {
             title: "VibeArbor Pro Monthly",
             subtitle: "14-day free trial",
             badge: nil,
-            fallbackPrice: "$9.99/mo",
-            fallbackBasePrice: "$9.99",
+            fallbackPrice: "9 €/mo",
+            fallbackBasePrice: "9 €",
             periodSuffix: "/mo",
             periodWord: "month"
-        ),
-        PlanDescriptor(
-            productID: .lifetime,
-            title: "VibeArbor Pro Lifetime",
-            subtitle: "One-time purchase — perpetual unlock",
-            badge: "Perpetual",
-            fallbackPrice: "$79.99 once",
-            fallbackBasePrice: "$79.99",
-            periodSuffix: "",
-            periodWord: ""
         ),
     ]
 
@@ -195,16 +187,34 @@ public struct OnboardingPaywallView: View {
         }
     }
 
+    private func resolvedAnnualSavingsPercent() -> Int? {
+        if let liveSavings = entitlementGate.annualSavingsPercent {
+            return liveSavings
+        }
+        return entitlementGate.products.isEmpty ? Self.fallbackAnnualSavingsPercent : nil
+    }
+
     private func planCard(for descriptor: PlanDescriptor) -> some View {
         let storeProduct = entitlementGate.products.first { $0.id == descriptor.productID.rawValue }
         let isSelected = selectedProductID == descriptor.productID
+        let savingsPercent = descriptor.productID == .yearly ? resolvedAnnualSavingsPercent() : nil
 
         let title = storeProduct?.displayName ?? descriptor.title
-        let subtitle: String = {
-            if let introTrial = storeProduct?.introTrialLabel {
-                return introTrial
+        let badge: String? = {
+            if descriptor.productID == .yearly {
+                if let savingsPercent {
+                    return "Save \(savingsPercent)% · 14-day free trial"
+                }
+                return "Best Value · 14-day free trial"
             }
-            return descriptor.subtitle
+            return descriptor.badge
+        }()
+        let subtitle: String = {
+            let trialText = storeProduct?.introTrialLabel ?? descriptor.subtitle
+            if descriptor.productID == .yearly, let savingsPercent {
+                return "\(trialText) · Save \(savingsPercent)% vs. monthly"
+            }
+            return trialText
         }()
         let priceText: String = {
             if let storeProduct {
@@ -228,7 +238,7 @@ public struct OnboardingPaywallView: View {
                             .font(.headline)
                             .foregroundStyle(.primary)
 
-                        if let badge = descriptor.badge {
+                        if let badge {
                             Text(badge)
                                 .font(.caption2.weight(.semibold))
                                 .padding(.horizontal, 8)
@@ -277,7 +287,7 @@ public struct OnboardingPaywallView: View {
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(planAccessibilityLabel(title: title, priceText: priceText, subtitle: subtitle, badge: descriptor.badge, isSelected: isSelected))
+        .accessibilityLabel(planAccessibilityLabel(title: title, priceText: priceText, subtitle: subtitle, badge: badge, isSelected: isSelected))
         .accessibilityHint("Double-tap to select \(title)")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
@@ -345,9 +355,16 @@ public struct OnboardingPaywallView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .accessibilityLabel("Retry Loading Plans")
-                    .accessibilityHint("Reloads StoreKit subscription and lifetime products")
+                    .accessibilityHint("Reloads StoreKit subscription plans")
                 }
             }
+
+            #if os(iOS) && canImport(StoreKit)
+            Text("Have a promo or offer code? Redeem it below.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            #endif
 
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 12) {
@@ -441,22 +458,12 @@ public struct OnboardingPaywallView: View {
     }
 
     private var disclosureText: String {
-        switch selectedProductID {
-        case .monthly, .yearly:
-            let periodWord = selectedDescriptor.periodWord
-            return "Free for 14 days, then renews automatically at \(selectedPrice)/\(periodWord) unless cancelled at least 24 hours before the end of the trial. Cancel anytime during your trial and keep full access until day 14. After expiration, VibeArbor switches to Read & Export Only mode so you always keep access to your files."
-        case .lifetime:
-            return "One-time purchase of \(selectedPrice). No recurring charges or auto-renewal. Permanently unlocks all VibeArbor Pro features."
-        }
+        let periodWord = selectedDescriptor.periodWord
+        return "Free for 14 days, then renews automatically at \(selectedPrice)/\(periodWord) unless cancelled at least 24 hours before the end of the trial. Prices shown in your local App Store currency. Cancel anytime during your trial and keep full access until day 14. After expiration, VibeArbor switches to Read & Export Only mode so you always keep access to your files."
     }
 
     private var primaryCTATitle: String {
-        switch selectedProductID {
-        case .lifetime:
-            return "Unlock Lifetime"
-        case .monthly, .yearly:
-            return "Start 14-Day Free Trial"
-        }
+        "Start 14-Day Free Trial"
     }
 
     private func purchaseSelectedPlan() async {
@@ -575,7 +582,7 @@ public struct OnboardingPaywallView: View {
     private func legalBody(for sheet: LegalSheet) -> String {
         switch sheet {
         case .termsOfService:
-            return "VibeArbor Pro is available via Monthly or Yearly auto-renewing subscriptions (each including a 14-day free introductory trial for eligible accounts) or as a one-time Lifetime purchase. Subscriptions renew automatically unless cancelled at least 24 hours before the end of the current period in your Apple Account settings. You must supply your own API keys (BYOK) for third-party LLM providers and comply with their terms. Upon trial or subscription expiration without renewal, VibeArbor transitions gracefully to Read & Export Only mode: you retain full access to browse, read, search, and export your local repositories, files, and transcripts, while code mutation and runtime execution remain disabled until an active entitlement is restored."
+            return "VibeArbor Pro is available via Monthly or Yearly auto-renewing subscriptions (each including a 14-day free introductory trial for eligible accounts), with pricing adapted automatically to your App Store storefront currency. Lifetime access is available exclusively via App Store offer or promo codes. Subscriptions renew automatically unless cancelled at least 24 hours before the end of the current period in your Apple Account settings. You must supply your own API keys (BYOK) for third-party LLM providers and comply with their terms. Upon trial or subscription expiration without renewal, VibeArbor transitions gracefully to Read & Export Only mode: you retain full access to browse, read, search, and export your local repositories, files, and transcripts, while code mutation and runtime execution remain disabled until an active entitlement is restored."
         case .privacyPolicy:
             return "VibeArbor is a local-first, Bring-Your-Own-Key (BYOK) developer environment for iPadOS. We collect zero telemetry, analytics, crash tracking, or usage profiling. All source code, Git repositories, worktrees, terminals, and local web pages remain strictly on your device. Your LLM API keys, Git/forge credentials, and SSH private keys are stored exclusively in the Apple Keychain on this device (ThisDeviceOnly) and are never transmitted to VibeArbor servers. Network requests are initiated only by you directly to the Git forges, LLM endpoints, or local network hosts you explicitly configure."
         }
