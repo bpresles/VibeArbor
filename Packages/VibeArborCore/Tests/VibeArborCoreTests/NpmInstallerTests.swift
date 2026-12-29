@@ -1173,6 +1173,107 @@ struct NpmInstallerTests {
         #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("node_modules/opt-peer").path) == false)
     }
 
+    @Test("install invokes extractNpmTarballAsync, respects explicit cacheRoot, and reuses ETag 304 without pre-reading")
+    func asyncExtractionExplicitCacheRootAndETag304() async throws {
+        let root = makeTempDirectory(prefix: "npm-async-root")
+        let sandbox = makeTempDirectory(prefix: "npm-async-sandbox")
+        let explicitCache = makeTempDirectory(prefix: "npm-explicit-cache")
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: sandbox)
+            try? FileManager.default.removeItem(at: explicitCache)
+        }
+
+        try #"{"name":"async-app","dependencies":{"mini-pkg":"^1.0.0"}}"#
+            .write(to: root.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+
+        let tarData = Data("mock-tgz-payload".utf8)
+        let sri = sha512SRI(of: tarData)
+        let metadataFetchCount = LockedCounter()
+        let sawIfNoneMatch = LockedBox(false)
+
+        let session = makeMockSession { request in
+            let url = request.url!
+            switch url.absoluteString {
+            case "https://registry.npmjs.org/mini-pkg":
+                let count = metadataFetchCount.incrementAndGet()
+                if count == 1 {
+                    return Self.jsonResponse(
+                        url: url,
+                        statusCode: 200,
+                        headers: ["ETag": "\"mini-etag-1\""],
+                        json: [
+                            "name": "mini-pkg",
+                            "dist-tags": ["latest": "1.0.0"],
+                            "versions": [
+                                "1.0.0": [
+                                    "name": "mini-pkg",
+                                    "version": "1.0.0",
+                                    "dist": [
+                                        "tarball": "https://registry.npmjs.org/mini-pkg/-/mini-pkg-1.0.0.tgz",
+                                        "integrity": sri,
+                                    ],
+                                ],
+                            ],
+                        ]
+                    )
+                } else {
+                    if request.value(forHTTPHeaderField: "If-None-Match") == "\"mini-etag-1\"" {
+                        sawIfNoneMatch.set(true)
+                        return Self.dataResponse(url: url, statusCode: 304, data: Data())
+                    }
+                    return Self.dataResponse(url: url, statusCode: 500, data: Data())
+                }
+            case "https://registry.npmjs.org/mini-pkg/-/mini-pkg-1.0.0.tgz":
+                return Self.dataResponse(url: url, data: tarData)
+            default:
+                return Self.dataResponse(url: url, statusCode: 404, data: Data())
+            }
+        }
+
+        let syncCalls = LockedCounter()
+        let asyncCalls = LockedCounter()
+        let extractor = AsyncOnlyArchiveExtractor(
+            onSync: { syncCalls.increment() },
+            onAsync: { _, destDir, _ in
+                asyncCalls.increment()
+                let dest = URL(fileURLWithPath: destDir, isDirectory: true)
+                try? FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
+                try? #"{"name":"mini-pkg","version":"1.0.0"}"#
+                    .write(to: dest.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+                try? "module.exports = { ok: true };\n"
+                    .write(to: dest.appendingPathComponent("index.js"), atomically: true, encoding: .utf8)
+                return ArchiveExtractResult(status: "ok", extractedFileCount: 2, extractedBytes: 64)
+            }
+        )
+
+        // First install: 200 metadata + async extraction + explicit cacheRoot avoids VibeArborInternal.noindex in projectRoot/sandbox
+        let installer1 = NpmInstaller(urlSession: session, archiveExtractor: extractor, cacheRoot: explicitCache.path)
+        let summary1 = try await installer1.install(
+            projectDir: root.path,
+            options: NpmInstallOptions(env: ["VIBEARBOR_SANDBOX_ROOT": sandbox.path])
+        )
+        #expect(summary1.installedCount == 1)
+        #expect(asyncCalls.value == 1)
+        #expect(syncCalls.value == 0)
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("VibeArborInternal.noindex").path))
+        #expect(!FileManager.default.fileExists(atPath: sandbox.appendingPathComponent("VibeArborInternal.noindex").path))
+        #expect(FileManager.default.fileExists(atPath: explicitCache.appendingPathComponent("_meta").path))
+
+        // Remove node_modules and run a fresh installer -> should hit ETag 304 and reuse disk cache without sync extraction
+        try? FileManager.default.removeItem(at: root.appendingPathComponent("node_modules"))
+        let installer2 = NpmInstaller(urlSession: session, archiveExtractor: extractor, cacheRoot: explicitCache.path)
+        let summary2 = try await installer2.install(
+            projectDir: root.path,
+            options: NpmInstallOptions(env: ["VIBEARBOR_SANDBOX_ROOT": sandbox.path])
+        )
+        #expect(summary2.installedCount == 1)
+        #expect(summary2.reusedFromCacheCount == 1)
+        #expect(sawIfNoneMatch.get() == true)
+        #expect(syncCalls.value == 0)
+        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("node_modules/mini-pkg/package.json").path))
+    }
+
     // MARK: - Helpers
 
     private func makeTempDirectory(prefix: String) -> URL {
@@ -1247,6 +1348,20 @@ private struct MockArchiveExtractor: PackageArchiveExtracting {
 
     func extractNpmTarball(tgzPath: String, destDir: String, isOptional: Bool) -> ArchiveExtractResult {
         handler(tgzPath, destDir, isOptional)
+    }
+}
+
+private struct AsyncOnlyArchiveExtractor: PackageArchiveExtracting {
+    let onSync: @Sendable () -> Void
+    let onAsync: @Sendable (String, String, Bool) -> ArchiveExtractResult
+
+    func extractNpmTarball(tgzPath: String, destDir: String, isOptional: Bool) -> ArchiveExtractResult {
+        onSync()
+        return ArchiveExtractResult(status: "error", reason: "Sync extractNpmTarball must not be called")
+    }
+
+    func extractNpmTarballAsync(tgzPath: String, destDir: String, isOptional: Bool) async -> ArchiveExtractResult {
+        onAsync(tgzPath, destDir, isOptional)
     }
 }
 

@@ -38,6 +38,13 @@ public protocol TailwindCandidateScanning: Sendable {
 /// Extracts npm `.tgz` tarballs while enforcing path traversal, symlink, zip-bomb, and App Store Guideline 2.5.2 binary checks.
 public protocol PackageArchiveExtracting: Sendable {
     func extractNpmTarball(tgzPath: String, destDir: String, isOptional: Bool) -> ArchiveExtractResult
+    func extractNpmTarballAsync(tgzPath: String, destDir: String, isOptional: Bool) async -> ArchiveExtractResult
+}
+
+public extension PackageArchiveExtracting {
+    func extractNpmTarballAsync(tgzPath: String, destDir: String, isOptional: Bool) async -> ArchiveExtractResult {
+        extractNpmTarball(tgzPath: tgzPath, destDir: destDir, isOptional: isOptional)
+    }
 }
 
 /// Safe pure-Swift fallback compiler used on macOS unit tests or when `VibeArborRuntimeFFI` is not linked.

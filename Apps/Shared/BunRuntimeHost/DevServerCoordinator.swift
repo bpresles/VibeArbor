@@ -107,7 +107,7 @@ final class DevServerCoordinator: @unchecked Sendable {
     private var logRingBuffer: [String] = []
 
     private let watcherDispatchQueue = DispatchQueue(
-        label: "app.vibearbor.ios.bun-worker.watcher-hmr",
+        label: "app.vibearbor.ios.dev-server.watcher-hmr",
         qos: .userInitiated
     )
 

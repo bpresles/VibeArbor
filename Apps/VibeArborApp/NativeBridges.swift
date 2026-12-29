@@ -8,7 +8,29 @@ import VibeArborShellFFI
 /// Fast in-process Git service backed by `VibeArborGitFFI` (`git2` / `gix` static XCFramework)
 /// for UI status, diffs, and worktree inspection.
 public struct NativeGitService: Sendable {
+    private static let knownHostsLock = NSLock()
+    private nonisolated(unsafe) static var knownHostsConfigured = false
+    private static let cliQueue = DispatchQueue(label: "app.vibearbor.ios.native-git-cli", qos: .userInitiated)
+
     public init() {}
+
+    public static func configureKnownHostsPathIfNeeded() {
+        knownHostsLock.lock()
+        defer { knownHostsLock.unlock() }
+        guard !knownHostsConfigured else { return }
+
+        let fm = FileManager.default
+        let baseURL = fm.containerURL(forSecurityApplicationGroupIdentifier: "group.app.vibearbor.ios")
+            ?? fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.temporaryDirectory
+        let dbDir = baseURL
+            .appendingPathComponent("VibeArborInternal.noindex", isDirectory: true)
+            .appendingPathComponent("db", isDirectory: true)
+        try? fm.createDirectory(at: dbDir, withIntermediateDirectories: true)
+        let knownHostsURL = dbDir.appendingPathComponent("known_hosts", isDirectory: false)
+        setenv("VIBEARBOR_SSH_KNOWN_HOSTS", knownHostsURL.path, 1)
+        knownHostsConfigured = true
+    }
 
     public func version() -> String {
         String(cString: vibearbor_git_version())
@@ -82,7 +104,15 @@ public struct NativeGitService: Sendable {
         )
     }
 
-    public func runCLI(argv: [String], cwd: String) -> GitCommandOutput {
+    public func runCLI(
+        argv: [String],
+        cwd: String,
+        sshPrivateKeyPEM: String? = nil,
+        sshPublicKey: String? = nil,
+        httpsUsername: String? = nil,
+        httpsToken: String? = nil
+    ) -> GitCommandOutput {
+        Self.configureKnownHostsPathIfNeeded()
         let duplicatedArgs: [UnsafeMutablePointer<CChar>] = argv.compactMap { strdup($0) }
         defer {
             for ptr in duplicatedArgs {
@@ -91,25 +121,41 @@ public struct NativeGitService: Sendable {
         }
 
         let constArgs: [UnsafePointer<CChar>] = duplicatedArgs.map { UnsafePointer($0) }
-        let raw: VibeArborGitResult = cwd.withCString { cwdPtr in
-            if constArgs.isEmpty {
-                return "".withCString { emptyCString in
-                    var dummyArg = emptyCString
-                    return withUnsafePointer(to: &dummyArg) { argvPtr in
-                        vibearbor_git_cli_exec(0, argvPtr, cwdPtr, nil, nil, nil, nil)
+        let raw: VibeArborGitResult = Self.withOptionalCString(sshPrivateKeyPEM) { sshPrivPtr in
+            Self.withOptionalCString(sshPublicKey) { sshPubPtr in
+                Self.withOptionalCString(httpsUsername) { httpsUserPtr in
+                    Self.withOptionalCString(httpsToken) { httpsTokenPtr in
+                        cwd.withCString { cwdPtr in
+                            if constArgs.isEmpty {
+                                return "".withCString { emptyCString in
+                                    var dummyArg = emptyCString
+                                    return withUnsafePointer(to: &dummyArg) { argvPtr in
+                                        vibearbor_git_cli_exec(
+                                            0,
+                                            argvPtr,
+                                            cwdPtr,
+                                            sshPrivPtr,
+                                            sshPubPtr,
+                                            httpsUserPtr,
+                                            httpsTokenPtr
+                                        )
+                                    }
+                                }
+                            }
+                            return constArgs.withUnsafeBufferPointer { buffer in
+                                vibearbor_git_cli_exec(
+                                    Int32(constArgs.count),
+                                    buffer.baseAddress!,
+                                    cwdPtr,
+                                    sshPrivPtr,
+                                    sshPubPtr,
+                                    httpsUserPtr,
+                                    httpsTokenPtr
+                                )
+                            }
+                        }
                     }
                 }
-            }
-            return constArgs.withUnsafeBufferPointer { buffer in
-                vibearbor_git_cli_exec(
-                    Int32(constArgs.count),
-                    buffer.baseAddress!,
-                    cwdPtr,
-                    nil,
-                    nil,
-                    nil,
-                    nil
-                )
             }
         }
         defer { vibearbor_git_result_free(raw) }
@@ -118,6 +164,41 @@ public struct NativeGitService: Sendable {
             stdout: raw.stdout_utf8.map { String(cString: $0) } ?? "",
             stderr: raw.stderr_utf8.map { String(cString: $0) } ?? ""
         )
+    }
+
+    public func runCLIAsync(
+        argv: [String],
+        cwd: String,
+        sshPrivateKeyPEM: String? = nil,
+        sshPublicKey: String? = nil,
+        httpsUsername: String? = nil,
+        httpsToken: String? = nil
+    ) async -> GitCommandOutput {
+        await withCheckedContinuation { continuation in
+            Self.cliQueue.async {
+                let output = self.runCLI(
+                    argv: argv,
+                    cwd: cwd,
+                    sshPrivateKeyPEM: sshPrivateKeyPEM,
+                    sshPublicKey: sshPublicKey,
+                    httpsUsername: httpsUsername,
+                    httpsToken: httpsToken
+                )
+                continuation.resume(returning: output)
+            }
+        }
+    }
+
+    private static func withOptionalCString<R>(
+        _ value: String?,
+        _ body: (UnsafePointer<CChar>?) -> R
+    ) -> R {
+        if let value {
+            return value.withCString { ptr in
+                body(ptr)
+            }
+        }
+        return body(nil)
     }
 
     public func listBranches(repoPath: String) -> Result<[GitBranchOption], Error> {

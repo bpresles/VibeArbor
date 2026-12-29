@@ -1,0 +1,166 @@
+import Foundation
+import Observation
+import VibeArborContracts
+import VibeArborCore
+
+/// In-process high-memory Bun/JS/Vite runtime engine hosted directly inside `VibeArborApp`
+/// (leveraging the host app's extended memory limit while keeping `BunRuntimeWorker` intact for diagnostics/smoke).
+@MainActor
+@Observable
+final class HostBunRuntimeEngine {
+    private static let maxLogLines = 400
+
+    private let ffiAdapter: RustRuntimeFFIAdapter
+    private let coordinator: DevServerCoordinator
+    private let jsRuntime: VibeArborJSRuntime
+    private let memoryPressureSource: DispatchSourceMemoryPressure
+
+    private(set) var boundServerPort: UInt16?
+    private(set) var allowLAN: Bool = false
+    private(set) var devServerStatus: DevServerStatus?
+    private(set) var lastCommandOutput: String = ""
+    private(set) var eventLogs: [String] = []
+
+    private let logTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss.SSS"
+        return formatter
+    }()
+
+    init() {
+        let adapter = RustRuntimeFFIAdapter()
+        let devCoordinator = DevServerCoordinator(
+            ffiAdapter: adapter,
+            assetsDirectoryURL: Bundle.main.url(forResource: "BunRuntime", withExtension: nil)
+        )
+        self.ffiAdapter = adapter
+        self.coordinator = devCoordinator
+        self.jsRuntime = VibeArborJSRuntime(
+            moduleCompiler: adapter,
+            archiveExtractor: adapter,
+            onServeRequest: { registration in
+                devCoordinator.startBunServe(registration: registration)
+            },
+            onServeStop: { serverID in
+                devCoordinator.stopBunServeIfMatching(serverID: serverID)
+            },
+            onStartDevServer: { request in
+                await devCoordinator.start(request: request)
+            }
+        )
+        self.memoryPressureSource = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: .global(qos: .utility)
+        )
+
+        devCoordinator.onStatusChanged = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                _ = self?.refreshDevServerStatus()
+            }
+        }
+        memoryPressureSource.setEventHandler {
+            devCoordinator.evictCaches()
+        }
+        memoryPressureSource.resume()
+    }
+
+    deinit {
+        memoryPressureSource.cancel()
+        coordinator.stop()
+    }
+
+    func runCommand(
+        argv: [String],
+        cwd: String,
+        env: [String: String]
+    ) async -> (exitCode: Int32, stdout: String, stderr: String) {
+        appendLog("Running host Bun command: \(argv.joined(separator: " "))")
+        let runtime = jsRuntime
+        let result = await Task.detached(priority: .userInitiated) {
+            await runtime.executeAsync(argv: argv, cwd: cwd, env: env)
+        }.value
+
+        _ = refreshDevServerStatus()
+        let formatted = [
+            "exit_code=\(result.exitCode)",
+            result.stdout.isEmpty ? nil : "stdout: \(result.stdout.trimmingCharacters(in: .newlines))",
+            result.stderr.isEmpty ? nil : "stderr: \(result.stderr.trimmingCharacters(in: .newlines))",
+        ]
+        .compactMap { $0 }
+        .joined(separator: " | ")
+
+        lastCommandOutput = formatted
+        appendLog("Command result: \(formatted)")
+        return (result.exitCode, result.stdout, result.stderr)
+    }
+
+    @discardableResult
+    func startDevServer(config: DevServerConfig) async -> DevServerStatus {
+        let devCoordinator = coordinator
+        let status = await Task.detached(priority: .userInitiated) {
+            devCoordinator.start(config: config)
+        }.value
+        applyDevServerStatus(status)
+        return status
+    }
+
+    func stopDevServer() async {
+        let devCoordinator = coordinator
+        await Task.detached(priority: .userInitiated) {
+            devCoordinator.stop()
+        }.value
+        boundServerPort = nil
+        _ = refreshDevServerStatus()
+    }
+
+    @discardableResult
+    func refreshDevServerStatus() -> DevServerStatus {
+        let status = coordinator.status()
+        applyDevServerStatus(status)
+        return status
+    }
+
+    func notifyFilesChanged(paths: [String]) async -> Int32 {
+        let devCoordinator = coordinator
+        return await Task.detached(priority: .userInitiated) {
+            devCoordinator.handleFilesChanged(paths: paths)
+        }.value
+    }
+
+    func setDevServerWatcherPaused(_ paused: Bool) {
+        coordinator.setWatcherPaused(paused)
+    }
+
+    func clearLogs() {
+        eventLogs.removeAll()
+    }
+
+    private func applyDevServerStatus(_ status: DevServerStatus) {
+        let previousRunning = devServerStatus?.running ?? false
+        let previousPort = boundServerPort
+        devServerStatus = status
+        if status.running && status.port > 0 {
+            allowLAN = status.allowLAN
+            boundServerPort = status.port
+            if !previousRunning || previousPort != status.port {
+                appendLog("Host dev server running on \(status.urlString ?? "http://127.0.0.1:\(status.port)")")
+            }
+        } else {
+            boundServerPort = nil
+            if previousRunning {
+                appendLog("Host dev server stopped.")
+            }
+        }
+        if let err = status.lastError, !err.isEmpty {
+            appendLog("Host dev server error: \(err)")
+        }
+    }
+
+    private func appendLog(_ message: String) {
+        let timestamp = logTimeFormatter.string(from: Date())
+        eventLogs.append("[\(timestamp)] \(message)")
+        if eventLogs.count > Self.maxLogLines {
+            eventLogs.removeFirst(eventLogs.count - Self.maxLogLines)
+        }
+    }
+}

@@ -91,6 +91,7 @@ struct RootIDEView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var bunWorkerHost = BunWorkerHost()
+    @State private var hostBunRuntime = HostBunRuntimeEngine()
     @State private var gitWorkerHost = GitWorkerHost()
     @State private var agentWorkerHost = AgentWorkerHost()
     @State private var acpOrchestrator: ACPOrchestrator
@@ -414,6 +415,7 @@ struct RootIDEView: View {
             switch newPhase {
             case .background:
                 keychainStore.lockBiometricSession()
+                hostBunRuntime.setDevServerWatcherPaused(true)
                 bunWorkerHost.setDevServerWatcherPaused(true)
                 backgroundRunGuardian.handleSceneDidEnterBackground()
                 #if os(iOS)
@@ -444,6 +446,7 @@ struct RootIDEView: View {
                 }
                 #endif
             case .active:
+                hostBunRuntime.setDevServerWatcherPaused(false)
                 bunWorkerHost.setDevServerWatcherPaused(false)
                 backgroundRunGuardian.handleSceneDidBecomeActive()
                 Task {
@@ -479,7 +482,7 @@ struct RootIDEView: View {
         .onChange(of: workspaceLayout) { _, _ in
             pruneClosedTerminalBridges()
         }
-        .onChange(of: bunWorkerHost.boundServerPort) { _, newPort in
+        .onChange(of: activeBoundServerPort) { _, newPort in
             Task {
                 if let newPort {
                     await memoryGovernor.registerDevServer(id: "bun-dev-server", port: newPort)
@@ -542,17 +545,15 @@ struct RootIDEView: View {
                 memoryGovernor: memoryGovernor,
                 telemetryStore: telemetryStore,
                 activeWorktreePath: selectedWorkspacePath,
-                devServerStatus: bunWorkerHost.devServerStatus,
+                devServerStatus: activeDevServerStatus,
                 isReadOnly: entitlementGate.isReadOnly,
                 onStopDevServer: {
-                    await bunWorkerHost.stopDevServer()
+                    await stopAllDevServers()
                 },
                 onSuspendIdleServers: {
                     guard entitlementGate.canMutate else { return }
                     _ = await memoryGovernor.suspendIdleDevServers(idleThresholdSeconds: 0)
-                    if bunWorkerHost.boundServerPort != nil {
-                        await bunWorkerHost.stopDevServer()
-                    }
+                    await stopAllDevServers()
                     await refreshOrchestrationState()
                 },
                 onOpenPaywall: {
@@ -621,9 +622,7 @@ struct RootIDEView: View {
                         guard entitlementGate.canMutate else { return }
                         Task {
                             _ = await memoryGovernor.suspendIdleDevServers(idleThresholdSeconds: 0)
-                            if bunWorkerHost.boundServerPort != nil {
-                                await bunWorkerHost.stopDevServer()
-                            }
+                            await stopAllDevServers()
                             await refreshOrchestrationState()
                         }
                     },
@@ -1003,7 +1002,7 @@ struct RootIDEView: View {
                 detectedPorts: detectedPorts,
                 allowLAN: descriptor.allowLAN,
                 browserBridge: browserBridge,
-                devServerStatus: bunWorkerHost.devServerStatus,
+                devServerStatus: activeDevServerStatus,
                 onToggleDevServerLAN: { allowLAN in
                     Task { @MainActor in
                         await restartDevServerWithLAN(allowLAN)
@@ -1011,7 +1010,7 @@ struct RootIDEView: View {
                 },
                 onStopDevServer: {
                     Task { @MainActor in
-                        await bunWorkerHost.stopDevServer()
+                        await stopAllDevServers()
                     }
                 },
                 onReloadDevServer: {
@@ -1207,6 +1206,11 @@ struct RootIDEView: View {
                 }
                 try content.write(toFile: filePath, atomically: true, encoding: .utf8)
                 await fileProviderSyncNotifier.scheduleWorkingSetSignal()
+                if hostBunRuntime.boundServerPort != nil {
+                    Task {
+                        _ = await hostBunRuntime.notifyFilesChanged(paths: [filePath])
+                    }
+                }
                 if bunWorkerHost.boundServerPort != nil {
                     Task {
                         _ = await bunWorkerHost.notifyFilesChanged(paths: [filePath])
@@ -1271,16 +1275,12 @@ struct RootIDEView: View {
                 }
                 guard !isContainerRoot else { return Self.noRepositorySelectedMessage }
 
-                do {
-                    let output = try await gitWorkerHost.runGitCLI(argv: ["add", "-A"], cwd: repoPath)
-                    if output.exitCode == 0 {
-                        await fileProviderSyncNotifier.scheduleWorkingSetSignal()
-                        return nil
-                    }
-                    return output.stderr.isEmpty ? output.stdout : output.stderr
-                } catch {
-                    return error.localizedDescription
+                let output = await nativeGit.runCLIAsync(argv: ["add", "-A"], cwd: repoPath)
+                if output.exitCode == 0 {
+                    await fileProviderSyncNotifier.scheduleWorkingSetSignal()
+                    return nil
                 }
+                return output.stderr.isEmpty ? output.stdout : output.stderr
             },
             onCommit: { message in
                 let allowed = await MainActor.run { self.entitlementGate.canMutate }
@@ -1296,25 +1296,21 @@ struct RootIDEView: View {
                 }
                 guard !isContainerRoot else { return Self.noRepositorySelectedMessage }
 
-                do {
-                    let commitArgv = GitIdentityInjector.injectIfNeeded(
-                        argv: ["commit", "-m", message],
-                        repoPath: repoPath,
-                        userName: gitUserName,
-                        userEmail: gitUserEmail
-                    )
-                    let output = try await gitWorkerHost.runGitCLI(
-                        argv: commitArgv,
-                        cwd: repoPath
-                    )
-                    if output.exitCode == 0 {
-                        await fileProviderSyncNotifier.scheduleWorkingSetSignal()
-                        return nil
-                    }
-                    return output.stderr.isEmpty ? output.stdout : output.stderr
-                } catch {
-                    return error.localizedDescription
+                let commitArgv = GitIdentityInjector.injectIfNeeded(
+                    argv: ["commit", "-m", message],
+                    repoPath: repoPath,
+                    userName: gitUserName,
+                    userEmail: gitUserEmail
+                )
+                let output = await nativeGit.runCLIAsync(
+                    argv: commitArgv,
+                    cwd: repoPath
+                )
+                if output.exitCode == 0 {
+                    await fileProviderSyncNotifier.scheduleWorkingSetSignal()
+                    return nil
                 }
+                return output.stderr.isEmpty ? output.stdout : output.stderr
             },
             onPush: {
                 let allowed = await MainActor.run { self.entitlementGate.canMutate }
@@ -1330,21 +1326,17 @@ struct RootIDEView: View {
                 let account = (try? forgeAccountStore.listAccounts())?.first
                 let token = account.flatMap { try? forgeAccountStore.loadToken(for: $0) }
 
-                do {
-                    let output = try await gitWorkerHost.runGitCLI(
-                        argv: ["push"],
-                        cwd: repoPath,
-                        sshPrivateKeyPEM: pem,
-                        sshPublicKey: sshKey?.publicKeyOpenSSH,
-                        httpsUsername: account?.username,
-                        httpsToken: token
-                    )
-                    return output.exitCode == 0
-                        ? nil
-                        : (output.stderr.isEmpty ? output.stdout : output.stderr)
-                } catch {
-                    return error.localizedDescription
-                }
+                let output = await nativeGit.runCLIAsync(
+                    argv: ["push"],
+                    cwd: repoPath,
+                    sshPrivateKeyPEM: pem,
+                    sshPublicKey: sshKey?.publicKeyOpenSSH,
+                    httpsUsername: account?.username,
+                    httpsToken: token
+                )
+                return output.exitCode == 0
+                    ? nil
+                    : (output.stderr.isEmpty ? output.stdout : output.stderr)
             },
             onCreatePR: { title, body, baseBranch in
                 let allowed = await MainActor.run { self.entitlementGate.canMutate }
@@ -1388,7 +1380,7 @@ struct RootIDEView: View {
                         )
                     }
 
-                    let remoteOut = try await gitWorkerHost.runGitCLI(
+                    let remoteOut = await nativeGit.runCLIAsync(
                         argv: ["remote", "get-url", "origin"],
                         cwd: repoPath
                     )
@@ -1437,8 +1429,28 @@ struct RootIDEView: View {
 
     // MARK: - Helpers & Shell / Git / Agent Orchestration
 
+    private var activeDevServerStatus: DevServerStatus? {
+        (hostBunRuntime.devServerStatus?.running == true ? hostBunRuntime.devServerStatus : nil)
+            ?? (bunWorkerHost.devServerStatus?.running == true ? bunWorkerHost.devServerStatus : nil)
+            ?? hostBunRuntime.devServerStatus
+            ?? bunWorkerHost.devServerStatus
+    }
+
+    private var activeBoundServerPort: UInt16? {
+        hostBunRuntime.boundServerPort ?? bunWorkerHost.boundServerPort
+    }
+
+    private func stopAllDevServers() async {
+        if hostBunRuntime.boundServerPort != nil || hostBunRuntime.devServerStatus?.running == true {
+            await hostBunRuntime.stopDevServer()
+        }
+        if bunWorkerHost.boundServerPort != nil {
+            await bunWorkerHost.stopDevServer()
+        }
+    }
+
     private var currentLoopbackURL: URL? {
-        guard let port = bunWorkerHost.boundServerPort else { return nil }
+        guard let port = activeBoundServerPort else { return nil }
         return URL(string: "http://127.0.0.1:\(port)/")
     }
 
@@ -1940,9 +1952,12 @@ struct RootIDEView: View {
         }
 
         let fallbackSandboxRoot = layout?.repos.path ?? initialCwd
+        let sharedNpmCacheDir = layout?.internalRoot
+            .appendingPathComponent("bun/install/cache", isDirectory: true)
+            .path
         let baseRouter = CompositeExternalCommandRouter(
             internalCLIRouter: cliRouter,
-            gitHandler: { [gitWorkerHost, sshKeyManager, canExecute] argv, cwd, _ in
+            gitHandler: { [nativeGit, sshKeyManager, canExecute] argv, cwd, _ in
                 guard await canExecute() else {
                     return (1, "", Self.readOnlyExecuteMessage)
                 }
@@ -1969,35 +1984,29 @@ struct RootIDEView: View {
                     userEmail: gitUserEmail
                 )
 
-                do {
-                    let output = try await gitWorkerHost.runGitCLI(
-                        argv: effectiveArgv,
-                        cwd: cwd,
-                        sshPrivateKeyPEM: pem,
-                        sshPublicKey: preferredKey?.publicKeyOpenSSH
-                    )
-                    return (output.exitCode, output.stdout, output.stderr)
-                } catch {
-                    return (1, "", "Git worker error: \(error.localizedDescription)\n")
-                }
+                let output = await nativeGit.runCLIAsync(
+                    argv: effectiveArgv,
+                    cwd: cwd,
+                    sshPrivateKeyPEM: pem,
+                    sshPublicKey: preferredKey?.publicKeyOpenSSH
+                )
+                return (output.exitCode, output.stdout, output.stderr)
             },
-            bunHandler: { [bunWorkerHost, canExecute] argv, cwd, _ in
+            bunHandler: { [hostBunRuntime, canExecute] argv, cwd, _ in
                 guard await canExecute() else {
                     return (1, "", Self.readOnlyExecuteMessage)
                 }
 
-                await bunWorkerHost.ensureWorkerRunning()
                 let scopedSandbox = await MainActor.run {
                     self.resolveBunSandboxRoot(preferredPath: cwd, fallback: fallbackSandboxRoot, layout: layout)
                 }
-                if let output = await bunWorkerHost.runDiagnosticCommand(
-                    argv: argv,
-                    cwd: cwd,
-                    env: ["VIBEARBOR_SANDBOX_ROOT": scopedSandbox]
-                ) {
-                    return output
+
+                var bunEnv = ["VIBEARBOR_SANDBOX_ROOT": scopedSandbox]
+                if let sharedNpmCacheDir, !sharedNpmCacheDir.isEmpty {
+                    bunEnv["VIBEARBOR_NPM_CACHE_DIR"] = sharedNpmCacheDir
                 }
-                return (1, "", "Bun worker command failed.\n")
+
+                return await hostBunRuntime.runCommand(argv: argv, cwd: cwd, env: bunEnv)
             },
             curlHandler: { [webFetchService, networkAuditLog, canExecute] argv, cwd, _ in
                 guard await canExecute() else {
@@ -2149,8 +2158,9 @@ struct RootIDEView: View {
         let orchestrator = acpOrchestrator
         ompHost.toolExecutor = { [
             agentWorkerHost,
-            gitWorkerHost,
-            bunWorkerHost,
+            nativeGit,
+            hostBunRuntime,
+            appGroupContainer,
             webFetchService,
             webSearchStore,
             webSearchService,
@@ -2287,8 +2297,9 @@ struct RootIDEView: View {
                     toolCall: call,
                     worktreeRoot: worktreeRoot,
                     agentWorkerHost: agentWorkerHost,
-                    gitWorkerHost: gitWorkerHost,
-                    bunWorkerHost: bunWorkerHost,
+                    nativeGit: nativeGit,
+                    hostBunRuntime: hostBunRuntime,
+                    appGroupContainer: appGroupContainer,
                     externalRouter: rootRouter,
                     entitlementGate: entitlementGate,
                     rtkFilter: activeRTKFilter,
@@ -2327,10 +2338,14 @@ struct RootIDEView: View {
                 reloadDiscovery: false
             )
         }
-        ompHost.vfsBridge.onFilesMutated = { [bunWorkerHost] paths in
+        ompHost.vfsBridge.onFilesMutated = { [hostBunRuntime, bunWorkerHost] paths in
             Task { @MainActor in
-                guard bunWorkerHost.boundServerPort != nil else { return }
-                _ = await bunWorkerHost.notifyFilesChanged(paths: paths)
+                if hostBunRuntime.boundServerPort != nil {
+                    _ = await hostBunRuntime.notifyFilesChanged(paths: paths)
+                }
+                if bunWorkerHost.boundServerPort != nil {
+                    _ = await bunWorkerHost.notifyFilesChanged(paths: paths)
+                }
             }
         }
         ompHost.workspaceFileListProvider = { worktreeRoot in
@@ -2394,19 +2409,18 @@ struct RootIDEView: View {
             }
         }
 
-        ompHost.vcsSnapshotCache.loader = { [nativeGit, gitWorkerHost, entitlementGate] requestedRoot in
+        ompHost.vcsSnapshotCache.loader = { [nativeGit, entitlementGate] requestedRoot in
             let validatedRoot = await MainActor.run {
                 self.resolveOmpToolWorktreeRoot(requestedRoot)
             }
             return await Self.loadOmpVcsSnapshot(
                 worktreeRoot: validatedRoot,
                 nativeGit: nativeGit,
-                gitWorkerHost: gitWorkerHost,
                 entitlementGate: entitlementGate
             )
         }
 
-        ompHost.vcsGitExecHandler = { [gitWorkerHost, sshKeyManager, entitlementGate] requestedRoot, argv in
+        ompHost.vcsGitExecHandler = { [nativeGit, sshKeyManager, entitlementGate] requestedRoot, argv in
             let canExecute = await MainActor.run { entitlementGate.canExecute }
             guard canExecute else {
                 return (1, "", Self.readOnlyExecuteMessage)
@@ -2438,17 +2452,13 @@ struct RootIDEView: View {
                 preferredKey = nil
                 pem = nil
             }
-            do {
-                let output = try await gitWorkerHost.runGitCLI(
-                    argv: effectiveArgv,
-                    cwd: worktreeRoot,
-                    sshPrivateKeyPEM: pem,
-                    sshPublicKey: preferredKey?.publicKeyOpenSSH
-                )
-                return (output.exitCode, output.stdout, output.stderr)
-            } catch {
-                return (1, "", "Git worker error: \(error.localizedDescription)\n")
-            }
+            let output = await nativeGit.runCLIAsync(
+                argv: effectiveArgv,
+                cwd: worktreeRoot,
+                sshPrivateKeyPEM: pem,
+                sshPublicKey: preferredKey?.publicKeyOpenSSH
+            )
+            return (output.exitCode, output.stdout, output.stderr)
         }
 
         ompHost.agentsHandler = { [coordinator, database, entitlementGate, appGroupContainer] action, payload in
@@ -2644,13 +2654,14 @@ struct RootIDEView: View {
         #endif
 
         // Wire live out-of-process tools onto the existing @State ACPOrchestrator and attach OmpWebKitHost.
-        acpOrchestrator.setToolExecutor { [agentWorkerHost, gitWorkerHost, bunWorkerHost, webFetchService, webSearchService, networkAuditLog, permissionPolicy, entitlementGate, activeRTKFilter] toolCall, worktreeRoot in
+        acpOrchestrator.setToolExecutor { [agentWorkerHost, nativeGit, hostBunRuntime, appGroupContainer, webFetchService, webSearchService, networkAuditLog, permissionPolicy, entitlementGate, activeRTKFilter] toolCall, worktreeRoot in
             try await Self.executeACPTool(
                 toolCall: toolCall,
                 worktreeRoot: worktreeRoot,
                 agentWorkerHost: agentWorkerHost,
-                gitWorkerHost: gitWorkerHost,
-                bunWorkerHost: bunWorkerHost,
+                nativeGit: nativeGit,
+                hostBunRuntime: hostBunRuntime,
+                appGroupContainer: appGroupContainer,
                 externalRouter: rootRouter,
                 entitlementGate: entitlementGate,
                 rtkFilter: activeRTKFilter,
@@ -2729,7 +2740,6 @@ struct RootIDEView: View {
     private nonisolated static func loadOmpVcsSnapshot(
         worktreeRoot: String,
         nativeGit: NativeGitService,
-        gitWorkerHost: GitWorkerHost,
         entitlementGate: EntitlementGate
     ) async -> OmpVcsSnapshot? {
         guard case let .success(status) = nativeGit.status(repoPath: worktreeRoot) else {
@@ -2767,24 +2777,21 @@ struct RootIDEView: View {
         var ahead = 0
         var behind = 0
         let canQueryUpstream = await MainActor.run {
-            entitlementGate.canExecute && {
-                if case .running = gitWorkerHost.state { return true }
-                return false
-            }()
+            entitlementGate.canExecute
         }
-        if canQueryUpstream,
-           let revList = try? await gitWorkerHost.runGitCLI(
-               argv: ["rev-list", "--left-right", "--count", "@{upstream}...HEAD"],
-               cwd: worktreeRoot
-           ),
-           revList.exitCode == 0
-        {
-            let parts = revList.stdout
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .split(whereSeparator: \.isWhitespace)
-            if parts.count == 2 {
-                behind = Int(parts[0]) ?? 0
-                ahead = Int(parts[1]) ?? 0
+        if canQueryUpstream {
+            let revList = await nativeGit.runCLIAsync(
+                argv: ["rev-list", "--left-right", "--count", "@{upstream}...HEAD"],
+                cwd: worktreeRoot
+            )
+            if revList.exitCode == 0 {
+                let parts = revList.stdout
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .split(whereSeparator: \.isWhitespace)
+                if parts.count == 2 {
+                    behind = Int(parts[0]) ?? 0
+                    ahead = Int(parts[1]) ?? 0
+                }
             }
         }
 
@@ -3330,11 +3337,23 @@ struct RootIDEView: View {
         layout: AppGroupContainer.LayoutURLs?
     ) -> String {
         let candidate = !selectedWorkspacePath.isEmpty ? selectedWorkspacePath : preferredPath
+        return Self.resolveBunSandboxRoot(for: candidate, fallback: fallback, layout: layout)
+    }
+
+    private nonisolated static func resolveBunSandboxRoot(
+        for candidatePath: String,
+        fallback: String,
+        layout: AppGroupContainer.LayoutURLs?
+    ) -> String {
         guard let layout else { return fallback }
         let reposPrefix = layout.repos.standardizedFileURL.path
         let worktreesPrefix = layout.worktrees.standardizedFileURL.path
-        let standardized = URL(fileURLWithPath: candidate).standardizedFileURL.path
-        if standardized.hasPrefix(reposPrefix) || standardized.hasPrefix(worktreesPrefix) {
+        let standardized = URL(fileURLWithPath: candidatePath).standardizedFileURL.path
+        if standardized == reposPrefix
+            || standardized.hasPrefix(reposPrefix + "/")
+            || standardized == worktreesPrefix
+            || standardized.hasPrefix(worktreesPrefix + "/")
+        {
             return standardized
         }
         return fallback
@@ -3384,8 +3403,9 @@ struct RootIDEView: View {
         toolCall: LLMToolCall,
         worktreeRoot: String,
         agentWorkerHost: AgentWorkerHost,
-        gitWorkerHost: GitWorkerHost,
-        bunWorkerHost: BunWorkerHost,
+        nativeGit: NativeGitService,
+        hostBunRuntime: HostBunRuntimeEngine,
+        appGroupContainer: AppGroupContainer,
         externalRouter: ExternalCommandRouting,
         entitlementGate: EntitlementGate,
         rtkFilter: (any RTKOutputFiltering)? = nil,
@@ -3658,7 +3678,7 @@ struct RootIDEView: View {
                 rawArgv = command.split(whereSeparator: \.isWhitespace).map(String.init)
             }
             let argv = rawArgv.first?.lowercased() == "git" ? Array(rawArgv.dropFirst()) : rawArgv
-            let out = try await gitWorkerHost.runGitCLI(argv: argv, cwd: worktreeRoot)
+            let out = await nativeGit.runCLIAsync(argv: argv, cwd: worktreeRoot)
             let gitCommandLabel = "git \(argv.joined(separator: " "))"
             let gitOutput = Self.filterToolOutput(
                 out.stdout + out.stderr,
@@ -3683,30 +3703,36 @@ struct RootIDEView: View {
                 let command = (args["command"] as? String) ?? "--version"
                 argv = command.split(whereSeparator: \.isWhitespace).map(String.init)
             }
-            await bunWorkerHost.ensureWorkerRunning()
-            if let out = await bunWorkerHost.runDiagnosticCommand(argv: argv, cwd: worktreeRoot, env: [:]) {
-                let bunCommandLabel = "bun \(argv.joined(separator: " "))"
-                let bunOutput = Self.filterToolOutput(
-                    out.stdout + out.stderr,
-                    commandLabel: bunCommandLabel,
-                    toolName: toolCall.name,
-                    toolKind: .bunCommand,
-                    rtkFilter: rtkFilter
-                )
-                return ACPToolExecutionOutput(
-                    toolKind: .bunCommand,
-                    title: bunCommandLabel,
-                    outputSummary: bunOutput,
-                    diffPatch: nil,
-                    status: out.exitCode == 0 ? "completed" : "failed"
-                )
+            let layout = try? appGroupContainer.prepareDirectoryLayout()
+            let fallbackSandboxRoot = layout?.repos.path ?? appGroupContainer.rootURL.path
+            let scopedSandbox = Self.resolveBunSandboxRoot(
+                for: worktreeRoot,
+                fallback: fallbackSandboxRoot,
+                layout: layout
+            )
+            var bunEnv = ["VIBEARBOR_SANDBOX_ROOT": scopedSandbox]
+            if let sharedNpmCacheDir = layout?.internalRoot
+                .appendingPathComponent("bun/install/cache", isDirectory: true)
+                .path,
+               !sharedNpmCacheDir.isEmpty
+            {
+                bunEnv["VIBEARBOR_NPM_CACHE_DIR"] = sharedNpmCacheDir
             }
+            let out = await hostBunRuntime.runCommand(argv: argv, cwd: worktreeRoot, env: bunEnv)
+            let bunCommandLabel = "bun \(argv.joined(separator: " "))"
+            let bunOutput = Self.filterToolOutput(
+                out.stdout + out.stderr,
+                commandLabel: bunCommandLabel,
+                toolName: toolCall.name,
+                toolKind: .bunCommand,
+                rtkFilter: rtkFilter
+            )
             return ACPToolExecutionOutput(
                 toolKind: .bunCommand,
-                title: argv.joined(separator: " "),
-                outputSummary: "Bun worker unavailable.",
+                title: bunCommandLabel,
+                outputSummary: bunOutput,
                 diffPatch: nil,
-                status: "failed"
+                status: out.exitCode == 0 ? "completed" : "failed"
             )
 
         case .webFetch:
@@ -3951,7 +3977,7 @@ struct RootIDEView: View {
         let pem = try sshKey.flatMap { try sshKeyManager.loadPrivateKeyPEM(for: $0.id) }
         let token = try account.flatMap { try forgeAccountStore.loadToken(for: $0) }
 
-        let output = try await gitWorkerHost.runGitCLI(
+        let output = await nativeGit.runCLIAsync(
             argv: ["clone", cloneURL, destination],
             cwd: layout.repos.path,
             sshPrivateKeyPEM: pem,
@@ -4069,9 +4095,9 @@ struct RootIDEView: View {
             if selectedWorkspacePath != newPath {
                 selectedWorkspacePath = newPath
             }
-            if !oldPath.isEmpty, !newPath.isEmpty, bunWorkerHost.boundServerPort != nil {
+            if !oldPath.isEmpty, !newPath.isEmpty, activeBoundServerPort != nil {
                 Task {
-                    await bunWorkerHost.stopDevServer()
+                    await stopAllDevServers()
                 }
             }
         }
@@ -4109,7 +4135,7 @@ struct RootIDEView: View {
         let sshKey = (try? sshKeyManager.listKeys())?.first
         let pem = sshKey.flatMap { try? sshKeyManager.loadPrivateKeyPEM(for: $0.id) }
         let token = try account.flatMap { try forgeAccountStore.loadToken(for: $0) }
-        let fetchResult = try await gitWorkerHost.runGitCLI(
+        let fetchResult = await nativeGit.runCLIAsync(
             argv: ["fetch", "origin", pullRequest.sourceBranch],
             cwd: repoPath,
             sshPrivateKeyPEM: pem,
@@ -5128,9 +5154,7 @@ struct RootIDEView: View {
 
         case "sleep":
             let suspended = await memoryGovernor.suspendIdleDevServers(idleThresholdSeconds: 0)
-            if bunWorkerHost.boundServerPort != nil {
-                await bunWorkerHost.stopDevServer()
-            }
+            await stopAllDevServers()
             await refreshOrchestrationState()
             return ShellExecutionResult(
                 exitCode: 0,
@@ -5440,8 +5464,10 @@ struct RootIDEView: View {
 
         switch action {
         case "status":
-            _ = await bunWorkerHost.refreshDevServerStatus()
-            let status = await MainActor.run { bunWorkerHost.devServerStatus }
+            let status = await MainActor.run {
+                _ = hostBunRuntime.refreshDevServerStatus()
+                return activeDevServerStatus
+            }
             guard let status, status.running else {
                 let errDetail = status?.lastError.map { " | lastError=\($0)" } ?? ""
                 return ShellExecutionResult(
@@ -5562,12 +5588,12 @@ struct RootIDEView: View {
                 )
             }
 
-            await bunWorkerHost.ensureWorkerRunning()
             let config = await MainActor.run {
                 makeDevServerConfig(rootPath: resolvedURL.path, port: requestedPort, allowLAN: allowLAN)
             }
-            guard let status = await bunWorkerHost.startDevServer(config: config), status.running else {
-                let err = await MainActor.run { bunWorkerHost.devServerStatus?.lastError } ?? "Failed to start dev server."
+            let status = await hostBunRuntime.startDevServer(config: config)
+            guard status.running else {
+                let err = status.lastError ?? "Failed to start dev server."
                 return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "\(err)\n", updatedCwd: cwd)
             }
             var out = "Dev server started at \(status.urlString ?? "http://127.0.0.1:\(status.port)")\n"
@@ -5581,19 +5607,19 @@ struct RootIDEView: View {
             guard canExecute else {
                 return ShellExecutionResult(exitCode: 1, stdout: "", stderr: Self.readOnlyExecuteMessage, updatedCwd: cwd)
             }
-            await bunWorkerHost.stopDevServer()
+            await stopAllDevServers()
             return ShellExecutionResult(exitCode: 0, stdout: "Dev server stopped.\n", stderr: "", updatedCwd: cwd)
 
         case "logs":
             let (status, logs) = await MainActor.run {
-                (bunWorkerHost.devServerStatus, Array(bunWorkerHost.eventLogs.suffix(80)))
+                (hostBunRuntime.devServerStatus, Array(hostBunRuntime.eventLogs.suffix(80)))
             }
             var lines: [String] = []
             if let status {
                 lines.append("Status: \(status.running ? "running on :\(status.port)" : "stopped")")
             }
             if logs.isEmpty {
-                lines.append("(no worker logs recorded)")
+                lines.append("(no dev server logs recorded)")
             } else {
                 lines.append(contentsOf: logs)
             }
@@ -5634,21 +5660,28 @@ struct RootIDEView: View {
 
     @MainActor
     private func restartDevServerWithLAN(_ allowLAN: Bool) async {
-        let currentStatus = bunWorkerHost.devServerStatus
+        let currentStatus = activeDevServerStatus
         let rootPath = (currentStatus?.rootPath.isEmpty == false ? currentStatus?.rootPath : nil) ?? selectedWorkspacePath
         guard !rootPath.isEmpty else { return }
-        let port = currentStatus?.port ?? bunWorkerHost.boundServerPort ?? 5173
-        await bunWorkerHost.ensureWorkerRunning()
+        let port = currentStatus?.port ?? activeBoundServerPort ?? 5173
+        if bunWorkerHost.boundServerPort != nil {
+            await bunWorkerHost.stopDevServer()
+        }
         let config = makeDevServerConfig(rootPath: rootPath, port: port, allowLAN: allowLAN)
-        _ = await bunWorkerHost.startDevServer(config: config)
+        _ = await hostBunRuntime.startDevServer(config: config)
     }
 
     @MainActor
     private func reloadActiveDevServer() async {
-        let rootPath = bunWorkerHost.devServerStatus?.rootPath ?? selectedWorkspacePath
-        guard !rootPath.isEmpty, bunWorkerHost.boundServerPort != nil else { return }
+        let rootPath = activeDevServerStatus?.rootPath ?? selectedWorkspacePath
+        guard !rootPath.isEmpty, activeBoundServerPort != nil else { return }
         let indexPath = (rootPath as NSString).appendingPathComponent("index.html")
-        _ = await bunWorkerHost.notifyFilesChanged(paths: [indexPath])
+        if hostBunRuntime.boundServerPort != nil {
+            _ = await hostBunRuntime.notifyFilesChanged(paths: [indexPath])
+        }
+        if bunWorkerHost.boundServerPort != nil {
+            _ = await bunWorkerHost.notifyFilesChanged(paths: [indexPath])
+        }
     }
 
     // MARK: - M1 Automated Simulator Smoke Hook

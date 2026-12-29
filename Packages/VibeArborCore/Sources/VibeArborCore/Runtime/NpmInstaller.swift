@@ -1,6 +1,9 @@
 import CryptoKit
 import Darwin
 import Foundation
+#if os(iOS) && canImport(os)
+import os
+#endif
 import VibeArborContracts
 
 /// Options controlling `NpmInstaller.install`.
@@ -179,6 +182,7 @@ public final class NpmInstaller: Sendable {
 
     public static func makeDefaultURLSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 300
         config.httpMaximumConnectionsPerHost = maxConcurrentDownloads
@@ -246,6 +250,7 @@ public final class NpmInstaller: Sendable {
         )
 
         try await sessionState.resolveProject(rootManifest: rootManifest, workspaces: workspaces)
+        await sessionState.clearMetadataMemoryCache()
         try await sessionState.materializeAll()
 
         let summary = try await sessionState.writeOutputs(
@@ -1314,10 +1319,13 @@ private final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, @unc
 }
 
 private actor RegistryMetadataClient {
+    private static let maxMemoryCacheEntries = 4
+
     private let cacheRoot: String
     private let npmrc: NpmrcConfig
     private let urlSession: URLSession
     private var memoryCache: [String: AbbreviatedPackageMetadata] = [:]
+    private var cacheOrder: [String] = []
 
     init(cacheRoot: String, npmrc: NpmrcConfig, urlSession: URLSession) {
         self.cacheRoot = cacheRoot
@@ -1325,8 +1333,14 @@ private actor RegistryMetadataClient {
         self.urlSession = urlSession
     }
 
+    func clearMemoryCache() {
+        memoryCache.removeAll(keepingCapacity: false)
+        cacheOrder.removeAll(keepingCapacity: false)
+    }
+
     func fetchMetadata(for packageName: String) async throws -> AbbreviatedPackageMetadata {
         if let cached = memoryCache[packageName] {
+            touchLRUKey(packageName)
             return cached
         }
 
@@ -1348,8 +1362,8 @@ private actor RegistryMetadataClient {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
-        let existingBody = FileManager.default.contents(atPath: bodyFile)
-        if existingBody != nil,
+        let hasCachedBody = FileManager.default.fileExists(atPath: bodyFile)
+        if hasCachedBody,
            let cachedEtag = try? String(contentsOfFile: etagFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
            !cachedEtag.isEmpty
         {
@@ -1366,7 +1380,10 @@ private actor RegistryMetadataClient {
         }
 
         let payloadData: Data
-        if httpResponse.statusCode == 304, let existingBody {
+        if httpResponse.statusCode == 304,
+           hasCachedBody,
+           let existingBody = FileManager.default.contents(atPath: bodyFile)
+        {
             payloadData = existingBody
         } else if (200...299).contains(httpResponse.statusCode) {
             payloadData = data
@@ -1378,9 +1395,27 @@ private actor RegistryMetadataClient {
             throw NpmInstallerError.registryHTTPError(package: packageName, statusCode: httpResponse.statusCode)
         }
 
-        let decoded = try JSONDecoder().decode(AbbreviatedPackageMetadata.self, from: payloadData)
-        memoryCache[packageName] = decoded
+        let decoded = try autoreleasepool {
+            try JSONDecoder().decode(AbbreviatedPackageMetadata.self, from: payloadData)
+        }
+        storeInMemoryCache(decoded, for: packageName)
         return decoded
+    }
+
+    private func touchLRUKey(_ packageName: String) {
+        if let idx = cacheOrder.firstIndex(of: packageName) {
+            cacheOrder.remove(at: idx)
+        }
+        cacheOrder.append(packageName)
+    }
+
+    private func storeInMemoryCache(_ metadata: AbbreviatedPackageMetadata, for packageName: String) {
+        memoryCache[packageName] = metadata
+        touchLRUKey(packageName)
+        while cacheOrder.count > Self.maxMemoryCacheEntries {
+            let evicted = cacheOrder.removeFirst()
+            memoryCache.removeValue(forKey: evicted)
+        }
     }
 
     private static func encodePackageName(_ name: String) -> String {
@@ -1467,6 +1502,10 @@ private actor InstallSessionState {
         self.production = production
     }
 
+    func clearMetadataMemoryCache() async {
+        await metadataClient.clearMemoryCache()
+    }
+
     func resolveProject(rootManifest: PackageManifest, workspaces: [WorkspaceManifest]) async throws {
         var queue: [(installName: String, spec: String, baseRelativeDir: String, isOptional: Bool)] = []
 
@@ -1489,15 +1528,21 @@ private actor InstallSessionState {
             enqueueDeps(from: ws.manifest, baseRelativeDir: ws.relativePath)
         }
 
-        while !queue.isEmpty {
-            let item = queue.removeFirst()
-            let children = try await resolveSingleDependency(
-                installName: item.installName,
-                rawSpec: item.spec,
-                requesterBaseRel: item.baseRelativeDir,
-                isOptional: item.isOptional
-            )
-            queue.append(contentsOf: children)
+        do {
+            while !queue.isEmpty {
+                let item = queue.removeFirst()
+                let children = try await resolveSingleDependency(
+                    installName: item.installName,
+                    rawSpec: item.spec,
+                    requesterBaseRel: item.baseRelativeDir,
+                    isOptional: item.isOptional
+                )
+                queue.append(contentsOf: children)
+            }
+            await metadataClient.clearMemoryCache()
+        } catch {
+            await metadataClient.clearMemoryCache()
+            throw error
         }
     }
 
@@ -1840,11 +1885,13 @@ private actor InstallSessionState {
         var scriptKeys = Set((meta.scripts ?? [:]).keys)
         if scriptKeys.isEmpty {
             let pkgJSON = extractedDir.appendingPathComponent("package.json")
-            if let data = try? Data(contentsOf: pkgJSON),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let scripts = obj["scripts"] as? [String: Any]
-            {
-                scriptKeys = Set(scripts.keys)
+            autoreleasepool {
+                if let data = try? Data(contentsOf: pkgJSON),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let scripts = obj["scripts"] as? [String: Any]
+                {
+                    scriptKeys = Set(scripts.keys)
+                }
             }
         }
         return scriptKeys.intersection(NpmInstaller.lifecycleScriptNames).count
@@ -1857,7 +1904,14 @@ private actor InstallSessionState {
         let extractor = archiveExtractor
         let npmrcConfig = npmrc
         let cacheBase = cacheRoot
-        let limit = NpmInstaller.maxConcurrentDownloads
+        let avail: Int = {
+            #if os(iOS) && canImport(os)
+            return Int(os_proc_available_memory())
+            #else
+            return 0
+            #endif
+        }()
+        let limit = (avail > 0 && avail < 256 * 1024 * 1024) ? 2 : min(NpmInstaller.maxConcurrentDownloads, 4)
 
         return try await withThrowingTaskGroup(of: ResolvedDownload.self) { group in
             var results: [ResolvedDownload] = []
@@ -2060,20 +2114,24 @@ private actor InstallSessionState {
         var copiedBytes: Int64 = 0
         let chunkSize = 64 * 1024
 
-        while true {
-            guard let chunk = try inputHandle.read(upToCount: chunkSize), !chunk.isEmpty else {
-                break
+        var stopCopying = false
+        while !stopCopying {
+            try autoreleasepool {
+                guard let chunk = try inputHandle.read(upToCount: chunkSize), !chunk.isEmpty else {
+                    stopCopying = true
+                    return
+                }
+                copiedBytes += Int64(chunk.count)
+                if copiedBytes > NpmInstaller.maxCompressedTarballBytes {
+                    throw NpmInstallerError.downloadFailed(
+                        url: tarballURL.absoluteString,
+                        reason: "Tarball exceeds maximum compressed size of 100 MiB."
+                    )
+                }
+                sha512Hasher.update(data: chunk)
+                sha1Hasher?.update(data: chunk)
+                try outputHandle.write(contentsOf: chunk)
             }
-            copiedBytes += Int64(chunk.count)
-            if copiedBytes > NpmInstaller.maxCompressedTarballBytes {
-                throw NpmInstallerError.downloadFailed(
-                    url: tarballURL.absoluteString,
-                    reason: "Tarball exceeds maximum compressed size of 100 MiB."
-                )
-            }
-            sha512Hasher.update(data: chunk)
-            sha1Hasher?.update(data: chunk)
-            try outputHandle.write(contentsOf: chunk)
         }
 
         try inputHandle.close()
@@ -2130,7 +2188,7 @@ private actor InstallSessionState {
             )
         }
 
-        let extractResult = archiveExtractor.extractNpmTarball(
+        let extractResult = await archiveExtractor.extractNpmTarballAsync(
             tgzPath: tempTgzPath,
             destDir: stagingDir,
             isOptional: pkg.isOptional

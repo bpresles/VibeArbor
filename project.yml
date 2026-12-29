@@ -29,7 +29,11 @@ targets:
     deploymentTarget: "26.0"
     sources:
       - Apps/VibeArborApp
+      - Apps/Shared/BunRuntimeHost
       - path: Native/build/OmpRuntime
+        type: folder
+        buildPhase: resources
+      - path: Native/build/BunRuntime
         type: folder
         buildPhase: resources
     settings:
@@ -74,6 +78,7 @@ targets:
       - package: VibeArborUI
       - sdk: ExtensionFoundation.framework
       - sdk: ExtensionKit.framework
+      - sdk: JavaScriptCore.framework
       - sdk: WebKit.framework
       - sdk: libz.tbd
       - sdk: libiconv.tbd
@@ -90,6 +95,8 @@ targets:
       - framework: Native/build/VibeArborShell.xcframework
         embed: false
       - framework: Native/build/VibeArborGit.xcframework
+        embed: false
+      - framework: Native/build/VibeArborRuntime.xcframework
         embed: false
       - target: BunRuntimeWorker
         embed: true
@@ -118,6 +125,7 @@ targets:
     deploymentTarget: "26.0"
     sources:
       - Apps/Extensions/BunRuntimeWorker
+      - Apps/Shared/BunRuntimeHost
       - path: Apps/VibeArborApp/PrivacyInfo.xcprivacy
         buildPhase: resources
       - path: Native/build/BunRuntime

@@ -34,6 +34,7 @@ struct VibeArborApp: App {
     #endif
 
     init() {
+        NativeGitService.configureKnownHostsPathIfNeeded()
         let store = MetricKitTelemetryStore()
         self.telemetryStore = store
         #if canImport(MetricKit) && os(iOS)
