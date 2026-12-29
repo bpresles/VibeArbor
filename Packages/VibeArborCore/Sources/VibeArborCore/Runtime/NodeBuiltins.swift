@@ -81,8 +81,47 @@ enum NodeBuiltins {
             }
         }
 
+        let isGitProtected: (String) -> Bool = { safePath in
+            let lower = safePath.lowercased()
+            return lower.contains("/.git/") || lower.hasSuffix("/.git")
+        }
+
+        let containsGitEntry: (String) -> Bool = { safePath in
+            if isGitProtected(safePath) { return true }
+            let fm = FileManager.default
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: safePath, isDirectory: &isDir), isDir.boolValue else {
+                return false
+            }
+            if fm.fileExists(atPath: (safePath as NSString).appendingPathComponent(".git")) {
+                return true
+            }
+            if let enumerator = fm.enumerator(atPath: safePath) {
+                while let rel = enumerator.nextObject() as? String {
+                    let lowerRel = rel.lowercased()
+                    if lowerRel == ".git" || lowerRel.hasPrefix(".git/") || lowerRel.contains("/.git/") || lowerRel.hasSuffix("/.git") {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+
+        let checkPath: @convention(block) (String, Bool) -> Bool = { [weak session] rawPath, forWrite in
+            guard let session, let safe = resolveSafe(rawPath) else { return false }
+            if forWrite && isGitProtected(safe) {
+                session.throwJS("EACCES: refusing to write inside .git directory")
+                return false
+            }
+            return true
+        }
+
         let writeFileBytes: @convention(block) (String, JSValue, Bool) -> Int = { [weak session, weak context] path, dataVal, append in
             guard let session, let ctx = context, let safe = resolveSafe(path) else { return -1 }
+            if isGitProtected(safe) {
+                session.throwJS("EACCES: refusing to write inside .git directory")
+                return -1
+            }
             let data: Data
             if dataVal.isString {
                 data = Data((dataVal.toString() ?? "").utf8)
@@ -121,11 +160,15 @@ enum NodeBuiltins {
 
         let mkdirSync: @convention(block) (String, Bool) -> Bool = { [weak session] path, recursive in
             guard let session, let safe = resolveSafe(path) else { return false }
+            if isGitProtected(safe) {
+                session.throwJS("EACCES: refusing to create directory inside .git")
+                return false
+            }
             do {
                 try FileManager.default.createDirectory(atPath: safe, withIntermediateDirectories: recursive)
                 return true
             } catch {
-                session.throwJS("mkdir failed for '\(path)': \(error.localizedDescription)")
+                session.throwJS("EIO: mkdir failed for '\(path)': \(error.localizedDescription)")
                 return false
             }
         }
@@ -133,7 +176,11 @@ enum NodeBuiltins {
         let rmSync: @convention(block) (String, Bool, Bool) -> Bool = { [weak session] path, recursive, force in
             guard let session, let safe = resolveSafe(path) else { return false }
             if safe == session.sandbox.resolvedRoot {
-                session.throwJS("sandbox error: refusing to remove sandbox root")
+                session.throwJS("EACCES: refusing to remove sandbox root")
+                return false
+            }
+            if isGitProtected(safe) {
+                session.throwJS("EACCES: refusing to remove inside .git directory")
                 return false
             }
             let fm = FileManager.default
@@ -147,18 +194,67 @@ enum NodeBuiltins {
                 session.throwJS("EISDIR: illegal operation on a directory, rm '\(path)'")
                 return false
             }
+            if isDir.boolValue && recursive && containsGitEntry(safe) {
+                session.throwJS("EACCES: refusing to recursively remove directory containing .git")
+                return false
+            }
             do {
                 try fm.removeItem(atPath: safe)
                 return true
             } catch {
                 if force { return true }
-                session.throwJS("rm failed for '\(path)': \(error.localizedDescription)")
+                session.throwJS("EIO: rm failed for '\(path)': \(error.localizedDescription)")
+                return false
+            }
+        }
+
+        let rmdirSync: @convention(block) (String, Bool) -> Bool = { [weak session] path, recursive in
+            guard let session, let safe = resolveSafe(path) else { return false }
+            if safe == session.sandbox.resolvedRoot {
+                session.throwJS("EACCES: refusing to remove sandbox root")
+                return false
+            }
+            if isGitProtected(safe) {
+                session.throwJS("EACCES: refusing to remove inside .git directory")
+                return false
+            }
+            let fm = FileManager.default
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: safe, isDirectory: &isDir) else {
+                session.throwJS("ENOENT: no such file or directory, rmdir '\(path)'")
+                return false
+            }
+            if !isDir.boolValue {
+                session.throwJS("ENOTDIR: not a directory, rmdir '\(path)'")
+                return false
+            }
+            if recursive {
+                if containsGitEntry(safe) {
+                    session.throwJS("EACCES: refusing to recursively remove directory containing .git")
+                    return false
+                }
+            } else {
+                let entries = (try? fm.contentsOfDirectory(atPath: safe)) ?? []
+                if !entries.isEmpty {
+                    session.throwJS("ENOTEMPTY: directory not empty, rmdir '\(path)'")
+                    return false
+                }
+            }
+            do {
+                try fm.removeItem(atPath: safe)
+                return true
+            } catch {
+                session.throwJS("EIO: rmdir failed for '\(path)': \(error.localizedDescription)")
                 return false
             }
         }
 
         let unlinkSync: @convention(block) (String) -> Bool = { [weak session] path in
             guard let session, let safe = resolveSafe(path) else { return false }
+            if isGitProtected(safe) {
+                session.throwJS("EACCES: refusing to unlink inside .git directory")
+                return false
+            }
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: safe, isDirectory: &isDir) else {
                 session.throwJS("ENOENT: no such file or directory, unlink '\(path)'")
@@ -172,7 +268,7 @@ enum NodeBuiltins {
                 try FileManager.default.removeItem(atPath: safe)
                 return true
             } catch {
-                session.throwJS("unlink failed for '\(path)': \(error.localizedDescription)")
+                session.throwJS("EIO: unlink failed for '\(path)': \(error.localizedDescription)")
                 return false
             }
         }
@@ -244,6 +340,14 @@ enum NodeBuiltins {
 
         let copyFileSync: @convention(block) (String, String) -> Bool = { [weak session] src, dest in
             guard let session, let safeSrc = resolveSafe(src), let safeDest = resolveSafe(dest) else { return false }
+            if isGitProtected(safeDest) {
+                session.throwJS("EACCES: refusing to write inside .git directory")
+                return false
+            }
+            guard FileManager.default.fileExists(atPath: safeSrc) else {
+                session.throwJS("ENOENT: no such file or directory, copyfile '\(src)'")
+                return false
+            }
             do {
                 let parent = (safeDest as NSString).deletingLastPathComponent
                 try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
@@ -253,13 +357,21 @@ enum NodeBuiltins {
                 try FileManager.default.copyItem(atPath: safeSrc, toPath: safeDest)
                 return true
             } catch {
-                session.throwJS("copyFile failed '\(src)' -> '\(dest)': \(error.localizedDescription)")
+                session.throwJS("EIO: copyFile failed '\(src)' -> '\(dest)': \(error.localizedDescription)")
                 return false
             }
         }
 
         let renameSync: @convention(block) (String, String) -> Bool = { [weak session] oldPath, newPath in
             guard let session, let safeOld = resolveSafe(oldPath), let safeNew = resolveSafe(newPath) else { return false }
+            if isGitProtected(safeOld) || isGitProtected(safeNew) {
+                session.throwJS("EACCES: refusing to mutate inside .git directory")
+                return false
+            }
+            guard FileManager.default.fileExists(atPath: safeOld) else {
+                session.throwJS("ENOENT: no such file or directory, rename '\(oldPath)'")
+                return false
+            }
             do {
                 let parent = (safeNew as NSString).deletingLastPathComponent
                 try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
@@ -269,7 +381,7 @@ enum NodeBuiltins {
                 try FileManager.default.moveItem(atPath: safeOld, toPath: safeNew)
                 return true
             } catch {
-                session.throwJS("rename failed '\(oldPath)' -> '\(newPath)': \(error.localizedDescription)")
+                session.throwJS("EIO: rename failed '\(oldPath)' -> '\(newPath)': \(error.localizedDescription)")
                 return false
             }
         }
@@ -287,8 +399,10 @@ enum NodeBuiltins {
         context.setObject(readFileBytes, forKeyedSubscript: "__vaFSReadBytes" as NSString)
         context.setObject(writeFileBytes, forKeyedSubscript: "__vaFSWriteBytes" as NSString)
         context.setObject(fileExists, forKeyedSubscript: "__vaFileExists" as NSString)
+        context.setObject(checkPath, forKeyedSubscript: "__vaFSCheckPath" as NSString)
         context.setObject(mkdirSync, forKeyedSubscript: "__vaFSMkdir" as NSString)
         context.setObject(rmSync, forKeyedSubscript: "__vaFSRm" as NSString)
+        context.setObject(rmdirSync, forKeyedSubscript: "__vaFSRmdir" as NSString)
         context.setObject(unlinkSync, forKeyedSubscript: "__vaFSUnlink" as NSString)
         context.setObject(readdirSync, forKeyedSubscript: "__vaFSReaddir" as NSString)
         context.setObject(statSync, forKeyedSubscript: "__vaFSStat" as NSString)
@@ -1285,59 +1399,238 @@ enum NodeBuiltins {
             isSymbolicLink: function() { return Boolean(raw._isSymbolicLink); }
         };
     }
+    var __vaOpenFDs = Object.create(null);
+    var __vaNextFD = 10;
+    var __vaFSConstants = {
+        F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1,
+        O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2,
+        O_CREAT: 64, O_EXCL: 128, O_TRUNC: 512, O_APPEND: 1024
+    };
+    function __vaAttachFSErrorCode(err, fallback) {
+        if (!err || typeof err !== "object") return err;
+        if (!err.code) {
+            var msg = String(err.message || err);
+            if (/^sandbox error:/i.test(msg)) {
+                err.code = "EACCES";
+            } else {
+                var m = msg.match(/^(ENOENT|EACCES|EEXIST|EBADF|EISDIR|ENOTDIR|ENOTEMPTY|EPERM|EIO)\\b/);
+                err.code = m ? m[1] : (fallback || "EIO");
+            }
+        }
+        return err;
+    }
+    function __vaMakeFSError(code, msg) {
+        var e = new Error(code + ": " + msg);
+        e.code = code;
+        return e;
+    }
+    function __vaParseOpenFlags(flags) {
+        var f = flags === undefined || flags === null ? "r" : flags;
+        var canRead = false, canWrite = false, create = false, exclusive = false, truncate = false, append = false;
+        if (typeof f === "number") {
+            var acc = f & 3;
+            canRead = (acc === 0 || acc === 2);
+            canWrite = (acc === 1 || acc === 2);
+            create = Boolean(f & 64);
+            exclusive = Boolean(f & 128);
+            truncate = Boolean(f & 512);
+            append = Boolean(f & 1024);
+        } else {
+            var s = String(f);
+            if (s === "r" || s === "rs" || s === "sr") { canRead = true; }
+            else if (s === "r+" || s === "rs+" || s === "sr+") { canRead = true; canWrite = true; }
+            else if (s === "w") { canWrite = true; create = true; truncate = true; }
+            else if (s === "w+") { canRead = true; canWrite = true; create = true; truncate = true; }
+            else if (s === "wx" || s === "xw") { canWrite = true; create = true; exclusive = true; truncate = true; }
+            else if (s === "wx+" || s === "xw+") { canRead = true; canWrite = true; create = true; exclusive = true; truncate = true; }
+            else if (s === "a") { canWrite = true; create = true; append = true; }
+            else if (s === "a+") { canRead = true; canWrite = true; create = true; append = true; }
+            else if (s === "ax" || s === "xa") { canWrite = true; create = true; exclusive = true; append = true; }
+            else if (s === "ax+" || s === "xa+") { canRead = true; canWrite = true; create = true; exclusive = true; append = true; }
+            else { canRead = true; }
+        }
+        return { canRead: canRead, canWrite: canWrite, create: create, exclusive: exclusive, truncate: truncate, append: append };
+    }
     var __vaFSModule = {
-        constants: { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 },
+        constants: __vaFSConstants,
         readFileSync: function(path, options) {
-            var enc = typeof options === "string" ? options : (options && options.encoding);
-            var bytes = __vaFSReadBytes(String(path));
-            var buf = Buffer.from(bytes);
-            if (enc) return buf.toString(enc);
-            return buf;
+            try {
+                var enc = typeof options === "string" ? options : (options && options.encoding);
+                var bytes = __vaFSReadBytes(String(path));
+                var buf = Buffer.from(bytes);
+                if (enc) return buf.toString(enc);
+                return buf;
+            } catch (e) { throw __vaAttachFSErrorCode(e, "ENOENT"); }
         },
         writeFileSync: function(path, data) {
-            __vaFSWriteBytes(String(path), data, false);
+            try { __vaFSWriteBytes(String(path), data, false); }
+            catch (e) { throw __vaAttachFSErrorCode(e, "EIO"); }
         },
         appendFileSync: function(path, data) {
-            __vaFSWriteBytes(String(path), data, true);
+            try { __vaFSWriteBytes(String(path), data, true); }
+            catch (e) { throw __vaAttachFSErrorCode(e, "EIO"); }
+        },
+        openSync: function(path, flags) {
+            var p = String(path);
+            var mode = __vaParseOpenFlags(flags);
+            try { __vaFSCheckPath(p, mode.canWrite); }
+            catch (e) { throw __vaAttachFSErrorCode(e, "EACCES"); }
+            var exists = __vaFileExists(p);
+            if (mode.exclusive && exists) {
+                throw __vaMakeFSError("EEXIST", "file already exists, open '" + p + "'");
+            }
+            if (!exists && !mode.create) {
+                throw __vaMakeFSError("ENOENT", "no such file or directory, open '" + p + "'");
+            }
+            var initialBytes = new Uint8Array(0);
+            if (exists && !mode.truncate) {
+                try { initialBytes = new Uint8Array(__vaFSReadBytes(p)); }
+                catch (e) { throw __vaAttachFSErrorCode(e, "ENOENT"); }
+            }
+            var fd = __vaNextFD++;
+            __vaOpenFDs[fd] = {
+                path: p,
+                canRead: mode.canRead,
+                canWrite: mode.canWrite,
+                append: mode.append,
+                bytes: initialBytes,
+                pos: mode.append ? initialBytes.length : 0,
+                dirty: mode.truncate || (mode.create && !exists),
+                flushed: false
+            };
+            return fd;
+        },
+        writeSync: function(fd, data, offsetOrPosition, lengthOrEncoding, position) {
+            var entry = __vaOpenFDs[fd];
+            if (!entry) throw __vaMakeFSError("EBADF", "bad file descriptor");
+            if (!entry.canWrite) throw __vaMakeFSError("EBADF", "file descriptor not open for writing");
+            var srcBytes;
+            var writePos;
+            if (typeof data === "string") {
+                srcBytes = new Uint8Array(Buffer.from(data, typeof lengthOrEncoding === "string" ? lengthOrEncoding : "utf8"));
+                writePos = typeof offsetOrPosition === "number" ? offsetOrPosition : (entry.append ? entry.bytes.length : entry.pos);
+            } else {
+                var raw = data instanceof Uint8Array ? data : new Uint8Array(Buffer.from(data));
+                var off = typeof offsetOrPosition === "number" ? offsetOrPosition : 0;
+                var len = typeof lengthOrEncoding === "number" ? lengthOrEncoding : Math.max(0, raw.length - off);
+                srcBytes = raw.subarray(off, off + len);
+                writePos = typeof position === "number" ? position : (entry.append ? entry.bytes.length : entry.pos);
+            }
+            if (writePos < 0) writePos = 0;
+            var requiredLen = Math.max(entry.bytes.length, writePos + srcBytes.length);
+            if (requiredLen > entry.bytes.length) {
+                var grown = new Uint8Array(requiredLen);
+                grown.set(entry.bytes, 0);
+                entry.bytes = grown;
+            }
+            entry.bytes.set(srcBytes, writePos);
+            entry.pos = writePos + srcBytes.length;
+            entry.dirty = true;
+            __vaFSWriteBytes(entry.path, entry.bytes, false);
+            entry.dirty = false;
+            entry.flushed = true;
+            return srcBytes.length;
+        },
+        readSync: function(fd, buffer, offset, length, position) {
+            var entry = __vaOpenFDs[fd];
+            if (!entry) throw __vaMakeFSError("EBADF", "bad file descriptor");
+            if (!entry.canRead) throw __vaMakeFSError("EBADF", "file descriptor not open for reading");
+            var bufOffset = typeof offset === "number" ? Math.max(0, offset) : 0;
+            var maxLen = typeof length === "number" ? Math.max(0, length) : Math.max(0, buffer.length - bufOffset);
+            var readPos = typeof position === "number" ? Math.max(0, position) : entry.pos;
+            if (readPos >= entry.bytes.length || maxLen <= 0) return 0;
+            var count = Math.min(maxLen, entry.bytes.length - readPos, Math.max(0, buffer.length - bufOffset));
+            for (var i = 0; i < count; i++) {
+                buffer[bufOffset + i] = entry.bytes[readPos + i];
+            }
+            if (typeof position !== "number") entry.pos = readPos + count;
+            return count;
+        },
+        fstatSync: function(fd) {
+            var entry = __vaOpenFDs[fd];
+            if (!entry) throw __vaMakeFSError("EBADF", "bad file descriptor");
+            if (entry.dirty) {
+                __vaFSWriteBytes(entry.path, entry.bytes, false);
+                entry.dirty = false;
+                entry.flushed = true;
+            }
+            return __vaMakeStats(__vaFSStat(entry.path, true));
+        },
+        fsyncSync: function(fd) {
+            var entry = __vaOpenFDs[fd];
+            if (!entry) throw __vaMakeFSError("EBADF", "bad file descriptor");
+            if (entry.dirty) {
+                __vaFSWriteBytes(entry.path, entry.bytes, false);
+                entry.dirty = false;
+                entry.flushed = true;
+            }
+        },
+        closeSync: function(fd) {
+            var entry = __vaOpenFDs[fd];
+            if (!entry) throw __vaMakeFSError("EBADF", "bad file descriptor");
+            if (entry.canWrite && (entry.dirty || !entry.flushed)) {
+                __vaFSWriteBytes(entry.path, entry.bytes, false);
+                entry.dirty = false;
+                entry.flushed = true;
+            }
+            delete __vaOpenFDs[fd];
         },
         existsSync: function(path) {
             return __vaFileExists(String(path));
         },
         mkdirSync: function(path, options) {
-            var recursive = typeof options === "boolean" ? options : Boolean(options && options.recursive);
-            __vaFSMkdir(String(path), recursive);
+            try {
+                var recursive = typeof options === "boolean" ? options : Boolean(options && options.recursive);
+                __vaFSMkdir(String(path), recursive);
+            } catch (e) { throw __vaAttachFSErrorCode(e, "EIO"); }
         },
         rmSync: function(path, options) {
-            var recursive = Boolean(options && options.recursive);
-            var force = Boolean(options && options.force);
-            __vaFSRm(String(path), recursive, force);
+            try {
+                var recursive = Boolean(options && options.recursive);
+                var force = Boolean(options && options.force);
+                __vaFSRm(String(path), recursive, force);
+            } catch (e) { throw __vaAttachFSErrorCode(e, "ENOENT"); }
+        },
+        rmdirSync: function(path, options) {
+            try {
+                var recursive = Boolean(options && options.recursive);
+                __vaFSRmdir(String(path), recursive);
+            } catch (e) { throw __vaAttachFSErrorCode(e, "ENOENT"); }
         },
         unlinkSync: function(path) {
-            __vaFSUnlink(String(path));
+            try { __vaFSUnlink(String(path)); }
+            catch (e) { throw __vaAttachFSErrorCode(e, "ENOENT"); }
         },
         readdirSync: function(path, options) {
-            var withFileTypes = Boolean(options && options.withFileTypes);
-            var recursive = Boolean(options && options.recursive);
-            var raw = __vaFSReaddir(String(path), withFileTypes, recursive);
-            if (withFileTypes && Array.isArray(raw)) {
-                return raw.map(__vaMakeDirent);
-            }
-            return raw;
+            try {
+                var withFileTypes = Boolean(options && options.withFileTypes);
+                var recursive = Boolean(options && options.recursive);
+                var raw = __vaFSReaddir(String(path), withFileTypes, recursive);
+                if (withFileTypes && Array.isArray(raw)) {
+                    return raw.map(__vaMakeDirent);
+                }
+                return raw;
+            } catch (e) { throw __vaAttachFSErrorCode(e, "ENOENT"); }
         },
         statSync: function(path) {
-            return __vaMakeStats(__vaFSStat(String(path), true));
+            try { return __vaMakeStats(__vaFSStat(String(path), true)); }
+            catch (e) { throw __vaAttachFSErrorCode(e, "ENOENT"); }
         },
         lstatSync: function(path) {
-            return __vaMakeStats(__vaFSStat(String(path), false));
+            try { return __vaMakeStats(__vaFSStat(String(path), false)); }
+            catch (e) { throw __vaAttachFSErrorCode(e, "ENOENT"); }
         },
         copyFileSync: function(src, dest) {
-            __vaFSCopy(String(src), String(dest));
+            try { __vaFSCopy(String(src), String(dest)); }
+            catch (e) { throw __vaAttachFSErrorCode(e, "EIO"); }
         },
         renameSync: function(oldPath, newPath) {
-            __vaFSRename(String(oldPath), String(newPath));
+            try { __vaFSRename(String(oldPath), String(newPath)); }
+            catch (e) { throw __vaAttachFSErrorCode(e, "EIO"); }
         },
         realpathSync: function(path) {
-            return __vaFSRealpath(String(path));
+            try { return __vaFSRealpath(String(path)); }
+            catch (e) { throw __vaAttachFSErrorCode(e, "ENOENT"); }
         }
     };
     var __vaFSPromisesModule = {
@@ -1346,6 +1639,7 @@ enum NodeBuiltins {
         appendFile: function(path, data) { return new Promise(function(res, rej) { try { __vaFSModule.appendFileSync(path, data); res(); } catch (e) { rej(e); } }); },
         mkdir: function(path, options) { return new Promise(function(res, rej) { try { __vaFSModule.mkdirSync(path, options); res(); } catch (e) { rej(e); } }); },
         rm: function(path, options) { return new Promise(function(res, rej) { try { __vaFSModule.rmSync(path, options); res(); } catch (e) { rej(e); } }); },
+        rmdir: function(path, options) { return new Promise(function(res, rej) { try { __vaFSModule.rmdirSync(path, options); res(); } catch (e) { rej(e); } }); },
         unlink: function(path) { return new Promise(function(res, rej) { try { __vaFSModule.unlinkSync(path); res(); } catch (e) { rej(e); } }); },
         readdir: function(path, options) { return new Promise(function(res, rej) { try { res(__vaFSModule.readdirSync(path, options)); } catch (e) { rej(e); } }); },
         stat: function(path) { return new Promise(function(res, rej) { try { res(__vaFSModule.statSync(path)); } catch (e) { rej(e); } }); },
@@ -1356,7 +1650,7 @@ enum NodeBuiltins {
         access: function(path) {
             return new Promise(function(res, rej) {
                 if (__vaFSModule.existsSync(path)) res();
-                else rej(new Error("ENOENT: no such file or directory, access '" + path + "'"));
+                else rej(__vaMakeFSError("ENOENT", "no such file or directory, access '" + path + "'"));
             });
         }
     };

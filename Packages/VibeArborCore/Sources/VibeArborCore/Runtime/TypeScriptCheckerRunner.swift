@@ -87,6 +87,8 @@ public enum TypeScriptCheckerRunner: Sendable {
             return JSExecutionResult(exitCode: 1, stdout: "", stderr: "sandbox error: cwd '\(cwd)' escapes sandbox root\n")
         }
 
+        BunShimResolver.upgradeInstalledShimDeclarations(from: safeCwd, sandbox: sandbox)
+
         guard let tsLibPath = findTypeScriptLibrary(from: safeCwd, sandbox: sandbox) else {
             return JSExecutionResult(
                 exitCode: 1,
@@ -133,11 +135,17 @@ public enum TypeScriptCheckerRunner: Sendable {
             "__vaTscStderr",
             "__vaTscExit",
             "__vaTscExists",
+            "__vaTscCheckPath",
             "__vaTscReadFile",
             "__vaTscReadFileBytes",
             "__vaTscWriteFile",
+            "__vaTscWriteFileBase64",
             "__vaTscMkdir",
             "__vaTscUnlink",
+            "__vaTscRm",
+            "__vaTscRmdir",
+            "__vaTscRename",
+            "__vaTscCopyFile",
             "__vaTscStat",
             "__vaTscReaddir",
             "__vaTscRealpath",
@@ -233,10 +241,25 @@ public enum TypeScriptCheckerRunner: Sendable {
             }
         }
 
+        let isGitProtected: (String) -> Bool = { safePath in
+            let lower = safePath.lowercased()
+            return lower.contains("/.git/") || lower.hasSuffix("/.git")
+        }
+
+        let checkPath: @convention(block) (String, Bool) -> Bool = { [weak ctx] rawPath, forWrite in
+            guard let safe = resolveSafe(rawPath) else { return false }
+            if forWrite && isGitProtected(safe) {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "EACCES: refusing to write inside .git directory", in: ctx)
+                }
+                return false
+            }
+            return true
+        }
+
         let writeFileText: @convention(block) (String, String) -> Bool = { [weak ctx] rawPath, content in
             guard let safe = resolveSafe(rawPath) else { return false }
-            let lower = safe.lowercased()
-            if lower.contains("/.git/") || lower.hasSuffix("/.git") {
+            if isGitProtected(safe) {
                 if let ctx {
                     ctx.exception = JSValue(newErrorFromMessage: "EACCES: refusing to write inside .git directory", in: ctx)
                 }
@@ -255,14 +278,236 @@ public enum TypeScriptCheckerRunner: Sendable {
             }
         }
 
+        let writeFileBase64: @convention(block) (String, String) -> Bool = { [weak ctx] rawPath, b64 in
+            guard let safe = resolveSafe(rawPath) else { return false }
+            if isGitProtected(safe) {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "EACCES: refusing to write inside .git directory", in: ctx)
+                }
+                return false
+            }
+            let data: Data
+            if b64.isEmpty {
+                data = Data()
+            } else if let decoded = Data(base64Encoded: b64) {
+                data = decoded
+            } else {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "EIO: invalid base64 payload for '\(rawPath)'", in: ctx)
+                }
+                return false
+            }
+            do {
+                let parent = (safe as NSString).deletingLastPathComponent
+                try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
+                try data.write(to: URL(fileURLWithPath: safe), options: .atomic)
+                return true
+            } catch {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "EIO: failed to write '\(rawPath)': \(error.localizedDescription)", in: ctx)
+                }
+                return false
+            }
+        }
+
+        let renameSync: @convention(block) (String, String) -> Bool = { [weak ctx] oldPath, newPath in
+            guard let oldSafe = resolveSafe(oldPath), let newSafe = resolveSafe(newPath) else { return false }
+            if isGitProtected(oldSafe) || isGitProtected(newSafe) {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "EACCES: refusing to mutate inside .git directory", in: ctx)
+                }
+                return false
+            }
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: oldSafe) else {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "ENOENT: no such file or directory, rename '\(oldPath)'", in: ctx)
+                }
+                return false
+            }
+            do {
+                let parent = (newSafe as NSString).deletingLastPathComponent
+                try fm.createDirectory(atPath: parent, withIntermediateDirectories: true)
+                if fm.fileExists(atPath: newSafe) {
+                    try fm.removeItem(atPath: newSafe)
+                }
+                try fm.moveItem(atPath: oldSafe, toPath: newSafe)
+                return true
+            } catch {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "EIO: rename failed '\(oldPath)' -> '\(newPath)': \(error.localizedDescription)", in: ctx)
+                }
+                return false
+            }
+        }
+
+        let copyFileSync: @convention(block) (String, String) -> Bool = { [weak ctx] srcPath, destPath in
+            guard let srcSafe = resolveSafe(srcPath), let destSafe = resolveSafe(destPath) else { return false }
+            if isGitProtected(destSafe) {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "EACCES: refusing to write inside .git directory", in: ctx)
+                }
+                return false
+            }
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: srcSafe) else {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "ENOENT: no such file or directory, copyfile '\(srcPath)'", in: ctx)
+                }
+                return false
+            }
+            do {
+                let parent = (destSafe as NSString).deletingLastPathComponent
+                try fm.createDirectory(atPath: parent, withIntermediateDirectories: true)
+                if fm.fileExists(atPath: destSafe) {
+                    try fm.removeItem(atPath: destSafe)
+                }
+                try fm.copyItem(atPath: srcSafe, toPath: destSafe)
+                return true
+            } catch {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "EIO: copyfile failed '\(srcPath)' -> '\(destPath)': \(error.localizedDescription)", in: ctx)
+                }
+                return false
+            }
+        }
+
+        let containsGitEntry: (String) -> Bool = { safePath in
+            if isGitProtected(safePath) { return true }
+            let fm = FileManager.default
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: safePath, isDirectory: &isDir), isDir.boolValue else {
+                return false
+            }
+            if fm.fileExists(atPath: (safePath as NSString).appendingPathComponent(".git")) {
+                return true
+            }
+            if let enumerator = fm.enumerator(atPath: safePath) {
+                while let rel = enumerator.nextObject() as? String {
+                    let lowerRel = rel.lowercased()
+                    if lowerRel == ".git" || lowerRel.hasPrefix(".git/") || lowerRel.contains("/.git/") || lowerRel.hasSuffix("/.git") {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+
+        let rmSync: @convention(block) (String, Bool, Bool) -> Bool = { [weak ctx] rawPath, recursive, force in
+            guard let safe = resolveSafe(rawPath) else { return false }
+            if safe == sandbox.resolvedRoot {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "EACCES: refusing to remove sandbox root", in: ctx)
+                }
+                return false
+            }
+            if isGitProtected(safe) {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "EACCES: refusing to remove inside .git directory", in: ctx)
+                }
+                return false
+            }
+            let fm = FileManager.default
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: safe, isDirectory: &isDir) else {
+                if force { return true }
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "ENOENT: no such file or directory, rm '\(rawPath)'", in: ctx)
+                }
+                return false
+            }
+            if isDir.boolValue && !recursive {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "EISDIR: illegal operation on a directory, rm '\(rawPath)'", in: ctx)
+                }
+                return false
+            }
+            if isDir.boolValue && recursive && containsGitEntry(safe) {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "EACCES: refusing to recursively remove directory containing .git", in: ctx)
+                }
+                return false
+            }
+            do {
+                try fm.removeItem(atPath: safe)
+                return true
+            } catch {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "EIO: rm failed for '\(rawPath)': \(error.localizedDescription)", in: ctx)
+                }
+                return false
+            }
+        }
+
+        let rmdirSync: @convention(block) (String, Bool) -> Bool = { [weak ctx] rawPath, recursive in
+            guard let safe = resolveSafe(rawPath) else { return false }
+            if safe == sandbox.resolvedRoot {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "EACCES: refusing to remove sandbox root", in: ctx)
+                }
+                return false
+            }
+            if isGitProtected(safe) {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "EACCES: refusing to remove inside .git directory", in: ctx)
+                }
+                return false
+            }
+            let fm = FileManager.default
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: safe, isDirectory: &isDir) else {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "ENOENT: no such file or directory, rmdir '\(rawPath)'", in: ctx)
+                }
+                return false
+            }
+            if !isDir.boolValue {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "ENOTDIR: not a directory, rmdir '\(rawPath)'", in: ctx)
+                }
+                return false
+            }
+            if recursive {
+                if containsGitEntry(safe) {
+                    if let ctx {
+                        ctx.exception = JSValue(newErrorFromMessage: "EACCES: refusing to recursively remove directory containing .git", in: ctx)
+                    }
+                    return false
+                }
+            } else {
+                let entries = (try? fm.contentsOfDirectory(atPath: safe)) ?? []
+                if !entries.isEmpty {
+                    if let ctx {
+                        ctx.exception = JSValue(newErrorFromMessage: "ENOTEMPTY: directory not empty, rmdir '\(rawPath)'", in: ctx)
+                    }
+                    return false
+                }
+            }
+            do {
+                try fm.removeItem(atPath: safe)
+                return true
+            } catch {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "EIO: rmdir failed for '\(rawPath)': \(error.localizedDescription)", in: ctx)
+                }
+                return false
+            }
+        }
+
         let mkdirSync: @convention(block) (String, Bool) -> Bool = { [weak ctx] rawPath, recursive in
             guard let safe = resolveSafe(rawPath) else { return false }
+            if isGitProtected(safe) {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "EACCES: refusing to create directory inside .git", in: ctx)
+                }
+                return false
+            }
             do {
                 try FileManager.default.createDirectory(atPath: safe, withIntermediateDirectories: recursive)
                 return true
             } catch {
                 if let ctx {
-                    ctx.exception = JSValue(newErrorFromMessage: "mkdir failed for '\(rawPath)': \(error.localizedDescription)", in: ctx)
+                    ctx.exception = JSValue(newErrorFromMessage: "EIO: mkdir failed for '\(rawPath)': \(error.localizedDescription)", in: ctx)
                 }
                 return false
             }
@@ -270,12 +515,31 @@ public enum TypeScriptCheckerRunner: Sendable {
 
         let unlinkSync: @convention(block) (String) -> Bool = { [weak ctx] rawPath in
             guard let safe = resolveSafe(rawPath) else { return false }
+            if isGitProtected(safe) {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "EACCES: refusing to unlink inside .git directory", in: ctx)
+                }
+                return false
+            }
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: safe, isDirectory: &isDir) else {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "ENOENT: no such file or directory, unlink '\(rawPath)'", in: ctx)
+                }
+                return false
+            }
+            if isDir.boolValue {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "EPERM: operation not permitted, unlink '\(rawPath)'", in: ctx)
+                }
+                return false
+            }
             do {
                 try FileManager.default.removeItem(atPath: safe)
                 return true
             } catch {
                 if let ctx {
-                    ctx.exception = JSValue(newErrorFromMessage: "ENOENT: unlink failed for '\(rawPath)'", in: ctx)
+                    ctx.exception = JSValue(newErrorFromMessage: "EIO: unlink failed for '\(rawPath)': \(error.localizedDescription)", in: ctx)
                 }
                 return false
             }
@@ -355,8 +619,14 @@ public enum TypeScriptCheckerRunner: Sendable {
             return safe
         }
 
-        let utimesSync: @convention(block) (String, Double, Double) -> Void = { rawPath, atimeSec, mtimeSec in
+        let utimesSync: @convention(block) (String, Double, Double) -> Void = { [weak ctx] rawPath, atimeSec, mtimeSec in
             guard let safe = resolveSafe(rawPath) else { return }
+            if isGitProtected(safe) {
+                if let ctx {
+                    ctx.exception = JSValue(newErrorFromMessage: "EACCES: refusing to update timestamps inside .git directory", in: ctx)
+                }
+                return
+            }
             var times = [
                 timeval(tv_sec: Int(atimeSec), tv_usec: 0),
                 timeval(tv_sec: Int(mtimeSec), tv_usec: 0),
@@ -373,11 +643,17 @@ public enum TypeScriptCheckerRunner: Sendable {
         ctx.setObject(writeStderr, forKeyedSubscript: "__vaTscStderr" as NSString)
         ctx.setObject(setExitCode, forKeyedSubscript: "__vaTscExit" as NSString)
         ctx.setObject(existsSync, forKeyedSubscript: "__vaTscExists" as NSString)
+        ctx.setObject(checkPath, forKeyedSubscript: "__vaTscCheckPath" as NSString)
         ctx.setObject(readFileText, forKeyedSubscript: "__vaTscReadFile" as NSString)
         ctx.setObject(readFileBytes, forKeyedSubscript: "__vaTscReadFileBytes" as NSString)
         ctx.setObject(writeFileText, forKeyedSubscript: "__vaTscWriteFile" as NSString)
+        ctx.setObject(writeFileBase64, forKeyedSubscript: "__vaTscWriteFileBase64" as NSString)
         ctx.setObject(mkdirSync, forKeyedSubscript: "__vaTscMkdir" as NSString)
         ctx.setObject(unlinkSync, forKeyedSubscript: "__vaTscUnlink" as NSString)
+        ctx.setObject(rmSync, forKeyedSubscript: "__vaTscRm" as NSString)
+        ctx.setObject(rmdirSync, forKeyedSubscript: "__vaTscRmdir" as NSString)
+        ctx.setObject(renameSync, forKeyedSubscript: "__vaTscRename" as NSString)
+        ctx.setObject(copyFileSync, forKeyedSubscript: "__vaTscCopyFile" as NSString)
         ctx.setObject(statSync, forKeyedSubscript: "__vaTscStat" as NSString)
         ctx.setObject(readdirSync, forKeyedSubscript: "__vaTscReaddir" as NSString)
         ctx.setObject(realpathSync, forKeyedSubscript: "__vaTscRealpath" as NSString)
@@ -472,9 +748,80 @@ public enum TypeScriptCheckerRunner: Sendable {
                     this[j] = bytes[j];
                 }
             }
-            MiniBuffer.from = function(val) { return new MiniBuffer(val); };
+            MiniBuffer.from = function(val, enc) {
+                if (typeof val === "string" && enc) {
+                    var norm = String(enc).toLowerCase();
+                    if (norm === "base64") return new MiniBuffer(decodeBase64Bytes(val));
+                    if (norm === "hex") {
+                        var hexClean = val.replace(/[^0-9a-fA-F]/g, "");
+                        var hexOut = new Uint8Array(Math.floor(hexClean.length / 2));
+                        for (var h = 0; h < hexOut.length; h++) {
+                            hexOut[h] = parseInt(hexClean.substr(h * 2, 2), 16) & 0xff;
+                        }
+                        return new MiniBuffer(hexOut);
+                    }
+                    if (norm === "latin1" || norm === "binary") {
+                        var rawOut = new Uint8Array(val.length);
+                        for (var r = 0; r < val.length; r++) rawOut[r] = val.charCodeAt(r) & 0xff;
+                        return new MiniBuffer(rawOut);
+                    }
+                }
+                return new MiniBuffer(val);
+            };
             MiniBuffer.alloc = function(n) { return new MiniBuffer(new Uint8Array(n)); };
+            MiniBuffer.allocUnsafe = function(n) { return new MiniBuffer(new Uint8Array(n)); };
+            MiniBuffer.byteLength = function(val, enc) {
+                if (typeof val === "string") return MiniBuffer.from(val, enc).length;
+                if (val instanceof ArrayBuffer) return val.byteLength;
+                if (ArrayBuffer.isView(val)) return val.byteLength;
+                if (val && typeof val.byteLength === "number") return val.byteLength;
+                if (val && typeof val.length === "number") return val.length;
+                return 0;
+            };
+            MiniBuffer.concat = function(list, totalLength) {
+                var arrays = [];
+                var len = 0;
+                for (var i = 0; i < list.length; i++) {
+                    var item = list[i];
+                    var bytes = item instanceof MiniBuffer ? item._bytes : (item instanceof Uint8Array ? item : new Uint8Array(item));
+                    arrays.push(bytes);
+                    len += bytes.length;
+                }
+                var outLen = typeof totalLength === "number" ? totalLength : len;
+                var out = new Uint8Array(outLen);
+                var offset = 0;
+                for (var j = 0; j < arrays.length && offset < outLen; j++) {
+                    var chunk = arrays[j];
+                    var copyLen = Math.min(chunk.length, outLen - offset);
+                    out.set(chunk.subarray(0, copyLen), offset);
+                    offset += copyLen;
+                }
+                return new MiniBuffer(out);
+            };
             MiniBuffer.isBuffer = function(v) { return v instanceof MiniBuffer || v instanceof Uint8Array; };
+            MiniBuffer.prototype.set = function(src, offset) {
+                var off = offset || 0;
+                var bytes = src instanceof MiniBuffer ? src._bytes : src;
+                this._bytes.set(bytes, off);
+                for (var i = 0; i < bytes.length && (off + i) < this._bytes.length; i++) {
+                    this[off + i] = this._bytes[off + i];
+                }
+            };
+            MiniBuffer.prototype.copy = function(target, targetStart, sourceStart, sourceEnd) {
+                var tStart = Math.max(0, targetStart || 0);
+                var sStart = Math.max(0, sourceStart || 0);
+                var sEnd = sourceEnd === undefined ? this._bytes.length : sourceEnd;
+                var slice = this._bytes.subarray(sStart, sEnd);
+                var targetBytes = target instanceof MiniBuffer ? target._bytes : target;
+                var count = Math.min(slice.length, Math.max(0, targetBytes.length - tStart));
+                for (var i = 0; i < count; i++) {
+                    targetBytes[tStart + i] = slice[i];
+                    if (target instanceof MiniBuffer) {
+                        target[tStart + i] = slice[i];
+                    }
+                }
+                return count;
+            };
             MiniBuffer.prototype.subarray = function(start, end) {
                 return new MiniBuffer(this._bytes.subarray(start || 0, end));
             };
@@ -483,6 +830,9 @@ public enum TypeScriptCheckerRunner: Sendable {
                     ? this._bytes.subarray(start || 0, end)
                     : this._bytes;
                 var normEnc = enc ? String(enc).toLowerCase() : "utf8";
+                if (normEnc === "base64") {
+                    return encodeBase64Bytes(slice);
+                }
                 if (normEnc === "hex") {
                     var hex = "";
                     for (var i = 0; i < slice.length; i++) {
@@ -598,35 +948,351 @@ public enum TypeScriptCheckerRunner: Sendable {
             return fn;
         }
 
+        var B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        function encodeBase64Bytes(bytes) {
+            var out = "";
+            for (var i = 0; i < bytes.length; i += 3) {
+                var b0 = bytes[i];
+                var has1 = (i + 1) < bytes.length;
+                var has2 = (i + 2) < bytes.length;
+                var b1 = has1 ? bytes[i + 1] : 0;
+                var b2 = has2 ? bytes[i + 2] : 0;
+                var n = (b0 << 16) | (b1 << 8) | b2;
+                out += B64_CHARS[(n >> 18) & 63];
+                out += B64_CHARS[(n >> 12) & 63];
+                out += has1 ? B64_CHARS[(n >> 6) & 63] : "=";
+                out += has2 ? B64_CHARS[n & 63] : "=";
+            }
+            return out;
+        }
+        function decodeBase64Bytes(str) {
+            var clean = String(str).replace(/[^A-Za-z0-9+/=]/g, "");
+            if (!clean.length) return new Uint8Array(0);
+            while (clean.length % 4 !== 0) clean += "=";
+            var len = clean.length;
+            var pad = clean.endsWith("==") ? 2 : (clean.endsWith("=") ? 1 : 0);
+            var outLen = Math.max(0, Math.floor((len * 3) / 4) - pad);
+            var out = new Uint8Array(outLen);
+            var p = 0;
+            for (var i = 0; i < len; i += 4) {
+                var c0 = Math.max(0, B64_CHARS.indexOf(clean[i]));
+                var c1 = Math.max(0, B64_CHARS.indexOf(clean[i + 1]));
+                var c2 = clean[i + 2] === "=" ? 0 : Math.max(0, B64_CHARS.indexOf(clean[i + 2]));
+                var c3 = clean[i + 3] === "=" ? 0 : Math.max(0, B64_CHARS.indexOf(clean[i + 3]));
+                var n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+                if (p < out.length) out[p++] = (n >> 16) & 255;
+                if (p < out.length) out[p++] = (n >> 8) & 255;
+                if (p < out.length) out[p++] = n & 255;
+            }
+            return out;
+        }
+        function attachErrorCode(err, fallbackCode) {
+            if (!err || typeof err !== "object") return err;
+            if (!err.code) {
+                var msg = String(err.message || err);
+                if (/^sandbox error:/i.test(msg)) {
+                    err.code = "EACCES";
+                } else {
+                    var match = msg.match(/^(ENOENT|EACCES|EEXIST|EBADF|EISDIR|ENOTDIR|ENOTEMPTY|EPERM|EIO)\b/);
+                    err.code = match ? match[1] : (fallbackCode || "EIO");
+                }
+            }
+            return err;
+        }
+        function makeFSError(code, message) {
+            var err = new Error(code + ": " + message);
+            err.code = code;
+            return err;
+        }
+        function toUint8Bytes(data) {
+            if (typeof data === "string") {
+                var utf8 = unescape(encodeURIComponent(data));
+                var arr = new Uint8Array(utf8.length);
+                for (var i = 0; i < utf8.length; i++) arr[i] = utf8.charCodeAt(i);
+                return arr;
+            }
+            if (data && data._bytes instanceof Uint8Array) return data._bytes;
+            if (data instanceof Uint8Array) return data;
+            if (ArrayBuffer.isView(data)) {
+                return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+            }
+            var fallback = String(data);
+            return toUint8Bytes(fallback);
+        }
+
+        var FS_CONSTANTS = {
+            F_OK: 0,
+            R_OK: 4,
+            W_OK: 2,
+            X_OK: 1,
+            O_RDONLY: 0,
+            O_WRONLY: 1,
+            O_RDWR: 2,
+            O_CREAT: 64,
+            O_EXCL: 128,
+            O_TRUNC: 512,
+            O_APPEND: 1024
+        };
+        var openFDs = Object.create(null);
+        var nextFD = 10;
+
+        function parseOpenFlags(flags) {
+            var f = flags === undefined || flags === null ? "r" : flags;
+            var canRead = false;
+            var canWrite = false;
+            var create = false;
+            var exclusive = false;
+            var truncate = false;
+            var append = false;
+            if (typeof f === "number") {
+                var acc = f & 3;
+                canRead = (acc === FS_CONSTANTS.O_RDONLY || acc === FS_CONSTANTS.O_RDWR);
+                canWrite = (acc === FS_CONSTANTS.O_WRONLY || acc === FS_CONSTANTS.O_RDWR);
+                create = Boolean(f & FS_CONSTANTS.O_CREAT);
+                exclusive = Boolean(f & FS_CONSTANTS.O_EXCL);
+                truncate = Boolean(f & FS_CONSTANTS.O_TRUNC);
+                append = Boolean(f & FS_CONSTANTS.O_APPEND);
+            } else {
+                var s = String(f);
+                if (s === "r" || s === "rs" || s === "sr") {
+                    canRead = true;
+                } else if (s === "r+" || s === "rs+" || s === "sr+") {
+                    canRead = true; canWrite = true;
+                } else if (s === "w") {
+                    canWrite = true; create = true; truncate = true;
+                } else if (s === "w+") {
+                    canRead = true; canWrite = true; create = true; truncate = true;
+                } else if (s === "wx" || s === "xw") {
+                    canWrite = true; create = true; exclusive = true; truncate = true;
+                } else if (s === "wx+" || s === "xw+") {
+                    canRead = true; canWrite = true; create = true; exclusive = true; truncate = true;
+                } else if (s === "a") {
+                    canWrite = true; create = true; append = true;
+                } else if (s === "a+") {
+                    canRead = true; canWrite = true; create = true; append = true;
+                } else if (s === "ax" || s === "xa") {
+                    canWrite = true; create = true; exclusive = true; append = true;
+                } else if (s === "ax+" || s === "xa+") {
+                    canRead = true; canWrite = true; create = true; exclusive = true; append = true;
+                } else {
+                    canRead = true;
+                }
+            }
+            return { canRead: canRead, canWrite: canWrite, create: create, exclusive: exclusive, truncate: truncate, append: append };
+        }
+
+        function getOpenFD(fd) {
+            var entry = openFDs[fd];
+            if (!entry) {
+                throw makeFSError("EBADF", "bad file descriptor");
+            }
+            return entry;
+        }
+
+        function flushFD(entry) {
+            if (!entry.canWrite) return;
+            try {
+                __vaTscWriteFileBase64(entry.path, encodeBase64Bytes(entry.bytes));
+                entry.dirty = false;
+                entry.flushed = true;
+            } catch (e) {
+                throw attachErrorCode(e, "EIO");
+            }
+        }
+
         var fsMod = {
+            constants: FS_CONSTANTS,
             existsSync: function(p) { return Boolean(__vaTscExists(String(p))); },
             readFileSync: function(p, encOrOpts) {
-                var enc = typeof encOrOpts === "string"
-                    ? encOrOpts
-                    : (encOrOpts && typeof encOrOpts === "object" ? encOrOpts.encoding : null);
-                if (enc) {
-                    return __vaTscReadFile(String(p));
+                try {
+                    var enc = typeof encOrOpts === "string"
+                        ? encOrOpts
+                        : (encOrOpts && typeof encOrOpts === "object" ? encOrOpts.encoding : null);
+                    if (enc) {
+                        return __vaTscReadFile(String(p));
+                    }
+                    var bytes = __vaTscReadFileBytes(String(p));
+                    return bytes ? g.Buffer.from(bytes) : bytes;
+                } catch (e) {
+                    throw attachErrorCode(e, "ENOENT");
                 }
-                var bytes = __vaTscReadFileBytes(String(p));
-                return bytes ? g.Buffer.from(bytes) : bytes;
             },
             writeFileSync: function(p, data) {
-                return __vaTscWriteFile(String(p), typeof data === "string" ? data : String(data));
+                try {
+                    if (typeof data === "string") {
+                        return __vaTscWriteFile(String(p), data);
+                    }
+                    return __vaTscWriteFileBase64(String(p), encodeBase64Bytes(toUint8Bytes(data)));
+                } catch (e) {
+                    throw attachErrorCode(e, "EIO");
+                }
+            },
+            openSync: function(p, flags) {
+                var filePath = String(p);
+                var mode = parseOpenFlags(flags);
+                try {
+                    __vaTscCheckPath(filePath, mode.canWrite);
+                } catch (e) {
+                    throw attachErrorCode(e, "EACCES");
+                }
+                var exists = Boolean(__vaTscExists(filePath));
+                if (mode.exclusive && exists) {
+                    throw makeFSError("EEXIST", "file already exists, open '" + filePath + "'");
+                }
+                if (!exists && !mode.create) {
+                    throw makeFSError("ENOENT", "no such file or directory, open '" + filePath + "'");
+                }
+                var initialBytes = new Uint8Array(0);
+                if (exists && !mode.truncate) {
+                    try {
+                        var raw = __vaTscReadFileBytes(filePath);
+                        if (raw) {
+                            initialBytes = new Uint8Array(raw);
+                        }
+                    } catch (e) {
+                        throw attachErrorCode(e, "ENOENT");
+                    }
+                }
+                var fd = nextFD++;
+                openFDs[fd] = {
+                    path: filePath,
+                    canRead: mode.canRead,
+                    canWrite: mode.canWrite,
+                    append: mode.append,
+                    bytes: initialBytes,
+                    pos: mode.append ? initialBytes.length : 0,
+                    dirty: mode.truncate || (mode.create && !exists),
+                    flushed: false
+                };
+                return fd;
+            },
+            writeSync: function(fd, data, offsetOrPosition, lengthOrEncoding, position) {
+                var entry = getOpenFD(fd);
+                if (!entry.canWrite) {
+                    throw makeFSError("EBADF", "file descriptor not open for writing");
+                }
+                var srcBytes;
+                var writePos;
+                if (typeof data === "string") {
+                    var strEnc = typeof lengthOrEncoding === "string" ? lengthOrEncoding : "utf8";
+                    srcBytes = g.Buffer.from(data, strEnc)._bytes;
+                    writePos = typeof offsetOrPosition === "number" ? offsetOrPosition : (entry.append ? entry.bytes.length : entry.pos);
+                } else {
+                    var bufBytes = toUint8Bytes(data);
+                    var off = typeof offsetOrPosition === "number" ? offsetOrPosition : 0;
+                    var len = typeof lengthOrEncoding === "number" ? lengthOrEncoding : Math.max(0, bufBytes.length - off);
+                    srcBytes = bufBytes.subarray(off, off + len);
+                    writePos = typeof position === "number" ? position : (entry.append ? entry.bytes.length : entry.pos);
+                }
+                if (writePos < 0) writePos = 0;
+                var requiredLen = Math.max(entry.bytes.length, writePos + srcBytes.length);
+                if (requiredLen > entry.bytes.length) {
+                    var grown = new Uint8Array(requiredLen);
+                    grown.set(entry.bytes, 0);
+                    entry.bytes = grown;
+                }
+                entry.bytes.set(srcBytes, writePos);
+                entry.pos = writePos + srcBytes.length;
+                entry.dirty = true;
+                flushFD(entry);
+                return srcBytes.length;
+            },
+            readSync: function(fd, buffer, offset, length, position) {
+                var entry = getOpenFD(fd);
+                if (!entry.canRead) {
+                    throw makeFSError("EBADF", "file descriptor not open for reading");
+                }
+                var bufOffset = typeof offset === "number" ? Math.max(0, offset) : 0;
+                var targetBytes = buffer && buffer._bytes instanceof Uint8Array ? buffer._bytes : buffer;
+                var maxLen = typeof length === "number" ? Math.max(0, length) : Math.max(0, targetBytes.length - bufOffset);
+                var readPos = typeof position === "number" ? Math.max(0, position) : entry.pos;
+                if (readPos >= entry.bytes.length || maxLen <= 0) {
+                    return 0;
+                }
+                var count = Math.min(maxLen, entry.bytes.length - readPos, Math.max(0, targetBytes.length - bufOffset));
+                for (var i = 0; i < count; i++) {
+                    var b = entry.bytes[readPos + i];
+                    targetBytes[bufOffset + i] = b;
+                    if (buffer && buffer._bytes instanceof Uint8Array) {
+                        buffer[bufOffset + i] = b;
+                    }
+                }
+                if (typeof position !== "number") {
+                    entry.pos = readPos + count;
+                }
+                return count;
+            },
+            fstatSync: function(fd) {
+                var entry = getOpenFD(fd);
+                if (entry.dirty) {
+                    flushFD(entry);
+                }
+                return fsMod.statSync(entry.path);
+            },
+            fsyncSync: function(fd) {
+                var entry = getOpenFD(fd);
+                if (entry.dirty) {
+                    flushFD(entry);
+                }
+            },
+            closeSync: function(fd) {
+                var entry = getOpenFD(fd);
+                if (entry.canWrite && (entry.dirty || !entry.flushed)) {
+                    flushFD(entry);
+                }
+                delete openFDs[fd];
             },
             mkdirSync: function(p, opts) {
-                var recursive = Boolean(opts && typeof opts === "object" && opts.recursive);
-                return __vaTscMkdir(String(p), recursive);
+                try {
+                    var recursive = Boolean(opts && typeof opts === "object" && opts.recursive);
+                    return __vaTscMkdir(String(p), recursive);
+                } catch (e) {
+                    throw attachErrorCode(e, "EIO");
+                }
             },
             unlinkSync: function(p) {
-                return __vaTscUnlink(String(p));
+                try {
+                    return __vaTscUnlink(String(p));
+                } catch (e) {
+                    throw attachErrorCode(e, "ENOENT");
+                }
+            },
+            rmSync: function(p, opts) {
+                try {
+                    var recursive = Boolean(opts && typeof opts === "object" && opts.recursive);
+                    var force = Boolean(opts && typeof opts === "object" && opts.force);
+                    return __vaTscRm(String(p), recursive, force);
+                } catch (e) {
+                    throw attachErrorCode(e, "ENOENT");
+                }
+            },
+            rmdirSync: function(p, opts) {
+                try {
+                    var recursive = Boolean(opts && typeof opts === "object" && opts.recursive);
+                    return __vaTscRmdir(String(p), recursive);
+                } catch (e) {
+                    throw attachErrorCode(e, "ENOENT");
+                }
+            },
+            renameSync: function(oldPath, newPath) {
+                try {
+                    return __vaTscRename(String(oldPath), String(newPath));
+                } catch (e) {
+                    throw attachErrorCode(e, "EIO");
+                }
+            },
+            copyFileSync: function(src, dest) {
+                try {
+                    return __vaTscCopyFile(String(src), String(dest));
+                } catch (e) {
+                    throw attachErrorCode(e, "EIO");
+                }
             },
             statSync: function(p, opts) {
                 var raw = __vaTscStat(String(p), true);
                 if (!raw) {
                     if (opts && opts.throwIfNoEntry === false) return undefined;
-                    var err = new Error("ENOENT: no such file or directory, stat '" + p + "'");
-                    err.code = "ENOENT";
-                    throw err;
+                    throw makeFSError("ENOENT", "no such file or directory, stat '" + p + "'");
                 }
                 return makeStatObj(raw);
             },
@@ -634,26 +1300,38 @@ public enum TypeScriptCheckerRunner: Sendable {
                 var raw = __vaTscStat(String(p), false);
                 if (!raw) {
                     if (opts && opts.throwIfNoEntry === false) return undefined;
-                    var err = new Error("ENOENT: no such file or directory, lstat '" + p + "'");
-                    err.code = "ENOENT";
-                    throw err;
+                    throw makeFSError("ENOENT", "no such file or directory, lstat '" + p + "'");
                 }
                 return makeStatObj(raw);
             },
             readdirSync: function(p, opts) {
-                var withFileTypes = Boolean(opts && typeof opts === "object" && opts.withFileTypes);
-                var items = __vaTscReaddir(String(p), withFileTypes);
-                if (!withFileTypes || !Array.isArray(items)) return items;
-                return items.map(function(d) {
-                    return {
-                        name: d.name,
-                        isFile: function() { return Boolean(d._isFile); },
-                        isDirectory: function() { return Boolean(d._isDirectory); },
-                        isSymbolicLink: function() { return Boolean(d._isSymbolicLink); }
-                    };
-                });
+                try {
+                    var withFileTypes = Boolean(opts && typeof opts === "object" && opts.withFileTypes);
+                    var items = __vaTscReaddir(String(p), withFileTypes);
+                    if (!withFileTypes || !Array.isArray(items)) return items;
+                    return items.map(function(d) {
+                        return {
+                            name: d.name,
+                            isFile: function() { return Boolean(d._isFile); },
+                            isDirectory: function() { return Boolean(d._isDirectory); },
+                            isSymbolicLink: function() { return Boolean(d._isSymbolicLink); }
+                        };
+                    });
+                } catch (e) {
+                    throw attachErrorCode(e, "ENOENT");
+                }
             },
-            realpathSync: makeRealpathFn(),
+            realpathSync: (function() {
+                var fn = function(p) {
+                    try {
+                        return __vaTscRealpath(String(p));
+                    } catch (e) {
+                        throw attachErrorCode(e, "ENOENT");
+                    }
+                };
+                fn.native = fn;
+                return fn;
+            })(),
             utimesSync: function(p, atime, mtime) {
                 var a = atime instanceof Date ? atime.getTime() / 1000 : Number(atime) || 0;
                 var m = mtime instanceof Date ? mtime.getTime() / 1000 : Number(mtime) || 0;

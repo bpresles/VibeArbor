@@ -2895,25 +2895,12 @@ private actor InstallSessionState {
             try fm.removeItem(at: destURL)
         }
         try fm.createDirectory(at: destURL, withIntermediateDirectories: true)
-
-        let manifest: [String: Any] = [
-            "name": pkg.installName,
-            "version": pkg.versionMeta.version,
-            "main": "index.js",
-            "vibearborShim": true,
-            "shimTarget": pkg.shimTarget ?? "",
-        ]
-        let data = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
-        try data.write(to: destURL.appendingPathComponent("package.json"), options: .atomic)
-
-        let indexContent: String
-        if pkg.shimTarget == "bun:sqlite" {
-            indexContent = "module.exports = require('bun:sqlite');\n"
-        } else {
-            let escapedName = pkg.installName.replacingOccurrences(of: "'", with: "\\'")
-            indexContent = "module.exports = { __vibearborShim: true, packageName: '\(escapedName)' };\n"
-        }
-        try indexContent.write(to: destURL.appendingPathComponent("index.js"), atomically: true, encoding: .utf8)
+        try BunShimResolver.writeShimPackageFiles(
+            installName: pkg.installName,
+            version: pkg.versionMeta.version,
+            shimTarget: pkg.shimTarget,
+            destURL: destURL
+        )
     }
 
     /// Clones a cached package directory into `destURL` using `Darwin.clonefile()` per regular file (APFS CoW O(1)),
