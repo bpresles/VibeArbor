@@ -412,4 +412,169 @@ struct M13TouchPolishTests {
         let nilStatusSummary = GitUntrackedDiffBuilder.summarize(status: nil, diffs: mixedDiffs)
         #expect(nilStatusSummary == GitDiffSummary(changedFileCount: 3, additions: 23, deletions: 3))
     }
+
+    // MARK: - 7. Left Sidebar Split Layout & Width Persistence
+
+    @Test("SplitPaneTreeEngine.computeLeftSidebarLayout handles closed, overlay, and side-by-side clamping")
+    func computeLeftSidebarLayoutBehavior() {
+        let divider: CGFloat = 10
+
+        // Closed sidebar uses full width for detail
+        let closed = SplitPaneTreeEngine.computeLeftSidebarLayout(
+            totalWidth: 1194,
+            sidebarOpen: false,
+            requestedWidth: 320,
+            dividerThickness: divider
+        )
+        #expect(closed.showSidebar == false)
+        #expect(closed.useOverlay == false)
+        #expect(closed.sidebarWidth == 0)
+        #expect(closed.detailWidth == 1194)
+
+        // Narrow widths (< 610 pt) use overlay drawer while keeping full detail width
+        for narrowWidth in [375, 590, 609] as [CGFloat] {
+            let overlay = SplitPaneTreeEngine.computeLeftSidebarLayout(
+                totalWidth: narrowWidth,
+                sidebarOpen: true,
+                requestedWidth: 320,
+                dividerThickness: divider
+            )
+            #expect(overlay.showSidebar == true)
+            #expect(overlay.useOverlay == true)
+            #expect(overlay.detailWidth == narrowWidth)
+            #expect(overlay.sidebarWidth == min(280, floor(narrowWidth * 0.82)))
+            #expect(overlay.maxAllowedSidebarWidth == overlay.sidebarWidth)
+        }
+
+        // Exact side-by-side threshold (610 pt = 240 + 360 + 10)
+        let threshold = SplitPaneTreeEngine.computeLeftSidebarLayout(
+            totalWidth: 610,
+            sidebarOpen: true,
+            requestedWidth: 320,
+            dividerThickness: divider
+        )
+        #expect(threshold.showSidebar == true)
+        #expect(threshold.useOverlay == false)
+        #expect(threshold.sidebarWidth == 240)
+        #expect(threshold.detailWidth == 360)
+
+        // Standard iPad sizes clamp requestedWidth cleanly and guarantee detailWidth >= 360
+        for totalWidth in [834, 1194, 1366] as [CGFloat] {
+            for requested in [-100, 100, 240, 280, 360, 460, 999, .nan, .infinity, -.infinity] as [CGFloat] {
+                let layout = SplitPaneTreeEngine.computeLeftSidebarLayout(
+                    totalWidth: totalWidth,
+                    sidebarOpen: true,
+                    requestedWidth: requested,
+                    dividerThickness: divider
+                )
+                #expect(layout.showSidebar == true)
+                #expect(layout.useOverlay == false)
+                #expect(layout.sidebarWidth >= SplitPaneTreeEngine.minimumLeftSidebarWidth)
+                #expect(layout.sidebarWidth <= layout.maxAllowedSidebarWidth)
+                #expect(layout.maxAllowedSidebarWidth <= SplitPaneTreeEngine.maximumLeftSidebarWidth)
+                #expect(layout.detailWidth >= SplitPaneTreeEngine.minimumDetailWidthWithLeftSidebar)
+                #expect(layout.sidebarWidth + divider + layout.detailWidth == totalWidth)
+            }
+        }
+    }
+
+    @Test("AppPreferencesStore persists, clamps, and resets leftSidebarWidth")
+    @MainActor
+    func appPreferencesStoreLeftSidebarWidth() {
+        let (defaults, suiteName) = makeIsolatedUserDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = AppPreferencesStore(defaults: defaults)
+        #expect(store.leftSidebarWidth == Double(SplitPaneTreeEngine.defaultLeftSidebarWidth))
+
+        store.leftSidebarWidth = 340
+        #expect(store.leftSidebarWidth == 340)
+
+        let reloaded = AppPreferencesStore(defaults: defaults)
+        #expect(reloaded.leftSidebarWidth == 340)
+
+        reloaded.leftSidebarWidth = 100
+        #expect(reloaded.leftSidebarWidth == Double(SplitPaneTreeEngine.minimumLeftSidebarWidth))
+
+        reloaded.leftSidebarWidth = 900
+        #expect(reloaded.leftSidebarWidth == Double(SplitPaneTreeEngine.maximumLeftSidebarWidth))
+
+        reloaded.leftSidebarWidth = .nan
+        #expect(reloaded.leftSidebarWidth == Double(SplitPaneTreeEngine.defaultLeftSidebarWidth))
+
+        reloaded.leftSidebarWidth = .infinity
+        #expect(reloaded.leftSidebarWidth == Double(SplitPaneTreeEngine.defaultLeftSidebarWidth))
+
+        reloaded.leftSidebarWidth = 350
+        reloaded.resetToDefaults()
+        #expect(reloaded.leftSidebarWidth == Double(SplitPaneTreeEngine.defaultLeftSidebarWidth))
+
+        let afterReset = AppPreferencesStore(defaults: defaults)
+        #expect(afterReset.leftSidebarWidth == Double(SplitPaneTreeEngine.defaultLeftSidebarWidth))
+    }
+
+    // MARK: - 8. PackageScriptParser Discovery & Shell Quoting
+
+    @Test("PackageScriptParser.orderedPackageScripts prioritizes primary scripts, filters invalid names, and handles missing/invalid JSON")
+    func orderedPackageScriptsBehavior() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibearbor-pkgscripts-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Missing package.json
+        #expect(PackageScriptParser.orderedPackageScripts(at: tempDir.path).isEmpty)
+
+        // Invalid JSON
+        let pkgURL = tempDir.appendingPathComponent("package.json")
+        try Data("{not json".utf8).write(to: pkgURL)
+        #expect(PackageScriptParser.orderedPackageScripts(at: tempDir.path).isEmpty)
+
+        // Valid JSON with primary + custom + newline-injected script names
+        let pkgObject: [String: Any] = [
+            "name": "demo",
+            "scripts": [
+                "z-deploy": "echo deploy",
+                "alpha": "echo alpha",
+                "test": "vitest run",
+                "build": "vite build",
+                "dev": "vite",
+                "bad\nscript": "rm -rf /",
+                "bad\rscript": "echo nope",
+                "": "echo empty",
+            ],
+        ]
+        let pkgData = try JSONSerialization.data(withJSONObject: pkgObject, options: [])
+        try pkgData.write(to: pkgURL)
+
+        let ordered = PackageScriptParser.orderedPackageScripts(at: tempDir.path)
+        #expect(ordered == [
+            PackageScriptItem(name: "dev", command: "vite"),
+            PackageScriptItem(name: "build", command: "vite build"),
+            PackageScriptItem(name: "test", command: "vitest run"),
+            PackageScriptItem(name: "alpha", command: "echo alpha"),
+            PackageScriptItem(name: "z-deploy", command: "echo deploy"),
+        ])
+    }
+
+    @Test("PackageScriptParser.shellCommand formats safe unquoted names, single-quotes metacharacters, and rejects control characters")
+    func shellCommandQuotingBehavior() {
+        #expect(PackageScriptParser.shellCommand(forScriptName: "dev") == "bun run dev")
+        #expect(PackageScriptParser.shellCommand(forScriptName: "test:unit") == "bun run test:unit")
+        #expect(PackageScriptParser.shellCommand(forScriptName: "@scope/run") == "bun run @scope/run")
+
+        #expect(
+            PackageScriptParser.shellCommand(forScriptName: "build && rm -rf /")
+                == "bun run 'build && rm -rf /'"
+        )
+        #expect(
+            PackageScriptParser.shellCommand(forScriptName: "dev's")
+                == "bun run 'dev'\\''s'"
+        )
+
+        #expect(PackageScriptParser.shellCommand(forScriptName: "") == nil)
+        #expect(PackageScriptParser.shellCommand(forScriptName: "dev\nrm") == nil)
+        #expect(PackageScriptParser.shellCommand(forScriptName: "dev\rrm") == nil)
+        #expect(PackageScriptParser.shellCommand(forScriptName: "dev\0rm") == nil)
+    }
 }

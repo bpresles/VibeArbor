@@ -156,6 +156,88 @@ public enum PackageScriptParser: Sendable {
         return .success(scripts)
     }
 
+    private static let primaryScriptOrder: [String] = [
+        "dev",
+        "start",
+        "build",
+        "preview",
+        "test",
+        "lint",
+        "typecheck",
+        "check",
+        "format",
+    ]
+
+    /// Returns valid `package.json` scripts ordered with canonical primary scripts first,
+    /// followed by remaining scripts sorted via `localizedStandardCompare`.
+    public static func orderedPackageScripts(at rootPath: String) -> [PackageScriptItem] {
+        guard case let .success(rawScripts) = loadPackageScripts(at: rootPath),
+              !rawScripts.isEmpty
+        else {
+            return []
+        }
+
+        let validEntries = rawScripts.filter { name, _ in
+            !name.isEmpty && !name.contains("\0") && !name.contains("\r") && !name.contains("\n")
+        }
+        guard !validEntries.isEmpty else {
+            return []
+        }
+
+        var ordered: [PackageScriptItem] = []
+        ordered.reserveCapacity(validEntries.count)
+        var consumedNames = Set<String>()
+
+        for primaryName in primaryScriptOrder {
+            if let command = validEntries[primaryName] {
+                ordered.append(PackageScriptItem(name: primaryName, command: command))
+                consumedNames.insert(primaryName)
+            }
+        }
+
+        let remaining = validEntries
+            .filter { !consumedNames.contains($0.key) }
+            .sorted { $0.key.localizedStandardCompare($1.key) == .orderedAscending }
+            .map { PackageScriptItem(name: $0.key, command: $0.value) }
+
+        ordered.append(contentsOf: remaining)
+        return ordered
+    }
+
+    /// Formats a safe `bun run <script>` shell invocation, single-quoting any non-POSIX-unquoted names.
+    public static func shellCommand(forScriptName name: String) -> String? {
+        guard !name.isEmpty,
+              !name.contains("\0"),
+              !name.contains("\r"),
+              !name.contains("\n")
+        else {
+            return nil
+        }
+
+        let isUnquotedSafe = name.unicodeScalars.allSatisfy { scalar in
+            switch scalar.value {
+            case 0x41...0x5A, // A-Z
+                 0x61...0x7A, // a-z
+                 0x30...0x39, // 0-9
+                 0x5F, // _
+                 0x2D, // -
+                 0x2E, // .
+                 0x3A, // :
+                 0x2F, // /
+                 0x40: // @
+                return true
+            default:
+                return false
+            }
+        }
+
+        if isUnquotedSafe {
+            return "bun run \(name)"
+        }
+        let escaped = name.replacingOccurrences(of: "'", with: "'\\''")
+        return "bun run '\(escaped)'"
+    }
+
     /// Loads `.env`, `.env.local`, `.env.development`, `.env.development.local` in Vite precedence.
     ///
     /// - Returns:

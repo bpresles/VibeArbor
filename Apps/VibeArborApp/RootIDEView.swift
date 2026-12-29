@@ -109,7 +109,8 @@ struct RootIDEView: View {
     @State private var totalJetsamExits: Int = 0
     @State private var latestTelemetryReport: TelemetryMemoryReport?
 
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var isLeftSidebarOpen: Bool = true
+    @State private var leftSidebarWidth: CGFloat
     @State private var selectedSection: SectionDestination = .agent
     @State private var selectedWorkspacePath: String
     @State private var activeShellCwd: String
@@ -162,6 +163,8 @@ struct RootIDEView: View {
     @State private var workspaceDiffSummary: GitDiffSummary = .zero
     @State private var diffSummaryRefreshTask: Task<Void, Never>?
     @State private var diffSummaryGeneration: UInt64 = 0
+    @State private var workspacePackageScripts: [PackageScriptItem] = []
+    @State private var pendingInitialCommandByPaneID: [UUID: String] = [:]
     @State private var activeSmokeStatus: String?
 
     init(
@@ -240,6 +243,7 @@ struct RootIDEView: View {
 
         let initialPreferencesStore = AppPreferencesStore()
         self._preferencesStore = State(initialValue: initialPreferencesStore)
+        self._leftSidebarWidth = State(initialValue: CGFloat(initialPreferencesStore.leftSidebarWidth))
 
         let initialWorkspacePath = layoutURLs.repos.path
         let initialWorkspaceID = UUID()
@@ -292,16 +296,76 @@ struct RootIDEView: View {
             }
             .onChange(of: changesRefreshToken) { _, _ in
                 scheduleWorkspaceDiffSummaryRefresh()
+                reloadWorkspacePackageScripts(for: selectedWorkspacePath)
+            }
+            .onChange(of: preferencesStore.leftSidebarWidth) { _, newValue in
+                let updated = CGFloat(newValue)
+                if abs(leftSidebarWidth - updated) > 0.5 {
+                    leftSidebarWidth = updated
+                }
             }
     }
 
-    private var rootSplitViewWithLifecycle: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            sidebarContent
-        } detail: {
-            detailContent
+    @ViewBuilder
+    private var resizableRootSplitContainer: some View {
+        GeometryReader { geometry in
+            let split = SplitPaneTreeEngine.computeLeftSidebarLayout(
+                totalWidth: geometry.size.width,
+                sidebarOpen: isLeftSidebarOpen,
+                requestedWidth: leftSidebarWidth,
+                dividerThickness: 10
+            )
+            if split.useOverlay {
+                ZStack(alignment: .leading) {
+                    detailContent
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if split.showSidebar {
+                        Color.black.opacity(0.35)
+                            .ignoresSafeArea(.container, edges: .bottom)
+                            .onTapGesture {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    isLeftSidebarOpen = false
+                                }
+                            }
+
+                        sidebarContent
+                            .frame(width: split.sidebarWidth)
+                            .frame(maxHeight: .infinity)
+                            .shadow(color: .black.opacity(0.28), radius: 12, x: 4, y: 0)
+                    }
+                }
+            } else {
+                HStack(spacing: 0) {
+                    if split.showSidebar {
+                        sidebarContent
+                            .frame(width: split.sidebarWidth)
+                            .frame(maxHeight: .infinity)
+
+                        LeftSidebarResizeHandle(
+                            currentSidebarWidth: split.sidebarWidth,
+                            maxAllowedSidebarWidth: split.maxAllowedSidebarWidth,
+                            onPreviewWidth: { width in
+                                leftSidebarWidth = width
+                            },
+                            onCommitWidth: { width in
+                                leftSidebarWidth = width
+                                preferencesStore.leftSidebarWidth = Double(width)
+                            }
+                        )
+                    }
+
+                    detailContent
+                        .frame(width: split.detailWidth)
+                        .frame(maxHeight: .infinity)
+                }
+            }
         }
-        .navigationSplitViewStyle(.balanced)
+        .ignoresSafeArea(.container, edges: .bottom)
+    }
+
+    private var rootSplitViewWithLifecycle: some View {
+        resizableRootSplitContainer
         .preferredColorScheme(preferencesStore.appearanceMode.swiftUIColorScheme)
         .background(alignment: .bottomTrailing) {
             // Keep headless 1x1 WebKit hosts mounted in the active window hierarchy for JIT Wasm execution.
@@ -492,6 +556,7 @@ struct RootIDEView: View {
                     _ = triggerSinglePromptBiometricUnlockIfNeeded()
                 }
                 scheduleWorkspaceDiffSummaryRefresh(debounceMs: 200)
+                reloadWorkspacePackageScripts(for: selectedWorkspacePath)
                 Task {
                     await entitlementGate.refreshEntitlements()
                 }
@@ -786,8 +851,103 @@ struct RootIDEView: View {
 
     // MARK: - Sidebar
 
+    private var sidebarHeaderBar: some View {
+        HStack(spacing: 6) {
+            Text("VibeArbor")
+                .font(.headline.weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 4) {
+                PaneIconButton(
+                    systemImage: "magnifyingglass",
+                    accessibilityLabel: "Command Palette",
+                    help: "Command Palette (⌘K)"
+                ) {
+                    isShowingCommandPalette = true
+                }
+
+                #if DEBUG
+                Menu {
+                    Button {
+                        isShowingPaywallSheet = true
+                    } label: {
+                        Label("Open Paywall Sheet", systemImage: "creditcard")
+                    }
+                    Divider()
+                    Button {
+                        entitlementGate.setDebugOverrideStatus(.lifetimeUnlocked)
+                    } label: {
+                        Label("Dev: Unlock Pro (Lifetime)", systemImage: "checkmark.seal.fill")
+                    }
+                    Button {
+                        entitlementGate.setDebugOverrideStatus(
+                            .activeTrial(
+                                productID: VibeArborProductID.yearly.rawValue,
+                                expirationDate: Date().addingTimeInterval(14 * 86_400),
+                                willAutoRenew: true
+                            )
+                        )
+                    } label: {
+                        Label("Dev: 14-Day Trial", systemImage: "clock.badge.checkmark")
+                    }
+                    Button {
+                        entitlementGate.setDebugOverrideStatus(.readAndExportOnly(reason: .subscriptionExpired))
+                    } label: {
+                        Label("Dev: Read & Export Only", systemImage: "lock.fill")
+                    }
+                    Button {
+                        entitlementGate.setDebugOverrideStatus(nil)
+                    } label: {
+                        Label("Dev: Live StoreKit", systemImage: "arrow.clockwise")
+                    }
+                } label: {
+                    PaneIconMenuLabel(
+                        systemImage: entitlementGate.isReadOnly ? "crown" : "checkmark.seal.fill",
+                        variant: entitlementGate.isReadOnly ? .warning : .active
+                    )
+                }
+                .menuIndicator(.hidden)
+                .accessibilityLabel(
+                    entitlementGate.isReadOnly ? "VibeArbor Pro" : entitlementGate.status.badgeText
+                )
+                .help(
+                    entitlementGate.isReadOnly ? "VibeArbor Pro" : entitlementGate.status.badgeText
+                )
+                #else
+                PaneIconButton(
+                    systemImage: entitlementGate.isReadOnly ? "crown" : "checkmark.seal.fill",
+                    variant: entitlementGate.isReadOnly ? .warning : .active,
+                    accessibilityLabel: entitlementGate.isReadOnly ? "VibeArbor Pro" : entitlementGate.status.badgeText,
+                    help: entitlementGate.isReadOnly ? "VibeArbor Pro" : entitlementGate.status.badgeText
+                ) {
+                    isShowingPaywallSheet = true
+                }
+                #endif
+
+                PaneIconButton(
+                    systemImage: "sidebar.left",
+                    accessibilityLabel: "Hide Projects Sidebar",
+                    help: "Hide Projects Sidebar (⌃⌘S)"
+                ) {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        isLeftSidebarOpen = false
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color(.secondarySystemBackground))
+    }
+
     private var sidebarContent: some View {
         VStack(spacing: 0) {
+            sidebarHeaderBar
+            Divider()
+
             WorkspacesSidebarView(
                 appGroupContainer: appGroupContainer,
                 forgeAccountStore: forgeAccountStore,
@@ -896,78 +1056,10 @@ struct RootIDEView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
+            .padding(.bottom, 8)
             .background(Color(.secondarySystemGroupedBackground))
         }
-        .navigationTitle("VibeArbor")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    isShowingCommandPalette = true
-                } label: {
-                    Label("Command Palette", systemImage: "magnifyingglass")
-                }
-                .help("Command Palette (⌘K)")
-                .accessibilityLabel("Command Palette")
-
-                #if DEBUG
-                Menu {
-                    Button {
-                        isShowingPaywallSheet = true
-                    } label: {
-                        Label("Open Paywall Sheet", systemImage: "creditcard")
-                    }
-                    Divider()
-                    Button {
-                        entitlementGate.setDebugOverrideStatus(.lifetimeUnlocked)
-                    } label: {
-                        Label("Dev: Unlock Pro (Lifetime)", systemImage: "checkmark.seal.fill")
-                    }
-                    Button {
-                        entitlementGate.setDebugOverrideStatus(
-                            .activeTrial(
-                                productID: VibeArborProductID.yearly.rawValue,
-                                expirationDate: Date().addingTimeInterval(14 * 86_400),
-                                willAutoRenew: true
-                            )
-                        )
-                    } label: {
-                        Label("Dev: 14-Day Trial", systemImage: "clock.badge.checkmark")
-                    }
-                    Button {
-                        entitlementGate.setDebugOverrideStatus(.readAndExportOnly(reason: .subscriptionExpired))
-                    } label: {
-                        Label("Dev: Read & Export Only", systemImage: "lock.fill")
-                    }
-                    Button {
-                        entitlementGate.setDebugOverrideStatus(nil)
-                    } label: {
-                        Label("Dev: Live StoreKit", systemImage: "arrow.clockwise")
-                    }
-                } label: {
-                    Label(
-                        entitlementGate.isReadOnly ? "VibeArbor Pro" : entitlementGate.status.badgeText,
-                        systemImage: entitlementGate.isReadOnly ? "crown" : "checkmark.seal.fill"
-                    )
-                }
-                .accessibilityLabel(
-                    entitlementGate.isReadOnly ? "VibeArbor Pro" : entitlementGate.status.badgeText
-                )
-                #else
-                Button {
-                    isShowingPaywallSheet = true
-                } label: {
-                    Label(
-                        entitlementGate.isReadOnly ? "VibeArbor Pro" : entitlementGate.status.badgeText,
-                        systemImage: entitlementGate.isReadOnly ? "crown" : "checkmark.seal.fill"
-                    )
-                }
-                .accessibilityLabel(
-                    entitlementGate.isReadOnly ? "VibeArbor Pro" : entitlementGate.status.badgeText
-                )
-                #endif
-            }
-        }
+        .background(Color(.secondarySystemGroupedBackground))
     }
 
     private var workspaceChangesCounterButton: some View {
@@ -1110,6 +1202,17 @@ struct RootIDEView: View {
                         focusedPaneID: $focusedPaneID,
                         mainAllowedPaneKinds: SplitPaneTreeEngine.mainAreaPaneKinds,
                         sidebarAllowedPaneKinds: SplitPaneTreeEngine.rightSidebarPaneKinds,
+                        isLeftSidebarOpen: isLeftSidebarOpen,
+                        onToggleLeftSidebar: {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                isLeftSidebarOpen.toggle()
+                            }
+                        },
+                        packageScripts: workspacePackageScripts,
+                        isRunScriptDisabled: entitlementGate.isReadOnly,
+                        onRunPackageScript: { script in
+                            runPackageScript(script)
+                        },
                         onQuickOpenSidebarPane: { kind in
                             openRightSidebarPane(kind: kind)
                         },
@@ -1131,7 +1234,7 @@ struct RootIDEView: View {
                     } actions: {
                         if !entitlementGate.isReadOnly {
                             Button {
-                                columnVisibility = .all
+                                isLeftSidebarOpen = true
                                 cloneRequestTrigger &+= 1
                             } label: {
                                 Label("Clone Repository…", systemImage: "square.and.arrow.down")
@@ -1149,13 +1252,24 @@ struct RootIDEView: View {
                         }
                         .buttonStyle(.bordered)
                     }
+                    .overlay(alignment: .topLeading) {
+                        if !isLeftSidebarOpen {
+                            PaneIconButton(
+                                systemImage: "sidebar.left",
+                                accessibilityLabel: "Show Projects Sidebar",
+                                help: "Show Projects Sidebar (⌃⌘S)"
+                            ) {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    isLeftSidebarOpen = true
+                                }
+                            }
+                            .padding(10)
+                        }
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .ignoresSafeArea(.container, edges: .bottom)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(columnVisibility == .detailOnly ? .visible : .hidden, for: .navigationBar)
     }
 
     private func workspaceIndicatorState(for path: String) -> WorkspaceIndicatorState {
@@ -1188,7 +1302,11 @@ struct RootIDEView: View {
             gatedTerminalPaneView(
                 title: descriptor.title,
                 paneID: descriptor.id,
-                tuiBridge: makeShellOmpTUIBridge()
+                tuiBridge: makeShellOmpTUIBridge(),
+                initialCommand: pendingInitialCommandByPaneID[descriptor.id],
+                onInitialCommandConsumed: {
+                    pendingInitialCommandByPaneID.removeValue(forKey: descriptor.id)
+                }
             )
             .id("terminal-\(descriptor.id.uuidString)-\(selectedWorkspacePath)")
 
@@ -1243,7 +1361,9 @@ struct RootIDEView: View {
     private func gatedTerminalPaneView(
         title: String,
         paneID: UUID? = nil,
-        tuiBridge: TerminalTUIBridge? = nil
+        tuiBridge: TerminalTUIBridge? = nil,
+        initialCommand: String? = nil,
+        onInitialCommandConsumed: @escaping @MainActor () -> Void = {}
     ) -> some View {
         let isDedicatedTUI = tuiBridge?.isDedicatedTUI == true
         let resolvedBridge: (any ShellRuntimeBridge)? = if isDedicatedTUI {
@@ -1264,6 +1384,8 @@ struct RootIDEView: View {
                         tuiBridge: tuiBridge,
                         fontChoice: preferencesStore.terminalFont,
                         fontSize: CGFloat(preferencesStore.terminalFontSize),
+                        initialCommand: initialCommand,
+                        onInitialCommandConsumed: onInitialCommandConsumed,
                         onCwdChanged: { updatedCwd in
                             activeShellCwd = updatedCwd
                         },
@@ -1326,6 +1448,59 @@ struct RootIDEView: View {
             activeIDs.formUnion(SplitPaneTreeEngine.allPanes(in: savedLayout).map(\.id))
         }
         terminalBridgeRegistry.prune(keeping: activeIDs)
+        pendingInitialCommandByPaneID = pendingInitialCommandByPaneID.filter { activeIDs.contains($0.key) }
+    }
+
+    @MainActor
+    private func reloadWorkspacePackageScripts(for path: String) {
+        guard !path.isEmpty, !isContainerRootWorkspacePath(path) else {
+            workspacePackageScripts = []
+            return
+        }
+        workspacePackageScripts = PackageScriptParser.orderedPackageScripts(at: path)
+    }
+
+    @MainActor
+    private func runPackageScript(_ script: PackageScriptItem) {
+        guard !entitlementGate.isReadOnly,
+              !isContainerRootWorkspacePath(selectedWorkspacePath),
+              let command = PackageScriptParser.shellCommand(forScriptName: script.name)
+        else {
+            return
+        }
+
+        let newPane = PaneDescriptor(kind: .terminal, title: "bun run \(script.name)")
+        pendingInitialCommandByPaneID[newPane.id] = command
+
+        let activeMainTab = workspaceLayout.tabs.first(where: { $0.id == workspaceLayout.activeTabID })
+            ?? workspaceLayout.tabs.first
+        let targetPaneID: UUID? = {
+            if let focusedPaneID,
+               let activeMainTab,
+               activeMainTab.panes.contains(where: { $0.id == focusedPaneID })
+            {
+                return focusedPaneID
+            }
+            return activeMainTab?.panes.first?.id
+        }()
+
+        if let targetPaneID {
+            workspaceLayout = SplitPaneTreeEngine.split(
+                in: workspaceLayout,
+                paneID: targetPaneID,
+                direction: .down,
+                newPane: newPane
+            )
+        } else {
+            let result = SplitPaneTreeEngine.newTab(
+                in: workspaceLayout,
+                pane: newPane,
+                title: newPane.title,
+                inSidebar: false
+            )
+            workspaceLayout = result.state
+        }
+        focusedPaneID = newPane.id
     }
 
     @ViewBuilder
@@ -4482,6 +4657,7 @@ struct RootIDEView: View {
         }
 
         reloadDetectedPorts(for: newPath)
+        reloadWorkspacePackageScripts(for: newPath)
         scheduleWorkspaceDiffSummaryRefresh()
 
         #if os(iOS)
@@ -6741,6 +6917,14 @@ struct RootIDEView: View {
             .keyboardShortcut("d", modifiers: [.command, .shift])
             .disabled(modalActive)
 
+            Button("Toggle Projects Sidebar") {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isLeftSidebarOpen.toggle()
+                }
+            }
+            .keyboardShortcut("s", modifiers: [.control, .command])
+            .disabled(modalActive)
+
             Button("Toggle Right Sidebar") {
                 toggleWorkspaceSidebar()
             }
@@ -7615,5 +7799,74 @@ private struct AgentScopedExternalCommandRouter: ExternalCommandRouting {
             )
         }
         return await underlying.executeExternalCommand(argv: argv, cwd: cwd, stdin: stdin)
+    }
+}
+
+private struct LeftSidebarResizeHandle: View {
+    let currentSidebarWidth: CGFloat
+    let maxAllowedSidebarWidth: CGFloat
+    let onPreviewWidth: (CGFloat) -> Void
+    let onCommitWidth: (CGFloat) -> Void
+
+    @State private var dragStartWidth: CGFloat?
+    @GestureState private var isDragging: Bool = false
+
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .fill(Color.clear)
+            Rectangle()
+                .fill(Color(.separator))
+                .frame(width: 1)
+            Capsule()
+                .fill(isDragging ? Color.accentColor : Color.secondary.opacity(0.45))
+                .frame(width: 4, height: 32)
+        }
+        .frame(width: 10)
+        .frame(maxHeight: .infinity)
+        .contentShape(Rectangle())
+        #if os(iOS)
+        .hoverEffect(.automatic)
+        #endif
+        .accessibilityLabel("Resize Projects Sidebar")
+        .help("Drag to resize projects sidebar; double-tap to reset")
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .updating($isDragging) { _, state, _ in
+                    state = true
+                }
+                .onChanged { value in
+                    let baseWidth = dragStartWidth ?? currentSidebarWidth
+                    if dragStartWidth == nil {
+                        dragStartWidth = currentSidebarWidth
+                    }
+                    let updated = clampedWidth(baseWidth + value.translation.width)
+                    onPreviewWidth(updated)
+                }
+                .onEnded { value in
+                    let baseWidth = dragStartWidth ?? currentSidebarWidth
+                    let finalWidth = clampedWidth(baseWidth + value.translation.width)
+                    dragStartWidth = nil
+                    onCommitWidth(finalWidth)
+                }
+        )
+        .onTapGesture(count: 2) {
+            dragStartWidth = nil
+            onCommitWidth(SplitPaneTreeEngine.defaultLeftSidebarWidth)
+        }
+        .onChange(of: isDragging) { _, dragging in
+            if !dragging, dragStartWidth != nil {
+                dragStartWidth = nil
+                onCommitWidth(currentSidebarWidth)
+            }
+        }
+    }
+
+    private func clampedWidth(_ raw: CGFloat) -> CGFloat {
+        guard raw.isFinite else {
+            return SplitPaneTreeEngine.defaultLeftSidebarWidth
+        }
+        let upperBound = max(SplitPaneTreeEngine.minimumLeftSidebarWidth, maxAllowedSidebarWidth)
+        return min(upperBound, max(SplitPaneTreeEngine.minimumLeftSidebarWidth, raw))
     }
 }

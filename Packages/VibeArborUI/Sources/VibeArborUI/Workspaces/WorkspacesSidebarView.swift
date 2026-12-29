@@ -308,7 +308,7 @@ public struct WorkspacesSidebarView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(isSearching ? Color.accentColor : Color.secondary)
-                    .frame(minWidth: 44, minHeight: 44)
+                    .frame(width: 36, height: 36)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -331,7 +331,7 @@ public struct WorkspacesSidebarView: View {
                 Image(systemName: "arrow.up.arrow.down")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
-                    .frame(minWidth: 44, minHeight: 44)
+                    .frame(width: 36, height: 36)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("Sort Projects")
@@ -343,7 +343,7 @@ public struct WorkspacesSidebarView: View {
                 Image(systemName: "arrow.clockwise")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
-                    .frame(minWidth: 44, minHeight: 44)
+                    .frame(width: 36, height: 36)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -357,7 +357,7 @@ public struct WorkspacesSidebarView: View {
                 Image(systemName: "folder.badge.plus")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(isReadOnly ? Color.secondary.opacity(0.45) : Color.secondary)
-                    .frame(minWidth: 44, minHeight: 44)
+                    .frame(width: 36, height: 36)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

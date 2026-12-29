@@ -41,6 +41,8 @@ public struct TerminalPaneView: View {
     private let tuiBridge: TerminalTUIBridge?
     private let fontChoice: TerminalFontChoice
     private let fontSize: CGFloat
+    private let initialCommand: String?
+    private let onInitialCommandConsumed: @MainActor () -> Void
     private let onCwdChanged: @MainActor (String) -> Void
     private let onOpenURL: @MainActor (URL) -> Void
 
@@ -58,6 +60,8 @@ public struct TerminalPaneView: View {
         tuiBridge: TerminalTUIBridge? = nil,
         fontChoice: TerminalFontChoice = .hackNerdFont,
         fontSize: CGFloat = 13.5,
+        initialCommand: String? = nil,
+        onInitialCommandConsumed: @escaping @MainActor () -> Void = {},
         onCwdChanged: @escaping @MainActor (String) -> Void = { _ in },
         onOpenURL: @escaping @MainActor (URL) -> Void = { _ in }
     ) {
@@ -67,6 +71,8 @@ public struct TerminalPaneView: View {
         self.tuiBridge = tuiBridge
         self.fontChoice = fontChoice
         self.fontSize = fontSize
+        self.initialCommand = initialCommand
+        self.onInitialCommandConsumed = onInitialCommandConsumed
         self.onCwdChanged = onCwdChanged
         self.onOpenURL = onOpenURL
         self._currentCwd = State(initialValue: initialCwd)
@@ -84,6 +90,8 @@ public struct TerminalPaneView: View {
                 colorScheme: colorScheme,
                 fontChoice: fontChoice,
                 fontSize: fontSize,
+                initialCommand: initialCommand,
+                onInitialCommandConsumed: onInitialCommandConsumed,
                 onCwdChanged: { updatedCwd in
                     currentCwd = updatedCwd
                     onCwdChanged(updatedCwd)
@@ -295,6 +303,8 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
     let colorScheme: ColorScheme
     let fontChoice: TerminalFontChoice
     let fontSize: CGFloat
+    let initialCommand: String?
+    let onInitialCommandConsumed: @MainActor () -> Void
     let onCwdChanged: @MainActor (String) -> Void
     let onControlStateChanged: @MainActor (Bool) -> Void
     let onTUIPassthroughChanged: @MainActor (Bool) -> Void
@@ -306,6 +316,8 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             initialCwd: initialCwd,
             shellBridge: shellBridge,
             tuiBridge: tuiBridge,
+            initialCommand: initialCommand,
+            onInitialCommandConsumed: onInitialCommandConsumed,
             onCwdChanged: onCwdChanged,
             onControlStateChanged: onControlStateChanged,
             onTUIPassthroughChanged: onTUIPassthroughChanged,
@@ -364,6 +376,8 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
     final class Coordinator: NSObject, TerminalViewDelegate {
         private let shellBridge: ShellRuntimeBridge
         private let tuiBridge: TerminalTUIBridge?
+        private let initialCommand: String?
+        private let onInitialCommandConsumed: @MainActor () -> Void
         var onCwdChanged: @MainActor (String) -> Void
         var onControlStateChanged: @MainActor (Bool) -> Void
         var onTUIPassthroughChanged: @MainActor (Bool) -> Void
@@ -379,6 +393,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         private var historyCursor: Int?
         private var isEvaluating = false
         private var hasSeededBanner = false
+        private var hasExecutedInitialCommand = false
         private var lastAppliedColorScheme: ColorScheme?
         private var lastAppliedFontName: String?
         private var lastAppliedFontSize: CGFloat?
@@ -408,6 +423,8 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             initialCwd: String,
             shellBridge: ShellRuntimeBridge,
             tuiBridge: TerminalTUIBridge?,
+            initialCommand: String?,
+            onInitialCommandConsumed: @escaping @MainActor () -> Void,
             onCwdChanged: @escaping @MainActor (String) -> Void,
             onControlStateChanged: @escaping @MainActor (Bool) -> Void,
             onTUIPassthroughChanged: @escaping @MainActor (Bool) -> Void,
@@ -418,6 +435,8 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             self.lastExternalCwd = initialCwd
             self.shellBridge = shellBridge
             self.tuiBridge = tuiBridge
+            self.initialCommand = initialCommand
+            self.onInitialCommandConsumed = onInitialCommandConsumed
             self.onCwdChanged = onCwdChanged
             self.onControlStateChanged = onControlStateChanged
             self.onTUIPassthroughChanged = onTUIPassthroughChanged
@@ -563,6 +582,14 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                 terminalView.feed(text: "\u{1B}[1;36mVibeArbor Terminal\u{1B}[0m · \(version)\r\n")
                 terminalView.feed(text: "Type `help`, `varbor help`, or `omp` for oh-my-pi TUI. Use Ctrl+C to interrupt.\r\n")
                 self.renderPrompt(on: terminalView)
+                if let initialCmd = self.initialCommand, !initialCmd.isEmpty, !self.hasExecutedInitialCommand {
+                    self.hasExecutedInitialCommand = true
+                    self.onInitialCommandConsumed()
+                    self.lineBuffer = initialCmd
+                    self.cursorIndex = initialCmd.count
+                    terminalView.feed(text: initialCmd)
+                    self.submitCurrentLine(on: terminalView)
+                }
             }
         }
 

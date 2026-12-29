@@ -13,6 +13,11 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
     @Binding private var focusedPaneID: UUID?
     private let mainAllowedPaneKinds: [PaneKind]
     private let sidebarAllowedPaneKinds: [PaneKind]
+    private let isLeftSidebarOpen: Bool
+    private let onToggleLeftSidebar: (() -> Void)?
+    private let packageScripts: [PackageScriptItem]
+    private let isRunScriptDisabled: Bool
+    private let onRunPackageScript: ((PackageScriptItem) -> Void)?
     private let onQuickOpenSidebarPane: ((PaneKind) -> Void)?
     private let onSidebarWidthFractionChanged: ((Double) -> Void)?
     private let onCreatePane: (PaneKind) -> PaneDescriptor
@@ -23,6 +28,11 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         focusedPaneID: Binding<UUID?>,
         mainAllowedPaneKinds: [PaneKind] = SplitPaneTreeEngine.mainAreaPaneKinds,
         sidebarAllowedPaneKinds: [PaneKind] = SplitPaneTreeEngine.rightSidebarPaneKinds,
+        isLeftSidebarOpen: Bool = true,
+        onToggleLeftSidebar: (() -> Void)? = nil,
+        packageScripts: [PackageScriptItem] = [],
+        isRunScriptDisabled: Bool = false,
+        onRunPackageScript: ((PackageScriptItem) -> Void)? = nil,
         onQuickOpenSidebarPane: ((PaneKind) -> Void)? = nil,
         onSidebarWidthFractionChanged: ((Double) -> Void)? = nil,
         onCreatePane: @escaping (PaneKind) -> PaneDescriptor,
@@ -32,6 +42,11 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         self._focusedPaneID = focusedPaneID
         self.mainAllowedPaneKinds = mainAllowedPaneKinds
         self.sidebarAllowedPaneKinds = sidebarAllowedPaneKinds
+        self.isLeftSidebarOpen = isLeftSidebarOpen
+        self.onToggleLeftSidebar = onToggleLeftSidebar
+        self.packageScripts = packageScripts
+        self.isRunScriptDisabled = isRunScriptDisabled
+        self.onRunPackageScript = onRunPackageScript
         self.onQuickOpenSidebarPane = onQuickOpenSidebarPane
         self.onSidebarWidthFractionChanged = onSidebarWidthFractionChanged
         self.onCreatePane = onCreatePane
@@ -153,8 +168,18 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         let isCompactToolbar = availableWidth < 520
         let hasMultipleMainPanes = (activeMainTab?.panes.count ?? 0) > 1
         let quickOpenKinds = Self.quickOpenSidebarKinds.filter { sidebarAllowedPaneKinds.contains($0) }
+        let isPlayDisabled = isRunScriptDisabled || packageScripts.isEmpty || mainTargetPaneID == nil
 
         return HStack(spacing: 8) {
+            if !isLeftSidebarOpen, let onToggleLeftSidebar {
+                PaneIconButton(
+                    systemImage: "sidebar.left",
+                    accessibilityLabel: "Show Projects Sidebar",
+                    help: "Show Projects Sidebar (⌃⌘S)",
+                    action: onToggleLeftSidebar
+                )
+            }
+
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(layout.tabs) { tab in
@@ -248,6 +273,22 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                                     Label(kind.displayName, systemImage: kind.symbolName)
                                 }
                             }
+                        }
+
+                        if let onRunPackageScript {
+                            Menu {
+                                ForEach(packageScripts) { script in
+                                    Button {
+                                        onRunPackageScript(script)
+                                    } label: {
+                                        Text(script.name)
+                                        Text(script.command)
+                                    }
+                                }
+                            } label: {
+                                Label("Run Script", systemImage: "play.fill")
+                            }
+                            .disabled(isPlayDisabled)
                         }
 
                         Divider()
@@ -349,6 +390,29 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                         }
                     }
 
+                    if let onRunPackageScript {
+                        Menu {
+                            ForEach(packageScripts) { script in
+                                Button {
+                                    onRunPackageScript(script)
+                                } label: {
+                                    Text(script.name)
+                                    Text(script.command)
+                                }
+                            }
+                        } label: {
+                            PaneIconMenuLabel(
+                                systemImage: "play.fill",
+                                variant: .standard,
+                                isDisabled: isPlayDisabled
+                            )
+                        }
+                        .menuIndicator(.hidden)
+                        .disabled(isPlayDisabled)
+                        .accessibilityLabel("Run package.json Script")
+                        .help(playButtonHelp)
+                    }
+
                     Divider()
                         .frame(height: 18)
                         .padding(.horizontal, 2)
@@ -382,6 +446,19 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(Color(.secondarySystemBackground))
+    }
+
+    private var playButtonHelp: String {
+        if isRunScriptDisabled {
+            return "Run Scripts (Pro Required)"
+        }
+        if packageScripts.isEmpty {
+            return "No package.json scripts found"
+        }
+        if mainTargetPaneID == nil {
+            return "Open a main pane to run scripts"
+        }
+        return "Run package.json Script…"
     }
 
     // MARK: - Right Sidebar Area

@@ -58,6 +58,29 @@ public struct SplitAreaWidths: Sendable, Equatable {
     }
 }
 
+/// Computed left-sidebar and detail widths for the custom root split container.
+public struct LeftSidebarSplitLayout: Sendable, Equatable {
+    public let showSidebar: Bool
+    public let useOverlay: Bool
+    public let sidebarWidth: CGFloat
+    public let detailWidth: CGFloat
+    public let maxAllowedSidebarWidth: CGFloat
+
+    public init(
+        showSidebar: Bool,
+        useOverlay: Bool,
+        sidebarWidth: CGFloat,
+        detailWidth: CGFloat,
+        maxAllowedSidebarWidth: CGFloat
+    ) {
+        self.showSidebar = showSidebar
+        self.useOverlay = useOverlay
+        self.sidebarWidth = sidebarWidth
+        self.detailWidth = detailWidth
+        self.maxAllowedSidebarWidth = maxAllowedSidebarWidth
+    }
+}
+
 /// Pure functional operations over `WorkspaceLayoutState` matching `paradev-panes` semantics.
 public struct SplitPaneTreeEngine: Sendable {
     public static let minimumSplitRatio: Double = 0.05
@@ -65,6 +88,10 @@ public struct SplitPaneTreeEngine: Sendable {
     public static let defaultSidebarWidthFraction: Double = 0.38
     public static let minimumSidebarWidthFraction: Double = 0.22
     public static let maximumSidebarWidthFraction: Double = 0.65
+    public static let defaultLeftSidebarWidth: CGFloat = 280
+    public static let minimumLeftSidebarWidth: CGFloat = 240
+    public static let maximumLeftSidebarWidth: CGFloat = 460
+    public static let minimumDetailWidthWithLeftSidebar: CGFloat = 360
 
     /// Pane kinds allowed in the primary split area. Defaults to Oh My Pi on new worktrees while
     /// allowing users to split/open any workspace component, with the Right Sidebar serving as the
@@ -644,6 +671,57 @@ public struct SplitPaneTreeEngine: Sendable {
             mainWidth: mainWidth,
             showSidebar: true,
             sidebarWidth: sidebarWidth
+        )
+    }
+
+    /// Computes left-sidebar and detail widths (or overlay drawer geometry on narrow windows).
+    public static func computeLeftSidebarLayout(
+        totalWidth: CGFloat,
+        sidebarOpen: Bool,
+        requestedWidth: CGFloat,
+        dividerThickness: CGFloat = 10
+    ) -> LeftSidebarSplitLayout {
+        let safeTotal = max(0, totalWidth)
+        guard sidebarOpen else {
+            return LeftSidebarSplitLayout(
+                showSidebar: false,
+                useOverlay: false,
+                sidebarWidth: 0,
+                detailWidth: safeTotal,
+                maxAllowedSidebarWidth: maximumLeftSidebarWidth
+            )
+        }
+
+        let safeDivider = max(0, dividerThickness)
+        let minSideBySideTotal = minimumLeftSidebarWidth + minimumDetailWidthWithLeftSidebar + safeDivider
+        if safeTotal < minSideBySideTotal {
+            let overlayWidth = min(defaultLeftSidebarWidth, floor(safeTotal * 0.82))
+            return LeftSidebarSplitLayout(
+                showSidebar: true,
+                useOverlay: true,
+                sidebarWidth: overlayWidth,
+                detailWidth: safeTotal,
+                maxAllowedSidebarWidth: overlayWidth
+            )
+        }
+
+        let available = max(0, safeTotal - safeDivider)
+        let maxAllowed = min(
+            maximumLeftSidebarWidth,
+            max(
+                minimumLeftSidebarWidth,
+                min(floor(available * 0.48), available - minimumDetailWidthWithLeftSidebar)
+            )
+        )
+        let normalizedRequest = requestedWidth.isFinite ? requestedWidth : defaultLeftSidebarWidth
+        let clamped = floor(min(maxAllowed, max(minimumLeftSidebarWidth, normalizedRequest)))
+        let detailWidth = max(0, available - clamped)
+        return LeftSidebarSplitLayout(
+            showSidebar: true,
+            useOverlay: false,
+            sidebarWidth: clamped,
+            detailWidth: detailWidth,
+            maxAllowedSidebarWidth: maxAllowed
         )
     }
 

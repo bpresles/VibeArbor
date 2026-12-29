@@ -22,6 +22,7 @@ public final class AppPreferencesBacking: @unchecked Sendable {
         public static let lastSelectedProviderID = "\(keyPrefix)lastSelectedProviderID"
         public static let lastSelectedModelID = "\(keyPrefix)lastSelectedModelID"
         public static let rightSidebarWidthFraction = "\(keyPrefix)rightSidebarWidthFraction"
+        public static let leftSidebarWidth = "\(keyPrefix)leftSidebarWidth"
 
         public static let all: [String] = [
             appearanceMode,
@@ -39,6 +40,7 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             lastSelectedProviderID,
             lastSelectedModelID,
             rightSidebarWidthFraction,
+            leftSidebarWidth,
         ]
     }
 
@@ -273,6 +275,36 @@ public final class AppPreferencesBacking: @unchecked Sendable {
         )
     }
 
+    public func leftSidebarWidth() -> Double {
+        lock.withLock {
+            Self.clampLeftSidebarWidth(
+                readDouble(
+                    forKey: Keys.leftSidebarWidth,
+                    default: Double(SplitPaneTreeEngine.defaultLeftSidebarWidth)
+                )
+            )
+        }
+    }
+
+    @discardableResult
+    public func setLeftSidebarWidth(_ width: Double) -> Double {
+        let clamped = Self.clampLeftSidebarWidth(width)
+        lock.withLock {
+            defaults.set(clamped, forKey: Keys.leftSidebarWidth)
+        }
+        return clamped
+    }
+
+    private static func clampLeftSidebarWidth(_ raw: Double) -> Double {
+        guard raw.isFinite else {
+            return Double(SplitPaneTreeEngine.defaultLeftSidebarWidth)
+        }
+        return min(
+            Double(SplitPaneTreeEngine.maximumLeftSidebarWidth),
+            max(Double(SplitPaneTreeEngine.minimumLeftSidebarWidth), raw)
+        )
+    }
+
     private static func sanitizeOptionalSelection(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let sanitized = AppSettingsSnapshot.sanitizeGitIdentityValue(raw)
@@ -472,6 +504,16 @@ public final class AppPreferencesStore {
         }
     }
 
+    public var leftSidebarWidth: Double {
+        didSet {
+            guard !isSynchronizing else { return }
+            let clamped = backing.setLeftSidebarWidth(leftSidebarWidth)
+            if clamped != leftSidebarWidth {
+                withSynchronizing { leftSidebarWidth = clamped }
+            }
+        }
+    }
+
     @ObservationIgnored
     private let backing: AppPreferencesBacking
 
@@ -496,6 +538,7 @@ public final class AppPreferencesStore {
         self.lastSelectedProviderID = backing.lastSelectedProviderID()
         self.lastSelectedModelID = backing.lastSelectedModelID()
         self.rightSidebarWidthFraction = backing.rightSidebarWidthFraction()
+        self.leftSidebarWidth = backing.leftSidebarWidth()
     }
 
     public convenience init(defaults: UserDefaults) {
@@ -537,6 +580,7 @@ public final class AppPreferencesStore {
             lastSelectedProviderID = nil
             lastSelectedModelID = nil
             rightSidebarWidthFraction = SplitPaneTreeEngine.defaultSidebarWidthFraction
+            leftSidebarWidth = Double(SplitPaneTreeEngine.defaultLeftSidebarWidth)
         }
     }
 

@@ -76,3 +76,15 @@ public struct WorkspaceConfig: Codable, Sendable, Equatable {
         self.ports = ports
     }
 }
+
+/// Discovered `package.json` script entry for quick-run menus.
+public struct PackageScriptItem: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { name }
+    public let name: String
+    public let command: String
+
+    public init(name: String, command: String) {
+        self.name = name
+        self.command = command
+    }
+}

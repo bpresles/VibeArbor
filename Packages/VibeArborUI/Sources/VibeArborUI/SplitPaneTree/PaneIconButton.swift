@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Visual style variants for shared touch-friendly icon-only pane toolbar controls.
-enum PaneIconButtonStyleVariant {
+public enum PaneIconButtonStyleVariant {
     case standard
     case active
     case prominent
@@ -44,7 +44,7 @@ enum PaneIconButtonStyleVariant {
 }
 
 /// Reusable square touch-friendly (`36×36 pt` default) icon-only toolbar button shared across `VibeArborUI` panes.
-struct PaneIconButton: View {
+public struct PaneIconButton: View {
     private let systemImage: String
     private let variant: PaneIconButtonStyleVariant
     private let size: CGFloat
@@ -54,7 +54,7 @@ struct PaneIconButton: View {
     private let help: String
     private let action: () -> Void
 
-    init(
+    public init(
         systemImage: String,
         variant: PaneIconButtonStyleVariant = .standard,
         size: CGFloat = 36,
@@ -74,7 +74,7 @@ struct PaneIconButton: View {
         self.action = action
     }
 
-    var body: some View {
+    public var body: some View {
         Button(action: action) {
             PaneIconChrome(
                 systemImage: systemImage,
@@ -93,13 +93,13 @@ struct PaneIconButton: View {
 }
 
 /// Touch-friendly `Menu` label matching `PaneIconButton` geometry and surface styling.
-struct PaneIconMenuLabel: View {
+public struct PaneIconMenuLabel: View {
     private let systemImage: String
     private let variant: PaneIconButtonStyleVariant
     private let size: CGFloat
     private let isDisabled: Bool
 
-    init(
+    public init(
         systemImage: String,
         variant: PaneIconButtonStyleVariant = .standard,
         size: CGFloat = 36,
@@ -111,7 +111,7 @@ struct PaneIconMenuLabel: View {
         self.isDisabled = isDisabled
     }
 
-    var body: some View {
+    public var body: some View {
         PaneIconChrome(
             systemImage: systemImage,
             variant: variant,
