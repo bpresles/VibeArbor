@@ -345,3 +345,91 @@ private let nativeShellExternalCallback: VibeArborExternalCmdFn = { context, arg
     outStderr.pointee = outcome.stderr.isEmpty ? nil : outcome.stderr.withCString { vibearbor_shell_alloc_string($0) }
     return outcome.exitCode
 }
+
+/// Native RTK (Rust Token Killer) output compressor backed by `VibeArborShellFFI` (`vibearbor_shell_rtk_*`),
+/// syncing initial enabled state from `RTKPreferences` and falling back cleanly if FFI JSON decoding fails.
+public final class NativeRTKOutputFilter: RTKOutputFiltering, @unchecked Sendable {
+    private let fallback = FallbackRTKOutputFilter()
+
+    public init(defaults: UserDefaults = .standard) {
+        let preferredEnabled = RTKPreferences.isEnabled(defaults: defaults)
+        setEnabled(preferredEnabled)
+    }
+
+    public func compress(
+        command: String,
+        output: String,
+        maxChars: Int = RTKToolLimits.defaultMaxChars,
+        forceEnable: Bool = false
+    ) -> RTKCompressionResult {
+        let clampedMaxChars: UInt32
+        if maxChars <= 0 {
+            clampedMaxChars = 0
+        } else if maxChars > Int(UInt32.max) {
+            clampedMaxChars = UInt32.max
+        } else {
+            clampedMaxChars = UInt32(maxChars)
+        }
+
+        let ptr: UnsafeMutablePointer<CChar>? = command.withCString { cmdPtr in
+            output.withCString { outPtr in
+                vibearbor_shell_rtk_compress(cmdPtr, outPtr, clampedMaxChars, forceEnable ? 1 : 0)
+            }
+        }
+        guard let ptr else {
+            return fallback.compress(
+                command: command,
+                output: output,
+                maxChars: maxChars,
+                forceEnable: forceEnable
+            )
+        }
+        defer { vibearbor_shell_free_string(ptr) }
+
+        let jsonString = String(cString: ptr)
+        if let decoded = try? JSONDecoder().decode(RTKCompressionResult.self, from: Data(jsonString.utf8)) {
+            return decoded
+        }
+
+        return fallback.compress(
+            command: command,
+            output: output,
+            maxChars: maxChars,
+            forceEnable: forceEnable
+        )
+    }
+
+    public func isEnabled() -> Bool {
+        vibearbor_shell_rtk_is_enabled() != 0
+    }
+
+    public func setEnabled(_ enabled: Bool) {
+        vibearbor_shell_rtk_set_enabled(enabled ? 1 : 0)
+        fallback.setEnabled(enabled)
+    }
+
+    public func setStatsPath(_ path: String?) {
+        if let path, !path.isEmpty {
+            path.withCString { pathPtr in
+                vibearbor_shell_rtk_set_stats_path(pathPtr)
+            }
+        } else {
+            vibearbor_shell_rtk_set_stats_path(nil)
+        }
+        fallback.setStatsPath(path)
+    }
+
+    public func stats() -> RTKStatsSnapshot {
+        guard let ptr = vibearbor_shell_rtk_stats_json() else {
+            return fallback.stats()
+        }
+        defer { vibearbor_shell_free_string(ptr) }
+
+        let jsonString = String(cString: ptr)
+        if let decoded = try? JSONDecoder().decode(RTKStatsSnapshot.self, from: Data(jsonString.utf8)) {
+            return decoded
+        }
+        return fallback.stats()
+    }
+}
+

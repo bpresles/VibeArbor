@@ -19,13 +19,16 @@ export {
 } from "../../vendor/oh-my-pi/packages/ai/src/utils/schema/wire.ts";
 export { validateToolArguments } from "../../vendor/oh-my-pi/packages/ai/src/utils/validation.ts";
 
-export function streamSimple(): never {
-	throw new Error("streamSimple is disabled inside omp-ios; use HostBridge streamFn.");
-}
-
-export async function completeSimple(): Promise<never> {
-	throw new Error("completeSimple is disabled inside omp-ios; use HostBridge streamFn.");
-}
+export {
+	DIRECT_STREAM_DISABLED_MSG,
+	complete,
+	completeSimple,
+	getHostDefaultStreamFn,
+	setHostDefaultStreamFn,
+	stream,
+	streamSimple,
+	type HostDefaultStreamFn,
+} from "./stubs/pi-ai-stream-stub.ts";
 
 export async function retryTransientCompletion<T>(fn: () => Promise<T>): Promise<T> {
 	return fn();

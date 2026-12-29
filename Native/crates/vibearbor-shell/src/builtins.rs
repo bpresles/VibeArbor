@@ -23,6 +23,7 @@ pub const EXTERNAL_DELEGATED_CMDS: &[&str] = &[
     "omp",
     "ssh",
     "ssh-keygen",
+    "curl",
     "varbor",
     "paradev",
     "superset",
@@ -61,6 +62,7 @@ pub const BUILTIN_CMDS: &[&str] = &[
     "help",
     "rg",
     "jq",
+    "rtk",
     "docker",
     "docker-compose",
 ];
@@ -120,6 +122,7 @@ pub fn execute_builtin(
         "help" => cmd_help(),
         "rg" => search::run_rg(args, ctx.stdin, ctx.cwd, ctx.sandbox, ctx.interrupt_flag),
         "jq" => jq::run_jq(args, ctx.stdin, ctx.cwd, ctx.sandbox),
+        "rtk" => crate::rtk::cmd_rtk(args, None),
         "docker" | "docker-compose" => cmd_docker_stub(cmd),
         _ => (127, String::new(), format!("{cmd}: command not found\n")),
     }

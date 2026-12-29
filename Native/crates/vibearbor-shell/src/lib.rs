@@ -6,6 +6,7 @@ mod gitignore;
 mod jq;
 mod parser;
 mod regex_engine;
+mod rtk;
 mod sandbox;
 mod search;
 
@@ -289,6 +290,98 @@ pub unsafe extern "C" fn vibearbor_shell_free_string(s: *mut c_char) {
             }
         }
     }));
+}
+
+/// Compresses command output using the pure-Rust RTK compressor for LLM consumption.
+///
+/// Returns a heap-allocated NUL-terminated JSON string that must be freed via
+/// `vibearbor_shell_free_string`.
+///
+/// # Safety
+/// Non-null `command_utf8` and `output_utf8` pointers must be valid NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_shell_rtk_compress(
+    command_utf8: *const c_char,
+    output_utf8: *const c_char,
+    max_chars: u32,
+    force_enable: u8,
+) -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let command = if command_utf8.is_null() {
+            String::new()
+        } else {
+            // SAFETY: Caller guarantees `command_utf8` is a valid NUL-terminated C string.
+            unsafe { CStr::from_ptr(command_utf8) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let output = if output_utf8.is_null() {
+            String::new()
+        } else {
+            // SAFETY: Caller guarantees `output_utf8` is a valid NUL-terminated C string.
+            unsafe { CStr::from_ptr(output_utf8) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let res = rtk::compress_and_record(
+            &command,
+            &output,
+            max_chars as usize,
+            force_enable != 0,
+        );
+        into_c_string_ptr(&res.to_json_string())
+    }));
+
+    result.unwrap_or(ptr::null_mut())
+}
+
+/// Returns `1` if RTK compression is globally enabled, `0` otherwise.
+#[no_mangle]
+pub extern "C" fn vibearbor_shell_rtk_is_enabled() -> u8 {
+    catch_unwind(AssertUnwindSafe(|| u8::from(rtk::is_enabled()))).unwrap_or(0)
+}
+
+/// Globally enables (`enabled != 0`) or disables (`enabled == 0`) RTK compression.
+#[no_mangle]
+pub extern "C" fn vibearbor_shell_rtk_set_enabled(enabled: u8) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        rtk::set_enabled(enabled != 0);
+    }));
+}
+
+/// Sets (or clears, if null or empty) the trusted host-configured RTK stats path.
+///
+/// # Safety
+/// `path_utf8`, if non-null, must be a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_shell_rtk_set_stats_path(path_utf8: *const c_char) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if path_utf8.is_null() {
+            rtk::set_stats_path(None);
+            return;
+        }
+        // SAFETY: Caller guarantees `path_utf8` is a valid NUL-terminated C string when non-null.
+        let Ok(path_str) = unsafe { CStr::from_ptr(path_utf8) }.to_str() else {
+            return;
+        };
+        if path_str.trim().is_empty() {
+            rtk::set_stats_path(None);
+        } else {
+            rtk::set_stats_path(Some(path_str));
+        }
+    }));
+}
+
+/// Returns the current RTK stats snapshot as a heap-allocated JSON string.
+///
+/// The caller must free the returned pointer with `vibearbor_shell_free_string`.
+#[no_mangle]
+pub extern "C" fn vibearbor_shell_rtk_stats_json() -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        into_c_string_ptr(&rtk::stats_json_string())
+    }));
+
+    result.unwrap_or(ptr::null_mut())
 }
 
 #[cfg(test)]
@@ -873,5 +966,236 @@ mod tests {
             "allocated-via-ffi"
         );
         unsafe { vibearbor_shell_free_string(alloc_ptr) };
+    }
+
+    static RTK_TEST_MUTEX: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn curl_is_in_external_delegated_cmds_and_delegates() {
+        assert!(builtins::EXTERNAL_DELEGATED_CMDS.contains(&"curl"));
+        assert!(builtins::is_external_delegated("curl"));
+
+        let tmp = TempDir::new("curl-delegate");
+        let ctx_cstr = CString::new("urlsession-slot").unwrap();
+        let h = create_shell(
+            &tmp.path,
+            None,
+            Some(mock_external_cb),
+            ctx_cstr.as_ptr().cast_mut().cast(),
+        );
+
+        let which_res = eval_c(h, "which curl");
+        assert_eq!(which_res.exit_code, 0);
+        assert_eq!(which_res.stdout.trim(), "/usr/local/bin/curl");
+
+        let curl_res = eval_c(h, "curl -s https://example.com");
+        assert_eq!(curl_res.exit_code, 0);
+        assert!(curl_res
+            .stdout
+            .contains("ctx=urlsession-slot;args=curl,-s,https://example.com;"));
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn rtk_builtins_status_gain_on_off_reset() {
+        let _guard = RTK_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new("rtk-builtins");
+        let stats_file = tmp.path.join("rtk-stats.json");
+        let c_stats_path = CString::new(stats_file.to_string_lossy().as_ref()).unwrap();
+        unsafe { vibearbor_shell_rtk_set_stats_path(c_stats_path.as_ptr()) };
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        let reset_res = eval_c(h, "rtk reset");
+        assert_eq!(reset_res.exit_code, 0);
+        assert!(reset_res.stdout.contains("RTK: stats reset"));
+
+        let on_res = eval_c(h, "rtk on");
+        assert_eq!(on_res.exit_code, 0);
+        assert!(on_res.stdout.contains("RTK: enabled"));
+
+        // Feed a noisy command via FFI compressor so stats are populated.
+        let noisy_test = (0..20)
+            .map(|i| format!("(pass) suite > case {i} [0.1ms]\n"))
+            .collect::<String>()
+            + "20 pass\n0 fail\n";
+        let c_cmd = CString::new("bun test").unwrap();
+        let c_out = CString::new(noisy_test).unwrap();
+        let json_ptr = unsafe {
+            vibearbor_shell_rtk_compress(c_cmd.as_ptr(), c_out.as_ptr(), 0, 0)
+        };
+        assert!(!json_ptr.is_null());
+        unsafe { vibearbor_shell_free_string(json_ptr) };
+
+        // `rtk` (default -> status) and `rtk status` must NOT mutate stats.
+        let status_default = eval_c(h, "rtk");
+        assert_eq!(status_default.exit_code, 0);
+        assert!(status_default.stdout.contains("RTK: enabled"));
+        assert!(status_default.stdout.contains("Commands filtered: 1"));
+        assert!(status_default.stdout.contains("Savings:"));
+
+        let status_explicit = eval_c(h, "rtk status");
+        assert_eq!(status_explicit.exit_code, 0);
+        assert!(status_explicit.stdout.contains("Commands filtered: 1"));
+
+        let gain_res = eval_c(h, "rtk gain");
+        assert_eq!(gain_res.exit_code, 0);
+        assert!(gain_res.stdout.contains("RTK Token Savings Breakdown"));
+        for family in ["git", "test", "install", "lint", "search", "other"] {
+            assert!(gain_res.stdout.contains(family));
+        }
+        assert!(gain_res.stdout.contains("Total"));
+
+        let off_res = eval_c(h, "rtk off");
+        assert_eq!(off_res.exit_code, 0);
+        assert!(off_res.stdout.contains("RTK: disabled"));
+        assert_eq!(vibearbor_shell_rtk_is_enabled(), 0);
+
+        let status_off = eval_c(h, "rtk status");
+        assert!(status_off.stdout.contains("RTK: disabled"));
+        assert!(status_off.stdout.contains("Commands filtered: 1"));
+
+        // Restore default enabled=true, clean reset, and clear host stats path.
+        let _ = eval_c(h, "rtk on && rtk reset");
+        assert_eq!(vibearbor_shell_rtk_is_enabled(), 1);
+        assert!(stats_file.exists());
+
+        unsafe {
+            vibearbor_shell_rtk_set_stats_path(ptr::null());
+            vibearbor_shell_destroy(h);
+        }
+    }
+
+    #[test]
+    fn rtk_ignores_shell_env_stats_path_and_loads_trusted_ffi_path() {
+        let _guard = RTK_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = TempDir::new("rtk-sandbox-path");
+        let trusted_path = tmp.path.join("trusted").join("rtk-stats.json");
+        let evil_path = tmp.path.join("evil.json");
+        let evil_env_path = std::env::temp_dir().join(format!(
+            "vibearbor-evil-rtk-{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&evil_env_path);
+
+        // Pre-seed trusted stats file and verify FFI setter loads it.
+        fs::create_dir_all(trusted_path.parent().unwrap()).unwrap();
+        fs::write(
+            &trusted_path,
+            r#"{"commandsFiltered":7,"rawChars":700,"compressedChars":140,"estimatedTokensSaved":140}"#,
+        )
+        .unwrap();
+
+        let c_trusted = CString::new(trusted_path.to_string_lossy().as_ref()).unwrap();
+        unsafe { vibearbor_shell_rtk_set_stats_path(c_trusted.as_ptr()) };
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+        let status_before = eval_c(h, "rtk status");
+        assert!(status_before.stdout.contains("Commands filtered: 7"));
+
+        // Shell script attempting to hijack VIBEARBOR_RTK_STATS_PATH must NOT write outside trusted path.
+        let hijack_cmd = format!(
+            "export VIBEARBOR_RTK_STATS_PATH='{}'; rtk reset; export VIBEARBOR_RTK_STATS_PATH='{}'; rtk reset",
+            evil_env_path.display(),
+            evil_path.display()
+        );
+        let reset_res = eval_c(h, &hijack_cmd);
+        assert_eq!(reset_res.exit_code, 0);
+        assert!(!evil_env_path.exists());
+        assert!(!evil_path.exists());
+        assert!(trusted_path.exists());
+
+        let reloaded_text = fs::read_to_string(&trusted_path).unwrap();
+        let reloaded_json: serde_json::Value = serde_json::from_str(&reloaded_text).unwrap();
+        assert_eq!(reloaded_json["commandsFiltered"], 0);
+
+        // Empty string or NULL clears the host stats path safely.
+        let empty = CString::new("").unwrap();
+        unsafe {
+            vibearbor_shell_rtk_set_stats_path(empty.as_ptr());
+            vibearbor_shell_rtk_set_stats_path(ptr::null());
+            vibearbor_shell_destroy(h);
+        }
+        let _ = fs::remove_file(&evil_env_path);
+    }
+
+    #[test]
+    fn rtk_ffi_roundtrip_and_force_enable() {
+        let _guard = RTK_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        rtk::reset_stats(None);
+        vibearbor_shell_rtk_set_enabled(1);
+        assert_eq!(vibearbor_shell_rtk_is_enabled(), 1);
+
+        let mut git_raw = String::from("On branch main\nUntracked files:\n");
+        for i in 0..35 {
+            git_raw.push_str(&format!("  file_{i}.txt\n"));
+        }
+        let c_cmd = CString::new("git status").unwrap();
+        let c_out = CString::new(git_raw.clone()).unwrap();
+
+        let comp_ptr =
+            unsafe { vibearbor_shell_rtk_compress(c_cmd.as_ptr(), c_out.as_ptr(), 0, 0) };
+        assert!(!comp_ptr.is_null());
+        let comp_json = unsafe { CStr::from_ptr(comp_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { vibearbor_shell_free_string(comp_ptr) };
+
+        let parsed: serde_json::Value = serde_json::from_str(&comp_json).unwrap();
+        assert_eq!(parsed["applied"], true);
+        assert_eq!(parsed["rule"], "git-status");
+        assert!(parsed["compressedChars"].as_u64().unwrap() < parsed["rawChars"].as_u64().unwrap());
+        assert!(parsed["estimatedTokensSaved"].as_u64().unwrap() > 0);
+        assert!(parsed["output"].as_str().unwrap().contains("... (+10 more)"));
+
+        // Disable globally: force_enable=0 passes through untouched; force_enable=1 compresses.
+        vibearbor_shell_rtk_set_enabled(0);
+        assert_eq!(vibearbor_shell_rtk_is_enabled(), 0);
+
+        let passthrough_ptr =
+            unsafe { vibearbor_shell_rtk_compress(c_cmd.as_ptr(), c_out.as_ptr(), 0, 0) };
+        let pt_json = unsafe { CStr::from_ptr(passthrough_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { vibearbor_shell_free_string(passthrough_ptr) };
+        let pt_parsed: serde_json::Value = serde_json::from_str(&pt_json).unwrap();
+        assert_eq!(pt_parsed["applied"], false);
+        assert_eq!(pt_parsed["rule"], "disabled");
+        assert_eq!(pt_parsed["output"], git_raw);
+
+        let forced_ptr =
+            unsafe { vibearbor_shell_rtk_compress(c_cmd.as_ptr(), c_out.as_ptr(), 0, 1) };
+        let forced_json = unsafe { CStr::from_ptr(forced_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { vibearbor_shell_free_string(forced_ptr) };
+        let forced_parsed: serde_json::Value = serde_json::from_str(&forced_json).unwrap();
+        assert_eq!(forced_parsed["applied"], true);
+        assert_eq!(forced_parsed["rule"], "git-status");
+
+        // Null pointer safety on compress.
+        let null_ptr = unsafe { vibearbor_shell_rtk_compress(ptr::null(), ptr::null(), 0, 1) };
+        assert!(!null_ptr.is_null());
+        unsafe { vibearbor_shell_free_string(null_ptr) };
+
+        // Stats JSON snapshot.
+        let stats_ptr = vibearbor_shell_rtk_stats_json();
+        assert!(!stats_ptr.is_null());
+        let stats_str = unsafe { CStr::from_ptr(stats_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { vibearbor_shell_free_string(stats_ptr) };
+        let stats_val: serde_json::Value = serde_json::from_str(&stats_str).unwrap();
+        assert_eq!(stats_val["commandsFiltered"], 3);
+        assert_eq!(stats_val["categories"]["git"]["commands"], 2);
+        assert_eq!(stats_val["categories"]["other"]["commands"], 1);
+
+        vibearbor_shell_rtk_set_enabled(1);
+        rtk::reset_stats(None);
     }
 }

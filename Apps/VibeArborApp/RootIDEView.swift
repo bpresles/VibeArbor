@@ -56,6 +56,11 @@ struct RootIDEView: View {
     private let githubClient = GitHubForgeClient()
     private let gitlabClient = GitLabForgeClient()
     private let nativeGit = NativeGitService()
+    #if os(iOS)
+    private static let sharedRTKFilter: any RTKOutputFiltering = NativeRTKOutputFilter()
+    #else
+    private static let sharedRTKFilter: any RTKOutputFiltering = FallbackRTKOutputFilter()
+    #endif
     private let diagnosticsService = TypeScriptDiagnosticsService()
     private let workspaceExporter = WorkspaceExporter()
     private let fileProviderSyncNotifier = FileProviderSyncNotifier()
@@ -88,6 +93,7 @@ struct RootIDEView: View {
     #endif
     @State private var tuiRoutingSink = OmpTUIRoutingSink()
     @State private var shellSessionManager = ShellSessionManager()
+    @State private var rtkFilter: any RTKOutputFiltering = RootIDEView.sharedRTKFilter
     @State private var entitlementGate = EntitlementGate()
     @State private var browserBridge = BrowserBridge()
     @State private var backgroundRunGuardian: BackgroundRunGuardian
@@ -1541,6 +1547,14 @@ struct RootIDEView: View {
         #endif
         externalCommandRouter = rootRouter
 
+        let activeRTKFilter = rtkFilter
+        if let layout {
+            let ompDirectory = layout.internalRoot.appendingPathComponent("omp", isDirectory: true)
+            try? FileManager.default.createDirectory(at: ompDirectory, withIntermediateDirectories: true)
+            let rtkStatsPath = ompDirectory.appendingPathComponent("rtk-stats.json", isDirectory: false).path
+            activeRTKFilter.setStatsPath(rtkStatsPath)
+        }
+
         let nativeBridge = NativeShellRuntimeBridge(
             initialCwd: initialCwd,
             sandboxRoot: fallbackSandboxRoot,
@@ -1549,7 +1563,8 @@ struct RootIDEView: View {
         let gatedBridge = GatedShellRuntimeBridge(
             underlying: nativeBridge,
             initialCwd: initialCwd,
-            canExecute: canExecute
+            canExecute: canExecute,
+            rtkFilter: activeRTKFilter
         )
         _ = await shellSessionManager.createSession(title: "Main", initialCwd: initialCwd, bridge: gatedBridge)
         shellBridge = gatedBridge
@@ -1609,6 +1624,7 @@ struct RootIDEView: View {
             bunWorkerHost,
             entitlementGate,
             permissionPolicy,
+            activeRTKFilter,
             weak orchestrator
         ] toolName, argumentsJSON, toolCallID, requestedWorktreeRoot in
             let isAllowed = await MainActor.run {
@@ -1699,7 +1715,8 @@ struct RootIDEView: View {
                     gitWorkerHost: gitWorkerHost,
                     bunWorkerHost: bunWorkerHost,
                     externalRouter: rootRouter,
-                    entitlementGate: entitlementGate
+                    entitlementGate: entitlementGate,
+                    rtkFilter: activeRTKFilter
                 )
                 let succeeded = output.status == "completed" || output.status == "ok"
                 return (
@@ -2026,7 +2043,7 @@ struct RootIDEView: View {
         #endif
 
         // Wire live out-of-process tools onto the existing @State ACPOrchestrator and attach OmpWebKitHost.
-        acpOrchestrator.setToolExecutor { [agentWorkerHost, gitWorkerHost, bunWorkerHost, entitlementGate] toolCall, worktreeRoot in
+        acpOrchestrator.setToolExecutor { [agentWorkerHost, gitWorkerHost, bunWorkerHost, entitlementGate, activeRTKFilter] toolCall, worktreeRoot in
             try await Self.executeACPTool(
                 toolCall: toolCall,
                 worktreeRoot: worktreeRoot,
@@ -2034,7 +2051,8 @@ struct RootIDEView: View {
                 gitWorkerHost: gitWorkerHost,
                 bunWorkerHost: bunWorkerHost,
                 externalRouter: rootRouter,
-                entitlementGate: entitlementGate
+                entitlementGate: entitlementGate,
+                rtkFilter: activeRTKFilter
             )
         }
         #if os(iOS)
@@ -2625,6 +2643,46 @@ struct RootIDEView: View {
         return fallback
     }
 
+    private nonisolated static func filterToolOutput(
+        _ output: String,
+        commandLabel: String,
+        toolName: String,
+        toolKind: ACPToolKind,
+        rtkFilter: (any RTKOutputFiltering)?
+    ) -> String {
+        switch toolKind {
+        case .readFile:
+            // Preserve exact file reads (trailing spaces, blank lines, JSON indentation)
+            // for hashline/edit tools, applying only a pure UTF-8-safe char cap above 48k.
+            return RTKToolLimits.truncatePreservingFormatting(
+                output,
+                maxChars: RTKToolLimits.readMaxChars
+            )
+        case .writeFile, .editFileHashline:
+            // Keep short write/edit confirmations verbatim and never alter diffPatch.
+            guard let rtkFilter, output.count > RTKToolLimits.defaultMaxChars else {
+                return output
+            }
+            return rtkFilter.compress(
+                command: commandLabel,
+                output: output,
+                maxChars: RTKToolLimits.defaultMaxChars,
+                forceEnable: false
+            ).output
+        case .runShell where RTKToolLimits.invokesRTKBuiltin(commandLabel):
+            // Bypass RTK filtering for `rtk` builtin invocations (`rtk status`, `rtk gain`, `rtk reset`).
+            return output
+        default:
+            guard let rtkFilter else { return output }
+            return rtkFilter.compress(
+                command: commandLabel,
+                output: output,
+                maxChars: RTKToolLimits.maxChars(forToolName: toolName),
+                forceEnable: false
+            ).output
+        }
+    }
+
     private static func executeACPTool(
         toolCall: LLMToolCall,
         worktreeRoot: String,
@@ -2632,7 +2690,8 @@ struct RootIDEView: View {
         gitWorkerHost: GitWorkerHost,
         bunWorkerHost: BunWorkerHost,
         externalRouter: ExternalCommandRouting,
-        entitlementGate: EntitlementGate
+        entitlementGate: EntitlementGate,
+        rtkFilter: (any RTKOutputFiltering)? = nil
     ) async throws -> ACPToolExecutionOutput {
         let kind = resolveToolKind(from: toolCall.name)
         let (canMutate, canExecute) = await MainActor.run {
@@ -2661,10 +2720,18 @@ struct RootIDEView: View {
                 worktreePath: resolved.canonicalRoot.path,
                 relativePath: resolved.relativePath
             )
+            let rawOutput = result.stdout.isEmpty ? result.stderr : result.stdout
+            let filteredOutput = Self.filterToolOutput(
+                rawOutput,
+                commandLabel: "read",
+                toolName: toolCall.name,
+                toolKind: .readFile,
+                rtkFilter: rtkFilter
+            )
             return ACPToolExecutionOutput(
                 toolKind: .readFile,
                 title: "Read \(resolved.relativePath)",
-                outputSummary: result.stdout.isEmpty ? result.stderr : result.stdout,
+                outputSummary: filteredOutput,
                 diffPatch: nil,
                 status: result.exitCode == 0 ? "completed" : "failed"
             )
@@ -2827,10 +2894,19 @@ struct RootIDEView: View {
                 } else {
                     matches = allFiles.filter { $0.localizedCaseInsensitiveContains(query) }
                 }
+                let findOutput = matches.isEmpty
+                    ? "No matching files."
+                    : Self.filterToolOutput(
+                        matches.joined(separator: "\n"),
+                        commandLabel: query.isEmpty ? "find ." : "find \(query)",
+                        toolName: toolCall.name,
+                        toolKind: .searchFiles,
+                        rtkFilter: rtkFilter
+                    )
                 return ACPToolExecutionOutput(
                     toolKind: .searchFiles,
                     title: query.isEmpty ? "Find files" : "Find \(query)",
-                    outputSummary: matches.isEmpty ? "No matching files." : matches.joined(separator: "\n"),
+                    outputSummary: findOutput,
                     diffPatch: nil,
                     status: "completed"
                 )
@@ -2855,10 +2931,19 @@ struct RootIDEView: View {
                 allowRoot: true
             )
             let matches = Self.grepWorkspace(pattern: pattern, searchTarget: searchTarget, maxMatches: 100)
+            let grepOutput = matches.isEmpty
+                ? "No matches found."
+                : Self.filterToolOutput(
+                    matches.joined(separator: "\n"),
+                    commandLabel: "grep \(pattern)",
+                    toolName: toolCall.name,
+                    toolKind: .searchFiles,
+                    rtkFilter: rtkFilter
+                )
             return ACPToolExecutionOutput(
                 toolKind: .searchFiles,
                 title: "Grep \(pattern)",
-                outputSummary: matches.isEmpty ? "No matches found." : matches.joined(separator: "\n"),
+                outputSummary: grepOutput,
                 diffPatch: nil,
                 status: "completed"
             )
@@ -2873,10 +2958,18 @@ struct RootIDEView: View {
             }
             let argv = rawArgv.first?.lowercased() == "git" ? Array(rawArgv.dropFirst()) : rawArgv
             let out = try await gitWorkerHost.runGitCLI(argv: argv, cwd: worktreeRoot)
+            let gitCommandLabel = "git \(argv.joined(separator: " "))"
+            let gitOutput = Self.filterToolOutput(
+                out.stdout + out.stderr,
+                commandLabel: gitCommandLabel,
+                toolName: toolCall.name,
+                toolKind: .gitCommand,
+                rtkFilter: rtkFilter
+            )
             return ACPToolExecutionOutput(
                 toolKind: .gitCommand,
-                title: "git \(argv.joined(separator: " "))",
-                outputSummary: out.stdout + out.stderr,
+                title: gitCommandLabel,
+                outputSummary: gitOutput,
                 diffPatch: nil,
                 status: out.exitCode == 0 ? "completed" : "failed"
             )
@@ -2891,10 +2984,18 @@ struct RootIDEView: View {
             }
             await bunWorkerHost.ensureWorkerRunning()
             if let out = await bunWorkerHost.runDiagnosticCommand(argv: argv, cwd: worktreeRoot, env: [:]) {
+                let bunCommandLabel = "bun \(argv.joined(separator: " "))"
+                let bunOutput = Self.filterToolOutput(
+                    out.stdout + out.stderr,
+                    commandLabel: bunCommandLabel,
+                    toolName: toolCall.name,
+                    toolKind: .bunCommand,
+                    rtkFilter: rtkFilter
+                )
                 return ACPToolExecutionOutput(
                     toolKind: .bunCommand,
-                    title: "bun \(argv.joined(separator: " "))",
-                    outputSummary: out.stdout + out.stderr,
+                    title: bunCommandLabel,
+                    outputSummary: bunOutput,
                     diffPatch: nil,
                     status: out.exitCode == 0 ? "completed" : "failed"
                 )
@@ -2915,10 +3016,18 @@ struct RootIDEView: View {
                     ? explicitArgv
                     : (["varbor"] + explicitArgv)
                 let out = await externalRouter.executeExternalCommand(argv: argv, cwd: worktreeRoot, stdin: nil)
+                let varborTitle = argv.joined(separator: " ")
+                let varborOutput = Self.filterToolOutput(
+                    out.stdout + out.stderr,
+                    commandLabel: varborTitle,
+                    toolName: toolCall.name,
+                    toolKind: kind,
+                    rtkFilter: rtkFilter
+                )
                 return ACPToolExecutionOutput(
                     toolKind: kind,
-                    title: argv.joined(separator: " "),
-                    outputSummary: out.stdout + out.stderr,
+                    title: varborTitle,
+                    outputSummary: varborOutput,
                     diffPatch: nil,
                     status: out.exitCode == 0 ? "completed" : "failed"
                 )
@@ -2930,10 +3039,19 @@ struct RootIDEView: View {
                 router: externalRouter
             )
             let result = await scopedBridge.eval(command)
+            GatedShellRuntimeBridge.syncRTKPreferenceIfNeeded(for: command, rtkFilter: rtkFilter)
+            let shellTitle = command.isEmpty ? toolCall.name : command
+            let shellOutput = Self.filterToolOutput(
+                result.stdout + result.stderr,
+                commandLabel: shellTitle,
+                toolName: toolCall.name,
+                toolKind: kind,
+                rtkFilter: rtkFilter
+            )
             return ACPToolExecutionOutput(
                 toolKind: kind,
-                title: command.isEmpty ? toolCall.name : command,
-                outputSummary: result.stdout + result.stderr,
+                title: shellTitle,
+                outputSummary: shellOutput,
                 diffPatch: nil,
                 status: result.exitCode == 0 ? "completed" : "failed"
             )
@@ -5499,17 +5617,20 @@ private final class LiveOrchestratorBox {
 private final class GatedShellRuntimeBridge: ShellRuntimeBridge, @unchecked Sendable {
     private let underlying: any ShellRuntimeBridge
     private let canExecute: @Sendable () async -> Bool
+    private let rtkFilter: (any RTKOutputFiltering)?
     private let cwdLock = NSLock()
     private var lastKnownCwd: String
 
     init(
         underlying: any ShellRuntimeBridge,
         initialCwd: String,
-        canExecute: @escaping @Sendable () async -> Bool
+        canExecute: @escaping @Sendable () async -> Bool,
+        rtkFilter: (any RTKOutputFiltering)? = nil
     ) {
         self.underlying = underlying
         self.lastKnownCwd = initialCwd
         self.canExecute = canExecute
+        self.rtkFilter = rtkFilter
     }
 
     func version() async -> String {
@@ -5536,7 +5657,19 @@ private final class GatedShellRuntimeBridge: ShellRuntimeBridge, @unchecked Send
                 lastKnownCwd = result.updatedCwd
             }
         }
+        Self.syncRTKPreferenceIfNeeded(for: commandLine, rtkFilter: rtkFilter)
         return result
+    }
+
+    static func syncRTKPreferenceIfNeeded(
+        for commandLine: String,
+        rtkFilter: (any RTKOutputFiltering)?
+    ) {
+        guard let rtkFilter else { return }
+        let currentEnabled = rtkFilter.isEnabled()
+        if RTKToolLimits.invokesRTKBuiltin(commandLine) || currentEnabled != RTKPreferences.isEnabled() {
+            RTKPreferences.setEnabled(currentEnabled)
+        }
     }
 }
 

@@ -15,10 +15,31 @@ import type {
 } from "../../../vendor/oh-my-pi/packages/ai/src/types";
 import { AssistantMessageEventStream } from "../../../vendor/oh-my-pi/packages/ai/src/utils/event-stream";
 
-const DIRECT_STREAM_DISABLED_MSG =
+export const DIRECT_STREAM_DISABLED_MSG =
 	"Direct provider streaming is disabled on iPadOS; configure HostBridge streamFn.";
 
-function makeDisabledErrorMessage(model?: Partial<Model<Api>>): AssistantMessage {
+export type HostDefaultStreamFn = (
+	model: Model<Api>,
+	context: Context,
+	options?: SimpleStreamOptions,
+) => AssistantMessageEventStream;
+
+let defaultHostStreamFn: HostDefaultStreamFn | undefined;
+let inSyncHostStreamDispatch = false;
+
+export function setHostDefaultStreamFn(fn: HostDefaultStreamFn | undefined): void {
+	defaultHostStreamFn = fn;
+}
+
+export function getHostDefaultStreamFn(): HostDefaultStreamFn | undefined {
+	return defaultHostStreamFn;
+}
+
+function makeStreamErrorMessage(
+	model?: Partial<Model<Api>>,
+	message: string = DIRECT_STREAM_DISABLED_MSG,
+	stopReason: "error" | "aborted" = "error",
+): AssistantMessage {
 	return {
 		role: "assistant",
 		content: [],
@@ -33,10 +54,20 @@ function makeDisabledErrorMessage(model?: Partial<Model<Api>>): AssistantMessage
 			totalTokens: 0,
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		},
-		stopReason: "error",
-		errorMessage: DIRECT_STREAM_DISABLED_MSG,
+		stopReason,
+		errorMessage: message,
 		timestamp: Date.now(),
 	};
+}
+
+function emitStreamError(model: Partial<Model<Api>> | undefined, message: string): AssistantMessageEventStream {
+	const s = new AssistantMessageEventStream();
+	const error = makeStreamErrorMessage(model, message);
+	queueMicrotask(() => {
+		s.push({ type: "error", reason: "error", error });
+		s.end(error);
+	});
+	return s;
 }
 
 export interface ProviderSlotAcquireOptions {
@@ -65,18 +96,89 @@ export const __providerInFlightForTesting = {
 	activeCount() { return 0; },
 };
 
+function dispatchHostStream<TApi extends Api>(
+	model: Model<TApi>,
+	context: Context,
+	options?: SimpleStreamOptions,
+): AssistantMessageEventStream {
+	const hostFn = defaultHostStreamFn;
+	if (!hostFn) {
+		return emitStreamError(model, DIRECT_STREAM_DISABLED_MSG);
+	}
+	if (inSyncHostStreamDispatch) {
+		return emitStreamError(model, "Re-entrant HostBridge streamFn invocation aborted.");
+	}
+	try {
+		inSyncHostStreamDispatch = true;
+		const result = hostFn(model as Model<Api>, context, options) as unknown;
+		if (result && typeof (result as Promise<AssistantMessageEventStream>).then === "function") {
+			const proxy = new AssistantMessageEventStream();
+			const signal = options?.signal;
+			let settled = false;
+
+			const emitAbort = () => {
+				if (settled || proxy.done) return;
+				settled = true;
+				const reason = signal?.reason;
+				const msg =
+					reason instanceof Error
+						? reason.message
+						: typeof reason === "string" && reason.length > 0
+							? reason
+							: "Stream aborted";
+				const error = makeStreamErrorMessage(model, msg, "aborted");
+				proxy.push({ type: "error", reason: "aborted", error });
+				proxy.end(error);
+			};
+
+			if (signal?.aborted) {
+				emitAbort();
+			} else if (signal) {
+				signal.addEventListener("abort", emitAbort, { once: true });
+			}
+
+			Promise.resolve(result as Promise<AssistantMessageEventStream>)
+				.then(async inner => {
+					if (settled || proxy.done) return;
+					settled = true;
+					signal?.removeEventListener("abort", emitAbort);
+					for await (const ev of inner) {
+						if (proxy.done) break;
+						proxy.push(ev);
+					}
+					if (!proxy.done) {
+						proxy.end(await inner.result());
+					}
+				})
+				.catch(err => {
+					if (settled || proxy.done) return;
+					settled = true;
+					signal?.removeEventListener("abort", emitAbort);
+					const msg = err instanceof Error ? err.message : String(err);
+					const error = makeStreamErrorMessage(model, msg);
+					proxy.push({ type: "error", reason: "error", error });
+					proxy.end(error);
+				});
+			return proxy;
+		}
+		if (result && typeof (result as AssistantMessageEventStream).result === "function") {
+			return result as AssistantMessageEventStream;
+		}
+		return emitStreamError(model, "HostBridge streamFn returned an invalid stream.");
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		return emitStreamError(model, msg);
+	} finally {
+		inSyncHostStreamDispatch = false;
+	}
+}
+
 export function stream<TApi extends Api>(
 	model: Model<TApi>,
-	_context: Context,
-	_options?: OptionsForApi<TApi>,
+	context: Context,
+	options?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
-	const s = new AssistantMessageEventStream();
-	const error = makeDisabledErrorMessage(model);
-	queueMicrotask(() => {
-		s.push({ type: "error", reason: "error", error });
-		s.end(error);
-	});
-	return s;
+	return dispatchHostStream(model, context, options as SimpleStreamOptions | undefined);
 }
 
 export async function complete<TApi extends Api>(
@@ -92,7 +194,7 @@ export function streamSimple<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
-	return stream(model, context, options as OptionsForApi<TApi>);
+	return dispatchHostStream(model, context, options);
 }
 
 export async function completeSimple<TApi extends Api>(

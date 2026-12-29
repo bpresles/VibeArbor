@@ -58,6 +58,23 @@ void vibearbor_shell_eval_result_free(VibeArborShellEvalResult result);
 char *_Nullable vibearbor_shell_alloc_string(const char *_Nonnull s);
 void vibearbor_shell_free_string(char *_Nullable s);
 
+/**
+ * Pure-Rust RTK (Rust Token Killer) output compressor for LLM consumption.
+ * Returns a NUL-terminated JSON string:
+ * `{"output":"...","rawChars":...,"compressedChars":...,"estimatedTokensSaved":...,"applied":true|false,"rule":"..."}`
+ * Freed via `vibearbor_shell_free_string`.
+ */
+char *_Nullable vibearbor_shell_rtk_compress(
+    const char *_Nullable command_utf8,
+    const char *_Nullable output_utf8,
+    uint32_t max_chars,
+    uint8_t force_enable
+);
+uint8_t vibearbor_shell_rtk_is_enabled(void);
+void vibearbor_shell_rtk_set_enabled(uint8_t enabled);
+void vibearbor_shell_rtk_set_stats_path(const char *_Nullable path_utf8);
+char *_Nullable vibearbor_shell_rtk_stats_json(void);
+
 #ifdef __cplusplus
 }
 #endif

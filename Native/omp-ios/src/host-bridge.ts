@@ -1,6 +1,11 @@
 import { createAssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { AssistantMessage, Context, Model, SimpleStreamOptions, ToolCall } from "@oh-my-pi/pi-ai";
-import type { StreamFn } from "@oh-my-pi/pi-agent-core";
+
+export type HostStreamFn = (
+	model: Model,
+	context: Context,
+	options?: SimpleStreamOptions,
+) => ReturnType<typeof createAssistantMessageEventStream>;
 
 export type HostTransport = (message: Record<string, unknown>) => void;
 
@@ -573,7 +578,7 @@ export class HostBridge {
 	}
 
 	/** `Agent.streamFn` forwarding LLM requests to native Swift `UnifiedLLMClient`. */
-	createHostStreamFn(getProviderId: () => string | null): StreamFn {
+	createHostStreamFn(getProviderId: () => string | null): HostStreamFn {
 		return (model: Model, context: Context, options?: SimpleStreamOptions) => {
 			const streamId = makeCounterId("llm", ++this.#seq);
 			const stream = createAssistantMessageEventStream();

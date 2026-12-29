@@ -33,6 +33,7 @@ const {
 	AgentStorage,
 	AppFrame,
 	BUILTIN_SLASH_COMMANDS,
+	DIRECT_STREAM_DISABLED_MSG,
 	EditStore,
 	HistoryStorage,
 	HostBridge,
@@ -46,11 +47,15 @@ const {
 	Settings,
 	StatusLineHost,
 	applyExternalChange,
+	capToolOutput,
+	complete,
+	completeSimple,
 	createInteractiveDriver,
 	createMcpHostAccess,
 	flushOmpStores,
 	flushVfsWrites,
 	getDefaultHostBridge,
+	getHostDefaultStreamFn,
 	getVcsSnapshot,
 	handleHostMessage,
 	hydrateOmpKV,
@@ -58,10 +63,12 @@ const {
 	loadSkills,
 	mcpHostAccess,
 	modelRegistryShim,
+	piAiBarrelShim,
 	refreshVcsSnapshot,
 	resetVcsForTest,
 	resetVfsForTest,
 	setDefaultHostBridge,
+	setHostDefaultStreamFn,
 	setOmpStoreTransport,
 	setVfsBridgeConfig,
 	setVfsErrorHandler,
@@ -70,6 +77,8 @@ const {
 	setVfsTransport,
 	shellReservedCommandNames,
 	statusLineHost,
+	stream,
+	streamSimple,
 	vcsShim,
 	vfsStore,
 	warmHighlighter,
@@ -93,6 +102,232 @@ assert.equal(typeof statusLineHost?.getSettings, "function", "Expected statusLin
 assert.ok(Array.isArray(BUILTIN_SLASH_COMMANDS) && BUILTIN_SLASH_COMMANDS.length > 0, "Expected BUILTIN_SLASH_COMMANDS");
 assert.equal(typeof MCPManager, "function", "Expected MCPManager export");
 assert.equal(typeof loadSkills, "function", "Expected loadSkills export");
+assert.equal(typeof setHostDefaultStreamFn, "function", "Expected setHostDefaultStreamFn export");
+assert.equal(typeof getHostDefaultStreamFn, "function", "Expected getHostDefaultStreamFn export");
+assert.equal(typeof capToolOutput, "function", "Expected capToolOutput export");
+assert.equal(piAiBarrelShim.streamSimple, streamSimple, "pi-ai-barrel-shim must re-export streamSimple from pi-ai-stream-stub");
+assert.equal(piAiBarrelShim.completeSimple, completeSimple, "pi-ai-barrel-shim must re-export completeSimple from pi-ai-stream-stub");
+assert.equal(piAiBarrelShim.setHostDefaultStreamFn, setHostDefaultStreamFn, "pi-ai-barrel-shim must re-export setHostDefaultStreamFn");
+assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-ai-barrel-shim must re-export getHostDefaultStreamFn");
+
+// 1b. HostBridge default streamFn routing (pi-ai-stream-stub + pi-ai-barrel-shim) & capToolOutput defense-in-depth.
+{
+	const testModel = {
+		id: "claude-sonnet-4-5",
+		name: "Claude Sonnet 4.5",
+		api: "anthropic-messages",
+		provider: "anthropic-main",
+		baseUrl: "",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 200_000,
+		maxTokens: 8_192,
+	} as any;
+	const testCtx = {
+		systemPrompt: "Summarize",
+		messages: [{ role: "user", content: "Hello", timestamp: Date.now() }],
+	} as any;
+
+	// (1) Before setHostDefaultStreamFn, streamSimple yields DIRECT_STREAM_DISABLED_MSG
+	assert.equal(getHostDefaultStreamFn(), undefined, "defaultHostStreamFn must start undefined");
+	const disabledStubMsg = await streamSimple(testModel, testCtx).result();
+	assert.equal(disabledStubMsg.stopReason, "error");
+	assert.equal(disabledStubMsg.errorMessage, DIRECT_STREAM_DISABLED_MSG);
+
+	const disabledBarrelMsg = await piAiBarrelShim.streamSimple(testModel, testCtx).result();
+	assert.equal(disabledBarrelMsg.stopReason, "error");
+	assert.equal(disabledBarrelMsg.errorMessage, DIRECT_STREAM_DISABLED_MSG);
+
+	// (2) After setHostDefaultStreamFn(mockFn), stream/streamSimple/complete/completeSimple delegate cleanly
+	let mockCalls = 0;
+	const mockStreamFn = (model: any) => {
+		mockCalls += 1;
+		const s = piAiBarrelShim.createAssistantMessageEventStream();
+		const msg = {
+			role: "assistant" as const,
+			content: [{ type: "text" as const, text: `delegated:${mockCalls}` }],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 10,
+				output: 5,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 15,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop" as const,
+			timestamp: Date.now(),
+		};
+		queueMicrotask(() => {
+			s.push({ type: "done", reason: "stop", message: msg });
+		});
+		return s;
+	};
+	setHostDefaultStreamFn(mockStreamFn);
+	assert.equal(getHostDefaultStreamFn(), mockStreamFn);
+
+	const stubStreamed = await streamSimple(testModel, testCtx).result();
+	assert.equal(stubStreamed.stopReason, "stop");
+	assert.equal(stubStreamed.content[0].text, "delegated:1");
+	assert.equal(stubStreamed.errorMessage, undefined);
+
+	const stubCompleted = await completeSimple(testModel, testCtx);
+	assert.equal(stubCompleted.stopReason, "stop");
+	assert.equal(stubCompleted.content[0].text, "delegated:2");
+
+	const barrelStreamed = await piAiBarrelShim.streamSimple(testModel, testCtx).result();
+	assert.equal(barrelStreamed.stopReason, "stop");
+	assert.equal(barrelStreamed.content[0].text, "delegated:3");
+
+	const barrelCompleted = await piAiBarrelShim.completeSimple(testModel, testCtx);
+	assert.equal(barrelCompleted.stopReason, "stop");
+	assert.equal(barrelCompleted.content[0].text, "delegated:4");
+	assert.equal((await complete(testModel, testCtx)).content[0].text, "delegated:5");
+	assert.equal((await stream(testModel, testCtx).result()).content[0].text, "delegated:6");
+
+	// Synchronous throw inside host streamFn must emit error event rather than crashing synchronously
+	setHostDefaultStreamFn(() => {
+		throw new Error("boom-sync");
+	});
+	const syncThrowMsg = await streamSimple(testModel, testCtx).result();
+	assert.equal(syncThrowMsg.stopReason, "error");
+	assert.equal(syncThrowMsg.errorMessage, "boom-sync");
+
+	// Re-entrancy guard: synchronous recursive call inside host streamFn must abort instead of recursing infinitely
+	setHostDefaultStreamFn((m: any, c: any) => streamSimple(m, c));
+	const reentrantMsg = await streamSimple(testModel, testCtx).result();
+	assert.equal(reentrantMsg.stopReason, "error");
+	assert.ok(reentrantMsg.errorMessage?.includes("Re-entrant"), `Expected re-entrancy guard message, got ${reentrantMsg.errorMessage}`);
+
+	// Promise-proxy abort short-circuit: never-resolving Promise + AbortController resolves immediately on abort()
+	{
+		setHostDefaultStreamFn((() => new Promise(() => {})) as any);
+		const controller = new AbortController();
+		const proxy = streamSimple(testModel, testCtx, { signal: controller.signal });
+		controller.abort(new Error("aborted-in-flight"));
+		const abortedMsg = await Promise.race([
+			proxy.result(),
+			new Promise<never>((_, reject) =>
+				setTimeout(() => reject(new Error("proxy.result() did not resolve immediately on abort()")), 200),
+			),
+		]);
+		assert.equal(abortedMsg.stopReason, "aborted");
+		assert.equal(abortedMsg.errorMessage, "aborted-in-flight");
+
+		// Pre-aborted signal must also resolve immediately as aborted
+		const preAborted = new AbortController();
+		preAborted.abort("pre-aborted");
+		const preAbortedMsg = await Promise.race([
+			streamSimple(testModel, testCtx, { signal: preAborted.signal }).result(),
+			new Promise<never>((_, reject) =>
+				setTimeout(() => reject(new Error("pre-aborted proxy.result() did not resolve immediately")), 200),
+			),
+		]);
+		assert.equal(preAbortedMsg.stopReason, "aborted");
+		assert.equal(preAbortedMsg.errorMessage, "pre-aborted");
+	}
+
+	// Promise-proxy settled path detaches abort listener so post-settlement abort() is a no-op
+	{
+		let listenerRemoved = false;
+		const innerStream = piAiBarrelShim.createAssistantMessageEventStream();
+		const doneMsg = {
+			role: "assistant" as const,
+			content: [{ type: "text" as const, text: "settled-ok" }],
+			api: testModel.api,
+			provider: testModel.provider,
+			model: testModel.id,
+			usage: {
+				input: 1,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop" as const,
+			timestamp: Date.now(),
+		};
+		setHostDefaultStreamFn((() => Promise.resolve(innerStream)) as any);
+		const controller = new AbortController();
+		const origRemove = controller.signal.removeEventListener.bind(controller.signal);
+		controller.signal.removeEventListener = ((...args: Parameters<AbortSignal["removeEventListener"]>) => {
+			if (args[0] === "abort") listenerRemoved = true;
+			return origRemove(...args);
+		}) as AbortSignal["removeEventListener"];
+		const proxy = streamSimple(testModel, testCtx, { signal: controller.signal });
+		queueMicrotask(() => {
+			innerStream.push({ type: "done", reason: "stop", message: doneMsg });
+		});
+		const settledMsg = await proxy.result();
+		assert.equal(settledMsg.stopReason, "stop");
+		assert.equal(settledMsg.content[0].text, "settled-ok");
+		assert.equal(listenerRemoved, true, "abort listener must be detached once Promise settles");
+		controller.abort();
+	}
+
+	setHostDefaultStreamFn(undefined);
+
+	// (3) capToolOutput truncates 500 KB string strictly below maxChars while preserving head, tail, and marker
+	assert.equal(capToolOutput("short output", 48_000), "short output");
+	const bigHead = "HEAD_MARKER_".padEnd(100, "A");
+	const bigTail = "TAIL_MARKER_".padStart(100, "Z");
+	const big500Kb = bigHead + "M".repeat(500_000 - bigHead.length - bigTail.length) + bigTail;
+	assert.equal(big500Kb.length, 500_000);
+
+	const cappedRead = capToolOutput(big500Kb, 48_000);
+	assert.ok(cappedRead.length < 48_000, `Expected length < 48000, got ${cappedRead.length}`);
+	assert.ok(cappedRead.startsWith(bigHead), "capToolOutput must preserve head");
+	assert.ok(cappedRead.endsWith(bigTail), "capToolOutput must preserve tail");
+	assert.ok(
+		cappedRead.includes("output truncated by VibeArbor safety cap: removed "),
+		"capToolOutput must include truncation marker",
+	);
+
+	const cappedBash = capToolOutput(big500Kb, 24_000);
+	assert.ok(cappedBash.length < 24_000, `Expected length < 24000, got ${cappedBash.length}`);
+	assert.ok(cappedBash.startsWith(bigHead));
+	assert.ok(cappedBash.endsWith(bigTail));
+
+	// (3b) capToolOutput surrogate-pair boundary guard & strict < maxChars on small caps
+	const loneSurrogateRe = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+	// Place "🚀" right across both head (headLen - 1 = 698) and tail (tailStart - 1 = total - 249 - 1) cut boundaries for maxChars = 1000
+	{
+		const max = 1_000;
+		const budget = max - 1;
+		const headCut = Math.floor(budget * 0.7); // 699 -> high surrogate at 698, low at 699
+		const tailLen = Math.floor(budget * 0.25); // 249 -> low surrogate at tailStart
+		const total = 2_000;
+		const tailCut = total - tailLen;
+		const chars = Array.from({ length: total }, () => "X");
+		chars[headCut - 1] = "\uD83D";
+		chars[headCut] = "\uDE80";
+		chars[tailCut - 1] = "\uD83D";
+		chars[tailCut] = "\uDE80";
+		const straddling = chars.join("");
+		assert.ok(!loneSurrogateRe.test(straddling), "Test input must have valid surrogate pairs");
+
+		const capped = capToolOutput(straddling, max);
+		assert.ok(capped.length < max, `Expected length < ${max}, got ${capped.length}`);
+		assert.ok(!loneSurrogateRe.test(capped), "capToolOutput must not emit lone surrogates at head/tail boundaries");
+	}
+
+	// Place "🚀" across odd/even boundaries and small maxChars values (10, 50, 200)
+	const emojiEven = "🚀".repeat(500);
+	const emojiOdd = "A" + "🚀".repeat(500);
+	for (const smallMax of [10, 50, 200]) {
+		for (const sample of [emojiEven, emojiOdd, "X".repeat(smallMax)]) {
+			const res = capToolOutput(sample, smallMax);
+			assert.ok(res.length < smallMax, `Expected length < ${smallMax}, got ${res.length} for input len ${sample.length}`);
+			assert.ok(!loneSurrogateRe.test(res), `capToolOutput(${smallMax}) emitted a lone surrogate`);
+		}
+	}
+	assert.equal(capToolOutput("🚀abc", 2), "");
+}
 
 // 2. WASM loaded (19.8.15) + smokeCheck() ANSI/diff/highlight/brand.
 {
@@ -593,6 +828,69 @@ assert.equal(typeof loadSkills, "function", "Expected loadSkills export");
 	setDefaultHostBridge(runtime.bridge);
 
 	await runtime.init(wasmBytes);
+	assert.equal(typeof getHostDefaultStreamFn(), "function", "OmpAgentRuntime.init must register HostBridge defaultStreamFn");
+
+	// Verify compaction / completeSimple routes through runtime.bridge without "Direct provider streaming is disabled"
+	const sideCompactionMsg = await completeSimple(
+		{
+			id: "claude-sonnet-4-5",
+			name: "Claude Sonnet 4.5",
+			api: "anthropic-messages",
+			provider: "anthropic-main",
+			baseUrl: "",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 8_192,
+		} as any,
+		{
+			systemPrompt: "Summarize turn prefix",
+			messages: [
+				{ role: "user", content: "hi", timestamp: Date.now() },
+				{
+					role: "toolResult",
+					toolCallId: "tc-prev",
+					toolName: "read",
+					content: [{ type: "text", text: "previous file content" }],
+					isError: false,
+					timestamp: Date.now(),
+				},
+			],
+		} as any,
+	);
+	assert.equal(sideCompactionMsg.stopReason, "stop");
+	assert.ok(
+		sideCompactionMsg.content[0]?.text?.includes("Hello from real oh-my-pi InteractiveMode!"),
+		"completeSimple must route through HostBridge streamFn during session runtime",
+	);
+
+	// Verify TOOL_SPECS.execute applies capToolOutput (24_000 for bash, 48_000 for read)
+	{
+		const bashTool = runtime.agent!.state.tools.find((t: any) => t.name === "bash")!;
+		const readTool = runtime.agent!.state.tools.find((t: any) => t.name === "read")!;
+		const origCallHostTool = runtime.bridge.callHostTool.bind(runtime.bridge);
+		const hugeOutput = "B".repeat(200_000);
+		(runtime.bridge as any).callHostTool = async () => ({
+			ok: true,
+			outputSummary: hugeOutput,
+			isError: false,
+		});
+		try {
+			const bashRes = await bashTool.execute("tc-cap-bash", { command: "echo big" });
+			const bashText = (bashRes.content[0] as { text: string }).text;
+			assert.ok(bashText.length < 24_000, `Expected bash tool output < 24000, got ${bashText.length}`);
+			assert.ok(bashText.includes("output truncated by VibeArbor safety cap"));
+
+			const readRes = await readTool.execute("tc-cap-read", { path: "big.txt" });
+			const readText = (readRes.content[0] as { text: string }).text;
+			assert.ok(readText.length < 48_000, `Expected read tool output < 48000, got ${readText.length}`);
+			assert.ok(readText.includes("output truncated by VibeArbor safety cap"));
+		} finally {
+			(runtime.bridge as any).callHostTool = origCallHostTool;
+		}
+	}
+	events.length = 0;
 
 	hydrateVfs({
 		dirs: ["/workspace/demo/.git/refs/heads", "/workspace/demo/src"],

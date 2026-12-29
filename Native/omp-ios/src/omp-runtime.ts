@@ -27,6 +27,17 @@ import {
 	updateVcsSnapshot,
 } from "../shims/pi-natives-vcs-shim";
 import * as SessionIndexMod from "../shims/session-index-shim";
+import * as piAiBarrelShim from "../shims/pi-ai-barrel-shim";
+import {
+	DIRECT_STREAM_DISABLED_MSG,
+	complete,
+	completeSimple,
+	getHostDefaultStreamFn,
+	setHostDefaultStreamFn,
+	stream,
+	streamSimple,
+	type HostDefaultStreamFn,
+} from "../shims/stubs/pi-ai-stream-stub";
 import {
 	HostBridge,
 	getDefaultHostBridge,
@@ -280,6 +291,87 @@ const TOOL_SPECS: Array<{ name: string; label: string; description: string; para
 		parameters: { type: "object", properties: { args: { type: "array", items: { type: "string" } } }, required: ["args"] },
 	},
 ];
+
+const DEFAULT_TOOL_OUTPUT_MAX_CHARS = 48_000;
+const TOOL_OUTPUT_CHAR_LIMITS: Readonly<Record<string, number>> = {
+	read: 48_000,
+	bash: 24_000,
+	git: 24_000,
+	varbor: 24_000,
+	grep: 24_000,
+	find: 24_000,
+};
+
+function isHighSurrogate(code: number): boolean {
+	return 0xD800 <= code && code <= 0xDBFF;
+}
+
+function isLowSurrogate(code: number): boolean {
+	return 0xDC00 <= code && code <= 0xDFFF;
+}
+
+function sliceSafeHead(text: string, maxLen: number): string {
+	let end = Math.min(maxLen, text.length);
+	if (end > 0 && isHighSurrogate(text.charCodeAt(end - 1))) {
+		end -= 1;
+	}
+	return text.slice(0, end);
+}
+
+/**
+ * Defense-in-depth JS cap on host tool output so a single tool call can never
+ * inject unbounded text into conversation history or exceed provider limits.
+ */
+export function capToolOutput(text: string, maxChars: number = DEFAULT_TOOL_OUTPUT_MAX_CHARS): string {
+	if (maxChars <= 0) return "";
+	const budget = maxChars > 1 ? maxChars - 1 : maxChars;
+	if (text.length <= budget) return text;
+
+	const formatMarker = (removed: number): string =>
+		`\n...[output truncated by VibeArbor safety cap: removed ${removed} chars (~${Math.max(1, Math.round(removed / 4))} tokens) to prevent context overflow]...\n`;
+
+	let headLen = Math.floor(budget * 0.7);
+	let tailLen = Math.floor(budget * 0.25);
+	let marker = formatMarker(text.length - headLen - tailLen);
+
+	if (headLen + marker.length + tailLen > budget) {
+		const available = Math.max(0, budget - marker.length);
+		if (available === 0) {
+			return sliceSafeHead(text, budget);
+		}
+		headLen = Math.floor(available * 0.74);
+		tailLen = available - headLen;
+		marker = formatMarker(text.length - headLen - tailLen);
+		if (headLen + marker.length + tailLen > budget) {
+			const shrink = headLen + marker.length + tailLen - budget;
+			if (tailLen >= shrink) {
+				tailLen -= shrink;
+			} else {
+				headLen = Math.max(0, headLen - (shrink - tailLen));
+				tailLen = 0;
+			}
+		}
+	}
+
+	if (headLen > 0 && isHighSurrogate(text.charCodeAt(headLen - 1))) {
+		headLen -= 1;
+	}
+
+	let tailStart = text.length - tailLen;
+	if (tailLen > 0 && tailStart < text.length && isLowSurrogate(text.charCodeAt(tailStart))) {
+		tailStart += 1;
+	}
+
+	const adjustedTailLen = text.length - tailStart;
+	marker = formatMarker(text.length - headLen - adjustedTailLen);
+	if (headLen + marker.length + adjustedTailLen > budget) {
+		return sliceSafeHead(text, budget);
+	}
+
+	const head = text.slice(0, headLen);
+	const tail = adjustedTailLen > 0 ? text.slice(tailStart) : "";
+	return `${head}${marker}${tail}`;
+}
 
 const DESKTOP_ONLY_COMMANDS: Readonly<Record<string, string>> = {
 	ssh: "/ssh is unavailable on iPadOS (App Store sandbox — no outbound SSH subprocesses).",
@@ -651,16 +743,21 @@ export class OmpAgentRuntime {
 			execute: async (toolCallId: string, params: unknown, signal?: AbortSignal) => {
 				const res = await this.bridge.callHostTool(spec.name, params, toolCallId, signal, this.#worktreeRoot);
 				const summary = res.diffPatch ? `${res.outputSummary}\n\n${res.diffPatch}` : res.outputSummary;
+				const rawText = summary || (res.ok ? "ok" : "error");
+				const maxChars = TOOL_OUTPUT_CHAR_LIMITS[spec.name] ?? DEFAULT_TOOL_OUTPUT_MAX_CHARS;
 				return {
-					content: [{ type: "text" as const, text: summary || (res.ok ? "ok" : "error") }],
+					content: [{ type: "text" as const, text: capToolOutput(rawText, maxChars) }],
 					details: { diffPatch: res.diffPatch, title: res.title ?? spec.name, ok: res.ok },
 				};
 			},
 		}));
 
+		const hostStreamFn = this.bridge.createHostStreamFn(() => this.#providerId);
+		setHostDefaultStreamFn(hostStreamFn as unknown as HostDefaultStreamFn);
+
 		const initialModel = this.#currentModel();
 		this.agent = new Agent({
-			streamFn: this.bridge.createHostStreamFn(() => this.#providerId),
+			streamFn: hostStreamFn,
 			initialState: {
 				model: initialModel,
 				tools,
@@ -683,6 +780,7 @@ export class OmpAgentRuntime {
 			interactivePrompts: true,
 			allowSessionModelFallback: true,
 			disableModelFallback: true,
+			sideStreamFn: hostStreamFn,
 		});
 
 		this.#unsubs.push(
@@ -1780,6 +1878,7 @@ export {
 	BUILTIN_SLASH_COMMANDS,
 	BridgeMcpHostAccess,
 	BridgeTunnel,
+	DIRECT_STREAM_DISABLED_MSG,
 	EditStore,
 	HistoryStorage,
 	HostBridge,
@@ -1792,11 +1891,14 @@ export {
 	SessionManager,
 	Settings,
 	applyExternalChange,
+	complete,
+	completeSimple,
 	createInteractiveDriver,
 	createMcpHostAccess,
 	flushOmpStores,
 	flushVfsWrites,
 	getDefaultHostBridge,
+	getHostDefaultStreamFn,
 	getVcsSnapshot,
 	getVfsBridgeConfig,
 	handleVfsResult,
@@ -1806,10 +1908,12 @@ export {
 	loadSkills,
 	mcpHostAccess,
 	modelRegistryShim,
+	piAiBarrelShim,
 	refreshVcsSnapshot,
 	resetVcsForTest,
 	resetVfsForTest,
 	setDefaultHostBridge,
+	setHostDefaultStreamFn,
 	setOmpStoreTransport,
 	setVcsBridge,
 	setVcsSyncFallback,
@@ -1821,11 +1925,14 @@ export {
 	settings,
 	shellReservedCommandNames,
 	statusLineHost,
+	stream,
+	streamSimple,
 	updateVcsSnapshot,
 	vcsShim,
 	vfsStore,
 	warmHighlighter,
 	type AgentsResult,
+	type HostDefaultStreamFn,
 	type HostProviderEntry,
 	type HostTransport,
 	type OmpVcsSnapshot,
