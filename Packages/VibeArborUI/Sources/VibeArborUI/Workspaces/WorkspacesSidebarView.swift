@@ -240,6 +240,7 @@ public struct WorkspacesSidebarView: View {
         }
         .onChange(of: cloneRequestTrigger) { _, newValue in
             guard newValue > 0, !isReadOnly else { return }
+            reloadCredentialsMetadata()
             isShowingCloneSheet = true
         }
         .onChange(of: newWorktreeRequestTrigger) { _, newValue in
@@ -251,6 +252,7 @@ public struct WorkspacesSidebarView: View {
                 accounts: accounts,
                 sshKeys: sshKeys,
                 forgeAccountStore: forgeAccountStore,
+                sshKeyManager: sshKeyManager,
                 githubClient: githubClient,
                 gitlabClient: gitlabClient
             ) { url, name, account, sshKey in
@@ -349,6 +351,7 @@ public struct WorkspacesSidebarView: View {
             .help("Refresh Projects & Worktrees")
 
             Button {
+                reloadCredentialsMetadata()
                 isShowingCloneSheet = true
             } label: {
                 Image(systemName: "folder.badge.plus")
@@ -419,6 +422,7 @@ public struct WorkspacesSidebarView: View {
                     Text("Clone a repository to manage worktrees and work with Oh My Pi.")
                 } actions: {
                     Button {
+                        reloadCredentialsMetadata()
                         isShowingCloneSheet = true
                     } label: {
                         Label("Clone Repository…", systemImage: "square.and.arrow.down")
@@ -545,11 +549,12 @@ public struct WorkspacesSidebarView: View {
             .disabled(isReadOnly)
 
             Button {
+                reloadCredentialsMetadata()
                 checkoutPRTarget = CheckoutPRSheetTarget(initialRepositoryPath: repo.path)
             } label: {
                 Label("Checkout PR as Worktree…", systemImage: "arrow.triangle.pull")
             }
-            .disabled(isReadOnly || accounts.isEmpty)
+            .disabled(isReadOnly)
 
             Divider()
 
@@ -641,6 +646,15 @@ public struct WorkspacesSidebarView: View {
         }
     }
 
+    private func reloadCredentialsMetadata() {
+        if let freshAccounts = try? forgeAccountStore.listAccounts() {
+            accounts = freshAccounts
+        }
+        if let freshKeys = try? sshKeyManager.listKeys() {
+            sshKeys = freshKeys
+        }
+    }
+
     public func refreshWorkspaces() async {
         isLoading = true
         defer { isLoading = false }
@@ -728,13 +742,14 @@ private struct WorkspaceSelectionRow: View {
 private struct CloneRepositorySheet: View {
     @Environment(\.dismiss) private var dismiss
 
-    let accounts: [ForgeAccount]
-    let sshKeys: [SSHKeyMetadata]
     let forgeAccountStore: ForgeAccountStore
+    let sshKeyManager: SSHKeyManager
     let githubClient: GitHubForgeClient
     let gitlabClient: GitLabForgeClient
     let onClone: @Sendable (String, String, ForgeAccount?, SSHKeyMetadata?) async throws -> Void
 
+    @State private var currentAccounts: [ForgeAccount]
+    @State private var currentSSHKeys: [SSHKeyMetadata]
     @State private var selectedAccountID: UUID?
     @State private var remoteRepos: [ForgeRepository] = []
     @State private var cloneURL = ""
@@ -745,6 +760,24 @@ private struct CloneRepositorySheet: View {
     @State private var isLoadingRemoteRepos = false
     @State private var isCloning = false
     @State private var errorText: String?
+
+    init(
+        accounts: [ForgeAccount],
+        sshKeys: [SSHKeyMetadata],
+        forgeAccountStore: ForgeAccountStore,
+        sshKeyManager: SSHKeyManager,
+        githubClient: GitHubForgeClient,
+        gitlabClient: GitLabForgeClient,
+        onClone: @escaping @Sendable (String, String, ForgeAccount?, SSHKeyMetadata?) async throws -> Void
+    ) {
+        self.forgeAccountStore = forgeAccountStore
+        self.sshKeyManager = sshKeyManager
+        self.githubClient = githubClient
+        self.gitlabClient = gitlabClient
+        self.onClone = onClone
+        self._currentAccounts = State(initialValue: accounts)
+        self._currentSSHKeys = State(initialValue: sshKeys)
+    }
 
     var body: some View {
         NavigationStack {
@@ -757,11 +790,11 @@ private struct CloneRepositorySheet: View {
                     }
                 }
 
-                if !accounts.isEmpty {
+                if !currentAccounts.isEmpty {
                     Section("Pick From Connected Forge") {
                         Picker("Account", selection: $selectedAccountID) {
                             Text("Manual URL").tag(UUID?.none)
-                            ForEach(accounts) { account in
+                            ForEach(currentAccounts) { account in
                                 Text("\(account.kind.rawValue): @\(account.username)").tag(Optional(account.id))
                             }
                         }
@@ -781,7 +814,7 @@ private struct CloneRepositorySheet: View {
                         Toggle("Prefer SSH Clone URL", isOn: $useSSH)
                             .onChange(of: useSSH) { _, prefersSSH in
                                 if prefersSSH, selectedSSHKeyID == nil {
-                                    selectedSSHKeyID = sshKeys.first?.id
+                                    selectedSSHKeyID = currentSSHKeys.first?.id
                                 }
                             }
 
@@ -817,7 +850,7 @@ private struct CloneRepositorySheet: View {
                                 lastAutoFilledName = inferred
                             }
                             if Self.isSSHCloneURL(newURL), selectedSSHKeyID == nil {
-                                selectedSSHKeyID = sshKeys.first?.id
+                                selectedSSHKeyID = currentSSHKeys.first?.id
                             }
                         }
                     TextField("Folder Name", text: $destinationName)
@@ -826,23 +859,39 @@ private struct CloneRepositorySheet: View {
                         .textInputAutocapitalization(.never)
                         #endif
 
-                    if !sshKeys.isEmpty {
+                    if !currentSSHKeys.isEmpty {
                         Picker("SSH Key (optional)", selection: $selectedSSHKeyID) {
                             Text("None").tag(UUID?.none)
-                            ForEach(sshKeys) { key in
+                            ForEach(currentSSHKeys) { key in
                                 Text("\(key.label) (\(key.algorithm.rawValue))").tag(Optional(key.id))
                             }
                         }
                     } else if Self.isSSHCloneURL(cloneURL) || useSSH {
-                        Text("No SSH key found. Generate one in Settings → SSH Keys and add the public key to GitHub/GitLab.")
+                        Text("No SSH key found. Generate one in Settings → Git & Forges → SSH Keys and add the public key to GitHub/GitLab.")
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
                 }
             }
             .onAppear {
+                if let freshAccounts = try? forgeAccountStore.listAccounts() {
+                    currentAccounts = freshAccounts
+                }
+                if let freshKeys = try? sshKeyManager.listKeys() {
+                    currentSSHKeys = freshKeys
+                }
+                if let selectedAccountID,
+                   !currentAccounts.contains(where: { $0.id == selectedAccountID })
+                {
+                    self.selectedAccountID = nil
+                }
+                if let selectedSSHKeyID,
+                   !currentSSHKeys.contains(where: { $0.id == selectedSSHKeyID })
+                {
+                    self.selectedSSHKeyID = nil
+                }
                 if (Self.isSSHCloneURL(cloneURL) || useSSH), selectedSSHKeyID == nil {
-                    selectedSSHKeyID = sshKeys.first?.id
+                    selectedSSHKeyID = currentSSHKeys.first?.id
                 }
             }
             .navigationTitle("Clone Repository")
@@ -881,11 +930,11 @@ private struct CloneRepositorySheet: View {
     }
 
     private var selectedAccount: ForgeAccount? {
-        accounts.first { $0.id == selectedAccountID }
+        currentAccounts.first { $0.id == selectedAccountID }
     }
 
     private var selectedSSHKey: SSHKeyMetadata? {
-        sshKeys.first { $0.id == selectedSSHKeyID }
+        currentSSHKeys.first { $0.id == selectedSSHKeyID }
     }
 
     private func loadRemoteRepositories(for account: ForgeAccount) async {
@@ -1394,12 +1443,12 @@ private struct CheckoutPRWorktreeSheet: View {
 
     let repositories: [WorkspaceRepositoryItem]
     let initialRepositoryPath: String?
-    let accounts: [ForgeAccount]
     let forgeAccountStore: ForgeAccountStore
     let githubClient: GitHubForgeClient
     let gitlabClient: GitLabForgeClient
     let onCheckout: @Sendable (String, ForgePullRequest, ForgeAccount?) async throws -> Void
 
+    @State private var currentAccounts: [ForgeAccount]
     @State private var selectedRepoPath = ""
     @State private var selectedAccountID: UUID?
     @State private var remoteRepoSlug = ""
@@ -1419,11 +1468,11 @@ private struct CheckoutPRWorktreeSheet: View {
     ) {
         self.repositories = repositories
         self.initialRepositoryPath = initialRepositoryPath
-        self.accounts = accounts
         self.forgeAccountStore = forgeAccountStore
         self.githubClient = githubClient
         self.gitlabClient = gitlabClient
         self.onCheckout = onCheckout
+        self._currentAccounts = State(initialValue: accounts)
     }
 
     var body: some View {
@@ -1442,9 +1491,15 @@ private struct CheckoutPRWorktreeSheet: View {
                         }
                     }
 
-                    Picker("Forge Account", selection: $selectedAccountID) {
-                        ForEach(accounts) { account in
-                            Text("\(account.kind.rawValue): @\(account.username)").tag(Optional(account.id))
+                    if currentAccounts.isEmpty {
+                        Text("No forge account configured. Add GitHub or GitLab in Settings → Git & Forges.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    } else {
+                        Picker("Forge Account", selection: $selectedAccountID) {
+                            ForEach(currentAccounts) { account in
+                                Text("\(account.kind.rawValue): @\(account.username)").tag(Optional(account.id))
+                            }
                         }
                     }
 
@@ -1488,6 +1543,9 @@ private struct CheckoutPRWorktreeSheet: View {
             }
             .navigationTitle("Checkout PR as Worktree")
             .onAppear {
+                if let freshAccounts = try? forgeAccountStore.listAccounts() {
+                    currentAccounts = freshAccounts
+                }
                 if selectedRepoPath.isEmpty {
                     if let initialRepositoryPath,
                        repositories.contains(where: { $0.path == initialRepositoryPath })
@@ -1497,8 +1555,13 @@ private struct CheckoutPRWorktreeSheet: View {
                         selectedRepoPath = repositories.first?.path ?? ""
                     }
                 }
+                if let selectedAccountID,
+                   !currentAccounts.contains(where: { $0.id == selectedAccountID })
+                {
+                    self.selectedAccountID = nil
+                }
                 if selectedAccountID == nil {
-                    selectedAccountID = accounts.first?.id
+                    selectedAccountID = currentAccounts.first?.id
                 }
             }
             .toolbar {
@@ -1510,7 +1573,7 @@ private struct CheckoutPRWorktreeSheet: View {
     }
 
     private var selectedAccount: ForgeAccount? {
-        accounts.first { $0.id == selectedAccountID }
+        currentAccounts.first { $0.id == selectedAccountID }
     }
 
     private func loadPullRequests() async {
