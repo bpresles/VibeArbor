@@ -413,6 +413,7 @@ struct RootIDEView: View {
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
             case .background:
+                keychainStore.lockBiometricSession()
                 bunWorkerHost.setDevServerWatcherPaused(true)
                 backgroundRunGuardian.handleSceneDidEnterBackground()
                 #if os(iOS)
@@ -460,6 +461,13 @@ struct RootIDEView: View {
         .onChange(of: entitlementGate.status) { _, _ in
             scheduleEntitlementExpiryRefresh()
         }
+        #if os(iOS)
+        .onReceive(
+            NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)
+        ) { _ in
+            keychainStore.lockBiometricSession()
+        }
+        #endif
         .onDisappear {
             entitlementExpiryTask?.cancel()
             entitlementExpiryTask = nil
@@ -2112,14 +2120,14 @@ struct RootIDEView: View {
                 let openRouterProviders = self.llmProviders.filter { $0.kind == .openRouter }
                 if let selectedID = self.selectedProviderID,
                    let selected = openRouterProviders.first(where: { $0.id == selectedID }),
-                   let key = try? llmProviderStore.loadAPIKey(for: selected)?
+                   let key = try? llmProviderStore.loadAPIKeyNonInteractive(for: selected)?
                        .trimmingCharacters(in: .whitespacesAndNewlines),
                    !key.isEmpty
                 {
                     return key
                 }
                 for provider in openRouterProviders {
-                    if let key = try? llmProviderStore.loadAPIKey(for: provider)?
+                    if let key = try? llmProviderStore.loadAPIKeyNonInteractive(for: provider)?
                         .trimmingCharacters(in: .whitespacesAndNewlines),
                        !key.isEmpty
                     {

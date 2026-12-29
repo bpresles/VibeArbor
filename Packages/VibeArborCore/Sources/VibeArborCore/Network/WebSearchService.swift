@@ -214,7 +214,10 @@ public final class WebSearchConfigStore: @unchecked Sendable {
     }
 
     public func hasConfiguredKey(for kind: WebSearchProviderKind) -> Bool {
-        (try? loadAPIKey(for: kind)) != nil
+        let tag = (try? lock.withLock {
+            try loadMetadataUnlocked().providers.first(where: { $0.kind == kind })?.keychainRef
+        }) ?? Self.keychainRef(for: kind)
+        return (try? keychain.listTags(prefix: tag))?.contains(tag) ?? false
     }
 
     /// Resolves the provider kind that would handle an incoming search request (useful for policy scoping).
@@ -222,8 +225,26 @@ public final class WebSearchConfigStore: @unchecked Sendable {
         if let requested {
             return requested
         }
-        if let resolved = try? resolveProviderAndKey(requested: nil) {
-            return resolved.kind
+        if let metadata = try? lock.withLock({ try loadMetadataUnlocked() }) {
+            if let preferred = metadata.defaultProvider {
+                let preferredConfig = metadata.providers.first(where: { $0.kind == preferred })
+                if preferredConfig?.enabled ?? true, hasConfiguredKey(for: preferred) {
+                    return preferred
+                }
+            }
+            for config in metadata.providers where config.enabled {
+                if hasConfiguredKey(for: config.kind) {
+                    return config.kind
+                }
+            }
+            for kind in WebSearchProviderKind.allCases {
+                if let config = metadata.providers.first(where: { $0.kind == kind }), !config.enabled {
+                    continue
+                }
+                if hasConfiguredKey(for: kind) {
+                    return kind
+                }
+            }
         }
         return try? preferredProvider()
     }

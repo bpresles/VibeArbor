@@ -21,6 +21,8 @@ public extension KeychainStoring {
     func getDataNonInteractive(forTag tag: String) throws -> Data? {
         try getData(forTag: tag)
     }
+
+    func lockBiometricSession() {}
 }
 
 public enum KeychainStoreError: Error, LocalizedError, Sendable, Equatable {
@@ -118,15 +120,136 @@ public final class InMemoryKeychainStore: KeychainStoring, @unchecked Sendable {
     }
 }
 
+/// Thread-safe, single-flight in-memory foreground session cache for unlocked Keychain items.
+/// Zeroes buffered secret bytes on expiration, tag invalidation, and `lockAll()`.
+public final class KeychainSessionCache: @unchecked Sendable {
+    public let ttl: TimeInterval
+    private let nowProvider: @Sendable () -> Date
+    private let stateLock = NSLock()
+
+    private var entries: [String: (data: Data, unlockedAt: Date)] = [:]
+    private var tagLocks: [String: NSLock] = [:]
+    private var generation: UInt64 = 0
+    private var tagGenerations: [String: UInt64] = [:]
+
+    public init(
+        ttl: TimeInterval = 15 * 60,
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.ttl = max(0, ttl)
+        self.nowProvider = nowProvider
+    }
+
+    public func cachedData(forTag tag: String) -> Data? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return cachedDataUnlocked(forTag: tag, now: nowProvider())
+    }
+
+    public func getOrLoad(forTag tag: String, loader: () throws -> Data?) throws -> Data? {
+        if let cached = cachedData(forTag: tag) {
+            return cached
+        }
+
+        let perTagLock = tagLock(for: tag)
+        perTagLock.lock()
+        defer { perTagLock.unlock() }
+
+        if let cached = cachedData(forTag: tag) {
+            return cached
+        }
+
+        let (startGlobalGen, startTagGen): (UInt64, UInt64) = stateLock.withLock {
+            (generation, tagGenerations[tag] ?? 0)
+        }
+
+        guard let loaded = try loader() else {
+            return nil
+        }
+
+        stateLock.lock()
+        if generation == startGlobalGen && (tagGenerations[tag] ?? 0) == startTagGen {
+            if var previous = entries.removeValue(forKey: tag) {
+                zeroAndClear(&previous.data)
+            }
+            entries[tag] = (data: loaded, unlockedAt: nowProvider())
+        }
+        stateLock.unlock()
+
+        return loaded
+    }
+
+    public func invalidate(tag: String) {
+        stateLock.lock()
+        tagGenerations[tag, default: 0] &+= 1
+        if var entry = entries.removeValue(forKey: tag) {
+            zeroAndClear(&entry.data)
+        }
+        stateLock.unlock()
+    }
+
+    public func lockAll() {
+        stateLock.lock()
+        generation &+= 1
+        let keys = Array(entries.keys)
+        for key in keys {
+            if var entry = entries.removeValue(forKey: key) {
+                zeroAndClear(&entry.data)
+            }
+        }
+        entries.removeAll()
+        stateLock.unlock()
+    }
+
+    private func cachedDataUnlocked(forTag tag: String, now: Date) -> Data? {
+        guard var entry = entries[tag] else {
+            return nil
+        }
+        if now.timeIntervalSince(entry.unlockedAt) < ttl {
+            return entry.data
+        }
+        entries.removeValue(forKey: tag)
+        zeroAndClear(&entry.data)
+        return nil
+    }
+
+    private func tagLock(for tag: String) -> NSLock {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if let existing = tagLocks[tag] {
+            return existing
+        }
+        let created = NSLock()
+        tagLocks[tag] = created
+        return created
+    }
+
+    private func zeroAndClear(_ data: inout Data) {
+        if !data.isEmpty {
+            data.resetBytes(in: 0..<data.count)
+        }
+        data = Data()
+    }
+}
+
 /// Apple Keychain wrapper strictly enforcing device-only storage (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`)
 /// and prohibiting iCloud Keychain synchronization (`kSecAttrSynchronizable = kCFBooleanFalse`).
 public final class SecurityKeychainStore: KeychainStoring, @unchecked Sendable {
     public static let defaultService = "app.vibearbor.ios.vault"
 
     public let service: String
+    private let sessionCache: KeychainSessionCache
 
-    public init(service: String = SecurityKeychainStore.defaultService) {
+    public init(
+        service: String = SecurityKeychainStore.defaultService,
+        sessionTTL: TimeInterval = 15 * 60
+    ) {
         self.service = service
+        self.sessionCache = KeychainSessionCache(ttl: sessionTTL)
+    }
+
+    public func lockBiometricSession() {
+        sessionCache.lockAll()
     }
 
     public func setData(_ data: Data, forTag tag: String, requireBiometrics: Bool) throws {
@@ -147,6 +270,8 @@ public final class SecurityKeychainStore: KeychainStoring, @unchecked Sendable {
             protectionAttributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         }
 
+        sessionCache.invalidate(tag: tag)
+
         let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -154,19 +279,12 @@ public final class SecurityKeychainStore: KeychainStoring, @unchecked Sendable {
             kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
         ]
 
-        var updateAttributes = protectionAttributes
-        updateAttributes[kSecValueData as String] = data
-
-        let updateStatus = SecItemUpdate(baseQuery as CFDictionary, updateAttributes as CFDictionary)
-        if updateStatus == errSecSuccess {
-            return
+        let deleteStatus = SecItemDelete(baseQuery as CFDictionary)
+        guard deleteStatus == errSecSuccess || deleteStatus == errSecItemNotFound else {
+            throw KeychainStoreError.unhandledStatus(deleteStatus)
         }
 
-        guard updateStatus == errSecItemNotFound else {
-            throw KeychainStoreError.unhandledStatus(updateStatus)
-        }
-
-        var addAttributes = baseQuery.merging(updateAttributes) { _, new in new }
+        var addAttributes = baseQuery.merging(protectionAttributes) { _, new in new }
         addAttributes[kSecValueData as String] = data
         let addStatus = SecItemAdd(addAttributes as CFDictionary, nil)
         guard addStatus == errSecSuccess else {
@@ -178,12 +296,23 @@ public final class SecurityKeychainStore: KeychainStoring, @unchecked Sendable {
     }
 
     public func getData(forTag tag: String) throws -> Data? {
-        try copyData(forTag: tag, allowInteraction: true)
+        guard !tag.isEmpty else {
+            throw KeychainStoreError.invalidTag
+        }
+        return try sessionCache.getOrLoad(forTag: tag) {
+            try copyData(forTag: tag, allowInteraction: true)
+        }
     }
 
     /// Reads an item without prompting for Face ID / Touch ID; returns `nil` when user interaction is required.
     public func getDataNonInteractive(forTag tag: String) throws -> Data? {
-        try copyData(forTag: tag, allowInteraction: false)
+        guard !tag.isEmpty else {
+            throw KeychainStoreError.invalidTag
+        }
+        if let cached = sessionCache.cachedData(forTag: tag) {
+            return cached
+        }
+        return try copyData(forTag: tag, allowInteraction: false)
     }
 
     private func copyData(forTag tag: String, allowInteraction: Bool) throws -> Data? {
@@ -229,6 +358,8 @@ public final class SecurityKeychainStore: KeychainStoring, @unchecked Sendable {
         guard !tag.isEmpty else {
             throw KeychainStoreError.invalidTag
         }
+
+        sessionCache.invalidate(tag: tag)
 
         #if canImport(Security)
         let query: [String: Any] = [
