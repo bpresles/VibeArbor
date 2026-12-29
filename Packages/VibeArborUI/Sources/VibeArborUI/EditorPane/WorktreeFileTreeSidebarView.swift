@@ -20,6 +20,7 @@ public struct WorktreeFileTreeSidebarView: View {
     private let onRenameItem: (_ path: String, _ newName: String) -> Void
     private let onMoveItem: (_ sourcePath: String, _ destinationDirectoryPath: String) -> Void
     private let onDeleteItem: (_ path: String) -> Void
+    private let onWorkspaceSearch: (() -> Void)?
 
     @State private var filterQuery: String = ""
     @State private var targetedDropDirectoryPath: String?
@@ -49,7 +50,8 @@ public struct WorktreeFileTreeSidebarView: View {
         onCreateFolder: @escaping (_ name: String, _ directoryPath: String?) -> Void,
         onRenameItem: @escaping (_ path: String, _ newName: String) -> Void,
         onMoveItem: @escaping (_ sourcePath: String, _ destinationDirectoryPath: String) -> Void,
-        onDeleteItem: @escaping (_ path: String) -> Void
+        onDeleteItem: @escaping (_ path: String) -> Void,
+        onWorkspaceSearch: (() -> Void)? = nil
     ) {
         self.worktreePath = worktreePath
         self.nodes = nodes
@@ -64,6 +66,7 @@ public struct WorktreeFileTreeSidebarView: View {
         self.onRenameItem = onRenameItem
         self.onMoveItem = onMoveItem
         self.onDeleteItem = onDeleteItem
+        self.onWorkspaceSearch = onWorkspaceSearch
     }
 
     private var flattenedRows: [FlattenedFileTreeRow] {
@@ -213,13 +216,24 @@ public struct WorktreeFileTreeSidebarView: View {
                     .fill(Color(.tertiarySystemBackground))
             )
 
-            HStack(spacing: 4) {
+            HStack(spacing: 2) {
                 Text("FILES")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
+
+                if let onWorkspaceSearch {
+                    headerIconButton(
+                        systemName: "magnifyingglass",
+                        accessibilityLabel: "Search Across Workspace",
+                        helpText: "Search Across Workspace (⇧⌘F)",
+                        disabled: false
+                    ) {
+                        onWorkspaceSearch()
+                    }
+                }
 
                 headerIconButton(
                     systemName: "doc.badge.plus",

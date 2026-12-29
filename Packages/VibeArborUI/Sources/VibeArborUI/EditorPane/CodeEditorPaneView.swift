@@ -9,10 +9,17 @@ import VibeArborCore
 /// live syntax highlighting, worktree file browser, multi-tab management, completions,
 /// global workspace search, and TypeScript/JS/JSON diagnostics.
 public struct CodeEditorPaneView: View {
+    private static let statusBannerAutoDismissDelay: Duration = .seconds(10)
+
     private enum MarkdownViewMode: String, CaseIterable {
         case code
         case split
         case preview
+    }
+
+    private enum FindBarField: Hashable {
+        case find
+        case replace
     }
 
     @Environment(\.colorScheme) private var colorScheme
@@ -20,10 +27,12 @@ public struct CodeEditorPaneView: View {
     private let initialFilePath: String?
     private let isReadOnly: Bool
     private let fontSize: CGFloat
+    private let isFocused: Bool
     private let diagnosticsService: TypeScriptDiagnosticsService
     private let gitStatusProvider: (@Sendable () -> [String: WorktreeGitBadge])?
     private let onWorkspaceFilesMutated: (@MainActor (_ paths: [String]) async -> Void)?
     private let onSaveFile: (@MainActor (_ filePath: String, _ content: String) async throws -> Void)?
+    private let onRequestFocus: (@MainActor () -> Void)?
 
     @State private var tabs: [EditorTabModel] = []
     @State private var activeTabID: UUID?
@@ -47,13 +56,27 @@ public struct CodeEditorPaneView: View {
 
     @State private var searchQuery: String = ""
     @State private var searchResults: [WorkspaceSearchMatch] = []
+    @State private var showFindBar: Bool = false
+    @State private var showReplaceRow: Bool = false
+    @State private var findQuery: String = ""
+    @State private var replaceQuery: String = ""
+    @State private var findCaseSensitive: Bool = false
+    @State private var findMatches: [EditorTextRange] = []
+    @State private var activeFindMatchIndex: Int?
+    @FocusState private var focusedFindField: FindBarField?
+
     @State private var statusMessage: String?
     @State private var errorMessage: String?
+    @State private var isSaving: Bool = false
 
     @State private var jumpRequest: EditorJumpRequest?
     @State private var completionInsertRequest: EditorCompletionInsertRequest?
+    @State private var findSelectionRequest: EditorRangeSelectionRequest?
+    @State private var findReplaceRequest: EditorRangeReplaceRequest?
     @State private var diagnosticsTask: Task<Void, Never>?
     @State private var completionTask: Task<Void, Never>?
+    @State private var statusDismissTask: Task<Void, Never>?
+    @State private var statusBannerVersion: Int = 0
     @State private var completionVersion: Int = 0
 
     public init(
@@ -61,19 +84,23 @@ public struct CodeEditorPaneView: View {
         initialFilePath: String? = nil,
         isReadOnly: Bool = false,
         fontSize: CGFloat = 13.5,
+        isFocused: Bool = true,
         diagnosticsService: TypeScriptDiagnosticsService = TypeScriptDiagnosticsService(),
         gitStatusProvider: (@Sendable () -> [String: WorktreeGitBadge])? = nil,
         onWorkspaceFilesMutated: (@MainActor (_ paths: [String]) async -> Void)? = nil,
-        onSaveFile: (@MainActor (_ filePath: String, _ content: String) async throws -> Void)? = nil
+        onSaveFile: (@MainActor (_ filePath: String, _ content: String) async throws -> Void)? = nil,
+        onRequestFocus: (@MainActor () -> Void)? = nil
     ) {
         self.worktreePath = worktreePath
         self.initialFilePath = initialFilePath
         self.isReadOnly = isReadOnly
         self.fontSize = fontSize
+        self.isFocused = isFocused
         self.diagnosticsService = diagnosticsService
         self.gitStatusProvider = gitStatusProvider
         self.onWorkspaceFilesMutated = onWorkspaceFilesMutated
         self.onSaveFile = onSaveFile
+        self.onRequestFocus = onRequestFocus
     }
 
     public var body: some View {
@@ -93,7 +120,7 @@ public struct CodeEditorPaneView: View {
                 Divider()
             } else if let statusMessage {
                 bannerRow(text: statusMessage, tint: .green, icon: "checkmark.circle.fill") {
-                    self.statusMessage = nil
+                    dismissStatusMessage()
                 }
                 Divider()
             }
@@ -127,14 +154,24 @@ public struct CodeEditorPaneView: View {
                         },
                         onDeleteItem: { path in
                             handleDeleteItem(atPath: path)
+                        },
+                        onWorkspaceSearch: {
+                            showGlobalSearchSheet = true
                         }
                     )
                     .frame(width: 240)
                     Divider()
                 }
 
-                editorBody
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 0) {
+                    if showFindBar && activeTab != nil {
+                        findReplaceBar
+                        Divider()
+                    }
+                    editorBody
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
             if showDiagnosticsPanel && !diagnostics.isEmpty {
@@ -143,6 +180,9 @@ public struct CodeEditorPaneView: View {
             }
         }
         .background(Color(.systemBackground))
+        .background {
+            editorKeyboardShortcutsView
+        }
         .onAppear {
             refreshWorkspaceFiles()
             if tabs.isEmpty, let initialFilePath {
@@ -158,11 +198,38 @@ public struct CodeEditorPaneView: View {
         .onChange(of: isReadOnly) { _, newValue in
             if newValue {
                 dismissCompletions()
+                showReplaceRow = false
+            }
+        }
+        .onChange(of: isFocused) { _, newValue in
+            if !newValue {
+                focusedFindField = nil
+                dismissCompletions()
+            }
+        }
+        .onChange(of: showGlobalSearchSheet) { _, isPresented in
+            if isPresented {
+                focusedFindField = nil
+                dismissCompletions()
+            }
+        }
+        .onChange(of: findQuery) { _, _ in
+            recomputeFindMatches(selectNearest: true)
+        }
+        .onChange(of: findCaseSensitive) { _, _ in
+            recomputeFindMatches(selectNearest: true)
+        }
+        .onChange(of: activeTabID) { _, _ in
+            if activeTab == nil {
+                closeFindBar()
+            } else if showFindBar {
+                recomputeFindMatches(selectNearest: true)
             }
         }
         .onDisappear {
             diagnosticsTask?.cancel()
             completionTask?.cancel()
+            statusDismissTask?.cancel()
         }
         .sheet(isPresented: $showGlobalSearchSheet) {
             globalSearchSheet
@@ -188,6 +255,9 @@ public struct CodeEditorPaneView: View {
                 let nextVersion = (bufferVersions[tab.id] ?? 0) + 1
                 bufferVersions[tab.id] = nextVersion
                 markTabDirty(tab.id, isDirty: true)
+                if showFindBar {
+                    recomputeFindMatches(selectNearest: false)
+                }
                 scheduleDiagnostics(
                     for: tab.id,
                     filePath: tab.filePath,
@@ -214,7 +284,7 @@ public struct CodeEditorPaneView: View {
             if warningCount > 0 { return .orange }
             return .secondary
         }()
-        let canSave = !isReadOnly && activeTab?.isDirty == true
+        let canSave = !isReadOnly && !isSaving && activeTab?.isDirty == true
 
         return HStack(spacing: 6) {
             PaneIconButton(
@@ -292,10 +362,12 @@ public struct CodeEditorPaneView: View {
 
             PaneIconButton(
                 systemImage: "magnifyingglass",
-                accessibilityLabel: "Workspace Search",
-                help: "Search Across Workspace"
+                variant: showFindBar ? .active : .standard,
+                isDisabled: activeTab == nil,
+                accessibilityLabel: "Find in File",
+                help: "Find & Replace in File (⌘F)"
             ) {
-                showGlobalSearchSheet = true
+                toggleFindBar(showReplace: false)
             }
 
             PaneIconBadgeButton(
@@ -313,11 +385,12 @@ public struct CodeEditorPaneView: View {
             PaneIconButton(
                 systemImage: "square.and.arrow.down",
                 variant: canSave ? .prominent : .standard,
+                isBusy: isSaving,
                 isDisabled: !canSave,
                 accessibilityLabel: "Save File",
                 help: "Save File (⌘S)"
             ) {
-                Task { await saveActiveTab() }
+                triggerSaveActiveTab()
             }
         }
         .padding(.horizontal, 10)
@@ -429,8 +502,296 @@ public struct CodeEditorPaneView: View {
         }
     }
 
+    private var findReplaceBar: some View {
+        let canReplace = !isReadOnly && !findQuery.isEmpty && !findMatches.isEmpty
+        let matchCountLabel: String = {
+            if findQuery.isEmpty { return "" }
+            if findMatches.isEmpty { return "0/0" }
+            let displayIndex = (activeFindMatchIndex ?? 0) + 1
+            return "\(displayIndex)/\(findMatches.count)"
+        }()
+
+        return VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Button {
+                    showReplaceRow.toggle()
+                    if showReplaceRow {
+                        focusedFindField = .replace
+                    }
+                } label: {
+                    Image(systemName: showReplaceRow ? "chevron.down" : "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isReadOnly ? Color.secondary.opacity(0.4) : Color.secondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isReadOnly)
+                .accessibilityLabel(showReplaceRow ? "Hide Replace" : "Show Replace")
+                .help(showReplaceRow ? "Hide Replace" : "Show Replace (⌥⌘F)")
+
+                HStack(spacing: 4) {
+                    TextField("Find in file…", text: $findQuery)
+                        .font(.caption.monospaced())
+                        .textFieldStyle(.plain)
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .focused($focusedFindField, equals: .find)
+                        .onSubmit {
+                            stepFindMatch(direction: .next)
+                        }
+                    if !findQuery.isEmpty {
+                        Button {
+                            findQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear Find Query")
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color(.tertiarySystemBackground))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Color(.separator).opacity(0.5), lineWidth: 0.5)
+                )
+
+                Button {
+                    findCaseSensitive.toggle()
+                } label: {
+                    Text("Aa")
+                        .font(.caption.weight(.semibold).monospaced())
+                        .foregroundStyle(findCaseSensitive ? Color.accentColor : Color.secondary)
+                        .frame(width: 30, height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(findCaseSensitive ? Color.accentColor.opacity(0.18) : Color(.tertiarySystemFill))
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Match Case")
+                .help("Match Case")
+
+                if !matchCountLabel.isEmpty {
+                    Text(matchCountLabel)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(findMatches.isEmpty ? Color.red : Color.secondary)
+                        .frame(minWidth: 36, alignment: .trailing)
+                }
+
+                PaneIconButton(
+                    systemImage: "chevron.up",
+                    size: 30,
+                    isDisabled: findMatches.isEmpty,
+                    accessibilityLabel: "Previous Match",
+                    help: "Previous Match (⇧⌘G)"
+                ) {
+                    stepFindMatch(direction: .previous)
+                }
+
+                PaneIconButton(
+                    systemImage: "chevron.down",
+                    size: 30,
+                    isDisabled: findMatches.isEmpty,
+                    accessibilityLabel: "Next Match",
+                    help: "Next Match (⌘G)"
+                ) {
+                    stepFindMatch(direction: .next)
+                }
+
+                PaneIconButton(
+                    systemImage: "xmark",
+                    size: 30,
+                    accessibilityLabel: "Close Find",
+                    help: "Close Find (Esc)"
+                ) {
+                    closeFindBar()
+                }
+            }
+
+            if showReplaceRow && !isReadOnly {
+                HStack(spacing: 6) {
+                    Spacer()
+                        .frame(width: 28)
+
+                    HStack(spacing: 4) {
+                        TextField("Replace with…", text: $replaceQuery)
+                            .font(.caption.monospaced())
+                            .textFieldStyle(.plain)
+                            .autocorrectionDisabled()
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            #endif
+                            .focused($focusedFindField, equals: .replace)
+                            .onSubmit {
+                                replaceCurrentMatch(direction: .next)
+                            }
+                        if !replaceQuery.isEmpty {
+                            Button {
+                                replaceQuery = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Clear Replace Query")
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color(.tertiarySystemBackground))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color(.separator).opacity(0.5), lineWidth: 0.5)
+                    )
+
+                    replaceActionPill(
+                        leadingIcon: "chevron.up",
+                        title: "Replace",
+                        trailingIcon: nil,
+                        isDisabled: !canReplace,
+                        accessibilityLabel: "Replace and Previous",
+                        help: "Replace & Previous"
+                    ) {
+                        replaceCurrentMatch(direction: .previous)
+                    }
+
+                    replaceActionPill(
+                        leadingIcon: nil,
+                        title: "Replace",
+                        trailingIcon: "chevron.down",
+                        isDisabled: !canReplace,
+                        accessibilityLabel: "Replace and Next",
+                        help: "Replace & Next"
+                    ) {
+                        replaceCurrentMatch(direction: .next)
+                    }
+
+                    replaceActionPill(
+                        leadingIcon: nil,
+                        title: "Replace All",
+                        trailingIcon: nil,
+                        isDisabled: !canReplace,
+                        accessibilityLabel: "Replace All",
+                        help: "Replace All"
+                    ) {
+                        replaceAllMatches()
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color(.secondarySystemBackground))
+    }
+
+    private func replaceActionPill(
+        leadingIcon: String?,
+        title: String,
+        trailingIcon: String?,
+        isDisabled: Bool,
+        accessibilityLabel: String,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if let leadingIcon {
+                    Image(systemName: leadingIcon)
+                        .font(.caption2.weight(.semibold))
+                }
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                if let trailingIcon {
+                    Image(systemName: trailingIcon)
+                        .font(.caption2.weight(.semibold))
+                }
+            }
+            .foregroundStyle(isDisabled ? Color.secondary.opacity(0.5) : Color.primary)
+            .padding(.horizontal, 8)
+            .frame(height: 30)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color(.tertiarySystemFill))
+            )
+            .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .accessibilityLabel(accessibilityLabel)
+        .help(help)
+    }
+
+    private var editorKeyboardShortcutsView: some View {
+        ZStack {
+            Button("Save File") {
+                triggerSaveActiveTab()
+            }
+            .keyboardShortcut("s", modifiers: .command)
+            .disabled(!isFocused || isReadOnly || activeTab == nil || showGlobalSearchSheet)
+
+            Button("Find in File") {
+                openFindBar(showReplace: false, prefillQuery: nil)
+            }
+            .keyboardShortcut("f", modifiers: .command)
+            .disabled(!isFocused || activeTab == nil || showGlobalSearchSheet)
+
+            Button("Find & Replace") {
+                openFindBar(showReplace: true, prefillQuery: nil)
+            }
+            .keyboardShortcut("f", modifiers: [.command, .option])
+            .disabled(!isFocused || isReadOnly || activeTab == nil || showGlobalSearchSheet)
+
+            Button("Search Across Workspace") {
+                showGlobalSearchSheet = true
+            }
+            .keyboardShortcut("f", modifiers: [.command, .shift])
+            .disabled(!isFocused || showGlobalSearchSheet)
+
+            Button("Find Next") {
+                stepFindMatch(direction: .next)
+            }
+            .keyboardShortcut("g", modifiers: .command)
+            .disabled(!isFocused || !showFindBar || findMatches.isEmpty || showGlobalSearchSheet)
+
+            Button("Find Previous") {
+                stepFindMatch(direction: .previous)
+            }
+            .keyboardShortcut("g", modifiers: [.command, .shift])
+            .disabled(!isFocused || !showFindBar || findMatches.isEmpty || showGlobalSearchSheet)
+
+            Button("Close Find") {
+                closeFindBar()
+            }
+            .keyboardShortcut(.escape, modifiers: [])
+            .disabled(!isFocused || !showFindBar || showGlobalSearchSheet)
+        }
+        .opacity(0)
+        .frame(width: 0, height: 0)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
     private func codeEditorCanvas(for tab: EditorTabModel) -> some View {
         let isPopupVisible = !isReadOnly && !completions.isEmpty
+        let isPaneFocused = isFocused && !showGlobalSearchSheet
+        let activeHighlight: EditorTextRange? = showFindBar
+            ? activeFindMatchIndex.flatMap { findMatches.indices.contains($0) ? findMatches[$0] : nil }
+            : nil
         return NativeCodeTextViewRepresentable(
             text: activeContentBinding,
             activeTabID: tab.id,
@@ -438,9 +799,15 @@ public struct CodeEditorPaneView: View {
             isReadOnly: isReadOnly,
             fontSize: fontSize,
             colorScheme: colorScheme,
+            isPaneFocused: isPaneFocused,
             isCompletionPopupVisible: isPopupVisible,
+            isFindBarVisible: showFindBar,
+            findHighlights: showFindBar ? findMatches : [],
+            activeFindHighlight: activeHighlight,
             jumpRequest: $jumpRequest,
             completionInsertRequest: $completionInsertRequest,
+            findSelectionRequest: $findSelectionRequest,
+            findReplaceRequest: $findReplaceRequest,
             onCursorContextChanged: { line, cursorUTF16Offset, caretRect, isTypingEdit in
                 updateCursorLine(tab.id, line: line)
                 currentCursorUTF16Offset = cursorUTF16Offset
@@ -457,6 +824,25 @@ public struct CodeEditorPaneView: View {
             },
             onCompletionKeyAction: { action in
                 handleCompletionKeyAction(action, for: tab)
+            },
+            onSaveRequested: {
+                guard isFocused && !showGlobalSearchSheet else { return }
+                triggerSaveActiveTab()
+            },
+            onFindRequested: { showReplace, prefillQuery in
+                guard isFocused && !showGlobalSearchSheet else { return }
+                openFindBar(showReplace: showReplace, prefillQuery: prefillQuery)
+            },
+            onWorkspaceSearchRequested: {
+                guard isFocused && !showGlobalSearchSheet else { return }
+                showGlobalSearchSheet = true
+            },
+            onFindStepRequested: { direction in
+                guard isFocused && !showGlobalSearchSheet else { return }
+                stepFindMatch(direction: direction)
+            },
+            onEditorFocus: {
+                onRequestFocus?()
             },
             onEditorBlur: {
                 dismissCompletions()
@@ -855,10 +1241,11 @@ public struct CodeEditorPaneView: View {
                 )
             )
             openFile(atPath: newPath)
-            statusMessage = "Created \(URL(fileURLWithPath: newPath).lastPathComponent)"
+            errorMessage = nil
+            showStatusMessage("Created \(URL(fileURLWithPath: newPath).lastPathComponent)")
             notifyFilesMutated([newPath])
         } catch {
-            errorMessage = error.localizedDescription
+            showErrorMessage(error.localizedDescription)
         }
     }
 
@@ -881,10 +1268,10 @@ public struct CodeEditorPaneView: View {
             expandedDirectoryPaths.insert(newPath)
             selectedDirectoryPath = newPath
             errorMessage = nil
-            statusMessage = "Created folder \(URL(fileURLWithPath: newPath).lastPathComponent)"
+            showStatusMessage("Created folder \(URL(fileURLWithPath: newPath).lastPathComponent)")
             notifyFilesMutated([newPath])
         } catch {
-            errorMessage = error.localizedDescription
+            showErrorMessage(error.localizedDescription)
         }
     }
 
@@ -907,10 +1294,10 @@ public struct CodeEditorPaneView: View {
                 )
             )
             errorMessage = nil
-            statusMessage = "Renamed to \(URL(fileURLWithPath: newPath).lastPathComponent)"
+            showStatusMessage("Renamed to \(URL(fileURLWithPath: newPath).lastPathComponent)")
             notifyFilesMutated([rawPath, newPath])
         } catch {
-            errorMessage = error.localizedDescription
+            showErrorMessage(error.localizedDescription)
         }
     }
 
@@ -936,10 +1323,10 @@ public struct CodeEditorPaneView: View {
                 expandedDirectoryPaths.insert(safeDest)
             }
             errorMessage = nil
-            statusMessage = "Moved \(URL(fileURLWithPath: newPath).lastPathComponent)"
+            showStatusMessage("Moved \(URL(fileURLWithPath: newPath).lastPathComponent)")
             notifyFilesMutated([rawSource, newPath])
         } catch {
-            errorMessage = error.localizedDescription
+            showErrorMessage(error.localizedDescription)
         }
     }
 
@@ -963,10 +1350,10 @@ public struct CodeEditorPaneView: View {
             }
             refreshWorkspaceFiles()
             errorMessage = nil
-            statusMessage = "Deleted \(URL(fileURLWithPath: rawPath).lastPathComponent)"
+            showStatusMessage("Deleted \(URL(fileURLWithPath: rawPath).lastPathComponent)")
             notifyFilesMutated([rawPath])
         } catch {
-            errorMessage = error.localizedDescription
+            showErrorMessage(error.localizedDescription)
         }
     }
 
@@ -1011,7 +1398,7 @@ public struct CodeEditorPaneView: View {
 
     private func openFile(atPath rawPath: String, jumpToLine: Int? = nil) {
         guard let safePath = WorktreeFileTreeEngine.resolveSafePath(rawPath, insideRoot: worktreePath) else {
-            errorMessage = "Blocked opening file outside worktree sandbox: \(rawPath)"
+            showErrorMessage("Blocked opening file outside worktree sandbox: \(rawPath)")
             return
         }
 
@@ -1032,7 +1419,7 @@ public struct CodeEditorPaneView: View {
         }
 
         guard let content = try? String(contentsOfFile: safePath, encoding: .utf8) else {
-            errorMessage = "Unable to read UTF-8 file: \(relativeDisplayPath(for: safePath))"
+            showErrorMessage("Unable to read UTF-8 file: \(relativeDisplayPath(for: safePath))")
             return
         }
 
@@ -1104,12 +1491,50 @@ public struct CodeEditorPaneView: View {
         )
     }
 
+    private func showStatusMessage(_ message: String) {
+        statusDismissTask?.cancel()
+        statusBannerVersion &+= 1
+        let version = statusBannerVersion
+        statusMessage = message
+        statusDismissTask = Task {
+            try? await Task.sleep(for: Self.statusBannerAutoDismissDelay)
+            guard !Task.isCancelled, statusBannerVersion == version else { return }
+            withAnimation(.easeOut(duration: 0.2)) {
+                statusMessage = nil
+            }
+            statusDismissTask = nil
+        }
+    }
+
+    private func dismissStatusMessage() {
+        statusDismissTask?.cancel()
+        statusDismissTask = nil
+        statusBannerVersion &+= 1
+        statusMessage = nil
+    }
+
+    private func showErrorMessage(_ message: String) {
+        dismissStatusMessage()
+        errorMessage = message
+    }
+
+    private func triggerSaveActiveTab() {
+        guard !isReadOnly, !isSaving, activeTab != nil else { return }
+        dismissCompletions()
+        isSaving = true
+        Task {
+            defer { isSaving = false }
+            await saveActiveTab()
+        }
+    }
+
     private func saveActiveTab() async {
         guard !isReadOnly, let tab = activeTab else { return }
         guard let safePath = WorktreeFileTreeEngine.resolveSafePath(tab.filePath, insideRoot: worktreePath) else {
-            errorMessage = "Blocked saving outside worktree sandbox."
+            showErrorMessage("Blocked saving outside worktree sandbox.")
             return
         }
+        let savedVersion = bufferVersions[tab.id] ?? 0
         let content = buffers[tab.id] ?? ""
         do {
             if let onSaveFile {
@@ -1117,14 +1542,181 @@ public struct CodeEditorPaneView: View {
             } else {
                 try content.write(toFile: safePath, atomically: true, encoding: .utf8)
             }
-            markTabDirty(tab.id, isDirty: false)
+            if (bufferVersions[tab.id] ?? 0) == savedVersion {
+                markTabDirty(tab.id, isDirty: false)
+            }
             errorMessage = nil
-            statusMessage = "Saved \(tab.displayName)"
+            showStatusMessage("Saved \(tab.displayName)")
             refreshWorkspaceFiles()
-            runDiagnosticsNow(filePath: safePath, content: content)
+            if activeTab?.id == tab.id && (bufferVersions[tab.id] ?? 0) == savedVersion {
+                runDiagnosticsNow(filePath: safePath, content: content)
+            }
         } catch {
-            errorMessage = "Save failed: \(error.localizedDescription)"
+            showErrorMessage("Save failed: \(error.localizedDescription)")
         }
+    }
+
+    // MARK: - In-File Find & Replace
+
+    private func toggleFindBar(showReplace: Bool) {
+        guard activeTab != nil else { return }
+        if showFindBar && !showReplace {
+            closeFindBar()
+            return
+        }
+        openFindBar(showReplace: showReplace, prefillQuery: nil)
+    }
+
+    private func openFindBar(showReplace: Bool, prefillQuery: String?) {
+        guard let tab = activeTab else { return }
+        dismissCompletions()
+        if MarkdownDocumentParser.isMarkdownFile(path: tab.filePath) && markdownViewMode == .preview {
+            markdownViewMode = .split
+        }
+        showFindBar = true
+        if showReplace && !isReadOnly {
+            showReplaceRow = true
+        }
+        if let prefill = prefillQuery, !prefill.isEmpty {
+            findQuery = prefill
+        }
+        recomputeFindMatches(selectNearest: true)
+        focusedFindField = (showReplace && !isReadOnly && !findQuery.isEmpty) ? .replace : .find
+    }
+
+    private func closeFindBar() {
+        showFindBar = false
+        focusedFindField = nil
+        findMatches = []
+        activeFindMatchIndex = nil
+    }
+
+    private func recomputeFindMatches(selectNearest: Bool) {
+        guard showFindBar, let tab = activeTab, !findQuery.isEmpty else {
+            findMatches = []
+            activeFindMatchIndex = nil
+            return
+        }
+        let matches = EditorFindReplaceEngine.findMatches(
+            in: buffers[tab.id] ?? "",
+            query: findQuery,
+            caseSensitive: findCaseSensitive
+        )
+        findMatches = matches
+        guard !matches.isEmpty else {
+            activeFindMatchIndex = nil
+            return
+        }
+        if selectNearest {
+            let idx = EditorFindReplaceEngine.initialMatchIndex(
+                in: matches,
+                nearUTF16Offset: currentCursorUTF16Offset
+            ) ?? 0
+            activeFindMatchIndex = idx
+            findSelectionRequest = EditorRangeSelectionRequest(range: matches[idx])
+        } else {
+            activeFindMatchIndex = min(activeFindMatchIndex ?? 0, matches.count - 1)
+        }
+    }
+
+    private func stepFindMatch(direction: EditorFindDirection) {
+        guard showFindBar, !findMatches.isEmpty else { return }
+        guard let nextIdx = EditorFindReplaceEngine.steppedMatchIndex(
+            in: findMatches,
+            currentIndex: activeFindMatchIndex,
+            cursorUTF16Offset: currentCursorUTF16Offset,
+            direction: direction
+        ) else {
+            return
+        }
+        activeFindMatchIndex = nextIdx
+        findSelectionRequest = EditorRangeSelectionRequest(range: findMatches[nextIdx])
+    }
+
+    private func replaceCurrentMatch(direction: EditorFindDirection) {
+        guard !isReadOnly, let tab = activeTab, !findQuery.isEmpty, !findMatches.isEmpty else { return }
+        let index = activeFindMatchIndex.flatMap { findMatches.indices.contains($0) ? $0 : nil }
+            ?? EditorFindReplaceEngine.initialMatchIndex(
+                in: findMatches,
+                nearUTF16Offset: currentCursorUTF16Offset
+            )
+            ?? 0
+        guard let result = EditorFindReplaceEngine.replaceMatchAndStep(
+            in: buffers[tab.id] ?? "",
+            query: findQuery,
+            replacement: replaceQuery,
+            caseSensitive: findCaseSensitive,
+            matches: findMatches,
+            activeIndex: index,
+            direction: direction
+        ) else {
+            return
+        }
+
+        buffers[tab.id] = result.updatedText
+        let nextVersion = (bufferVersions[tab.id] ?? 0) + 1
+        bufferVersions[tab.id] = nextVersion
+        markTabDirty(tab.id, isDirty: true)
+        scheduleDiagnostics(
+            for: tab.id,
+            filePath: tab.filePath,
+            content: result.updatedText,
+            version: nextVersion
+        )
+
+        findMatches = result.remainingMatches
+        activeFindMatchIndex = result.nextActiveMatchIndex
+        let nextSelectionRange: EditorTextRange?
+        if let nextIdx = result.nextActiveMatchIndex, result.remainingMatches.indices.contains(nextIdx) {
+            nextSelectionRange = result.remainingMatches[nextIdx]
+        } else {
+            nextSelectionRange = result.insertedRange
+        }
+        findReplaceRequest = EditorRangeReplaceRequest(
+            rangeToReplace: result.replacedRange,
+            replacementText: replaceQuery,
+            expectedResultText: result.updatedText,
+            nextSelectionRange: nextSelectionRange
+        )
+    }
+
+    private func replaceAllMatches() {
+        guard !isReadOnly, let tab = activeTab, !findQuery.isEmpty else { return }
+        let currentContent = buffers[tab.id] ?? ""
+        let result = EditorFindReplaceEngine.replaceAll(
+            in: currentContent,
+            query: findQuery,
+            replacement: replaceQuery,
+            caseSensitive: findCaseSensitive
+        )
+        guard result.replacementCount > 0 else { return }
+
+        buffers[tab.id] = result.updatedText
+        let nextVersion = (bufferVersions[tab.id] ?? 0) + 1
+        bufferVersions[tab.id] = nextVersion
+        markTabDirty(tab.id, isDirty: true)
+        scheduleDiagnostics(
+            for: tab.id,
+            filePath: tab.filePath,
+            content: result.updatedText,
+            version: nextVersion
+        )
+
+        let remaining = EditorFindReplaceEngine.findMatches(
+            in: result.updatedText,
+            query: findQuery,
+            caseSensitive: findCaseSensitive
+        )
+        findMatches = remaining
+        activeFindMatchIndex = remaining.isEmpty ? nil : 0
+        findReplaceRequest = EditorRangeReplaceRequest(
+            rangeToReplace: EditorTextRange(location: 0, length: (currentContent as NSString).length),
+            replacementText: result.updatedText,
+            expectedResultText: result.updatedText,
+            nextSelectionRange: remaining.first
+        )
+        errorMessage = nil
+        showStatusMessage("Replaced \(result.replacementCount) occurrence\(result.replacementCount == 1 ? "" : "s")")
     }
 
     private func scheduleDiagnostics(
@@ -1208,6 +1800,26 @@ private struct EditorCompletionInsertRequest: Equatable {
     let insertText: String
 }
 
+private struct EditorRangeSelectionRequest: Equatable {
+    let id = UUID()
+    let range: EditorTextRange
+}
+
+private struct EditorRangeReplaceRequest: Equatable {
+    let id = UUID()
+    let rangeToReplace: EditorTextRange
+    let replacementText: String
+    let expectedResultText: String
+    let nextSelectionRange: EditorTextRange?
+}
+
+private struct FindHighlightSignature: Equatable {
+    let matches: [EditorTextRange]
+    let activeMatch: EditorTextRange?
+    let colorScheme: ColorScheme
+    let textLength: Int
+}
+
 private extension EditorDiagnosticSeverity {
     var symbolName: String {
         switch self {
@@ -1235,11 +1847,22 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
     let isReadOnly: Bool
     let fontSize: CGFloat
     let colorScheme: ColorScheme
+    let isPaneFocused: Bool
     let isCompletionPopupVisible: Bool
+    let isFindBarVisible: Bool
+    let findHighlights: [EditorTextRange]
+    let activeFindHighlight: EditorTextRange?
     @Binding var jumpRequest: EditorJumpRequest?
     @Binding var completionInsertRequest: EditorCompletionInsertRequest?
+    @Binding var findSelectionRequest: EditorRangeSelectionRequest?
+    @Binding var findReplaceRequest: EditorRangeReplaceRequest?
     let onCursorContextChanged: @MainActor (Int, Int, CGRect, Bool) -> Void
     let onCompletionKeyAction: @MainActor (CompletionKeyAction) -> Void
+    let onSaveRequested: @MainActor () -> Void
+    let onFindRequested: @MainActor (Bool, String?) -> Void
+    let onWorkspaceSearchRequested: @MainActor () -> Void
+    let onFindStepRequested: @MainActor (EditorFindDirection) -> Void
+    let onEditorFocus: @MainActor () -> Void
     let onEditorBlur: @MainActor () -> Void
 
     init(
@@ -1249,11 +1872,22 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         isReadOnly: Bool,
         fontSize: CGFloat = 13.5,
         colorScheme: ColorScheme = .light,
+        isPaneFocused: Bool = true,
         isCompletionPopupVisible: Bool = false,
+        isFindBarVisible: Bool = false,
+        findHighlights: [EditorTextRange] = [],
+        activeFindHighlight: EditorTextRange? = nil,
         jumpRequest: Binding<EditorJumpRequest?>,
         completionInsertRequest: Binding<EditorCompletionInsertRequest?>,
+        findSelectionRequest: Binding<EditorRangeSelectionRequest?>,
+        findReplaceRequest: Binding<EditorRangeReplaceRequest?>,
         onCursorContextChanged: @escaping @MainActor (Int, Int, CGRect, Bool) -> Void,
         onCompletionKeyAction: @escaping @MainActor (CompletionKeyAction) -> Void,
+        onSaveRequested: @escaping @MainActor () -> Void,
+        onFindRequested: @escaping @MainActor (Bool, String?) -> Void,
+        onWorkspaceSearchRequested: @escaping @MainActor () -> Void,
+        onFindStepRequested: @escaping @MainActor (EditorFindDirection) -> Void,
+        onEditorFocus: @escaping @MainActor () -> Void,
         onEditorBlur: @escaping @MainActor () -> Void
     ) {
         self._text = text
@@ -1262,11 +1896,22 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         self.isReadOnly = isReadOnly
         self.fontSize = fontSize
         self.colorScheme = colorScheme
+        self.isPaneFocused = isPaneFocused
         self.isCompletionPopupVisible = isCompletionPopupVisible
+        self.isFindBarVisible = isFindBarVisible
+        self.findHighlights = findHighlights
+        self.activeFindHighlight = activeFindHighlight
         self._jumpRequest = jumpRequest
         self._completionInsertRequest = completionInsertRequest
+        self._findSelectionRequest = findSelectionRequest
+        self._findReplaceRequest = findReplaceRequest
         self.onCursorContextChanged = onCursorContextChanged
         self.onCompletionKeyAction = onCompletionKeyAction
+        self.onSaveRequested = onSaveRequested
+        self.onFindRequested = onFindRequested
+        self.onWorkspaceSearchRequested = onWorkspaceSearchRequested
+        self.onFindStepRequested = onFindStepRequested
+        self.onEditorFocus = onEditorFocus
         self.onEditorBlur = onEditorBlur
     }
 
@@ -1287,13 +1932,29 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         let textView = container.textView
         textView.isEditable = !isReadOnly
         textView.isSelectable = true
+        textView.isPaneFocused = isPaneFocused
         textView.isCompletionPopupVisible = isCompletionPopupVisible
+        textView.isFindBarVisible = isFindBarVisible
+        textView.hasFindMatches = !findHighlights.isEmpty
         textView.onCompletionKeyAction = { [weak coordinator = context.coordinator] action in
             coordinator?.parent.onCompletionKeyAction(action)
+        }
+        textView.onSaveRequested = { [weak coordinator = context.coordinator] in
+            coordinator?.parent.onSaveRequested()
+        }
+        textView.onFindRequested = { [weak coordinator = context.coordinator] showReplace, prefill in
+            coordinator?.parent.onFindRequested(showReplace, prefill)
+        }
+        textView.onWorkspaceSearchRequested = { [weak coordinator = context.coordinator] in
+            coordinator?.parent.onWorkspaceSearchRequested()
+        }
+        textView.onFindStepRequested = { [weak coordinator = context.coordinator] direction in
+            coordinator?.parent.onFindStepRequested(direction)
         }
         container.updateEditorFont(size: fontSize)
         container.applyTheme(colorScheme: colorScheme)
         context.coordinator.isSyncingFromSwiftUI = true
+        context.coordinator.lastIsPaneFocused = isPaneFocused
         context.coordinator.lastColorScheme = colorScheme
         context.coordinator.lastFontSize = fontSize
         textView.text = text
@@ -1302,6 +1963,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         context.coordinator.lastHighlightedRange = nil
         context.coordinator.lastTabID = activeTabID
         context.coordinator.applySyntaxHighlighting(in: container, forceFull: true)
+        context.coordinator.applyFindHighlightsIfNeeded(in: container, forceReset: true)
         container.gutterView.invalidateLineCache()
         container.gutterView.setNeedsDisplay()
         container.recalculateScrollContentSize()
@@ -1319,9 +1981,28 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         if textView.isEditable == isReadOnly {
             textView.isEditable = !isReadOnly
         }
+        if context.coordinator.lastIsPaneFocused && !isPaneFocused && textView.isFirstResponder {
+            textView.resignFirstResponder()
+        }
+        context.coordinator.lastIsPaneFocused = isPaneFocused
+        textView.isPaneFocused = isPaneFocused
         textView.isCompletionPopupVisible = isCompletionPopupVisible
+        textView.isFindBarVisible = isFindBarVisible
+        textView.hasFindMatches = !findHighlights.isEmpty
         textView.onCompletionKeyAction = { [weak coordinator = context.coordinator] action in
             coordinator?.parent.onCompletionKeyAction(action)
+        }
+        textView.onSaveRequested = { [weak coordinator = context.coordinator] in
+            coordinator?.parent.onSaveRequested()
+        }
+        textView.onFindRequested = { [weak coordinator = context.coordinator] showReplace, prefill in
+            coordinator?.parent.onFindRequested(showReplace, prefill)
+        }
+        textView.onWorkspaceSearchRequested = { [weak coordinator = context.coordinator] in
+            coordinator?.parent.onWorkspaceSearchRequested()
+        }
+        textView.onFindStepRequested = { [weak coordinator = context.coordinator] direction in
+            coordinator?.parent.onFindStepRequested(direction)
         }
 
         let fontChanged = abs(context.coordinator.lastFontSize - fontSize) > 0.01
@@ -1338,6 +2019,20 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
             container.applyTheme(colorScheme: colorScheme)
         }
 
+        var replacedSynchronously = false
+        if let replaceRequest = findReplaceRequest,
+           context.coordinator.lastHandledFindReplaceID != replaceRequest.id
+        {
+            let handledID = replaceRequest.id
+            context.coordinator.lastHandledFindReplaceID = handledID
+            replacedSynchronously = context.coordinator.applyRangeReplace(replaceRequest, in: container)
+            Task { @MainActor in
+                if findReplaceRequest?.id == handledID {
+                    findReplaceRequest = nil
+                }
+            }
+        }
+
         let needsTextSync = text != context.coordinator.lastSyncedText
             || context.coordinator.lastTabID != activeTabID
         if needsTextSync && !context.coordinator.isApplyingInternalEdit {
@@ -1351,12 +2046,14 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
             context.coordinator.lastSyncedText = text
             context.coordinator.lastUTF8ByteCount = text.utf8.count
             context.coordinator.lastHighlightedRange = nil
+            context.coordinator.lastAppliedFindSignature = nil
+            context.coordinator.lastAppliedFindRanges = []
             context.coordinator.lastTabID = activeTabID
             context.coordinator.applySyntaxHighlighting(in: container, forceFull: true)
             container.gutterView.invalidateLineCache()
             container.gutterView.setNeedsDisplay()
             container.recalculateScrollContentSize()
-        } else if (themeChanged || fontChanged) && textView.markedTextRange == nil {
+        } else if !replacedSynchronously && (themeChanged || fontChanged) && textView.markedTextRange == nil {
             context.coordinator.applySyntaxHighlighting(in: container, forceFull: fontChanged)
             if fontChanged {
                 container.gutterView.invalidateLineCache()
@@ -1366,21 +2063,45 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         }
 
         if let request = jumpRequest, context.coordinator.lastHandledJumpID != request.id {
-            context.coordinator.lastHandledJumpID = request.id
+            let handledID = request.id
+            context.coordinator.lastHandledJumpID = handledID
             context.coordinator.jump(toLine: request.line, column: request.column, in: container)
             Task { @MainActor in
-                jumpRequest = nil
+                if jumpRequest?.id == handledID {
+                    jumpRequest = nil
+                }
             }
         }
+
+        if let selectionRequest = findSelectionRequest,
+           context.coordinator.lastHandledFindSelectionID != selectionRequest.id
+        {
+            let handledID = selectionRequest.id
+            context.coordinator.lastHandledFindSelectionID = handledID
+            context.coordinator.selectRange(selectionRequest.range, in: container)
+            Task { @MainActor in
+                if findSelectionRequest?.id == handledID {
+                    findSelectionRequest = nil
+                }
+            }
+        }
+
+        context.coordinator.applyFindHighlightsIfNeeded(
+            in: container,
+            forceReset: needsTextSync || replacedSynchronously || themeChanged
+        )
 
         if let insertRequest = completionInsertRequest,
            context.coordinator.lastHandledInsertID != insertRequest.id
         {
-            context.coordinator.lastHandledInsertID = insertRequest.id
+            let handledID = insertRequest.id
+            context.coordinator.lastHandledInsertID = handledID
             let coordinator = context.coordinator
             Task { @MainActor in
                 coordinator.insertCompletion(insertRequest, in: container)
-                completionInsertRequest = nil
+                if completionInsertRequest?.id == handledID {
+                    completionInsertRequest = nil
+                }
             }
         }
     }
@@ -1390,6 +2111,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         var parent: NativeCodeTextViewRepresentable
         var isApplyingInternalEdit = false
         var isSyncingFromSwiftUI = false
+        var lastIsPaneFocused = false
         var lastSyncedText: String = ""
         var lastUTF8ByteCount: Int = 0
         var lastHighlightedRange: NSRange?
@@ -1398,6 +2120,10 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         var lastFontSize: CGFloat = 13.5
         var lastHandledJumpID: UUID?
         var lastHandledInsertID: UUID?
+        var lastHandledFindSelectionID: UUID?
+        var lastHandledFindReplaceID: UUID?
+        var lastAppliedFindSignature: FindHighlightSignature?
+        var lastAppliedFindRanges: [EditorTextRange] = []
         var suppressNextSelectionDismissalAtOffset: Int?
 
         init(parent: NativeCodeTextViewRepresentable) {
@@ -1435,6 +2161,10 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
                 }
             }
             emitCursorContext(for: textView, isTypingEdit: false)
+        }
+
+        func textViewDidBeginEditing(_ textView: UITextView) {
+            parent.onEditorFocus()
         }
 
         func textViewDidEndEditing(_ textView: UITextView) {
@@ -1514,6 +2244,170 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
             container.gutterView.setNeedsDisplay()
         }
 
+        func selectRange(_ range: EditorTextRange, in container: CodeEditorContainerView) {
+            let textView = container.textView
+            let nsLength = (textView.text ?? "" as String).utf16.count
+            let safeLoc = min(max(0, range.location), nsLength)
+            let safeLen = min(max(0, range.length), max(0, nsLength - safeLoc))
+            let clamped = NSRange(location: safeLoc, length: safeLen)
+            textView.selectedRange = clamped
+            textView.scrollRangeToVisible(clamped)
+            container.gutterView.setNeedsDisplay()
+        }
+
+        @discardableResult
+        func applyRangeReplace(
+            _ request: EditorRangeReplaceRequest,
+            in container: CodeEditorContainerView
+        ) -> Bool {
+            guard !parent.isReadOnly else { return false }
+            let textView = container.textView
+            let currentNSString = (textView.text ?? "") as NSString
+            let currentLength = currentNSString.length
+
+            isApplyingInternalEdit = true
+            let range = request.rangeToReplace
+            let canApplyTargeted: Bool
+            if range.location >= 0 && range.upperBound <= currentLength {
+                canApplyTargeted = currentNSString.replacingCharacters(
+                    in: range.nsRange,
+                    with: request.replacementText
+                ) == request.expectedResultText
+            } else {
+                canApplyTargeted = false
+            }
+
+            if canApplyTargeted,
+               let startPos = textView.position(from: textView.beginningOfDocument, offset: range.location),
+               let endPos = textView.position(from: textView.beginningOfDocument, offset: range.upperBound),
+               let textRange = textView.textRange(from: startPos, to: endPos)
+            {
+                textView.replace(textRange, withText: request.replacementText)
+            } else if let startPos = textView.position(from: textView.beginningOfDocument, offset: 0),
+                      let endPos = textView.position(from: textView.beginningOfDocument, offset: currentLength),
+                      let fullRange = textView.textRange(from: startPos, to: endPos)
+            {
+                textView.replace(fullRange, withText: request.expectedResultText)
+            } else {
+                textView.text = request.expectedResultText
+            }
+
+            let updatedText = textView.text ?? ""
+            lastSyncedText = updatedText
+            lastUTF8ByteCount = updatedText.utf8.count
+            lastHighlightedRange = nil
+            lastAppliedFindSignature = nil
+            lastAppliedFindRanges = []
+            isApplyingInternalEdit = false
+
+            if textView.markedTextRange == nil {
+                applySyntaxHighlighting(in: container, forceFull: true)
+            }
+            container.gutterView.invalidateLineCache()
+            container.gutterView.setNeedsDisplay()
+            container.recalculateScrollContentSize()
+
+            if let nextSelectionRange = request.nextSelectionRange {
+                selectRange(nextSelectionRange, in: container)
+            }
+            return true
+        }
+
+        func applyFindHighlightsIfNeeded(in container: CodeEditorContainerView, forceReset: Bool) {
+            let textView = container.textView
+            let textStorage = textView.textStorage
+            let nsLength = textStorage.length
+            let signature = FindHighlightSignature(
+                matches: parent.findHighlights,
+                activeMatch: parent.activeFindHighlight,
+                colorScheme: parent.colorScheme,
+                textLength: nsLength
+            )
+            guard forceReset || signature != lastAppliedFindSignature else {
+                if textView.typingAttributes[.backgroundColor] != nil {
+                    var sanitizedTyping = textView.typingAttributes
+                    sanitizedTyping.removeValue(forKey: .backgroundColor)
+                    textView.typingAttributes = sanitizedTyping
+                }
+                return
+            }
+
+            let isDark = parent.colorScheme == .dark
+            let matchColor = UIColor.systemYellow.withAlphaComponent(isDark ? 0.28 : 0.32)
+            let activeColor = UIColor.systemOrange.withAlphaComponent(isDark ? 0.55 : 0.45)
+
+            if !forceReset,
+               let previousSignature = lastAppliedFindSignature,
+               previousSignature.textLength == nsLength,
+               previousSignature.colorScheme == parent.colorScheme,
+               parent.findHighlights == lastAppliedFindRanges
+            {
+                let oldActive = previousSignature.activeMatch
+                let newActive = parent.activeFindHighlight
+                if oldActive != newActive, nsLength > 0 {
+                    textStorage.beginEditing()
+                    if let oldActive, oldActive.location >= 0, oldActive.length > 0, oldActive.upperBound <= nsLength {
+                        textStorage.addAttribute(.backgroundColor, value: matchColor, range: oldActive.nsRange)
+                    }
+                    if let newActive, newActive.location >= 0, newActive.length > 0, newActive.upperBound <= nsLength {
+                        textStorage.addAttribute(.backgroundColor, value: activeColor, range: newActive.nsRange)
+                    }
+                    textStorage.endEditing()
+                }
+                if textView.typingAttributes[.backgroundColor] != nil {
+                    var sanitizedTyping = textView.typingAttributes
+                    sanitizedTyping.removeValue(forKey: .backgroundColor)
+                    textView.typingAttributes = sanitizedTyping
+                }
+                lastAppliedFindSignature = signature
+                return
+            }
+
+            let needsFullClear = forceReset || (lastAppliedFindSignature?.textLength != nsLength && !lastAppliedFindRanges.isEmpty)
+
+            var applied: [EditorTextRange] = []
+            applied.reserveCapacity(parent.findHighlights.count)
+
+            if nsLength > 0 && (needsFullClear || !lastAppliedFindRanges.isEmpty || !parent.findHighlights.isEmpty) {
+                textStorage.beginEditing()
+                if needsFullClear {
+                    textStorage.removeAttribute(.backgroundColor, range: NSRange(location: 0, length: nsLength))
+                } else {
+                    for oldRange in lastAppliedFindRanges {
+                        guard oldRange.location >= 0, oldRange.location < nsLength else { continue }
+                        let clampedLen = min(oldRange.length, nsLength - oldRange.location)
+                        if clampedLen > 0 {
+                            textStorage.removeAttribute(
+                                .backgroundColor,
+                                range: NSRange(location: oldRange.location, length: clampedLen)
+                            )
+                        }
+                    }
+                }
+
+                for match in parent.findHighlights {
+                    guard match.location >= 0, match.length > 0, match.upperBound <= nsLength else { continue }
+                    let isActive = match == parent.activeFindHighlight
+                    textStorage.addAttribute(
+                        .backgroundColor,
+                        value: isActive ? activeColor : matchColor,
+                        range: match.nsRange
+                    )
+                    applied.append(match)
+                }
+                textStorage.endEditing()
+            }
+
+            if textView.typingAttributes[.backgroundColor] != nil {
+                var sanitizedTyping = textView.typingAttributes
+                sanitizedTyping.removeValue(forKey: .backgroundColor)
+                textView.typingAttributes = sanitizedTyping
+            }
+
+            lastAppliedFindRanges = applied
+            lastAppliedFindSignature = signature
+        }
+
         func insertCompletion(
             _ request: EditorCompletionInsertRequest,
             in container: CodeEditorContainerView
@@ -1587,12 +2481,59 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
 }
 
 private final class CodeEditorTextView: UITextView {
+    var isPaneFocused: Bool = true
     var isCompletionPopupVisible: Bool = false
+    var isFindBarVisible: Bool = false
+    var hasFindMatches: Bool = false
     var onCompletionKeyAction: ((CompletionKeyAction) -> Void)?
+    var onSaveRequested: (() -> Void)?
+    var onFindRequested: ((Bool, String?) -> Void)?
+    var onWorkspaceSearchRequested: (() -> Void)?
+    var onFindStepRequested: ((EditorFindDirection) -> Void)?
 
     override var keyCommands: [UIKeyCommand]? {
         var commands: [UIKeyCommand] = super.keyCommands ?? []
+        guard isPaneFocused else {
+            return commands
+        }
+
+        let findCommand = UIKeyCommand(
+            title: "Find in File",
+            action: #selector(handleFindCommand),
+            input: "f",
+            modifierFlags: .command
+        )
+        findCommand.wantsPriorityOverSystemBehavior = true
+        commands.append(findCommand)
+
+        let workspaceSearchCommand = UIKeyCommand(
+            title: "Search Across Workspace",
+            action: #selector(handleWorkspaceSearchCommand),
+            input: "f",
+            modifierFlags: [.command, .shift]
+        )
+        workspaceSearchCommand.wantsPriorityOverSystemBehavior = true
+        commands.append(workspaceSearchCommand)
+
         if isEditable {
+            let saveCommand = UIKeyCommand(
+                title: "Save File",
+                action: #selector(handleSaveCommand),
+                input: "s",
+                modifierFlags: .command
+            )
+            saveCommand.wantsPriorityOverSystemBehavior = true
+            commands.append(saveCommand)
+
+            let findReplaceCommand = UIKeyCommand(
+                title: "Find & Replace",
+                action: #selector(handleFindReplaceCommand),
+                input: "f",
+                modifierFlags: [.command, .alternate]
+            )
+            findReplaceCommand.wantsPriorityOverSystemBehavior = true
+            commands.append(findReplaceCommand)
+
             let triggerCommand = UIKeyCommand(
                 input: " ",
                 modifierFlags: .control,
@@ -1601,6 +2542,27 @@ private final class CodeEditorTextView: UITextView {
             triggerCommand.wantsPriorityOverSystemBehavior = true
             commands.append(triggerCommand)
         }
+
+        if isFindBarVisible && hasFindMatches {
+            let findNext = UIKeyCommand(
+                title: "Find Next",
+                action: #selector(handleFindNextCommand),
+                input: "g",
+                modifierFlags: .command
+            )
+            findNext.wantsPriorityOverSystemBehavior = true
+            commands.append(findNext)
+
+            let findPrev = UIKeyCommand(
+                title: "Find Previous",
+                action: #selector(handleFindPreviousCommand),
+                input: "g",
+                modifierFlags: [.command, .shift]
+            )
+            findPrev.wantsPriorityOverSystemBehavior = true
+            commands.append(findPrev)
+        }
+
         if isEditable && isCompletionPopupVisible {
             let down = UIKeyCommand(
                 input: UIKeyCommand.inputDownArrow,
@@ -1640,6 +2602,68 @@ private final class CodeEditorTextView: UITextView {
             commands.append(contentsOf: [down, up, tab, ret, esc])
         }
         return commands
+    }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        let isKeyCommandSender = sender == nil || sender is UIKeyCommand
+        if action == #selector(handleFindCommand)
+            || action == #selector(handleWorkspaceSearchCommand)
+        {
+            return isPaneFocused && isKeyCommandSender
+        }
+        if action == #selector(handleSaveCommand)
+            || action == #selector(handleFindReplaceCommand)
+            || action == #selector(handleCompletionTrigger)
+        {
+            return isPaneFocused && isEditable && isKeyCommandSender
+        }
+        if action == #selector(handleFindNextCommand)
+            || action == #selector(handleFindPreviousCommand)
+        {
+            return isPaneFocused && isFindBarVisible && hasFindMatches && isKeyCommandSender
+        }
+        if action == #selector(handleCompletionDown)
+            || action == #selector(handleCompletionUp)
+            || action == #selector(handleCompletionAccept)
+            || action == #selector(handleCompletionDismiss)
+        {
+            return isPaneFocused && isEditable && isCompletionPopupVisible && isKeyCommandSender
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    private func selectedSingleLinePrefill() -> String? {
+        let selection = selectedRange
+        guard selection.length > 0, selection.length <= 200 else { return nil }
+        let nsText = (text ?? "") as NSString
+        guard selection.location >= 0, NSMaxRange(selection) <= nsText.length else { return nil }
+        let snippet = nsText.substring(with: selection)
+        guard !snippet.contains("\n"), !snippet.contains("\r") else { return nil }
+        return snippet
+    }
+
+    @objc private func handleSaveCommand() {
+        onSaveRequested?()
+    }
+
+    @objc private func handleFindCommand() {
+        onFindRequested?(false, selectedSingleLinePrefill())
+    }
+
+    @objc private func handleFindReplaceCommand() {
+        onFindRequested?(true, selectedSingleLinePrefill())
+    }
+
+    @objc private func handleWorkspaceSearchCommand() {
+        onWorkspaceSearchRequested?()
+    }
+
+    @objc private func handleFindNextCommand() {
+        onFindStepRequested?(.next)
+    }
+
+    @objc private func handleFindPreviousCommand() {
+        onFindStepRequested?(.previous)
     }
 
     @objc private func handleCompletionTrigger() {

@@ -891,7 +891,7 @@ struct RootIDEView: View {
 
             HStack(spacing: 4) {
                 PaneIconButton(
-                    systemImage: "magnifyingglass",
+                    systemImage: "command",
                     accessibilityLabel: "Command Palette",
                     help: "Command Palette (⌘K)"
                 ) {
@@ -1263,8 +1263,8 @@ struct RootIDEView: View {
                         onCreatePane: { kind in
                             makePaneDescriptor(for: kind)
                         },
-                        paneContent: { descriptor, _ in
-                            splitPaneContent(for: descriptor)
+                        paneContent: { descriptor, isFocused in
+                            splitPaneContent(for: descriptor, isFocused: isFocused)
                         }
                     )
                 } else {
@@ -1337,7 +1337,7 @@ struct RootIDEView: View {
     }
 
     @ViewBuilder
-    private func splitPaneContent(for descriptor: PaneDescriptor) -> some View {
+    private func splitPaneContent(for descriptor: PaneDescriptor, isFocused: Bool) -> some View {
         switch descriptor.kind {
         case .terminal:
             gatedTerminalPaneView(
@@ -1356,7 +1356,15 @@ struct RootIDEView: View {
             gatedOmpTUIPaneView(paneID: descriptor.id)
 
         case .editor:
-            makeCodeEditorPaneView(initialFilePath: descriptor.filePath)
+            makeCodeEditorPaneView(
+                initialFilePath: descriptor.filePath,
+                isFocused: isFocused && !isModalOverlayActive,
+                onRequestFocus: {
+                    if focusedPaneID != descriptor.id {
+                        focusedPaneID = descriptor.id
+                    }
+                }
+            )
 
         case .changes:
             makeChangesPaneView()
@@ -1632,7 +1640,11 @@ struct RootIDEView: View {
         }
     }
 
-    private func makeCodeEditorPaneView(initialFilePath: String?) -> CodeEditorPaneView {
+    private func makeCodeEditorPaneView(
+        initialFilePath: String?,
+        isFocused: Bool,
+        onRequestFocus: @escaping @MainActor () -> Void
+    ) -> CodeEditorPaneView {
         let workspacePath = selectedWorkspacePath
         let gitService = nativeGit
         return CodeEditorPaneView(
@@ -1640,6 +1652,7 @@ struct RootIDEView: View {
             initialFilePath: initialFilePath,
             isReadOnly: entitlementGate.isReadOnly,
             fontSize: CGFloat(preferencesStore.editorFontSize),
+            isFocused: isFocused,
             diagnosticsService: diagnosticsService,
             gitStatusProvider: {
                 guard !workspacePath.isEmpty else { return [:] }
@@ -1689,7 +1702,8 @@ struct RootIDEView: View {
                         _ = await bunWorkerHost.notifyFilesChanged(paths: [filePath])
                     }
                 }
-            }
+            },
+            onRequestFocus: onRequestFocus
         )
     }
 
@@ -7058,11 +7072,21 @@ struct RootIDEView: View {
         ("3", "Open Browser (Right Sidebar)", .browser),
     ]
 
-    private var keyboardShortcutsView: some View {
-        let modalActive = isShowingCommandPalette
+    private var isModalOverlayActive: Bool {
+        #if DEBUG
+        if isShowingDiagnosticsSpikeSheet { return true }
+        #endif
+        return isShowingCommandPalette
             || isShowingPaywallSheet
             || isShowingSettingsSheet
             || isShowingOrchestrationSheet
+            || exportedArchiveItem != nil
+            || alertMessage != nil
+            || pendingTerminalLinkURL != nil
+    }
+
+    private var keyboardShortcutsView: some View {
+        let modalActive = isModalOverlayActive
         return ZStack {
             Button("Command Palette") {
                 isShowingCommandPalette.toggle()
