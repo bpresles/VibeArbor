@@ -153,6 +153,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
 
     private func mainTabBar(availableWidth: CGFloat) -> some View {
         let isCompactToolbar = availableWidth < 520
+        let hasMultipleMainPanes = (activeMainTab?.panes.count ?? 0) > 1
         let quickOpenKinds = Self.quickOpenSidebarKinds.filter { sidebarAllowedPaneKinds.contains($0) }
 
         return HStack(spacing: 8) {
@@ -210,26 +211,40 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
             HStack(spacing: 4) {
                 if isCompactToolbar {
                     Menu {
-                        Button {
-                            splitCurrentMainPane(.right)
+                        Menu {
+                            ForEach(mainAllowedPaneKinds, id: \.self) { kind in
+                                Button {
+                                    splitCurrentMainPane(.right, kind: kind)
+                                } label: {
+                                    Label(kind.displayName, systemImage: kind.symbolName)
+                                }
+                            }
                         } label: {
                             Label("Split Right", systemImage: "rectangle.split.2x1")
                         }
                         .disabled(mainTargetPaneID == nil)
 
-                        Button {
-                            splitCurrentMainPane(.down)
+                        Menu {
+                            ForEach(mainAllowedPaneKinds, id: \.self) { kind in
+                                Button {
+                                    splitCurrentMainPane(.down, kind: kind)
+                                } label: {
+                                    Label(kind.displayName, systemImage: kind.symbolName)
+                                }
+                            }
                         } label: {
                             Label("Split Down", systemImage: "rectangle.split.1x2")
                         }
                         .disabled(mainTargetPaneID == nil)
 
-                        Button {
-                            layout = SplitPaneTreeEngine.equalize(in: layout, tabID: activeMainTab?.id)
-                        } label: {
-                            Label("Equalize Splits", systemImage: "equal.square")
+                        if hasMultipleMainPanes {
+                            Button {
+                                layout = SplitPaneTreeEngine.equalize(in: layout, tabID: activeMainTab?.id)
+                            } label: {
+                                Label("Equalize Splits", systemImage: "equal.square")
+                            }
+                            .disabled(activeMainTab == nil)
                         }
-                        .disabled(activeMainTab == nil)
 
                         if !quickOpenKinds.isEmpty {
                             Divider()
@@ -273,32 +288,48 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                     .accessibilityLabel("Toggle Right Sidebar")
                     .help("Toggle Right Sidebar")
                 } else {
-                    Button {
-                        splitCurrentMainPane(.right)
+                    Menu {
+                        ForEach(mainAllowedPaneKinds, id: \.self) { kind in
+                            Button {
+                                splitCurrentMainPane(.right, kind: kind)
+                            } label: {
+                                Label(kind.displayName, systemImage: kind.symbolName)
+                            }
+                        }
                     } label: {
                         Image(systemName: "rectangle.split.2x1")
                     }
+                    .menuIndicator(.hidden)
                     .disabled(mainTargetPaneID == nil)
                     .accessibilityLabel("Split Right")
-                    .help("Split Right")
+                    .help("Split Right…")
 
-                    Button {
-                        splitCurrentMainPane(.down)
+                    Menu {
+                        ForEach(mainAllowedPaneKinds, id: \.self) { kind in
+                            Button {
+                                splitCurrentMainPane(.down, kind: kind)
+                            } label: {
+                                Label(kind.displayName, systemImage: kind.symbolName)
+                            }
+                        }
                     } label: {
                         Image(systemName: "rectangle.split.1x2")
                     }
+                    .menuIndicator(.hidden)
                     .disabled(mainTargetPaneID == nil)
                     .accessibilityLabel("Split Down")
-                    .help("Split Down")
+                    .help("Split Down…")
 
-                    Button {
-                        layout = SplitPaneTreeEngine.equalize(in: layout, tabID: activeMainTab?.id)
-                    } label: {
-                        Image(systemName: "equal.square")
+                    if hasMultipleMainPanes {
+                        Button {
+                            layout = SplitPaneTreeEngine.equalize(in: layout, tabID: activeMainTab?.id)
+                        } label: {
+                            Image(systemName: "equal.square")
+                        }
+                        .disabled(activeMainTab == nil)
+                        .accessibilityLabel("Equalize Splits")
+                        .help("Equalize Splits")
                     }
-                    .disabled(activeMainTab == nil)
-                    .accessibilityLabel("Equalize Splits")
-                    .help("Equalize Splits")
 
                     if !quickOpenKinds.isEmpty {
                         Divider()
@@ -588,15 +619,10 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         }
     }
 
-    private func splitCurrentMainPane(_ direction: SplitInsertionDirection) {
+    private func splitCurrentMainPane(_ direction: SplitInsertionDirection, kind: PaneKind) {
         guard let targetID = mainTargetPaneID else { return }
-        let rawKind = SplitPaneTreeEngine.findPane(in: layout, paneID: targetID)?.kind
-        let targetKind: PaneKind = if let rawKind, mainAllowedPaneKinds.contains(rawKind) {
-            rawKind
-        } else {
-            mainAllowedPaneKinds.first ?? .terminal
-        }
-        let newPane = onCreatePane(targetKind)
+        let resolvedKind = mainAllowedPaneKinds.contains(kind) ? kind : (mainAllowedPaneKinds.first ?? .terminal)
+        let newPane = onCreatePane(resolvedKind)
         layout = SplitPaneTreeEngine.split(
             in: layout,
             paneID: targetID,
@@ -801,7 +827,7 @@ private struct SplitDividerView: View {
         }
         .contentShape(Rectangle())
         .gesture(
-            DragGesture(minimumDistance: 1)
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
                 .onChanged { value in
                     let baseRatio = dragStartRatio ?? divider.ratio
                     if dragStartRatio == nil {

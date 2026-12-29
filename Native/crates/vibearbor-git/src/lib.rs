@@ -829,4 +829,153 @@ mod tests {
             "expected TLS error, got: {err}"
         );
     }
+
+    #[test]
+    fn test_worktree_add_remote_branch_creates_local_tracking_branch_and_rejects_checked_out() {
+        let tmp = TempDir::new("wt_remote_guard");
+        let bare_dir = tmp.path.join("remote.git");
+        let seed_dir = tmp.path.join("seed");
+        let local_dir = tmp.path.join("local");
+
+        assert_eq!(
+            run_cli(
+                &tmp.path,
+                &["init", "--bare", "-b", "main", bare_dir.to_str().unwrap()]
+            )
+            .0,
+            0
+        );
+        let remote_url = format!("file://{}", bare_dir.display());
+
+        // Seed repo creates `main` and `feat/remote-only`, pushing both to bare origin
+        assert_eq!(
+            run_cli(
+                &tmp.path,
+                &["init", "-b", "main", seed_dir.to_str().unwrap()]
+            )
+            .0,
+            0
+        );
+        fs::write(seed_dir.join("base.txt"), "base\n").unwrap();
+        assert_eq!(run_cli(&seed_dir, &["add", "base.txt"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["commit", "-m", "init"]).0, 0);
+        assert_eq!(
+            run_cli(&seed_dir, &["remote", "add", "origin", &remote_url]).0,
+            0
+        );
+        assert_eq!(run_cli(&seed_dir, &["push", "-u", "origin", "main"]).0, 0);
+
+        assert_eq!(
+            run_cli(&seed_dir, &["switch", "-c", "feat/remote-only"]).0,
+            0
+        );
+        fs::write(seed_dir.join("remote.txt"), "remote\n").unwrap();
+        assert_eq!(run_cli(&seed_dir, &["add", "remote.txt"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["commit", "-m", "remote commit"]).0, 0);
+        assert_eq!(
+            run_cli(&seed_dir, &["push", "-u", "origin", "feat/remote-only"]).0,
+            0
+        );
+
+        // Clone into `local_dir` (only `main` exists locally; `feat/remote-only` is remote-only)
+        let (code, _, err) = run_cli(
+            &tmp.path,
+            &["clone", &remote_url, local_dir.to_str().unwrap()],
+        );
+        assert_eq!(code, 0, "clone failed: {err}");
+
+        let c_repo = CString::new(local_dir.to_str().unwrap()).unwrap();
+        let wt1_dir = tmp.path.join("wt-remote-only");
+        let c_wt1_name = CString::new("wt-remote-only").unwrap();
+        let c_wt1_path = CString::new(wt1_dir.to_str().unwrap()).unwrap();
+        let c_remote_ref = CString::new("remotes/origin/feat/remote-only").unwrap();
+
+        // 1. Remote branch worktree creation creates local tracking branch and checks it out non-detached
+        let (code, _, err) = unsafe {
+            unpack_result(vibearbor_git_worktree_add(
+                c_repo.as_ptr(),
+                c_wt1_name.as_ptr(),
+                c_wt1_path.as_ptr(),
+                c_remote_ref.as_ptr(),
+                0,
+            ))
+        };
+        assert_eq!(code, 0, "remote worktree_add failed: {err}");
+        assert!(wt1_dir.join("remote.txt").exists());
+
+        let wt1_repo = git2::Repository::open(&wt1_dir).unwrap();
+        assert!(!wt1_repo.head_detached().unwrap());
+        assert_eq!(
+            wt1_repo.head().unwrap().name().ok(),
+            Some("refs/heads/feat/remote-only")
+        );
+
+        let local_repo = git2::Repository::open(&local_dir).unwrap();
+        let local_branch = local_repo
+            .find_branch("feat/remote-only", git2::BranchType::Local)
+            .unwrap();
+        let upstream = local_branch.upstream().unwrap();
+        assert_eq!(upstream.name().unwrap(), Some("origin/feat/remote-only"));
+
+        // 2a. Reject branch already checked out in main repo (`main`)
+        let wt_main_dup = tmp.path.join("wt-main-dup");
+        let c_wt_main_name = CString::new("wt-main-dup").unwrap();
+        let c_wt_main_path = CString::new(wt_main_dup.to_str().unwrap()).unwrap();
+        let c_main_branch = CString::new("main").unwrap();
+        let (code, _, err) = unsafe {
+            unpack_result(vibearbor_git_worktree_add(
+                c_repo.as_ptr(),
+                c_wt_main_name.as_ptr(),
+                c_wt_main_path.as_ptr(),
+                c_main_branch.as_ptr(),
+                0,
+            ))
+        };
+        assert_ne!(code, 0);
+        assert!(
+            err.contains("already checked out"),
+            "expected already checked out error for main, got: {err}"
+        );
+
+        // 2b. Reject branch already checked out in linked worktree (`feat/remote-only`)
+        let wt_dup = tmp.path.join("wt-remote-dup");
+        let c_wt_dup_name = CString::new("wt-remote-dup").unwrap();
+        let c_wt_dup_path = CString::new(wt_dup.to_str().unwrap()).unwrap();
+        let c_local_remote_only = CString::new("feat/remote-only").unwrap();
+        let (code, _, err) = unsafe {
+            unpack_result(vibearbor_git_worktree_add(
+                c_repo.as_ptr(),
+                c_wt_dup_name.as_ptr(),
+                c_wt_dup_path.as_ptr(),
+                c_local_remote_only.as_ptr(),
+                0,
+            ))
+        };
+        assert_ne!(code, 0);
+        assert!(
+            err.contains("already checked out"),
+            "expected already checked out error for feat/remote-only, got: {err}"
+        );
+
+        // 3. Failed `create_branch = 1` (reusing existing worktree name) rolls back and deletes new local branch
+        let wt_fail_dir = tmp.path.join("wt-rollback-fail");
+        let c_wt_fail_path = CString::new(wt_fail_dir.to_str().unwrap()).unwrap();
+        let c_rollback_branch = CString::new("feat/should-rollback").unwrap();
+        let (code, _, err) = unsafe {
+            unpack_result(vibearbor_git_worktree_add(
+                c_repo.as_ptr(),
+                c_wt1_name.as_ptr(), // existing worktree name causes main_repo.worktree(...) to fail
+                c_wt_fail_path.as_ptr(),
+                c_rollback_branch.as_ptr(),
+                1,
+            ))
+        };
+        assert_ne!(code, 0, "expected duplicate worktree name to fail: {err}");
+        assert!(
+            local_repo
+                .find_branch("feat/should-rollback", git2::BranchType::Local)
+                .is_err(),
+            "created branch must be deleted on worktree creation failure"
+        );
+    }
 }

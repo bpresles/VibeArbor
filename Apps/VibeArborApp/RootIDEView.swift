@@ -11,6 +11,8 @@ import VibeArborUI
 /// Primary iPadOS IDE workspace shell uniting Workspaces, Split-Pane Workspace, Agent (`omp acp`),
 /// SwiftTerm + Rust Shell, Code Editor, Changes, Enhanced Browser, Local Pages, Settings, and Diagnostics.
 struct RootIDEView: View {
+    /// Compatibility routing enum preserved for M3–M11 automated smoke runner contexts.
+    /// Left sidebar navigation uses `WorkspacesSidebarView` exclusively (Paradev Desktop layout).
     enum SectionDestination: String, CaseIterable, Identifiable {
         case orchestration = "Orchestration"
         case workspace = "Workspace (Split)"
@@ -140,6 +142,9 @@ struct RootIDEView: View {
     @State private var isShowingPaywallSheet: Bool = false
     @State private var isShowingCommandPalette: Bool = false
     @State private var isShowingSettingsSheet: Bool = false
+    @State private var isShowingOrchestrationSheet: Bool = false
+    @State private var cloneRequestTrigger: Int = 0
+    @State private var newWorktreeRequestTrigger: Int = 0
     @State private var settingsInitialCategory: SettingsCategory = .general
     #if DEBUG
     @State private var isShowingDiagnosticsSpikeSheet: Bool = false
@@ -369,11 +374,23 @@ struct RootIDEView: View {
             await runAutoM9SmokeIfRequested()
             await runAutoM10SmokeIfRequested()
             await runAutoM11SmokeIfRequested()
+            await runAutoM12SmokeIfRequested()
             if launchArgs.contains("--debug-open-omp-tui") {
-                selectedSection = .agent
+                applySmokeSectionDestination(.agent)
                 acpOrchestrator.mode = .terminalTUI
             }
             #if os(iOS)
+            if let sidebarArg = launchArgs.first(where: { $0.hasPrefix("--debug-open-right-sidebar=") }) {
+                let rawKind = String(sidebarArg.dropFirst("--debug-open-right-sidebar=".count))
+                if let kind = Self.parsePaneKind(rawKind),
+                   SplitPaneTreeEngine.rightSidebarPaneKinds.contains(kind)
+                {
+                    openRightSidebarPane(kind: kind)
+                }
+            }
+            if launchArgs.contains("--debug-open-new-worktree") {
+                newWorktreeRequestTrigger &+= 1
+            }
             if launchArgs.contains("--debug-open-paywall") {
                 isShowingPaywallSheet = true
             }
@@ -437,13 +454,6 @@ struct RootIDEView: View {
         .onChange(of: acpOrchestrator.state) { oldState, newState in
             Task {
                 await syncACPOrchestratorStateToGuardian(oldState: oldState, newState: newState)
-            }
-        }
-        .onChange(of: selectedSection) { _, newSection in
-            if newSection == .orchestration {
-                Task {
-                    await refreshOrchestrationState()
-                }
             }
         }
         .onChange(of: entitlementGate.status) { _, _ in
@@ -542,7 +552,11 @@ struct RootIDEView: View {
                 },
                 onOpenDiagnosticsSpike: {
                     #if DEBUG
-                    isShowingDiagnosticsSpikeSheet = true
+                    isShowingSettingsSheet = false
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(350))
+                        isShowingDiagnosticsSpikeSheet = true
+                    }
                     #endif
                 },
                 onCredentialsChanged: {
@@ -574,21 +588,91 @@ struct RootIDEView: View {
             )
             .presentationSizing(.page)
             .preferredColorScheme(preferencesStore.appearanceMode.swiftUIColorScheme)
-            #if DEBUG
-            .sheet(isPresented: $isShowingDiagnosticsSpikeSheet) {
-                NavigationStack {
-                    M0SpikeDashboardView()
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("Done") {
-                                    isShowingDiagnosticsSpikeSheet = false
-                                }
-                            }
+        }
+        .sheet(isPresented: $isShowingOrchestrationSheet) {
+            NavigationStack {
+                OrchestrationMonitorView(
+                    snapshot: orchestrationSnapshot,
+                    totalJetsamExits: totalJetsamExits,
+                    latestReport: latestTelemetryReport,
+                    keepAwake: Binding(
+                        get: { backgroundRunGuardian.keepAwakeDuringAgentRuns },
+                        set: {
+                            preferencesStore.keepAwakeDuringAgentRuns = $0
+                            backgroundRunGuardian.keepAwakeDuringAgentRuns = $0
                         }
+                    ),
+                    activeActivity: backgroundRunGuardian.latestActivitySnapshot,
+                    isReadOnly: entitlementGate.isReadOnly,
+                    showInlineReadOnlyNotice: false,
+                    onSuspendIdleServers: {
+                        guard entitlementGate.canMutate else { return }
+                        Task {
+                            _ = await memoryGovernor.suspendIdleDevServers(idleThresholdSeconds: 0)
+                            if bunWorkerHost.boundServerPort != nil {
+                                await bunWorkerHost.stopDevServer()
+                            }
+                            await refreshOrchestrationState()
+                        }
+                    },
+                    onOpenExternalPreview: {
+                        openExternalPreviewWindow()
+                    },
+                    onRequestNotifications: {
+                        Task {
+                            _ = await backgroundRunGuardian.requestNotificationPermission()
+                        }
+                    },
+                    onSendMessage: { sessionID, message, mode in
+                        guard entitlementGate.canMutate && entitlementGate.canExecute else { return }
+                        Task {
+                            do {
+                                _ = try await orchestrationCoordinator?.sendToSession(
+                                    id: sessionID,
+                                    prompt: message,
+                                    mode: mode
+                                )
+                            } catch {
+                                alertMessage = error.localizedDescription
+                            }
+                            await refreshOrchestrationState()
+                        }
+                    },
+                    onCloseSession: { sessionID in
+                        guard entitlementGate.canMutate else { return }
+                        Task {
+                            _ = await orchestrationCoordinator?.closeSession(id: sessionID)
+                            await refreshOrchestrationState()
+                        }
+                    }
+                )
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") {
+                            isShowingOrchestrationSheet = false
+                        }
+                    }
                 }
             }
-            #endif
+            .presentationSizing(.page)
+            .preferredColorScheme(preferencesStore.appearanceMode.swiftUIColorScheme)
         }
+        #if DEBUG
+        .sheet(isPresented: $isShowingDiagnosticsSpikeSheet) {
+            NavigationStack {
+                M0SpikeDashboardView()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") {
+                                isShowingDiagnosticsSpikeSheet = false
+                            }
+                        }
+                    }
+            }
+            .presentationSizing(.page)
+            .preferredColorScheme(preferencesStore.appearanceMode.swiftUIColorScheme)
+        }
+        #endif
         .sheet(item: $exportedArchiveItem) { item in
             ExportArchiveSheet(archiveURL: item.url)
         }
@@ -611,45 +695,6 @@ struct RootIDEView: View {
 
     private var sidebarContent: some View {
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(SectionDestination.allCases) { destination in
-                    let isSelected = selectedSection == destination
-                    Button {
-                        selectedSection = destination
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: destination.systemImage)
-                                .frame(width: 20)
-                                .foregroundStyle(isSelected ? Color.accentColor : .secondary)
-                            Text(destination.rawValue)
-                                .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                                .foregroundStyle(isSelected ? Color.accentColor : .primary)
-                            Spacer()
-                            if isSelected {
-                                Image(systemName: "checkmark")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(Color.accentColor)
-                            }
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5.5)
-                        .background(
-                            isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        )
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(destination.rawValue)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.top, 8)
-            .padding(.bottom, 6)
-            .background(Color(.secondarySystemGroupedBackground))
-
-            Divider()
-
             WorkspacesSidebarView(
                 appGroupContainer: appGroupContainer,
                 forgeAccountStore: forgeAccountStore,
@@ -658,8 +703,22 @@ struct RootIDEView: View {
                 gitlabClient: gitlabClient,
                 selectedWorkspacePath: $selectedWorkspacePath,
                 isReadOnly: entitlementGate.isReadOnly,
+                cloneRequestTrigger: cloneRequestTrigger,
+                newWorktreeRequestTrigger: newWorktreeRequestTrigger,
+                statusProvider: { path in
+                    workspaceIndicatorState(for: path)
+                },
+                onOpenRightSidebarPane: { kind, workspacePath in
+                    openRightSidebarPane(kind: kind, forWorkspacePath: workspacePath)
+                },
+                onExportWorkspace: { workspacePath in
+                    Task { await exportWorkspace(at: workspacePath) }
+                },
                 onFetchWorktrees: { repoPath in
                     await fetchWorktrees(repoPath: repoPath)
+                },
+                onFetchBranches: { repoPath in
+                    await fetchBranches(repoPath: repoPath)
                 },
                 onCloneRepository: { cloneURL, destinationName, account, sshKey in
                     try await cloneRepository(
@@ -684,31 +743,63 @@ struct RootIDEView: View {
 
             Divider()
 
-            Button {
-                settingsInitialCategory = .general
-                isShowingSettingsSheet = true
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "gearshape.fill")
-                        .frame(width: 20)
-                        .foregroundStyle(.secondary)
-                    Text("Settings")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    Text("⌘,")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.tertiary)
+            HStack(spacing: 8) {
+                Button {
+                    settingsInitialCategory = .general
+                    isShowingSettingsSheet = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "gearshape.fill")
+                            .foregroundStyle(.secondary)
+                        Text("Settings")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text("⌘,")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 10)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .accessibilityLabel("Settings")
+                .help("Settings (⌘,)")
+
+                Button {
+                    Task { await refreshOrchestrationState() }
+                    isShowingOrchestrationSheet = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "cpu.fill")
+                            .font(.caption.weight(.semibold))
+                        Text("\(orchestrationSnapshot.activeHeavyWorkers)/\(orchestrationSnapshot.maxHeavyWorkers)")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .background(
+                        Capsule()
+                            .fill(
+                                orchestrationSnapshot.activeHeavyWorkers > 0
+                                    ? Color.green.opacity(0.16)
+                                    : Color(.tertiarySystemFill)
+                            )
+                    )
+                    .foregroundStyle(orchestrationSnapshot.activeHeavyWorkers > 0 ? Color.green : Color.primary)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(
+                    "Orchestration & Memory Monitor, \(orchestrationSnapshot.activeHeavyWorkers) of \(orchestrationSnapshot.maxHeavyWorkers) active"
+                )
+                .help("Orchestration & Memory Monitor")
             }
-            .buttonStyle(.plain)
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
             .background(Color(.secondarySystemGroupedBackground))
-            .accessibilityLabel("Settings")
         }
         .navigationTitle("VibeArbor")
         .navigationBarTitleDisplayMode(.inline)
@@ -797,19 +888,49 @@ struct RootIDEView: View {
                 }
             )
 
-            ZStack {
-                gatedTerminalPaneView(
-                    title: selectedWorkspaceTitle,
-                    tuiBridge: makeShellOmpTUIBridge()
-                )
-                .opacity(isTerminalVisible ? 1 : 0)
-                .allowsHitTesting(isTerminalVisible)
-                .accessibilityHidden(!isTerminalVisible)
-                .zIndex(isTerminalVisible ? 2 : 0)
+            Group {
+                if !isContainerRootWorkspacePath(selectedWorkspacePath) || workspaceLayout.sidebar.open {
+                    SplitPaneTreeView(
+                        layout: $workspaceLayout,
+                        focusedPaneID: $focusedPaneID,
+                        mainAllowedPaneKinds: SplitPaneTreeEngine.mainAreaPaneKinds,
+                        sidebarAllowedPaneKinds: SplitPaneTreeEngine.rightSidebarPaneKinds,
+                        onQuickOpenSidebarPane: { kind in
+                            openRightSidebarPane(kind: kind)
+                        },
+                        onCreatePane: { kind in
+                            makePaneDescriptor(for: kind)
+                        },
+                        paneContent: { descriptor, _ in
+                            splitPaneContent(for: descriptor)
+                        }
+                    )
+                } else {
+                    ContentUnavailableView {
+                        Label("No Repository Selected", systemImage: "folder.badge.plus")
+                    } description: {
+                        Text("Select a project worktree on the left or clone a repository to start working with Oh My Pi.")
+                    } actions: {
+                        if !entitlementGate.isReadOnly {
+                            Button {
+                                columnVisibility = .all
+                                cloneRequestTrigger &+= 1
+                            } label: {
+                                Label("Clone Repository…", systemImage: "square.and.arrow.down")
+                                    .frame(minHeight: 44)
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
 
-                if !isTerminalVisible {
-                    nonTerminalDetailContent
-                        .zIndex(1)
+                        Button {
+                            settingsInitialCategory = .general
+                            isShowingSettingsSheet = true
+                        } label: {
+                            Label("Settings", systemImage: "gearshape.fill")
+                                .frame(minHeight: 44)
+                        }
+                        .buttonStyle(.bordered)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -818,132 +939,27 @@ struct RootIDEView: View {
         .toolbar(columnVisibility == .detailOnly ? .visible : .hidden, for: .navigationBar)
     }
 
-    private var isTerminalVisible: Bool {
-        selectedSection == .terminal
-    }
-
-    @ViewBuilder
-    private var nonTerminalDetailContent: some View {
-        switch selectedSection {
-        case .workspace, .agent:
-            SplitPaneTreeView(
-                layout: $workspaceLayout,
-                focusedPaneID: $focusedPaneID,
-                onCreatePane: { kind in
-                    makePaneDescriptor(for: kind)
-                },
-                paneContent: { descriptor, _ in
-                    splitPaneContent(for: descriptor)
-                }
-            )
-
-        case .orchestration:
-            OrchestrationMonitorView(
-                snapshot: orchestrationSnapshot,
-                totalJetsamExits: totalJetsamExits,
-                latestReport: latestTelemetryReport,
-                keepAwake: Binding(
-                    get: { backgroundRunGuardian.keepAwakeDuringAgentRuns },
-                    set: {
-                        preferencesStore.keepAwakeDuringAgentRuns = $0
-                        backgroundRunGuardian.keepAwakeDuringAgentRuns = $0
-                    }
-                ),
-                activeActivity: backgroundRunGuardian.latestActivitySnapshot,
-                isReadOnly: entitlementGate.isReadOnly,
-                showInlineReadOnlyNotice: false,
-                onSuspendIdleServers: {
-                    guard entitlementGate.canMutate else { return }
-                    Task {
-                        _ = await memoryGovernor.suspendIdleDevServers(idleThresholdSeconds: 0)
-                        if bunWorkerHost.boundServerPort != nil {
-                            await bunWorkerHost.stopDevServer()
-                        }
-                        await refreshOrchestrationState()
-                    }
-                },
-                onOpenExternalPreview: {
-                    openExternalPreviewWindow()
-                },
-                onRequestNotifications: {
-                    Task {
-                        _ = await backgroundRunGuardian.requestNotificationPermission()
-                    }
-                },
-                onSendMessage: { sessionID, message, mode in
-                    guard entitlementGate.canMutate && entitlementGate.canExecute else { return }
-                    Task {
-                        do {
-                            _ = try await orchestrationCoordinator?.sendToSession(
-                                id: sessionID,
-                                prompt: message,
-                                mode: mode
-                            )
-                        } catch {
-                            alertMessage = error.localizedDescription
-                        }
-                        await refreshOrchestrationState()
-                    }
-                },
-                onCloseSession: { sessionID in
-                    guard entitlementGate.canMutate else { return }
-                    Task {
-                        _ = await orchestrationCoordinator?.closeSession(id: sessionID)
-                        await refreshOrchestrationState()
-                    }
-                }
-            )
-
-        case .terminal:
-            EmptyView()
-
-        case .editor:
-            makeCodeEditorPaneView(initialFilePath: nil)
-                .id(selectedWorkspacePath)
-
-        case .changes:
-            makeChangesPaneView()
-                .id(selectedWorkspacePath)
-
-        case .browser:
-            EnhancedBrowserPaneView(
-                paneID: primaryBrowserPaneID,
-                workspaceID: activeWorkspaceID,
-                title: "Browser",
-                initialURLString: currentLoopbackURL?.absoluteString ?? defaultDetectedPreviewURLString,
-                detectedPorts: detectedPorts,
-                allowLAN: preferencesStore.defaultDevServerAllowLAN,
-                browserBridge: browserBridge,
-                devServerStatus: bunWorkerHost.devServerStatus,
-                onToggleDevServerLAN: { allowLAN in
-                    Task { @MainActor in
-                        await restartDevServerWithLAN(allowLAN)
-                    }
-                },
-                onStopDevServer: {
-                    Task { @MainActor in
-                        await bunWorkerHost.stopDevServer()
-                    }
-                },
-                onReloadDevServer: {
-                    Task { @MainActor in
-                        await reloadActiveDevServer()
-                    }
-                }
-            )
-
-        case .pages:
-            PagesPaneView(
-                pageStore: localPageStore,
-                workspaceID: activeWorkspaceID,
-                isReadOnly: entitlementGate.isReadOnly
-            )
-
-        #if DEBUG
-        case .diagnostics:
-            M0SpikeDashboardView()
-        #endif
+    private func workspaceIndicatorState(for path: String) -> WorkspaceIndicatorState {
+        if path == selectedWorkspacePath {
+            switch acpOrchestrator.state {
+            case .waitingPermission:
+                return .waitingPermission
+            case .running:
+                return .running
+            case .queued, .idle, .failed, .cancelled:
+                break
+            }
         }
+        if let workspaceID = workspaceIDsByPath[path] {
+            let matching = orchestrationSnapshot.sessions.filter { $0.workspaceID == workspaceID }
+            if matching.contains(where: { $0.status == .waitingPermission }) {
+                return .waitingPermission
+            }
+            if matching.contains(where: { $0.status == .running }) {
+                return .running
+            }
+        }
+        return .idle
     }
 
     @ViewBuilder
@@ -1408,17 +1424,22 @@ struct RootIDEView: View {
     }
 
     private func exportCurrentWorkspace() async {
-        guard !isExportingWorkspace else { return }
-        isExportingWorkspace = true
-        defer { isExportingWorkspace = false }
-
         let targetPath: String = {
             if !selectedWorkspacePath.isEmpty {
                 return selectedWorkspacePath
             }
             return appGroupContainer.layoutURLs().repos.path
         }()
-        let workspaceURL = URL(fileURLWithPath: targetPath, isDirectory: true)
+        await exportWorkspace(at: targetPath)
+    }
+
+    private func exportWorkspace(at targetPath: String) async {
+        guard !isExportingWorkspace else { return }
+        isExportingWorkspace = true
+        defer { isExportingWorkspace = false }
+
+        let resolvedPath = targetPath.isEmpty ? appGroupContainer.layoutURLs().repos.path : targetPath
+        let workspaceURL = URL(fileURLWithPath: resolvedPath, isDirectory: true)
 
         do {
             let zipURL = try workspaceExporter.exportWorkspaceToZIP(workspaceURL: workspaceURL)
@@ -1751,6 +1772,25 @@ struct RootIDEView: View {
         let initialCwd = layout?.repos.path ?? appGroupContainer.rootURL.path
         if selectedWorkspacePath.isEmpty {
             selectedWorkspacePath = initialCwd
+        }
+        if isContainerRootWorkspacePath(selectedWorkspacePath), let reposURL = layout?.repos {
+            let entries = (try? FileManager.default.contentsOfDirectory(
+                at: reposURL,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            )) ?? []
+            let validRepos = entries
+                .filter { entry in
+                    guard WorkspacesSidebarView.shouldIncludeRepositoryDirectory(named: entry.lastPathComponent) else {
+                        return false
+                    }
+                    let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                    return isDir
+                }
+                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            if let firstRepo = validRepos.first {
+                activateWorkspace(path: firstRepo.path, forceRefresh: true)
+            }
         }
         if activeShellCwd.isEmpty {
             activeShellCwd = selectedWorkspacePath
@@ -3797,6 +3837,16 @@ struct RootIDEView: View {
         }
     }
 
+    private func fetchBranches(repoPath: String) async -> [GitBranchOption] {
+        let gitService = nativeGit
+        return await Task.detached(priority: .userInitiated) {
+            switch gitService.listBranches(repoPath: repoPath) {
+            case let .success(branches): return branches
+            case .failure: return []
+            }
+        }.value
+    }
+
     private func cloneRepository(
         cloneURL: String,
         destinationName: String,
@@ -5836,6 +5886,39 @@ struct RootIDEView: View {
         }
     }
 
+    private func applySmokeSectionDestination(_ destination: SectionDestination) {
+        selectedSection = destination
+        switch destination {
+        case .editor:
+            isShowingOrchestrationSheet = false
+            openRightSidebarPane(kind: .editor)
+        case .changes:
+            isShowingOrchestrationSheet = false
+            openRightSidebarPane(kind: .changes)
+        case .browser:
+            isShowingOrchestrationSheet = false
+            openRightSidebarPane(kind: .browser)
+        case .pages:
+            isShowingOrchestrationSheet = false
+            openRightSidebarPane(kind: .pages)
+        case .orchestration:
+            isShowingOrchestrationSheet = true
+            Task { await refreshOrchestrationState() }
+        case .workspace, .agent, .terminal:
+            isShowingOrchestrationSheet = false
+            if let activeMainTab = workspaceLayout.tabs.first(where: { $0.id == workspaceLayout.activeTabID })
+                ?? workspaceLayout.tabs.first,
+               let firstPane = activeMainTab.panes.first
+            {
+                focusedPaneID = firstPane.id
+            }
+        #if DEBUG
+        case .diagnostics:
+            isShowingDiagnosticsSpikeSheet = true
+        #endif
+        }
+    }
+
     // MARK: - M3 Automated Simulator Smoke Hook
 
     private func runAutoM3SmokeIfRequested() async {
@@ -5850,7 +5933,7 @@ struct RootIDEView: View {
             internalCLIRouter: internalCLIRouter,
             activeWorkspaceID: activeWorkspaceID,
             setSelectedSection: { destination in
-                selectedSection = destination
+                applySmokeSectionDestination(destination)
             },
             setActiveSmokeStatus: { status in
                 activeSmokeStatus = status
@@ -5868,7 +5951,7 @@ struct RootIDEView: View {
             telemetryStore: telemetryStore,
             internalCLIRouter: internalCLIRouter,
             setSelectedSection: { destination in
-                selectedSection = destination
+                applySmokeSectionDestination(destination)
             },
             refreshOrchestrationUI: {
                 await refreshOrchestrationState()
@@ -5892,7 +5975,7 @@ struct RootIDEView: View {
                 workspaceLayout
             },
             setSelectedSection: { destination in
-                selectedSection = destination
+                applySmokeSectionDestination(destination)
             },
             setActiveSmokeStatus: { status in
                 activeSmokeStatus = status
@@ -5921,7 +6004,7 @@ struct RootIDEView: View {
                 return (1, "", "No command router initialized.\n")
             },
             setSelectedSection: { destination in
-                selectedSection = destination
+                applySmokeSectionDestination(destination)
             },
             setActiveSmokeStatus: { status in
                 activeSmokeStatus = status
@@ -5944,7 +6027,7 @@ struct RootIDEView: View {
                 await syncOmpProviders()
             },
             setSelectedSection: { destination in
-                selectedSection = destination
+                applySmokeSectionDestination(destination)
             },
             setActiveSmokeStatus: { status in
                 activeSmokeStatus = status
@@ -5972,7 +6055,7 @@ struct RootIDEView: View {
                 return await router.executeExternalCommand(argv: argv, cwd: cwd, stdin: nil)
             },
             setSelectedSection: { destination in
-                selectedSection = destination
+                applySmokeSectionDestination(destination)
             },
             setActiveSmokeStatus: { status in
                 activeSmokeStatus = status
@@ -6040,10 +6123,13 @@ struct RootIDEView: View {
                 selectedSection
             },
             setSelectedSection: { destination in
-                selectedSection = destination
+                applySmokeSectionDestination(destination)
             },
             getSelectedWorkspacePath: {
                 selectedWorkspacePath
+            },
+            getWorkspaceLayout: {
+                workspaceLayout
             },
             setIsShowingSettingsSheet: { isShowing in
                 isShowingSettingsSheet = isShowing
@@ -6083,6 +6169,86 @@ struct RootIDEView: View {
         #endif
     }
 
+    // MARK: - M12 Automated Simulator Smoke Hook
+
+    private func runAutoM12SmokeIfRequested() async {
+        #if os(iOS)
+        let context = M12SmokeContext(
+            appGroupContainer: appGroupContainer,
+            entitlementGate: entitlementGate,
+            acpOrchestrator: acpOrchestrator,
+            ompHost: ompHost,
+            workspaceExporter: workspaceExporter,
+            commandPaletteItems: Self.makeCommandPaletteItems(),
+            getSelectedWorkspacePath: {
+                selectedWorkspacePath
+            },
+            activateWorkspacePath: { path in
+                activateWorkspace(path: path)
+            },
+            getWorkspaceLayout: {
+                workspaceLayout
+            },
+            openRightSidebarPane: { kind in
+                openRightSidebarPane(kind: kind)
+            },
+            captureWorkspaceSnapshot: {
+                M12WorkspaceSnapshot(
+                    selectedWorkspacePath: selectedWorkspacePath,
+                    activeShellCwd: activeShellCwd,
+                    lastActivatedWorkspacePath: lastActivatedWorkspacePath,
+                    activeWorkspaceID: activeWorkspaceID,
+                    workspaceLayout: workspaceLayout,
+                    focusedPaneID: focusedPaneID,
+                    layoutsByWorkspacePath: layoutsByWorkspacePath,
+                    workspaceIDsByPath: workspaceIDsByPath
+                )
+            },
+            restoreWorkspaceSnapshot: { snapshot in
+                selectedWorkspacePath = snapshot.selectedWorkspacePath
+                activeShellCwd = snapshot.activeShellCwd
+                lastActivatedWorkspacePath = snapshot.lastActivatedWorkspacePath
+                activeWorkspaceID = snapshot.activeWorkspaceID
+                workspaceLayout = snapshot.workspaceLayout
+                focusedPaneID = snapshot.focusedPaneID
+                layoutsByWorkspacePath = snapshot.layoutsByWorkspacePath
+                workspaceIDsByPath = snapshot.workspaceIDsByPath
+                reloadDetectedPorts(for: snapshot.selectedWorkspacePath)
+                #if os(iOS)
+                if !snapshot.selectedWorkspacePath.isEmpty,
+                   !isContainerRootWorkspacePath(snapshot.selectedWorkspacePath)
+                {
+                    vcsRefreshGeneration &+= 1
+                    let generation = vcsRefreshGeneration
+                    let targetPath = snapshot.selectedWorkspacePath
+                    Task { @MainActor in
+                        await ompHost.rehydrateWorkspace(worktreeRoot: targetPath)
+                        if let snap = await ompHost.vcsSnapshotCache.refresh(worktreeRoot: targetPath) {
+                            guard generation == vcsRefreshGeneration,
+                                  selectedWorkspacePath == targetPath
+                            else {
+                                return
+                            }
+                            await ompHost.pushVcsSnapshot(snap)
+                        }
+                    }
+                }
+                #endif
+            },
+            executeExternalCommand: { argv, cwd in
+                guard let router = externalCommandRouter else {
+                    return (1, "", "External command router is not initialized.\n")
+                }
+                return await router.executeExternalCommand(argv: argv, cwd: cwd, stdin: nil)
+            },
+            setActiveSmokeStatus: { status in
+                activeSmokeStatus = status
+            }
+        )
+        await M12SmokeRunner.runIfRequested(context: context)
+        #endif
+    }
+
     private nonisolated static var isAutomatedSmokeLaunch: Bool {
         let launchArgs = ProcessInfo.processInfo.arguments
         return launchArgs.contains("--auto-m1-smoke")
@@ -6096,6 +6262,7 @@ struct RootIDEView: View {
             || launchArgs.contains("--auto-m9-smoke")
             || launchArgs.contains("--auto-m10-smoke")
             || launchArgs.contains("--auto-m11-smoke")
+            || launchArgs.contains("--auto-m12-smoke")
     }
 
     private enum SmokeFailure: LocalizedError {
@@ -6109,28 +6276,27 @@ struct RootIDEView: View {
 
     // MARK: - Magic Keyboard Shortcuts & Command Palette
 
-    private static let numberedShortcutSections: [SectionDestination] = [
-        .orchestration,
-        .workspace,
-        .agent,
-        .terminal,
-        .editor,
-        .changes,
-        .browser,
-        .pages,
+    private static let rightSidebarShortcutKinds: [(key: Character, title: String, kind: PaneKind)] = [
+        ("1", "Open Code Editor (Right Sidebar)", .editor),
+        ("2", "Open Changes (Right Sidebar)", .changes),
+        ("3", "Open Browser (Right Sidebar)", .browser),
+        ("4", "Open Pages (Right Sidebar)", .pages),
     ]
 
     private var keyboardShortcutsView: some View {
-        let modalActive = isShowingCommandPalette || isShowingPaywallSheet || isShowingSettingsSheet
+        let modalActive = isShowingCommandPalette
+            || isShowingPaywallSheet
+            || isShowingSettingsSheet
+            || isShowingOrchestrationSheet
         return ZStack {
             Button("Command Palette") {
                 isShowingCommandPalette.toggle()
             }
             .keyboardShortcut("k", modifiers: .command)
-            .disabled(isShowingPaywallSheet || isShowingSettingsSheet)
+            .disabled(isShowingPaywallSheet || isShowingSettingsSheet || isShowingOrchestrationSheet)
 
-            Button("New Tab") {
-                openNewWorkspaceTerminalTab()
+            Button("New Oh My Pi Tab") {
+                openNewWorkspaceMainTab(kind: .chatACP)
             }
             .keyboardShortcut("t", modifiers: .command)
             .disabled(modalActive)
@@ -6153,11 +6319,11 @@ struct RootIDEView: View {
             .keyboardShortcut("b", modifiers: .command)
             .disabled(modalActive)
 
-            ForEach(Array(Self.numberedShortcutSections.enumerated()), id: \.offset) { index, destination in
-                Button(destination.rawValue) {
-                    selectedSection = destination
+            ForEach(Self.rightSidebarShortcutKinds, id: \.key) { shortcut in
+                Button(shortcut.title) {
+                    openRightSidebarPane(kind: shortcut.kind)
                 }
-                .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
+                .keyboardShortcut(KeyEquivalent(shortcut.key), modifiers: .command)
                 .disabled(modalActive)
             }
 
@@ -6166,7 +6332,7 @@ struct RootIDEView: View {
                 isShowingSettingsSheet.toggle()
             }
             .keyboardShortcut(",", modifiers: .command)
-            .disabled(isShowingCommandPalette || isShowingPaywallSheet)
+            .disabled(isShowingCommandPalette || isShowingPaywallSheet || isShowingOrchestrationSheet)
         }
         .opacity(0)
         .frame(width: 0, height: 0)
@@ -6259,21 +6425,50 @@ struct RootIDEView: View {
         }
     }
 
-    private func openNewWorkspaceTerminalTab() {
-        selectedSection = .workspace
-        let newPane = makePaneDescriptor(for: .terminal)
+    private func openNewWorkspaceMainTab(kind: PaneKind) {
+        let resolvedKind: PaneKind = SplitPaneTreeEngine.mainAreaPaneKinds.contains(kind) ? kind : .chatACP
+        let newPane = makePaneDescriptor(for: resolvedKind)
         let result = SplitPaneTreeEngine.newTab(
             in: workspaceLayout,
             pane: newPane,
-            title: "Terminal",
+            title: newPane.title,
             inSidebar: false
         )
         workspaceLayout = result.state
         focusedPaneID = newPane.id
     }
 
+    private func openRightSidebarPane(kind: PaneKind, forWorkspacePath workspacePath: String? = nil) {
+        if let workspacePath, !workspacePath.isEmpty, workspacePath != selectedWorkspacePath {
+            activateWorkspace(path: workspacePath)
+        }
+
+        let resolvedKind: PaneKind = SplitPaneTreeEngine.rightSidebarPaneKinds.contains(kind) ? kind : .changes
+        let descriptor = makePaneDescriptor(for: resolvedKind)
+        let targetPaneID: UUID = {
+            if resolvedKind == .browser,
+               !SplitPaneTreeEngine.allPanes(in: workspaceLayout).contains(where: { $0.id == primaryBrowserPaneID })
+            {
+                return primaryBrowserPaneID
+            }
+            return descriptor.id
+        }()
+
+        let result = SplitPaneTreeEngine.openSidebarPane(
+            in: workspaceLayout,
+            kind: resolvedKind,
+            title: descriptor.title,
+            filePath: descriptor.filePath,
+            urlString: descriptor.urlString,
+            pageSlug: descriptor.pageSlug,
+            paneID: targetPaneID,
+            allowLAN: descriptor.allowLAN
+        )
+        workspaceLayout = result.state
+        focusedPaneID = result.paneID
+    }
+
     private func splitFocusedWorkspacePane(direction: SplitInsertionDirection) {
-        selectedSection = .workspace
         let newPane = makePaneDescriptor(for: .terminal)
         let activeMainTab = workspaceLayout.tabs.first(where: { $0.id == workspaceLayout.activeTabID })
             ?? workspaceLayout.tabs.first
@@ -6304,63 +6499,77 @@ struct RootIDEView: View {
     }
 
     private func toggleWorkspaceSidebar() {
-        selectedSection = .workspace
         workspaceLayout = SplitPaneTreeEngine.setSidebar(
             in: workspaceLayout,
             open: !workspaceLayout.sidebar.open
         )
     }
 
-    private static func sectionCommandID(for destination: SectionDestination) -> String {
-        switch destination {
-        case .workspace: return "section.workspace"
-        case .agent: return "section.agent"
-        case .orchestration: return "section.orchestration"
-        case .terminal: return "section.terminal"
-        case .editor: return "section.editor"
-        case .changes: return "section.changes"
-        case .browser: return "section.browser"
-        case .pages: return "section.pages"
-        #if DEBUG
-        case .diagnostics: return "section.diagnostics"
-        #endif
-        }
-    }
-
     static func makeCommandPaletteItems() -> [CommandPaletteItem] {
-        var items: [CommandPaletteItem] = Self.numberedShortcutSections.enumerated().map { index, destination in
-            let shortcut = "⌘\(index + 1)"
-            return CommandPaletteItem(
-                id: sectionCommandID(for: destination),
-                title: destination.rawValue,
-                subtitle: "Switch to \(destination.rawValue) (\(shortcut))",
-                category: "IDE Sections",
-                systemImage: destination.systemImage,
-                shortcutHint: shortcut
-            )
-        }
-
-        #if DEBUG
-        items.append(
+        var items: [CommandPaletteItem] = [
             CommandPaletteItem(
-                id: sectionCommandID(for: .diagnostics),
-                title: SectionDestination.diagnostics.rawValue,
-                subtitle: "Switch to Diagnostics",
-                category: "IDE Sections",
-                systemImage: SectionDestination.diagnostics.systemImage,
-                shortcutHint: nil
-            )
-        )
-        #endif
-
-        items.append(contentsOf: [
-            CommandPaletteItem(
-                id: "workspace.newTab",
-                title: "New Tab",
-                subtitle: "Open a new Terminal tab in Workspace (Split) (⌘T)",
+                id: "workspace.newOmpTab",
+                title: "New Oh My Pi Tab",
+                subtitle: "Open a new Oh My Pi TUI tab in the main workspace (⌘T)",
                 category: "Workspace",
-                systemImage: "plus.square",
+                systemImage: "sparkles",
                 shortcutHint: "⌘T"
+            ),
+            CommandPaletteItem(
+                id: "workspace.newTerminalTab",
+                title: "New Terminal Tab",
+                subtitle: "Open a new Terminal tab in the main workspace",
+                category: "Workspace",
+                systemImage: "terminal.fill",
+                shortcutHint: nil
+            ),
+            CommandPaletteItem(
+                id: "section.editor",
+                title: "Open Code Editor (Right Sidebar)",
+                subtitle: "Open or focus Code Editor in the Right Sidebar (⌘1)",
+                category: "Right Sidebar",
+                systemImage: "chevron.left.forwardslash.chevron.right",
+                shortcutHint: "⌘1"
+            ),
+            CommandPaletteItem(
+                id: "section.changes",
+                title: "Open Changes (Right Sidebar)",
+                subtitle: "Open or focus Git Changes in the Right Sidebar (⌘2)",
+                category: "Right Sidebar",
+                systemImage: "arrow.triangle.branch",
+                shortcutHint: "⌘2"
+            ),
+            CommandPaletteItem(
+                id: "section.browser",
+                title: "Open Browser (Right Sidebar)",
+                subtitle: "Open a Browser preview tab in the Right Sidebar (⌘3)",
+                category: "Right Sidebar",
+                systemImage: "globe",
+                shortcutHint: "⌘3"
+            ),
+            CommandPaletteItem(
+                id: "section.pages",
+                title: "Open Pages (Right Sidebar)",
+                subtitle: "Open or focus Local Pages in the Right Sidebar (⌘4)",
+                category: "Right Sidebar",
+                systemImage: "doc.richtext",
+                shortcutHint: "⌘4"
+            ),
+            CommandPaletteItem(
+                id: "section.orchestration",
+                title: "Orchestration & Memory Monitor",
+                subtitle: "Inspect multi-agent workers, memory limits, and telemetry",
+                category: "IDE",
+                systemImage: "cpu.fill",
+                shortcutHint: nil
+            ),
+            CommandPaletteItem(
+                id: "workspace.toggleSidebar",
+                title: "Toggle Right Sidebar",
+                subtitle: "Show or hide the workspace right sidebar (⌘B)",
+                category: "Workspace",
+                systemImage: "sidebar.right",
+                shortcutHint: "⌘B"
             ),
             CommandPaletteItem(
                 id: "workspace.splitRight",
@@ -6377,14 +6586,6 @@ struct RootIDEView: View {
                 category: "Workspace",
                 systemImage: "rectangle.split.1x2",
                 shortcutHint: "⌘⇧D"
-            ),
-            CommandPaletteItem(
-                id: "workspace.toggleSidebar",
-                title: "Toggle Right Sidebar",
-                subtitle: "Show or hide the workspace right sidebar (⌘B)",
-                category: "Workspace",
-                systemImage: "sidebar.right",
-                shortcutHint: "⌘B"
             ),
             CommandPaletteItem(
                 id: "workspace.externalPreview",
@@ -6418,7 +6619,20 @@ struct RootIDEView: View {
                 systemImage: "crown.fill",
                 shortcutHint: nil
             ),
-        ])
+        ]
+
+        #if DEBUG
+        items.append(
+            CommandPaletteItem(
+                id: "section.diagnostics",
+                title: "Diagnostics",
+                subtitle: "Open runtime Diagnostics & Memory Spike sheet",
+                category: "Debug",
+                systemImage: "ladybug.fill",
+                shortcutHint: nil
+            )
+        )
+        #endif
 
         return items
     }
@@ -6426,14 +6640,32 @@ struct RootIDEView: View {
     private func handleCommandPaletteSelection(_ item: CommandPaletteItem) {
         isShowingCommandPalette = false
 
-        if let matchedDestination = SectionDestination.allCases.first(where: { Self.sectionCommandID(for: $0) == item.id }) {
-            selectedSection = matchedDestination
-            return
-        }
-
         switch item.id {
-        case "workspace.newTab":
-            openNewWorkspaceTerminalTab()
+        case "workspace.newOmpTab":
+            openNewWorkspaceMainTab(kind: .chatACP)
+        case "workspace.newTerminalTab":
+            openNewWorkspaceMainTab(kind: .terminal)
+        case "section.editor":
+            openRightSidebarPane(kind: .editor)
+        case "section.changes":
+            openRightSidebarPane(kind: .changes)
+        case "section.browser":
+            openRightSidebarPane(kind: .browser)
+        case "section.pages":
+            openRightSidebarPane(kind: .pages)
+        case "section.orchestration":
+            Task { @MainActor in
+                await refreshOrchestrationState()
+                try? await Task.sleep(for: .milliseconds(250))
+                isShowingOrchestrationSheet = true
+            }
+        #if DEBUG
+        case "section.diagnostics":
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(250))
+                isShowingDiagnosticsSpikeSheet = true
+            }
+        #endif
         case "workspace.splitRight":
             splitFocusedWorkspacePane(direction: .right)
         case "workspace.splitDown":

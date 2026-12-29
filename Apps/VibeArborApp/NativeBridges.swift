@@ -82,6 +82,82 @@ public struct NativeGitService: Sendable {
         )
     }
 
+    public func runCLI(argv: [String], cwd: String) -> GitCommandOutput {
+        let duplicatedArgs: [UnsafeMutablePointer<CChar>] = argv.compactMap { strdup($0) }
+        defer {
+            for ptr in duplicatedArgs {
+                free(ptr)
+            }
+        }
+
+        let constArgs: [UnsafePointer<CChar>] = duplicatedArgs.map { UnsafePointer($0) }
+        let raw: VibeArborGitResult = cwd.withCString { cwdPtr in
+            if constArgs.isEmpty {
+                return "".withCString { emptyCString in
+                    var dummyArg = emptyCString
+                    return withUnsafePointer(to: &dummyArg) { argvPtr in
+                        vibearbor_git_cli_exec(0, argvPtr, cwdPtr, nil, nil, nil, nil)
+                    }
+                }
+            }
+            return constArgs.withUnsafeBufferPointer { buffer in
+                vibearbor_git_cli_exec(
+                    Int32(constArgs.count),
+                    buffer.baseAddress!,
+                    cwdPtr,
+                    nil,
+                    nil,
+                    nil,
+                    nil
+                )
+            }
+        }
+        defer { vibearbor_git_result_free(raw) }
+        return GitCommandOutput(
+            exitCode: raw.exit_code,
+            stdout: raw.stdout_utf8.map { String(cString: $0) } ?? "",
+            stderr: raw.stderr_utf8.map { String(cString: $0) } ?? ""
+        )
+    }
+
+    public func listBranches(repoPath: String) -> Result<[GitBranchOption], Error> {
+        let branchOutput = runCLI(argv: ["branch", "-a"], cwd: repoPath)
+        guard branchOutput.exitCode == 0 else {
+            return .failure(NativeGitError.commandFailed(code: branchOutput.exitCode, stderr: branchOutput.stderr))
+        }
+
+        let remoteOutput = runCLI(argv: ["remote"], cwd: repoPath)
+        let knownRemotes: [String] = if remoteOutput.exitCode == 0 {
+            remoteOutput.stdout
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        } else {
+            []
+        }
+
+        let checkedOutBranches: Set<String>
+        switch worktreeList(repoPath: repoPath) {
+        case let .success(worktrees):
+            checkedOutBranches = Set(
+                worktrees
+                    .compactMap(\.branch)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+            )
+        case .failure:
+            checkedOutBranches = []
+        }
+
+        return .success(
+            WorktreeBranchNaming.parseGitBranchAllOutput(
+                branchOutput.stdout,
+                checkedOutBranches: checkedOutBranches,
+                knownRemotes: knownRemotes
+            )
+        )
+    }
+
     private func decodeJSONResult<T: Decodable>(_ result: VibeArborGitResult, as type: T.Type) -> Result<T, Error> {
         let stdout = result.stdout_utf8.map { String(cString: $0) } ?? ""
         let stderr = result.stderr_utf8.map { String(cString: $0) } ?? ""

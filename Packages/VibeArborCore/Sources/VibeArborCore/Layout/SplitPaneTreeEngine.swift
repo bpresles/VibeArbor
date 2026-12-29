@@ -43,8 +43,10 @@ public struct SplitPaneTreeEngine: Sendable {
     public static let minimumSplitRatio: Double = 0.05
     public static let maximumSplitRatio: Double = 0.95
 
-    /// Pane kinds allowed in the primary workspace area (Oh My Pi TUI & Terminal).
-    public static let mainAreaPaneKinds: [PaneKind] = [.chatACP, .terminal]
+    /// Pane kinds allowed in the primary split area. Defaults to Oh My Pi on new worktrees while
+    /// allowing users to split/open any workspace component, with the Right Sidebar serving as the
+    /// 1-tap host for secondary panes.
+    public static let mainAreaPaneKinds: [PaneKind] = [.chatACP, .terminal, .browser, .editor, .changes, .pages]
 
     /// Pane kinds allowed in the right sidebar area.
     public static let rightSidebarPaneKinds: [PaneKind] = [.editor, .changes, .browser, .pages, .terminal]

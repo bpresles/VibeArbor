@@ -19,6 +19,7 @@ struct M10SmokeContext {
     let getSelectedSection: @MainActor () -> RootIDEView.SectionDestination
     let setSelectedSection: @MainActor (RootIDEView.SectionDestination) -> Void
     let getSelectedWorkspacePath: @MainActor () -> String
+    let getWorkspaceLayout: @MainActor () -> WorkspaceLayoutState
     let setIsShowingSettingsSheet: @MainActor (Bool) -> Void
     let setActiveSmokeStatus: @MainActor (String) -> Void
 }
@@ -88,6 +89,7 @@ enum M10SmokeRunner {
         try? await Task.sleep(for: .milliseconds(100))
 
         let recordedWorkspacePath = context.getSelectedWorkspacePath()
+        let layoutBefore = context.getWorkspaceLayout()
         context.setIsShowingSettingsSheet(true)
         try? await Task.sleep(for: .milliseconds(300))
 
@@ -96,6 +98,7 @@ enum M10SmokeRunner {
 
         let sectionAfter = context.getSelectedSection()
         let workspacePathAfter = context.getSelectedWorkspacePath()
+        let layoutAfter = context.getWorkspaceLayout()
         guard sectionAfter == .agent else {
             throw SmokeError.failed(
                 "Check 1 failed: expected selectedSection == .agent after Settings modal dismiss, got \(sectionAfter.rawValue)"
@@ -106,8 +109,15 @@ enum M10SmokeRunner {
                 "Check 1 failed: selectedWorkspacePath changed across Settings modal ('\(recordedWorkspacePath)' -> '\(workspacePathAfter)')"
             )
         }
+        guard layoutAfter.activeTabID == layoutBefore.activeTabID,
+              layoutAfter.sidebar == layoutBefore.sidebar
+        else {
+            throw SmokeError.failed(
+                "Check 1 failed: workspaceLayout changed across Settings modal (activeTabID/sidebar mismatch)"
+            )
+        }
 
-        logger.notice("Check 1/6 OK: Modal Settings sheet preserves active section (.agent) and workspace path")
+        logger.notice("Check 1/6 OK: Modal Settings sheet preserves active section (.agent), workspace path, and workspaceLayout")
     }
 
     // MARK: - Check 2: AppPreferencesStore Round-Trip

@@ -329,7 +329,7 @@ pub fn worktree_add(
         })?;
     }
 
-    let branch_ref = if create_branch {
+    let (branch_ref, created_branch_name) = if create_branch {
         let head_commit = main_repo
             .head()
             .and_then(|h| h.peel_to_commit())
@@ -342,30 +342,138 @@ pub fn worktree_add(
         let created = main_repo
             .branch(branch, &head_commit, false)
             .map_err(|e| format!("failed to create branch '{}': {}", branch, e))?;
-        created.into_reference()
+        (created.into_reference(), Some(branch.to_string()))
     } else {
-        main_repo
-            .find_branch(branch, BranchType::Local)
-            .map(|b| b.into_reference())
-            .or_else(|_| main_repo.resolve_reference_from_short_name(branch))
-            .map_err(|e| format!("failed to resolve branch '{}': {}", branch, e))?
+        resolve_or_create_local_branch_for_worktree(&main_repo, branch)?
     };
+
+    if let Some(local_short_name) = branch_ref
+        .name()
+        .ok()
+        .and_then(|n| n.strip_prefix("refs/heads/"))
+    {
+        if let Ok(existing_wts) = worktree_list(repo_path) {
+            if let Some(wt) = existing_wts
+                .into_iter()
+                .find(|wt| wt.branch.as_deref() == Some(local_short_name))
+            {
+                rollback_created_branch(&main_repo, created_branch_name.as_deref());
+                return Err(format!(
+                    "branch '{}' is already checked out at '{}'",
+                    local_short_name, wt.path
+                ));
+            }
+        }
+    }
 
     let mut opts = WorktreeAddOptions::new();
     opts.reference(Some(&branch_ref));
 
-    main_repo
-        .worktree(name, worktree_path, Some(&opts))
-        .map_err(|e| {
-            format!(
-                "failed to add worktree '{}' at '{}': {}",
-                name,
-                worktree_path.display(),
-                e
-            )
-        })?;
+    if let Err(e) = main_repo.worktree(name, worktree_path, Some(&opts)) {
+        rollback_created_branch(&main_repo, created_branch_name.as_deref());
+        return Err(format!(
+            "failed to add worktree '{}' at '{}': {}",
+            name,
+            worktree_path.display(),
+            e
+        ));
+    }
 
     Ok(())
+}
+
+fn rollback_created_branch(main_repo: &Repository, created_branch_name: Option<&str>) {
+    if let Some(created) = created_branch_name {
+        if let Ok(mut b) = main_repo.find_branch(created, BranchType::Local) {
+            let _ = b.delete();
+        }
+    }
+}
+
+fn resolve_or_create_local_branch_for_worktree<'repo>(
+    main_repo: &'repo Repository,
+    branch: &str,
+) -> Result<(git2::Reference<'repo>, Option<String>), String> {
+    let (explicit_remote, remote_candidate) = if let Some(rest) = branch.strip_prefix("refs/remotes/")
+    {
+        (true, rest)
+    } else if let Some(rest) = branch.strip_prefix("remotes/") {
+        (true, rest)
+    } else {
+        (false, branch)
+    };
+
+    if !explicit_remote {
+        if let Ok(local_branch) = main_repo.find_branch(branch, BranchType::Local) {
+            return Ok((local_branch.into_reference(), None));
+        }
+    }
+
+    match main_repo.find_branch(remote_candidate, BranchType::Remote) {
+        Ok(remote_branch) => {
+            if remote_candidate.ends_with("/HEAD") {
+                return Err(format!(
+                    "cannot create worktree from symbolic remote HEAD '{}'",
+                    branch
+                ));
+            }
+
+            let local_name = derive_local_branch_name(main_repo, remote_candidate)
+                .filter(|name| !name.is_empty() && name != "HEAD")
+                .ok_or_else(|| {
+                    format!(
+                        "could not derive local branch name from remote branch '{}'",
+                        branch
+                    )
+                })?;
+
+            if let Ok(existing_local) = main_repo.find_branch(&local_name, BranchType::Local) {
+                return Ok((existing_local.into_reference(), None));
+            }
+
+            let commit = remote_branch
+                .get()
+                .peel_to_commit()
+                .map_err(|e| format!("failed to peel remote branch '{}': {}", branch, e))?;
+            let mut new_local = main_repo
+                .branch(&local_name, &commit, false)
+                .map_err(|e| format!("failed to create local branch '{}': {}", local_name, e))?;
+            let _ = new_local.set_upstream(Some(remote_candidate));
+            return Ok((new_local.into_reference(), Some(local_name)));
+        }
+        Err(remote_err) => {
+            if !explicit_remote {
+                if let Ok(resolved) = main_repo.resolve_reference_from_short_name(branch) {
+                    return Ok((resolved, None));
+                }
+            }
+            return Err(format!(
+                "failed to resolve branch '{}': {}",
+                branch, remote_err
+            ));
+        }
+    }
+}
+
+fn derive_local_branch_name(main_repo: &Repository, remote_candidate: &str) -> Option<String> {
+    if let Ok(remotes) = main_repo.remotes() {
+        let mut best_remote: Option<&str> = None;
+        for remote_name in remotes.iter().flatten().flatten() {
+            let prefix = format!("{}/", remote_name);
+            if remote_candidate.starts_with(&prefix)
+                && best_remote.map_or(true, |b| remote_name.len() > b.len())
+            {
+                best_remote = Some(remote_name);
+            }
+        }
+        if let Some(best) = best_remote {
+            let rest = &remote_candidate[best.len() + 1..];
+            return Some(rest.to_string());
+        }
+    }
+    remote_candidate
+        .split_once('/')
+        .map(|(_, rest)| rest.to_string())
 }
 
 fn find_worktree_by_name_or_path(

@@ -27,8 +27,26 @@ struct M12WorkspaceLayoutTests {
 
     @Test("SplitPaneTreeEngine zone pane kinds match Paradev Desktop main vs right sidebar rules")
     func zonePaneKindsMatchDesktopRules() {
-        #expect(SplitPaneTreeEngine.mainAreaPaneKinds == [.chatACP, .terminal])
+        #expect(SplitPaneTreeEngine.mainAreaPaneKinds == [.chatACP, .terminal, .browser, .editor, .changes, .pages])
         #expect(SplitPaneTreeEngine.rightSidebarPaneKinds == [.editor, .changes, .browser, .pages, .terminal])
+    }
+
+    @Test("Splitting default Oh My Pi main pane with .browser produces a main tab containing both .chatACP and .browser")
+    func splitDefaultMainPaneWithBrowser() {
+        let workspaceID = UUID()
+        let initial = SplitPaneTreeEngine.defaultOmpWorkspaceLayout(workspaceID: workspaceID)
+        let rootPaneID = initial.tabs[0].panes[0].id
+        let browserPane = PaneDescriptor(kind: .browser, title: "Browser", urlString: "http://127.0.0.1:3000")
+
+        let updated = SplitPaneTreeEngine.split(
+            in: initial,
+            paneID: rootPaneID,
+            direction: .right,
+            newPane: browserPane
+        )
+
+        #expect(updated.tabs.count == 1)
+        #expect(updated.tabs[0].panes.map(\.kind) == [.chatACP, .browser])
     }
 
     @Test("ACPOrchestrator defaults to .terminalTUI interaction mode")

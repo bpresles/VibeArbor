@@ -3,6 +3,30 @@ import SwiftUI
 import VibeArborContracts
 import VibeArborCore
 
+/// Sort order for repositories displayed in `WorkspacesSidebarView`.
+public enum WorkspaceSortOrder: String, CaseIterable, Identifiable, Sendable {
+    case nameAsc
+    case mostWorktrees
+    case nameDesc
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .nameAsc: "Name (A–Z)"
+        case .mostWorktrees: "Most Worktrees"
+        case .nameDesc: "Name (Z–A)"
+        }
+    }
+}
+
+/// Visual activity state for a repository or worktree status dot.
+public enum WorkspaceIndicatorState: Sendable, Equatable {
+    case idle
+    case running
+    case waitingPermission
+}
+
 /// Discovered repository and its associated worktrees displayed in `WorkspacesSidebarView`.
 public struct WorkspaceRepositoryItem: Identifiable, Sendable, Equatable {
     public var id: String { path }
@@ -17,7 +41,17 @@ public struct WorkspaceRepositoryItem: Identifiable, Sendable, Equatable {
     }
 }
 
-/// Sidebar displaying local repositories, Git worktrees, Clone Repository, + New Worktree, and Checkout PR as Worktree.
+private struct NewWorktreeSheetTarget: Identifiable {
+    let id = UUID()
+    let initialRepositoryPath: String?
+}
+
+private struct CheckoutPRSheetTarget: Identifiable {
+    let id = UUID()
+    let initialRepositoryPath: String?
+}
+
+/// Paradev Desktop-inspired Projects & Worktrees sidebar with touch-friendly `>= 44 pt` targets.
 public struct WorkspacesSidebarView: View {
     private let appGroupContainer: AppGroupContainer
     private let forgeAccountStore: ForgeAccountStore
@@ -27,7 +61,13 @@ public struct WorkspacesSidebarView: View {
 
     @Binding private var selectedWorkspacePath: String
     public let isReadOnly: Bool
+    private let cloneRequestTrigger: Int
+    private let newWorktreeRequestTrigger: Int
+    private let statusProvider: (@MainActor (String) -> WorkspaceIndicatorState)?
+    private let onOpenRightSidebarPane: (@MainActor (PaneKind, String) -> Void)?
+    private let onExportWorkspace: (@MainActor (String) -> Void)?
     private let onFetchWorktrees: @Sendable (_ repoPath: String) async -> [GitWorktreeInfo]
+    private let onFetchBranches: @Sendable (_ repoPath: String) async -> [GitBranchOption]
     private let onCloneRepository: @Sendable (
         _ cloneURL: String,
         _ destinationName: String,
@@ -52,9 +92,15 @@ public struct WorkspacesSidebarView: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
 
+    @State private var isSearching = false
+    @State private var searchQuery = ""
+    @State private var sortOrder: WorkspaceSortOrder = .nameAsc
+    @State private var expandedRepoPaths: Set<String> = []
+    @State private var knownRepoPaths: Set<String> = []
+
     @State private var isShowingCloneSheet = false
-    @State private var isShowingNewWorktreeSheet = false
-    @State private var isShowingCheckoutPRSheet = false
+    @State private var newWorktreeTarget: NewWorktreeSheetTarget?
+    @State private var checkoutPRTarget: CheckoutPRSheetTarget?
 
     public init(
         appGroupContainer: AppGroupContainer = AppGroupContainer(),
@@ -64,7 +110,13 @@ public struct WorkspacesSidebarView: View {
         gitlabClient: GitLabForgeClient = GitLabForgeClient(),
         selectedWorkspacePath: Binding<String>,
         isReadOnly: Bool = false,
+        cloneRequestTrigger: Int = 0,
+        newWorktreeRequestTrigger: Int = 0,
+        statusProvider: (@MainActor (String) -> WorkspaceIndicatorState)? = nil,
+        onOpenRightSidebarPane: (@MainActor (PaneKind, String) -> Void)? = nil,
+        onExportWorkspace: (@MainActor (String) -> Void)? = nil,
         onFetchWorktrees: @escaping @Sendable (_ repoPath: String) async -> [GitWorktreeInfo] = { _ in [] },
+        onFetchBranches: @escaping @Sendable (_ repoPath: String) async -> [GitBranchOption] = { _ in [] },
         onCloneRepository: @escaping @Sendable (
             _ cloneURL: String,
             _ destinationName: String,
@@ -90,110 +142,109 @@ public struct WorkspacesSidebarView: View {
         self.gitlabClient = gitlabClient
         self._selectedWorkspacePath = selectedWorkspacePath
         self.isReadOnly = isReadOnly
+        self.cloneRequestTrigger = cloneRequestTrigger
+        self.newWorktreeRequestTrigger = newWorktreeRequestTrigger
+        self.statusProvider = statusProvider
+        self.onOpenRightSidebarPane = onOpenRightSidebarPane
+        self.onExportWorkspace = onExportWorkspace
         self.onFetchWorktrees = onFetchWorktrees
+        self.onFetchBranches = onFetchBranches
         self.onCloneRepository = onCloneRepository
         self.onCreateWorktree = onCreateWorktree
         self.onCheckoutPRAsWorktree = onCheckoutPRAsWorktree
     }
 
+    /// Returns `true` only for user repository directories (excluding empty names, dotfiles, and `.noindex` bundles).
+    public nonisolated static func shouldIncludeRepositoryDirectory(named name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.hasPrefix(".") { return false }
+        if trimmed.lowercased().hasSuffix(".noindex") { return false }
+        return true
+    }
+
+    /// Filters `repositories` by name/branch query and sorts them using `sortOrder`.
+    public nonisolated static func filterAndSort(
+        _ repositories: [WorkspaceRepositoryItem],
+        query: String,
+        sortOrder: WorkspaceSortOrder
+    ) -> [WorkspaceRepositoryItem] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered: [WorkspaceRepositoryItem]
+        if trimmed.isEmpty {
+            filtered = repositories
+        } else {
+            filtered = repositories.compactMap { repo in
+                if repo.name.localizedCaseInsensitiveContains(trimmed) {
+                    return repo
+                }
+                let matchingWorktrees = repo.worktrees.filter { wt in
+                    wt.name.localizedCaseInsensitiveContains(trimmed)
+                        || (wt.branch?.localizedCaseInsensitiveContains(trimmed) == true)
+                }
+                guard !matchingWorktrees.isEmpty else { return nil }
+                return WorkspaceRepositoryItem(
+                    name: repo.name,
+                    path: repo.path,
+                    worktrees: matchingWorktrees
+                )
+            }
+        }
+
+        return filtered.sorted { lhs, rhs in
+            let nameOrder = lhs.name.localizedStandardCompare(rhs.name)
+            switch sortOrder {
+            case .nameAsc:
+                if nameOrder != .orderedSame {
+                    return nameOrder == .orderedAscending
+                }
+                return lhs.path < rhs.path
+            case .nameDesc:
+                if nameOrder != .orderedSame {
+                    return nameOrder == .orderedDescending
+                }
+                return lhs.path > rhs.path
+            case .mostWorktrees:
+                if lhs.worktrees.count != rhs.worktrees.count {
+                    return lhs.worktrees.count > rhs.worktrees.count
+                }
+                if nameOrder != .orderedSame {
+                    return nameOrder == .orderedAscending
+                }
+                return lhs.path < rhs.path
+            }
+        }
+    }
+
+    private var displayedRepositories: [WorkspaceRepositoryItem] {
+        Self.filterAndSort(repositories, query: searchQuery, sortOrder: sortOrder)
+    }
+
     public var body: some View {
-        List {
-            if let errorMessage {
-                Section {
-                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
+        VStack(spacing: 0) {
+            projectsHeaderBar
+
+            if isSearching {
+                inlineSearchBar
             }
 
-            Section {
-                Button {
-                    isShowingCloneSheet = true
-                } label: {
-                    Label("Clone Repository…", systemImage: "square.and.arrow.down")
-                }
-                .disabled(isReadOnly)
-                .opacity(isReadOnly ? 0.45 : 1.0)
+            Divider()
 
-                Button {
-                    isShowingNewWorktreeSheet = true
-                } label: {
-                    Label("New Worktree…", systemImage: "plus.rectangle.on.folder")
-                }
-                .disabled(isReadOnly || repositories.isEmpty)
-                .opacity(isReadOnly || repositories.isEmpty ? 0.45 : 1.0)
-
-                Button {
-                    isShowingCheckoutPRSheet = true
-                } label: {
-                    Label("Checkout PR as Worktree…", systemImage: "arrow.triangle.pull")
-                }
-                .disabled(isReadOnly || repositories.isEmpty || accounts.isEmpty)
-                .opacity(isReadOnly || repositories.isEmpty || accounts.isEmpty ? 0.45 : 1.0)
-            } header: {
-                Text("Workspace Actions")
-            }
-
-            Section {
-                if repositories.isEmpty && !isLoading {
-                    Text("No cloned repositories in VibeArborInternal.noindex/repos yet.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(repositories) { repo in
-                        DisclosureGroup {
-                            Button {
-                                selectedWorkspacePath = repo.path
-                            } label: {
-                                WorkspaceSelectionRow(
-                                    title: "Main (\(repo.name))",
-                                    subtitle: repo.path,
-                                    systemImage: "folder.fill",
-                                    isSelected: selectedWorkspacePath == repo.path
-                                )
-                            }
-                            .buttonStyle(.plain)
-
-                            ForEach(repo.worktrees) { wt in
-                                Button {
-                                    selectedWorkspacePath = wt.path
-                                } label: {
-                                    WorkspaceSelectionRow(
-                                        title: wt.branch ?? wt.name,
-                                        subtitle: wt.path,
-                                        systemImage: "arrow.triangle.branch",
-                                        isSelected: selectedWorkspacePath == wt.path
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        } label: {
-                            HStack {
-                                Label(repo.name, systemImage: "shippingbox.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                Spacer()
-                                Text("\(repo.worktrees.count)")
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
-            } header: {
-                HStack {
-                    Text("Repositories & Worktrees")
-                    Spacer()
-                    Button {
-                        Task { await refreshWorkspaces() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .buttonStyle(.borderless)
-                }
-            }
+            projectsListContent
         }
         .task {
             await refreshWorkspaces()
+            if newWorktreeRequestTrigger > 0, !isReadOnly, !repositories.isEmpty {
+                newWorktreeTarget = NewWorktreeSheetTarget(initialRepositoryPath: repositories.first?.path)
+            }
+        }
+        .onChange(of: cloneRequestTrigger) { _, newValue in
+            guard newValue > 0, !isReadOnly else { return }
+            isShowingCloneSheet = true
+        }
+        .onChange(of: newWorktreeRequestTrigger) { _, newValue in
+            guard newValue > 0, !isReadOnly else { return }
+            newWorktreeTarget = NewWorktreeSheetTarget(initialRepositoryPath: repositories.first?.path)
         }
         .sheet(isPresented: $isShowingCloneSheet) {
             CloneRepositorySheet(
@@ -207,15 +258,20 @@ public struct WorkspacesSidebarView: View {
                 await refreshWorkspaces()
             }
         }
-        .sheet(isPresented: $isShowingNewWorktreeSheet) {
-            NewWorktreeSheet(repositories: repositories) { repoPath, branch, wtName, createBranch in
+        .sheet(item: $newWorktreeTarget) { target in
+            NewWorktreeSheet(
+                repositories: repositories,
+                initialRepositoryPath: target.initialRepositoryPath,
+                onFetchBranches: onFetchBranches
+            ) { repoPath, branch, wtName, createBranch in
                 try await onCreateWorktree(repoPath, branch, wtName, createBranch)
                 await refreshWorkspaces()
             }
         }
-        .sheet(isPresented: $isShowingCheckoutPRSheet) {
+        .sheet(item: $checkoutPRTarget) { target in
             CheckoutPRWorktreeSheet(
                 repositories: repositories,
+                initialRepositoryPath: target.initialRepositoryPath,
                 accounts: accounts,
                 forgeAccountStore: forgeAccountStore,
                 githubClient: githubClient,
@@ -224,6 +280,364 @@ public struct WorkspacesSidebarView: View {
                 try await onCheckoutPRAsWorktree(repoPath, pr, account)
                 await refreshWorkspaces()
             }
+        }
+    }
+
+    // MARK: - Header & Search
+
+    private var projectsHeaderBar: some View {
+        HStack(spacing: 2) {
+            Text("PROJECTS")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+
+            Spacer(minLength: 4)
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    isSearching.toggle()
+                    if !isSearching {
+                        searchQuery = ""
+                    }
+                }
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(isSearching ? Color.accentColor : Color.secondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Search Projects")
+            .help("Search Projects & Worktrees")
+
+            Menu {
+                ForEach(WorkspaceSortOrder.allCases) { order in
+                    Button {
+                        sortOrder = order
+                    } label: {
+                        if sortOrder == order {
+                            Label(order.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(order.displayName)
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "arrow.up.arrow.down")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Sort Projects")
+            .help("Sort Projects")
+
+            Button {
+                Task { await refreshWorkspaces() }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Refresh Projects")
+            .help("Refresh Projects & Worktrees")
+
+            Button {
+                isShowingCloneSheet = true
+            } label: {
+                Image(systemName: "folder.badge.plus")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(isReadOnly ? Color.secondary.opacity(0.45) : Color.secondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isReadOnly)
+            .accessibilityLabel("Clone Repository")
+            .help("Clone / Add Repository")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 2)
+    }
+
+    private var inlineSearchBar: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextField("Filter projects & branches…", text: $searchQuery)
+                .font(.subheadline)
+                .textFieldStyle(.plain)
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                #endif
+            if !searchQuery.isEmpty {
+                Button {
+                    searchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear Search")
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(minHeight: 44)
+        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+    }
+
+    // MARK: - List & Rows
+
+    @ViewBuilder
+    private var projectsListContent: some View {
+        let items = displayedRepositories
+        if repositories.isEmpty && !isLoading {
+            VStack(spacing: 12) {
+                if let errorMessage {
+                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 12)
+                }
+
+                ContentUnavailableView {
+                    Label("No Projects", systemImage: "folder.badge.plus")
+                } description: {
+                    Text("Clone a repository to manage worktrees and work with Oh My Pi.")
+                } actions: {
+                    Button {
+                        isShowingCloneSheet = true
+                    } label: {
+                        Label("Clone Repository…", systemImage: "square.and.arrow.down")
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isReadOnly)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if items.isEmpty && !isLoading {
+            ContentUnavailableView.search(text: searchQuery)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            List {
+                if let errorMessage {
+                    Section {
+                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+
+                ForEach(items) { repo in
+                    let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let isExpanded = !trimmedQuery.isEmpty
+                        || expandedRepoPaths.contains(repo.path)
+                    let mainInfo = repo.worktrees.first(where: { $0.isMain || $0.path == repo.path })
+                    let linkedWorktrees = repo.worktrees.filter { !$0.isMain && $0.path != repo.path }
+                    let shouldShowMainRow = mainInfo != nil
+                        || trimmedQuery.isEmpty
+                        || repo.name.localizedCaseInsensitiveContains(trimmedQuery)
+                        || linkedWorktrees.isEmpty
+                    let mainTitle: String = {
+                        if let branch = mainInfo?.branch, !branch.isEmpty {
+                            return "Main (\(branch))"
+                        }
+                        return "Main"
+                    }()
+
+                    Section {
+                        projectHeaderRow(repo: repo, isExpanded: isExpanded)
+                            .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 4))
+                            .listRowSeparator(.hidden)
+
+                        if isExpanded {
+                            if shouldShowMainRow {
+                                worktreeRow(
+                                    title: mainTitle,
+                                    path: mainInfo?.path ?? repo.path,
+                                    systemImage: "folder.fill"
+                                )
+                                .listRowInsets(EdgeInsets(top: 0, leading: 22, bottom: 0, trailing: 8))
+                                .listRowSeparator(.hidden)
+                            }
+
+                            ForEach(linkedWorktrees) { wt in
+                                let wtSubtitle = (wt.branch != nil && !wt.branch!.isEmpty && wt.branch != wt.name)
+                                    ? wt.branch
+                                    : nil
+                                worktreeRow(
+                                    title: wt.name,
+                                    subtitle: wtSubtitle,
+                                    path: wt.path,
+                                    systemImage: "arrow.triangle.branch"
+                                )
+                                .listRowInsets(EdgeInsets(top: 0, leading: 22, bottom: 0, trailing: 8))
+                                .listRowSeparator(.hidden)
+                            }
+                        }
+                    }
+                }
+            }
+            .listStyle(.sidebar)
+        }
+    }
+
+    private func projectHeaderRow(repo: WorkspaceRepositoryItem, isExpanded: Bool) -> some View {
+        HStack(spacing: 4) {
+            Button {
+                toggleExpanded(repo.path)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 12)
+                    Image(systemName: "shippingbox.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Text(repo.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(repo.name), \(isExpanded ? "collapse" : "expand")")
+
+            Button {
+                newWorktreeTarget = NewWorktreeSheetTarget(initialRepositoryPath: repo.path)
+            } label: {
+                Image(systemName: "plus")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(isReadOnly ? Color.secondary.opacity(0.45) : Color.secondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isReadOnly)
+            .accessibilityLabel("New Worktree in \(repo.name)")
+            .help("New Worktree in \(repo.name)")
+        }
+        .contextMenu {
+            Button {
+                newWorktreeTarget = NewWorktreeSheetTarget(initialRepositoryPath: repo.path)
+            } label: {
+                Label("New Worktree…", systemImage: "plus.rectangle.on.folder")
+            }
+            .disabled(isReadOnly)
+
+            Button {
+                checkoutPRTarget = CheckoutPRSheetTarget(initialRepositoryPath: repo.path)
+            } label: {
+                Label("Checkout PR as Worktree…", systemImage: "arrow.triangle.pull")
+            }
+            .disabled(isReadOnly || accounts.isEmpty)
+
+            Divider()
+
+            Button {
+                Task { await refreshWorkspaces() }
+            } label: {
+                Label("Refresh Worktrees", systemImage: "arrow.clockwise")
+            }
+        }
+    }
+
+    private func worktreeRow(
+        title: String,
+        subtitle: String? = nil,
+        path: String,
+        systemImage: String
+    ) -> some View {
+        let isSelected = selectedWorkspacePath == path
+        let indicatorState = statusProvider?(path) ?? .idle
+
+        return Button {
+            selectedWorkspacePath = path
+        } label: {
+            WorkspaceSelectionRow(
+                title: title,
+                subtitle: subtitle,
+                systemImage: systemImage,
+                isSelected: isSelected,
+                indicatorColor: Self.indicatorColor(for: indicatorState, isSelected: isSelected)
+            )
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button {
+                onOpenRightSidebarPane?(.editor, path)
+            } label: {
+                Label("Open Code Editor in Right Sidebar", systemImage: "chevron.left.forwardslash.chevron.right")
+            }
+            .disabled(onOpenRightSidebarPane == nil)
+
+            Button {
+                onOpenRightSidebarPane?(.changes, path)
+            } label: {
+                Label("Open Changes in Right Sidebar", systemImage: "arrow.triangle.branch")
+            }
+            .disabled(onOpenRightSidebarPane == nil)
+
+            Button {
+                onOpenRightSidebarPane?(.browser, path)
+            } label: {
+                Label("Open Browser in Right Sidebar", systemImage: "globe")
+            }
+            .disabled(onOpenRightSidebarPane == nil)
+
+            Button {
+                onOpenRightSidebarPane?(.pages, path)
+            } label: {
+                Label("Open Pages in Right Sidebar", systemImage: "doc.richtext")
+            }
+            .disabled(onOpenRightSidebarPane == nil)
+
+            Divider()
+
+            Button {
+                onExportWorkspace?(path)
+            } label: {
+                Label("Export ZIP…", systemImage: "square.and.arrow.up")
+            }
+            .disabled(onExportWorkspace == nil)
+        }
+    }
+
+    private func toggleExpanded(_ repoPath: String) {
+        if expandedRepoPaths.contains(repoPath) {
+            expandedRepoPaths.remove(repoPath)
+        } else {
+            expandedRepoPaths.insert(repoPath)
+        }
+    }
+
+    private static func indicatorColor(for state: WorkspaceIndicatorState, isSelected: Bool) -> Color {
+        switch state {
+        case .waitingPermission:
+            return .orange
+        case .running:
+            return .green
+        case .idle:
+            return isSelected ? .accentColor : .secondary.opacity(0.45)
         }
     }
 
@@ -244,6 +658,7 @@ public struct WorkspacesSidebarView: View {
 
             var loaded: [WorkspaceRepositoryItem] = []
             for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                guard Self.shouldIncludeRepositoryDirectory(named: entry.lastPathComponent) else { continue }
                 let values = try? entry.resourceValues(forKeys: [.isDirectoryKey])
                 guard values?.isDirectory == true else { continue }
                 let worktrees = await onFetchWorktrees(entry.path)
@@ -255,6 +670,10 @@ public struct WorkspacesSidebarView: View {
                     )
                 )
             }
+            for repo in loaded where !knownRepoPaths.contains(repo.path) {
+                knownRepoPaths.insert(repo.path)
+                expandedRepoPaths.insert(repo.path)
+            }
             repositories = loaded
             errorMessage = nil
         } catch {
@@ -265,31 +684,41 @@ public struct WorkspacesSidebarView: View {
 
 private struct WorkspaceSelectionRow: View {
     let title: String
-    let subtitle: String
+    let subtitle: String?
     let systemImage: String
     let isSelected: Bool
+    let indicatorColor: Color
 
     var body: some View {
         HStack(spacing: 8) {
+            Circle()
+                .fill(indicatorColor)
+                .frame(width: 7, height: 7)
             Image(systemName: systemImage)
+                .font(.caption)
                 .foregroundStyle(isSelected ? Color.accentColor : .secondary)
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 1) {
                 Text(title)
-                    .font(.subheadline)
+                    .font(.subheadline.weight(isSelected ? .semibold : .regular))
                     .foregroundStyle(isSelected ? Color.accentColor : .primary)
-                Text(subtitle)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .truncationMode(.middle)
+                    .truncationMode(.tail)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
             }
-            Spacer()
-            if isSelected {
-                Image(systemName: "checkmark")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(Color.accentColor)
-            }
+            Spacer(minLength: 4)
         }
+        .padding(.horizontal, 8)
+        .frame(minHeight: 44)
+        .background(
+            isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        )
         .contentShape(Rectangle())
     }
 }
@@ -518,40 +947,205 @@ private struct NewWorktreeSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let repositories: [WorkspaceRepositoryItem]
+    let initialRepositoryPath: String?
+    let onFetchBranches: @Sendable (_ repoPath: String) async -> [GitBranchOption]
     let onCreate: @Sendable (String, String, String, Bool) async throws -> Void
 
+    @FocusState private var isWorktreeNameFocused: Bool
+
     @State private var selectedRepoPath: String = ""
-    @State private var branchName = ""
     @State private var worktreeName = ""
     @State private var createBranch = true
+    @State private var branchType: WorktreeBranchType = .feature
+    @State private var branchName = ""
+    @State private var lastAutoGeneratedBranchName = ""
+    @State private var hasManuallyEditedBranchName = false
+
+    @State private var branches: [GitBranchOption] = []
+    @State private var selectedExistingBranch: GitBranchOption?
+    @State private var isLoadingBranches = false
+    @State private var branchesLoadGeneration = 0
+
     @State private var isCreating = false
     @State private var errorText: String?
+
+    init(
+        repositories: [WorkspaceRepositoryItem],
+        initialRepositoryPath: String? = nil,
+        onFetchBranches: @escaping @Sendable (_ repoPath: String) async -> [GitBranchOption] = { _ in [] },
+        onCreate: @escaping @Sendable (String, String, String, Bool) async throws -> Void
+    ) {
+        self.repositories = repositories
+        self.initialRepositoryPath = initialRepositoryPath
+        self.onFetchBranches = onFetchBranches
+        self.onCreate = onCreate
+    }
+
+    private var isCreateDisabled: Bool {
+        isCreating
+            || selectedRepoPath.isEmpty
+            || WorktreeBranchNaming.worktreeFolderName(from: worktreeName).isEmpty
+            || (createBranch && branchName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            || (!createBranch && (selectedExistingBranch == nil || selectedExistingBranch?.isCheckedOutInWorktree == true))
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 if let errorText {
-                    Text(errorText)
-                        .foregroundStyle(.red)
-                        .font(.caption)
-                }
-
-                Picker("Repository", selection: $selectedRepoPath) {
-                    ForEach(repositories) { repo in
-                        Text(repo.name).tag(repo.path)
+                    Section {
+                        Text(errorText)
+                            .foregroundStyle(.red)
+                            .font(.caption)
                     }
                 }
 
-                TextField("Branch Name (e.g. feat/terminal)", text: $branchName)
-                    .autocorrectionDisabled()
-                TextField("Worktree Folder Name", text: $worktreeName)
-                    .autocorrectionDisabled()
-                Toggle("Create New Branch (-b)", isOn: $createBranch)
+                Section("Worktree") {
+                    Picker("Repository", selection: $selectedRepoPath) {
+                        ForEach(repositories) { repo in
+                            Text(repo.name).tag(repo.path)
+                        }
+                    }
+
+                    TextField("Worktree Name", text: $worktreeName)
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .focused($isWorktreeNameFocused)
+                }
+
+                Section {
+                    Toggle("Create New Branch", isOn: $createBranch)
+
+                    if createBranch {
+                        Picker("Branch Type", selection: $branchType) {
+                            ForEach(WorktreeBranchType.allCases) { type in
+                                Text(type.displayName).tag(type)
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            TextField(
+                                "Branch Name",
+                                text: $branchName,
+                                prompt: Text("\(branchType.prefix)/new-ui-design")
+                            )
+                            .font(.body.monospaced())
+                            .autocorrectionDisabled()
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            #endif
+
+                            if hasManuallyEditedBranchName {
+                                Button {
+                                    hasManuallyEditedBranchName = false
+                                    let auto = WorktreeBranchNaming.conventionalBranchName(
+                                        type: branchType,
+                                        worktreeName: worktreeName
+                                    )
+                                    lastAutoGeneratedBranchName = auto
+                                    branchName = auto
+                                } label: {
+                                    Image(systemName: "arrow.counterclockwise")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(minWidth: 32, minHeight: 32)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Reset Branch Name from Worktree Name")
+                                .help("Reset Branch Name from Worktree Name")
+                            }
+                        }
+                    } else {
+                        NavigationLink {
+                            BranchPickerView(
+                                branches: branches,
+                                isLoading: isLoadingBranches,
+                                selectedBranch: $selectedExistingBranch,
+                                onSelectBranch: { option in
+                                    selectedExistingBranch = option
+                                    if worktreeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                        worktreeName = WorktreeBranchNaming.defaultWorktreeName(forBranch: option)
+                                    }
+                                },
+                                onRefresh: {
+                                    await loadBranches(for: selectedRepoPath)
+                                }
+                            )
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text("Branch")
+                                Spacer(minLength: 8)
+                                if isLoadingBranches && branches.isEmpty {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else if let selected = selectedExistingBranch {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: selected.isRemote ? "icloud" : "arrow.triangle.branch")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        Text(selected.name)
+                                            .font(.subheadline.monospaced())
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                } else {
+                                    Text("Select a branch…")
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .frame(minHeight: 44)
+                        }
+                    }
+                } header: {
+                    Text("Branch")
+                } footer: {
+                    branchSectionFooter
+                }
             }
             .navigationTitle("New Worktree")
             .onAppear {
                 if selectedRepoPath.isEmpty {
-                    selectedRepoPath = repositories.first?.path ?? ""
+                    if let initialRepositoryPath,
+                       repositories.contains(where: { $0.path == initialRepositoryPath })
+                    {
+                        selectedRepoPath = initialRepositoryPath
+                    } else {
+                        selectedRepoPath = repositories.first?.path ?? ""
+                    }
+                }
+                isWorktreeNameFocused = true
+            }
+            .task(id: selectedRepoPath) {
+                await loadBranches(for: selectedRepoPath)
+            }
+            .onChange(of: worktreeName) { _, newValue in
+                guard !hasManuallyEditedBranchName else { return }
+                let auto = WorktreeBranchNaming.conventionalBranchName(
+                    type: branchType,
+                    worktreeName: newValue
+                )
+                lastAutoGeneratedBranchName = auto
+                branchName = auto
+            }
+            .onChange(of: branchType) { _, newType in
+                let updated = WorktreeBranchNaming.updatingBranchType(
+                    in: branchName,
+                    to: newType,
+                    worktreeName: worktreeName,
+                    hasManualEdit: hasManuallyEditedBranchName
+                )
+                if !hasManuallyEditedBranchName {
+                    lastAutoGeneratedBranchName = updated
+                }
+                branchName = updated
+            }
+            .onChange(of: branchName) { _, newValue in
+                if newValue != lastAutoGeneratedBranchName {
+                    hasManuallyEditedBranchName = !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 }
             }
             .toolbar {
@@ -562,24 +1156,70 @@ private struct NewWorktreeSheet: View {
                     Button("Create") {
                         Task { await create() }
                     }
-                    .disabled(selectedRepoPath.isEmpty || branchName.isEmpty || isCreating)
+                    .disabled(isCreateDisabled)
                 }
             }
         }
     }
 
-    private func create() async {
-        let finalBranch = branchName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let sanitizedFallback = finalBranch.replacingOccurrences(of: "/", with: "-")
-        let rawName = worktreeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? sanitizedFallback
-            : worktreeName
+    @ViewBuilder
+    private var branchSectionFooter: some View {
+        if !createBranch, let branch = selectedExistingBranch {
+            if branch.isCheckedOutInWorktree {
+                Text("Branch '\(branch.localBranchName)' is already checked out in another worktree.")
+                    .foregroundStyle(.orange)
+            } else if branch.isRemote {
+                if branches.contains(where: { !$0.isRemote && $0.localBranchName == branch.localBranchName }) {
+                    Text("Will check out existing local branch '\(branch.localBranchName)'.")
+                } else {
+                    Text("Will create and switch to local branch '\(branch.localBranchName)' tracking '\(branch.name)'.")
+                }
+            }
+        }
+    }
 
+    private func loadBranches(for repoPath: String) async {
+        branchesLoadGeneration &+= 1
+        let generation = branchesLoadGeneration
+        guard !repoPath.isEmpty else {
+            branches = []
+            selectedExistingBranch = nil
+            isLoadingBranches = false
+            return
+        }
+
+        isLoadingBranches = true
+        let fetched = await onFetchBranches(repoPath)
+        guard generation == branchesLoadGeneration, selectedRepoPath == repoPath else {
+            return
+        }
+        branches = fetched
+        isLoadingBranches = false
+        if let selected = selectedExistingBranch,
+           let refreshed = fetched.first(where: { $0.id == selected.id })
+        {
+            selectedExistingBranch = refreshed
+        } else {
+            selectedExistingBranch = nil
+        }
+    }
+
+    private func create() async {
+        let sanitizedWorktree = WorktreeBranchNaming.worktreeFolderName(from: worktreeName)
         let finalName: String
         do {
-            finalName = try WorkspacePathValidator.validateDirectoryComponent(rawName, kind: "worktree name")
+            finalName = try WorkspacePathValidator.validateDirectoryComponent(sanitizedWorktree, kind: "worktree name")
         } catch {
             errorText = error.localizedDescription
+            return
+        }
+
+        let targetBranch = createBranch
+            ? branchName.trimmingCharacters(in: .whitespacesAndNewlines)
+            : (selectedExistingBranch?.fullRefName ?? "")
+
+        guard !targetBranch.isEmpty else {
+            errorText = "Select or enter a branch name."
             return
         }
 
@@ -588,11 +1228,162 @@ private struct NewWorktreeSheet: View {
         errorText = nil
 
         do {
-            try await onCreate(selectedRepoPath, finalBranch, finalName, createBranch)
+            try await onCreate(selectedRepoPath, targetBranch, finalName, createBranch)
             dismiss()
         } catch {
             errorText = error.localizedDescription
         }
+    }
+}
+
+private struct BranchPickerView: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let branches: [GitBranchOption]
+    let isLoading: Bool
+    @Binding var selectedBranch: GitBranchOption?
+    let onSelectBranch: (GitBranchOption) -> Void
+    let onRefresh: () async -> Void
+
+    @State private var filterQuery = ""
+
+    private var filteredBranches: [GitBranchOption] {
+        WorktreeBranchNaming.filterBranches(branches, query: filterQuery)
+    }
+
+    private var localBranches: [GitBranchOption] {
+        filteredBranches.filter { !$0.isRemote }
+    }
+
+    private var remoteBranches: [GitBranchOption] {
+        filteredBranches.filter { $0.isRemote }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("Filter branches…", text: $filterQuery)
+                    .font(.subheadline)
+                    .textFieldStyle(.plain)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                if !filterQuery.isEmpty {
+                    Button {
+                        filterQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear Branch Filter")
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
+            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+
+            Divider()
+
+            if isLoading && branches.isEmpty {
+                ProgressView("Loading branches…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if filteredBranches.isEmpty {
+                ContentUnavailableView.search(text: filterQuery)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List {
+                    if !localBranches.isEmpty {
+                        Section("Local Branches") {
+                            ForEach(localBranches) { option in
+                                branchRow(option)
+                            }
+                        }
+                    }
+
+                    if !remoteBranches.isEmpty {
+                        Section("Remote Branches") {
+                            ForEach(remoteBranches) { option in
+                                branchRow(option)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Select Branch")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    Task { await onRefresh() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .accessibilityLabel("Refresh Branches")
+            }
+        }
+    }
+
+    private func branchRow(_ option: GitBranchOption) -> some View {
+        let isSelected = selectedBranch?.id == option.id
+        return Button {
+            onSelectBranch(option)
+            dismiss()
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: option.isRemote ? "icloud" : "arrow.triangle.branch")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(option.name)
+                        .font(.subheadline.monospaced())
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if option.isRemote {
+                        Text("→ local: \(option.localBranchName)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                if option.isCheckedOutInWorktree {
+                    Text("In use")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.orange.opacity(0.16), in: Capsule())
+                        .foregroundStyle(.orange)
+                }
+
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -602,6 +1393,7 @@ private struct CheckoutPRWorktreeSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let repositories: [WorkspaceRepositoryItem]
+    let initialRepositoryPath: String?
     let accounts: [ForgeAccount]
     let forgeAccountStore: ForgeAccountStore
     let githubClient: GitHubForgeClient
@@ -615,6 +1407,24 @@ private struct CheckoutPRWorktreeSheet: View {
     @State private var isLoadingPRs = false
     @State private var isCheckingOut = false
     @State private var errorText: String?
+
+    init(
+        repositories: [WorkspaceRepositoryItem],
+        initialRepositoryPath: String? = nil,
+        accounts: [ForgeAccount],
+        forgeAccountStore: ForgeAccountStore,
+        githubClient: GitHubForgeClient,
+        gitlabClient: GitLabForgeClient,
+        onCheckout: @escaping @Sendable (String, ForgePullRequest, ForgeAccount?) async throws -> Void
+    ) {
+        self.repositories = repositories
+        self.initialRepositoryPath = initialRepositoryPath
+        self.accounts = accounts
+        self.forgeAccountStore = forgeAccountStore
+        self.githubClient = githubClient
+        self.gitlabClient = gitlabClient
+        self.onCheckout = onCheckout
+    }
 
     var body: some View {
         NavigationStack {
@@ -679,7 +1489,13 @@ private struct CheckoutPRWorktreeSheet: View {
             .navigationTitle("Checkout PR as Worktree")
             .onAppear {
                 if selectedRepoPath.isEmpty {
-                    selectedRepoPath = repositories.first?.path ?? ""
+                    if let initialRepositoryPath,
+                       repositories.contains(where: { $0.path == initialRepositoryPath })
+                    {
+                        selectedRepoPath = initialRepositoryPath
+                    } else {
+                        selectedRepoPath = repositories.first?.path ?? ""
+                    }
                 }
                 if selectedAccountID == nil {
                     selectedAccountID = accounts.first?.id
