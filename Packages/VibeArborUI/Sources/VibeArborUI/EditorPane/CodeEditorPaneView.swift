@@ -9,6 +9,12 @@ import VibeArborCore
 /// live syntax highlighting, worktree file browser, multi-tab management, completions,
 /// global workspace search, and TypeScript/JS/JSON diagnostics.
 public struct CodeEditorPaneView: View {
+    private enum MarkdownViewMode: String, CaseIterable {
+        case code
+        case split
+        case preview
+    }
+
     @Environment(\.colorScheme) private var colorScheme
     private let worktreePath: String
     private let initialFilePath: String?
@@ -34,6 +40,7 @@ public struct CodeEditorPaneView: View {
     @State private var showFileBrowser: Bool = false
     @State private var showDiagnosticsPanel: Bool = true
     @State private var showGlobalSearchSheet: Bool = false
+    @State private var markdownViewMode: MarkdownViewMode = .code
     @State private var fileTreeNodes: [WorktreeFileTreeNode] = []
     @State private var expandedDirectoryPaths: Set<String> = []
     @State private var selectedDirectoryPath: String?
@@ -248,6 +255,41 @@ public struct CodeEditorPaneView: View {
                     .help("Read & Export Only")
             }
 
+            if let tab = activeTab, MarkdownDocumentParser.isMarkdownFile(path: tab.filePath) {
+                HStack(spacing: 4) {
+                    PaneIconButton(
+                        systemImage: "chevron.left.forwardslash.chevron.right",
+                        variant: markdownViewMode == .code ? .active : .standard,
+                        size: 32,
+                        accessibilityLabel: "Markdown Code View",
+                        help: "Markdown Code View"
+                    ) {
+                        markdownViewMode = .code
+                    }
+
+                    PaneIconButton(
+                        systemImage: "rectangle.split.2x1",
+                        variant: markdownViewMode == .split ? .active : .standard,
+                        size: 32,
+                        accessibilityLabel: "Markdown Split View",
+                        help: "Markdown Split View"
+                    ) {
+                        markdownViewMode = .split
+                    }
+
+                    PaneIconButton(
+                        systemImage: "eye",
+                        variant: markdownViewMode == .preview ? .active : .standard,
+                        size: 32,
+                        accessibilityLabel: "Markdown Preview",
+                        help: "Markdown Preview"
+                    ) {
+                        dismissCompletions()
+                        markdownViewMode = .preview
+                    }
+                }
+            }
+
             PaneIconButton(
                 systemImage: "magnifyingglass",
                 accessibilityLabel: "Workspace Search",
@@ -338,48 +380,36 @@ public struct CodeEditorPaneView: View {
     @ViewBuilder
     private var editorBody: some View {
         if let tab = activeTab {
-            let isPopupVisible = !isReadOnly && !completions.isEmpty
-            NativeCodeTextViewRepresentable(
-                text: activeContentBinding,
-                activeTabID: tab.id,
-                filePath: tab.filePath,
-                isReadOnly: isReadOnly,
-                fontSize: fontSize,
-                colorScheme: colorScheme,
-                isCompletionPopupVisible: isPopupVisible,
-                jumpRequest: $jumpRequest,
-                completionInsertRequest: $completionInsertRequest,
-                onCursorContextChanged: { line, cursorUTF16Offset, caretRect, isTypingEdit in
-                    updateCursorLine(tab.id, line: line)
-                    currentCursorUTF16Offset = cursorUTF16Offset
-                    completionCaretRect = caretRect
-                    if isReadOnly || !isTypingEdit {
-                        dismissCompletions()
-                    } else {
-                        refreshCompletions(
-                            for: tab,
-                            cursorUTF16Offset: cursorUTF16Offset,
-                            explicitTrigger: false
-                        )
+            if MarkdownDocumentParser.isMarkdownFile(path: tab.filePath) {
+                switch markdownViewMode {
+                case .code:
+                    codeEditorCanvas(for: tab)
+                case .preview:
+                    MarkdownPreviewView(
+                        markdown: buffers[tab.id] ?? "",
+                        filePath: tab.filePath,
+                        workspaceRoot: worktreePath
+                    )
+                case .split:
+                    GeometryReader { geo in
+                        let layout = geo.size.width >= 640
+                            ? AnyLayout(HStackLayout(spacing: 0))
+                            : AnyLayout(VStackLayout(spacing: 0))
+                        layout {
+                            codeEditorCanvas(for: tab)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            Divider()
+                            MarkdownPreviewView(
+                                markdown: buffers[tab.id] ?? "",
+                                filePath: tab.filePath,
+                                workspaceRoot: worktreePath
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
                     }
-                },
-                onCompletionKeyAction: { action in
-                    handleCompletionKeyAction(action, for: tab)
-                },
-                onEditorBlur: {
-                    dismissCompletions()
                 }
-            )
-            .id(tab.id)
-            .onGeometryChange(for: CGSize.self) { proxy in
-                proxy.size
-            } action: { newSize in
-                editorCanvasSize = newSize
-            }
-            .overlay(alignment: .topLeading) {
-                if isPopupVisible {
-                    floatingCompletionPopover
-                }
+            } else {
+                codeEditorCanvas(for: tab)
             }
         } else {
             VStack(spacing: 10) {
@@ -396,6 +426,52 @@ public struct CodeEditorPaneView: View {
                 .buttonStyle(.bordered)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func codeEditorCanvas(for tab: EditorTabModel) -> some View {
+        let isPopupVisible = !isReadOnly && !completions.isEmpty
+        return NativeCodeTextViewRepresentable(
+            text: activeContentBinding,
+            activeTabID: tab.id,
+            filePath: tab.filePath,
+            isReadOnly: isReadOnly,
+            fontSize: fontSize,
+            colorScheme: colorScheme,
+            isCompletionPopupVisible: isPopupVisible,
+            jumpRequest: $jumpRequest,
+            completionInsertRequest: $completionInsertRequest,
+            onCursorContextChanged: { line, cursorUTF16Offset, caretRect, isTypingEdit in
+                updateCursorLine(tab.id, line: line)
+                currentCursorUTF16Offset = cursorUTF16Offset
+                completionCaretRect = caretRect
+                if isReadOnly || !isTypingEdit {
+                    dismissCompletions()
+                } else {
+                    refreshCompletions(
+                        for: tab,
+                        cursorUTF16Offset: cursorUTF16Offset,
+                        explicitTrigger: false
+                    )
+                }
+            },
+            onCompletionKeyAction: { action in
+                handleCompletionKeyAction(action, for: tab)
+            },
+            onEditorBlur: {
+                dismissCompletions()
+            }
+        )
+        .id(tab.id)
+        .onGeometryChange(for: CGSize.self) { proxy in
+            proxy.size
+        } action: { newSize in
+            editorCanvasSize = newSize
+        }
+        .overlay(alignment: .topLeading) {
+            if isPopupVisible {
+                floatingCompletionPopover
+            }
         }
     }
 
