@@ -440,7 +440,7 @@ enum M7SmokeRunner {
 
         // Also verify Chat ACP state preserved across sidebar switch while populated.
         let countBeforeSwitch = orchestrator.messages.count
-        context.setSelectedSection(.settings)
+        context.setSelectedSection(.changes)
         try? await Task.sleep(for: .milliseconds(120))
         context.setSelectedSection(.agent)
         try? await Task.sleep(for: .milliseconds(120))

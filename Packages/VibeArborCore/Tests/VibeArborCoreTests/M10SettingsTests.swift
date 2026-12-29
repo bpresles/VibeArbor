@@ -897,6 +897,248 @@ struct M10SettingsTests {
         #expect(timeoutOutcome.error?.contains("timed out") == true)
         #expect(elapsed < .seconds(3))
     }
+
+    // MARK: - Keychain Attribute-Only Checks & Override Auth Header Testing
+
+    @Test("hasStoredSecret and hasStoredAPIKey inspect Keychain attributes via listTags without calling getData")
+    func keychainPresenceChecksAvoidGetData() throws {
+        let dir = try makeTempDirectory(prefix: "keychain-spy")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let spy = M10SpyKeychainStore()
+        let llmStore = LLMProviderStore(
+            keychain: spy,
+            metadataFileURL: dir.appendingPathComponent("llm-providers.json")
+        )
+        let mcpStore = MCPServerStore(
+            keychain: spy,
+            metadataFileURL: dir.appendingPathComponent("mcp-servers.json"),
+            ompConfigRoot: dir.appendingPathComponent("omp", isDirectory: true)
+        )
+
+        let providerWithKey = try llmStore.saveProvider(
+            LLMProviderConfig(
+                kind: .anthropic,
+                displayName: "Anthropic",
+                baseURL: "https://api.anthropic.com/v1",
+                defaultModel: "claude-sonnet-4-5",
+                isLANEndpoint: false,
+                keychainTag: "app.vibearbor.llm.spy-with-key"
+            ),
+            apiKey: "sk-ant-biometric-secret",
+            requireBiometrics: true
+        )
+        let providerWithoutKey = try llmStore.saveProvider(
+            LLMProviderConfig(
+                kind: .customOpenAILAN,
+                displayName: "Ollama",
+                baseURL: "http://127.0.0.1:11434/v1",
+                defaultModel: "llama3.3",
+                isLANEndpoint: true,
+                keychainTag: "app.vibearbor.llm.spy-no-key",
+                allowPlaintextLAN: true
+            ),
+            apiKey: nil
+        )
+        let emptyTagProvider = LLMProviderConfig(
+            kind: .openAI,
+            displayName: "EmptyTag",
+            baseURL: "https://api.openai.com/v1",
+            defaultModel: "gpt-5",
+            isLANEndpoint: false,
+            keychainTag: ""
+        )
+
+        let mcpWithSecret = try mcpStore.saveServer(
+            MCPServerRecord(
+                name: "AuthMCP",
+                transport: "http",
+                url: "https://mcp.example.com/rpc",
+                authHeaderName: "Authorization"
+            ),
+            authHeaderValue: "Bearer mcp_biometric_secret",
+            requireBiometrics: true
+        )
+        let mcpWithoutSecret = try mcpStore.saveServer(
+            MCPServerRecord(
+                name: "NoAuthMCP",
+                transport: "http",
+                url: "https://public-mcp.example.com/rpc"
+            ),
+            authHeaderValue: nil
+        )
+        let mcpHeaderNoTag = MCPServerRecord(
+            name: "UnsetTagMCP",
+            transport: "http",
+            url: "https://unset-mcp.example.com/rpc",
+            authHeaderName: "X-API-Key",
+            authHeaderKeychainTag: nil
+        )
+
+        // Enable strict failure if getData is invoked anywhere during presence checks
+        spy.resetCounts()
+        spy.failOnGetData = true
+
+        #expect(llmStore.hasStoredAPIKey(for: providerWithKey) == true)
+        #expect(llmStore.hasStoredAPIKey(for: providerWithoutKey) == false)
+        #expect(llmStore.hasStoredAPIKey(for: emptyTagProvider) == false)
+
+        #expect(mcpStore.hasStoredSecret(for: mcpWithSecret) == true)
+        #expect(mcpStore.hasStoredSecret(for: mcpWithoutSecret) == false)
+        #expect(mcpStore.hasStoredSecret(for: mcpHeaderNoTag) == false)
+
+        #expect(spy.getDataCallCount == 0)
+        #expect(spy.listTagsCallCount >= 4)
+    }
+
+    @Test("MCPServerStore.testServerConnection supports overrideAuthHeaderValue without persisting and redacts override secrets")
+    func mcpTestServerConnectionWithOverrideAuthHeader() async throws {
+        let dir = try makeTempDirectory(prefix: "mcp-override-auth")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let spy = M10SpyKeychainStore()
+        let store = MCPServerStore(
+            keychain: spy,
+            metadataFileURL: dir.appendingPathComponent("db/mcp-servers.json"),
+            ompConfigRoot: dir.appendingPathComponent("omp", isDirectory: true)
+        )
+
+        let record = try store.saveServer(
+            MCPServerRecord(
+                name: "OverrideMCP",
+                transport: "http",
+                url: "https://mcp.example.com/rpc",
+                authHeaderName: "Authorization"
+            ),
+            authHeaderValue: "Bearer saved_keychain_secret_000"
+        )
+
+        // 1. Non-empty override injects unsaved secret in-memory without reading/mutating persistent Keychain
+        spy.resetCounts()
+        spy.failOnGetData = true
+
+        let overrideOKTransport = M10MockHTTPTransport { request in
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer unsaved_override_secret_777")
+            let resp = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json", "Mcp-Session-Id": "sess-override"]
+            )!
+            return (Data(#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05"}}"#.utf8), resp)
+        }
+
+        let overrideOKOutcome = await store.testServerConnection(
+            record,
+            overrideAuthHeaderValue: "Bearer unsaved_override_secret_777",
+            transport: overrideOKTransport
+        )
+        #expect(overrideOKOutcome.ok)
+        #expect(overrideOKOutcome.sessionId == "sess-override")
+        #expect(spy.getDataCallCount == 0)
+        #expect(spy.setDataCallCount == 0)
+
+        // Verify persisted Keychain secret was NOT overwritten
+        spy.failOnGetData = false
+        let savedTag = try #require(record.authHeaderKeychainTag)
+        let persistedData = try #require(try spy.getData(forTag: savedTag))
+        #expect(String(data: persistedData, encoding: .utf8) == "Bearer saved_keychain_secret_000")
+
+        // 2. Non-empty override secret (and its >=8-char token suffix) is redacted from error messages
+        let overrideLeakTransport = M10MockHTTPTransport { request in
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!
+            return (
+                Data(#"{"error":"Rejected Bearer unsaved_override_secret_777 and suffix unsaved_override_secret_777"}"#.utf8),
+                resp
+            )
+        }
+        let overrideLeakOutcome = await store.testServerConnection(
+            record,
+            overrideAuthHeaderValue: "Bearer unsaved_override_secret_777",
+            transport: overrideLeakTransport
+        )
+        #expect(!overrideLeakOutcome.ok)
+        let leakError = try #require(overrideLeakOutcome.error)
+        #expect(!leakError.contains("unsaved_override_secret_777"))
+        #expect(!leakError.contains("Bearer unsaved_override_secret_777"))
+        #expect(leakError.contains("***"))
+
+        // 3. Empty string "" override clears auth header and does NOT read Keychain
+        spy.resetCounts()
+        spy.failOnGetData = true
+        let clearTransport = M10MockHTTPTransport { request in
+            #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
+            let resp = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (Data(#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05"}}"#.utf8), resp)
+        }
+        let clearOutcome = await store.testServerConnection(
+            record,
+            overrideAuthHeaderValue: "",
+            transport: clearTransport
+        )
+        #expect(clearOutcome.ok)
+        #expect(spy.getDataCallCount == 0)
+        #expect(spy.setDataCallCount == 0)
+    }
+}
+
+private final class M10SpyKeychainStore: KeychainStoring, @unchecked Sendable {
+    private let backing = InMemoryKeychainStore()
+    private let lock = NSLock()
+    private var _getDataCallCount = 0
+    private var _listTagsCallCount = 0
+    private var _setDataCallCount = 0
+    private var _deleteDataCallCount = 0
+    private var _failOnGetData = false
+
+    var getDataCallCount: Int { lock.withLock { _getDataCallCount } }
+    var listTagsCallCount: Int { lock.withLock { _listTagsCallCount } }
+    var setDataCallCount: Int { lock.withLock { _setDataCallCount } }
+    var deleteDataCallCount: Int { lock.withLock { _deleteDataCallCount } }
+    var failOnGetData: Bool {
+        get { lock.withLock { _failOnGetData } }
+        set { lock.withLock { _failOnGetData = newValue } }
+    }
+
+    func resetCounts() {
+        lock.withLock {
+            _getDataCallCount = 0
+            _listTagsCallCount = 0
+            _setDataCallCount = 0
+            _deleteDataCallCount = 0
+        }
+    }
+
+    func setData(_ data: Data, forTag tag: String, requireBiometrics: Bool) throws {
+        lock.withLock { _setDataCallCount += 1 }
+        try backing.setData(data, forTag: tag, requireBiometrics: requireBiometrics)
+    }
+
+    func getData(forTag tag: String) throws -> Data? {
+        let shouldFail = lock.withLock {
+            _getDataCallCount += 1
+            return _failOnGetData
+        }
+        if shouldFail {
+            throw KeychainStoreError.unhandledStatus(-25293)
+        }
+        return try backing.getData(forTag: tag)
+    }
+
+    func deleteData(forTag tag: String) throws {
+        lock.withLock { _deleteDataCallCount += 1 }
+        try backing.deleteData(forTag: tag)
+    }
+
+    func listTags(prefix: String) throws -> [String] {
+        lock.withLock { _listTagsCallCount += 1 }
+        return try backing.listTags(prefix: prefix)
+    }
 }
 
 private final class M10HangingSSEProtocol: URLProtocol, @unchecked Sendable {

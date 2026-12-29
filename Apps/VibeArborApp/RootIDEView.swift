@@ -20,7 +20,6 @@ struct RootIDEView: View {
         case changes = "Changes"
         case browser = "Browser"
         case pages = "Pages"
-        case settings = "Settings"
         #if DEBUG
         case diagnostics = "Diagnostics"
         #endif
@@ -37,7 +36,6 @@ struct RootIDEView: View {
             case .changes: return "arrow.triangle.branch"
             case .browser: return "globe"
             case .pages: return "doc.richtext"
-            case .settings: return "gearshape.fill"
             #if DEBUG
             case .diagnostics: return "ladybug.fill"
             #endif
@@ -48,8 +46,11 @@ struct RootIDEView: View {
     private let appGroupContainer: AppGroupContainer
     private let keychainStore: KeychainStoring
     private let sshKeyManager: SSHKeyManager
+    private let knownHostsStore: KnownHostsStore
     private let forgeAccountStore: ForgeAccountStore
     private let llmProviderStore: LLMProviderStore
+    private let mcpServerStore: MCPServerStore
+    private let runtimeMaintenanceService: RuntimeMaintenanceService
     private let llmClient = UnifiedLLMClient()
     private let webFetchService = WebFetchService()
     private let networkAuditLog = NetworkAuditLog()
@@ -127,6 +128,12 @@ struct RootIDEView: View {
     @State private var pendingOmpSyncedProviderID: UUID?
     @State private var isShowingPaywallSheet: Bool = false
     @State private var isShowingCommandPalette: Bool = false
+    @State private var isShowingSettingsSheet: Bool = false
+    @State private var settingsInitialCategory: SettingsCategory = .general
+    #if DEBUG
+    @State private var isShowingDiagnosticsSpikeSheet: Bool = false
+    #endif
+    @State private var preferencesStore = AppPreferencesStore()
     @State private var isExportingWorkspace: Bool = false
     @State private var exportedArchiveItem: ExportedArchiveItem?
     @State private var alertMessage: String?
@@ -134,18 +141,28 @@ struct RootIDEView: View {
 
     init(telemetryStore: MetricKitTelemetryStore = MetricKitTelemetryStore()) {
         let container = AppGroupContainer()
+        let layoutURLs = container.layoutURLs()
         let keychain = SecurityKeychainStore()
         let policy = ACPPermissionPolicy(appGroupContainer: container)
         let providerStore = LLMProviderStore(keychain: keychain, appGroupContainer: container)
         let searchStore = WebSearchConfigStore(keychain: keychain, appGroupContainer: container)
-        let pagesRoot = container.layoutURLs().internalRoot
+        let pagesRoot = layoutURLs.internalRoot
             .appendingPathComponent("pages", isDirectory: true)
+        let ompConfigRoot = layoutURLs.internalRoot
+            .appendingPathComponent("omp", isDirectory: true)
 
         self.appGroupContainer = container
         self.keychainStore = keychain
         self.sshKeyManager = SSHKeyManager(keychain: keychain, appGroupContainer: container)
+        self.knownHostsStore = KnownHostsStore(appGroupContainer: container)
         self.forgeAccountStore = ForgeAccountStore(keychain: keychain, appGroupContainer: container)
         self.llmProviderStore = providerStore
+        self.mcpServerStore = MCPServerStore(
+            keychain: keychain,
+            metadataFileURL: layoutURLs.db.appendingPathComponent("mcp-servers.json", isDirectory: false),
+            ompConfigRoot: ompConfigRoot
+        )
+        self.runtimeMaintenanceService = RuntimeMaintenanceService(appGroupContainer: container)
         self._webSearchStore = State(initialValue: searchStore)
         self._webSearchService = State(initialValue: WebSearchService(configStore: searchStore))
         self.permissionPolicy = policy
@@ -206,6 +223,7 @@ struct RootIDEView: View {
             detailContent
         }
         .navigationSplitViewStyle(.balanced)
+        .preferredColorScheme(preferencesStore.appearanceMode.swiftUIColorScheme)
         .background(alignment: .bottomTrailing) {
             // Keep headless 1x1 WebKit hosts mounted in the active window hierarchy for JIT Wasm execution.
             ZStack {
@@ -256,6 +274,7 @@ struct RootIDEView: View {
             keyboardShortcutsView
         }
         .task {
+            backgroundRunGuardian.keepAwakeDuringAgentRuns = preferencesStore.keepAwakeDuringAgentRuns
             entitlementGate.startTransactionListener()
             await entitlementGate.refreshAll()
             #if DEBUG
@@ -269,6 +288,7 @@ struct RootIDEView: View {
                 || launchArgs.contains("--auto-m7-smoke")
                 || launchArgs.contains("--auto-m8-smoke")
                 || launchArgs.contains("--auto-m9-smoke")
+                || launchArgs.contains("--auto-m10-smoke")
             if !isAutomatedSmoke && !launchArgs.contains("--debug-force-readonly") && entitlementGate.isReadOnly {
                 entitlementGate.setDebugOverrideStatus(.lifetimeUnlocked)
             }
@@ -289,11 +309,24 @@ struct RootIDEView: View {
             await runAutoM7SmokeIfRequested()
             await runAutoM8SmokeIfRequested()
             await runAutoM9SmokeIfRequested()
+            await runAutoM10SmokeIfRequested()
             if launchArgs.contains("--debug-open-omp-tui") {
                 selectedSection = .agent
                 acpOrchestrator.mode = .terminalTUI
             }
+            if launchArgs.contains("--debug-open-settings") {
+                if let categoryArg = launchArgs.first(where: { $0.hasPrefix("--debug-settings-category=") }) {
+                    let raw = String(categoryArg.dropFirst("--debug-settings-category=".count))
+                    if let parsed = SettingsCategory(rawValue: raw) {
+                        settingsInitialCategory = parsed
+                    }
+                }
+                isShowingSettingsSheet = true
+            }
             #endif
+        }
+        .onChange(of: preferencesStore.keepAwakeDuringAgentRuns) { _, newValue in
+            backgroundRunGuardian.keepAwakeDuringAgentRuns = newValue
         }
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
@@ -413,6 +446,86 @@ struct RootIDEView: View {
                 }
             )
         }
+        .sheet(isPresented: $isShowingSettingsSheet) {
+            SettingsView(
+                initialCategory: settingsInitialCategory,
+                preferencesStore: preferencesStore,
+                sshKeyManager: sshKeyManager,
+                knownHostsStore: knownHostsStore,
+                forgeAccountStore: forgeAccountStore,
+                llmProviderStore: llmProviderStore,
+                webSearchStore: webSearchStore,
+                mcpServerStore: mcpServerStore,
+                githubClient: githubClient,
+                gitlabClient: gitlabClient,
+                llmClient: llmClient,
+                rtkFilter: rtkFilter,
+                permissionPolicy: permissionPolicy,
+                networkAuditLog: networkAuditLog,
+                runtimeMaintenanceService: runtimeMaintenanceService,
+                entitlementGate: entitlementGate,
+                memoryGovernor: memoryGovernor,
+                telemetryStore: telemetryStore,
+                activeWorktreePath: selectedWorkspacePath,
+                devServerStatus: bunWorkerHost.devServerStatus,
+                isReadOnly: entitlementGate.isReadOnly,
+                onStopDevServer: {
+                    await bunWorkerHost.stopDevServer()
+                },
+                onSuspendIdleServers: {
+                    guard entitlementGate.canMutate else { return }
+                    _ = await memoryGovernor.suspendIdleDevServers(idleThresholdSeconds: 0)
+                    if bunWorkerHost.boundServerPort != nil {
+                        await bunWorkerHost.stopDevServer()
+                    }
+                    await refreshOrchestrationState()
+                },
+                onOpenPaywall: {
+                    isShowingSettingsSheet = false
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(350))
+                        isShowingPaywallSheet = true
+                    }
+                },
+                onOpenDiagnosticsSpike: {
+                    #if DEBUG
+                    isShowingDiagnosticsSpikeSheet = true
+                    #endif
+                },
+                onCredentialsChanged: {
+                    Task { @MainActor in
+                        reloadLLMProviders()
+                    }
+                },
+                onMCPServersChanged: {
+                    #if os(iOS)
+                    Task { @MainActor in
+                        await ompHost.rehydrateWorkspace(worktreeRoot: currentOmpWorktreeRoot())
+                    }
+                    #endif
+                },
+                onRTKChanged: {},
+                onDismiss: {
+                    isShowingSettingsSheet = false
+                }
+            )
+            .presentationSizing(.page)
+            .preferredColorScheme(preferencesStore.appearanceMode.swiftUIColorScheme)
+            #if DEBUG
+            .sheet(isPresented: $isShowingDiagnosticsSpikeSheet) {
+                NavigationStack {
+                    M0SpikeDashboardView()
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") {
+                                    isShowingDiagnosticsSpikeSheet = false
+                                }
+                            }
+                        }
+                }
+            }
+            #endif
+        }
         .sheet(item: $exportedArchiveItem) { item in
             ExportArchiveSheet(archiveURL: item.url)
         }
@@ -505,6 +618,34 @@ struct RootIDEView: View {
                     try await checkoutPRAsWorktree(repoPath: repoPath, pullRequest: pr, account: account)
                 }
             )
+
+            Divider()
+
+            Button {
+                settingsInitialCategory = .general
+                isShowingSettingsSheet = true
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "gearshape.fill")
+                        .frame(width: 20)
+                        .foregroundStyle(.secondary)
+                    Text("Settings")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text("⌘,")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 10)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(Color(.secondarySystemGroupedBackground))
+            .accessibilityLabel("Settings")
         }
         .navigationTitle("VibeArbor")
         .navigationBarTitleDisplayMode(.inline)
@@ -655,7 +796,10 @@ struct RootIDEView: View {
                 latestReport: latestTelemetryReport,
                 keepAwake: Binding(
                     get: { backgroundRunGuardian.keepAwakeDuringAgentRuns },
-                    set: { backgroundRunGuardian.keepAwakeDuringAgentRuns = $0 }
+                    set: {
+                        preferencesStore.keepAwakeDuringAgentRuns = $0
+                        backgroundRunGuardian.keepAwakeDuringAgentRuns = $0
+                    }
                 ),
                 activeActivity: backgroundRunGuardian.latestActivitySnapshot,
                 isReadOnly: entitlementGate.isReadOnly,
@@ -720,6 +864,7 @@ struct RootIDEView: View {
                 title: "Browser",
                 initialURLString: currentLoopbackURL?.absoluteString ?? defaultDetectedPreviewURLString,
                 detectedPorts: detectedPorts,
+                allowLAN: preferencesStore.defaultDevServerAllowLAN,
                 browserBridge: browserBridge,
                 devServerStatus: bunWorkerHost.devServerStatus,
                 onToggleDevServerLAN: { allowLAN in
@@ -744,22 +889,6 @@ struct RootIDEView: View {
                 pageStore: localPageStore,
                 workspaceID: activeWorkspaceID,
                 isReadOnly: entitlementGate.isReadOnly
-            )
-
-        case .settings:
-            SettingsView(
-                sshKeyManager: sshKeyManager,
-                forgeAccountStore: forgeAccountStore,
-                llmProviderStore: llmProviderStore,
-                webSearchStore: webSearchStore,
-                githubClient: githubClient,
-                gitlabClient: gitlabClient,
-                llmClient: llmClient,
-                onCredentialsChanged: {
-                    Task { @MainActor in
-                        reloadLLMProviders()
-                    }
-                }
             )
 
         #if DEBUG
@@ -844,6 +973,8 @@ struct RootIDEView: View {
                         initialCwd: selectedWorkspacePath,
                         shellBridge: shellBridge,
                         tuiBridge: tuiBridge,
+                        fontChoice: preferencesStore.terminalFont,
+                        fontSize: CGFloat(preferencesStore.terminalFontSize),
                         onCwdChanged: { updatedCwd in
                             selectedWorkspacePath = updatedCwd
                         }
@@ -966,6 +1097,7 @@ struct RootIDEView: View {
             worktreePath: selectedWorkspacePath,
             initialFilePath: initialFilePath,
             isReadOnly: entitlementGate.isReadOnly,
+            fontSize: CGFloat(preferencesStore.editorFontSize),
             diagnosticsService: diagnosticsService,
             onSaveFile: { filePath, content in
                 guard entitlementGate.canMutate else {
@@ -1052,14 +1184,25 @@ struct RootIDEView: View {
                 let allowed = await MainActor.run { self.entitlementGate.canMutate }
                 guard allowed else { return Self.readOnlyMutationMessage }
 
-                let (repoPath, isContainerRoot) = await MainActor.run {
-                    (self.selectedWorkspacePath, self.isContainerRootWorkspacePath(self.selectedWorkspacePath))
+                let (repoPath, isContainerRoot, gitUserName, gitUserEmail) = await MainActor.run {
+                    (
+                        self.selectedWorkspacePath,
+                        self.isContainerRootWorkspacePath(self.selectedWorkspacePath),
+                        self.preferencesStore.gitUserName,
+                        self.preferencesStore.gitUserEmail
+                    )
                 }
                 guard !isContainerRoot else { return Self.noRepositorySelectedMessage }
 
                 do {
-                    let output = try await gitWorkerHost.runGitCLI(
+                    let commitArgv = GitIdentityInjector.injectIfNeeded(
                         argv: ["commit", "-m", message],
+                        repoPath: repoPath,
+                        userName: gitUserName,
+                        userEmail: gitUserEmail
+                    )
+                    let output = try await gitWorkerHost.runGitCLI(
+                        argv: commitArgv,
                         cwd: repoPath
                     )
                     if output.exitCode == 0 {
@@ -1223,7 +1366,8 @@ struct RootIDEView: View {
             return PaneDescriptor(
                 kind: .browser,
                 title: "Browser",
-                urlString: currentLoopbackURL?.absoluteString ?? defaultDetectedPreviewURLString
+                urlString: currentLoopbackURL?.absoluteString ?? defaultDetectedPreviewURLString,
+                allowLAN: preferencesStore.defaultDevServerAllowLAN
             )
         case .pages:
             return PaneDescriptor(kind: .pages, title: "Pages")
@@ -1294,15 +1438,27 @@ struct RootIDEView: View {
     }
 
     private func reloadLLMProviders() {
+        let previousProviders = llmProviders
+        let previousSelectedID = selectedProviderID
+
         llmProviders = (try? llmProviderStore.listProviders()) ?? []
         if selectedProviderID == nil || !llmProviders.contains(where: { $0.id == selectedProviderID }) {
             selectedProviderID = llmProviders.first?.id
         }
-        if activeModelID == nil,
-           let provider = llmProviders.first(where: { $0.id == selectedProviderID })
-        {
-            activeModelID = provider.defaultModel
+
+        let previousProvider = previousSelectedID.flatMap { id in
+            previousProviders.first(where: { $0.id == id })
         }
+        if let currentProvider = llmProviders.first(where: { $0.id == selectedProviderID }) {
+            let providerChanged = selectedProviderID != previousSelectedID
+            let defaultModelChanged = previousProvider.map { $0.defaultModel != currentProvider.defaultModel } ?? true
+            if activeModelID == nil || activeModelID?.isEmpty == true || providerChanged || defaultModelChanged {
+                activeModelID = currentProvider.defaultModel
+            }
+        } else {
+            activeModelID = nil
+        }
+
         #if os(iOS)
         if ompHost.isReady {
             Task {
@@ -1488,9 +1644,19 @@ struct RootIDEView: View {
                     pem = nil
                 }
 
+                let (gitUserName, gitUserEmail) = await MainActor.run {
+                    (self.preferencesStore.gitUserName, self.preferencesStore.gitUserEmail)
+                }
+                let effectiveArgv = GitIdentityInjector.injectIfNeeded(
+                    argv: argv,
+                    repoPath: cwd,
+                    userName: gitUserName,
+                    userEmail: gitUserEmail
+                )
+
                 do {
                     let output = try await gitWorkerHost.runGitCLI(
-                        argv: argv,
+                        argv: effectiveArgv,
                         cwd: cwd,
                         sshPrivateKeyPEM: pem,
                         sshPublicKey: preferredKey?.publicKeyOpenSSH
@@ -1840,6 +2006,9 @@ struct RootIDEView: View {
             keychain: keychainStore,
             canExecute: { [entitlementGate] in
                 await MainActor.run { entitlementGate.canExecute }
+            },
+            endpointSpecAugmenter: { [mcpServerStore] url, transport in
+                mcpServerStore.lookupMetadataForEndpoint(url: url, transport: transport)
             }
         )
         ompHost.mcpClient = mcpClient
@@ -1907,10 +2076,20 @@ struct RootIDEView: View {
             guard !argv.isEmpty else {
                 return (2, "", "git argv cannot be empty.\n")
             }
-            let worktreeRoot = await MainActor.run {
-                self.resolveOmpToolWorktreeRoot(requestedRoot)
+            let (worktreeRoot, gitUserName, gitUserEmail) = await MainActor.run {
+                (
+                    self.resolveOmpToolWorktreeRoot(requestedRoot),
+                    self.preferencesStore.gitUserName,
+                    self.preferencesStore.gitUserEmail
+                )
             }
-            let requiresNetworkCredentials = Self.isGitNetworkCommand(argv)
+            let effectiveArgv = GitIdentityInjector.injectIfNeeded(
+                argv: argv,
+                repoPath: worktreeRoot,
+                userName: gitUserName,
+                userEmail: gitUserEmail
+            )
+            let requiresNetworkCredentials = Self.isGitNetworkCommand(effectiveArgv)
             let preferredKey: SSHKeyMetadata?
             let pem: String?
             if requiresNetworkCredentials {
@@ -1923,7 +2102,7 @@ struct RootIDEView: View {
             }
             do {
                 let output = try await gitWorkerHost.runGitCLI(
-                    argv: argv,
+                    argv: effectiveArgv,
                     cwd: worktreeRoot,
                     sshPrivateKeyPEM: pem,
                     sshPublicKey: preferredKey?.publicKeyOpenSSH
@@ -3614,7 +3793,8 @@ struct RootIDEView: View {
                     title: descriptor.title,
                     filePath: kind == .editor ? targetArg : nil,
                     urlString: kind == .browser ? (validatedURL ?? descriptor.urlString) : nil,
-                    pageSlug: kind == .pages ? targetArg : nil
+                    pageSlug: kind == .pages ? targetArg : nil,
+                    allowLAN: descriptor.allowLAN
                 )
                 workspaceLayout = result.state
                 focusedPaneID = result.paneID
@@ -4869,7 +5049,7 @@ struct RootIDEView: View {
             }
 
             var requestedPort: UInt16 = 5173
-            var allowLAN = false
+            var allowLAN = await MainActor.run { preferencesStore.defaultDevServerAllowLAN }
             var requestedRoot: String?
             var idx = 0
             while idx < rest.count {
@@ -4889,6 +5069,11 @@ struct RootIDEView: View {
                         return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Invalid port '\(raw)'\n", updatedCwd: cwd)
                     }
                     requestedPort = parsed
+                    idx += 1
+                    continue
+                }
+                if arg == "--local" {
+                    allowLAN = false
                     idx += 1
                     continue
                 }
@@ -5541,6 +5726,38 @@ struct RootIDEView: View {
         #endif
     }
 
+    // MARK: - M10 Automated Simulator Smoke Hook
+
+    private func runAutoM10SmokeIfRequested() async {
+        #if os(iOS)
+        let context = M10SmokeContext(
+            appGroupContainer: appGroupContainer,
+            entitlementGate: entitlementGate,
+            preferencesStore: preferencesStore,
+            backgroundRunGuardian: backgroundRunGuardian,
+            memoryGovernor: memoryGovernor,
+            telemetryStore: telemetryStore,
+            rtkFilter: rtkFilter,
+            getSelectedSection: {
+                selectedSection
+            },
+            setSelectedSection: { destination in
+                selectedSection = destination
+            },
+            getSelectedWorkspacePath: {
+                selectedWorkspacePath
+            },
+            setIsShowingSettingsSheet: { isShowing in
+                isShowingSettingsSheet = isShowing
+            },
+            setActiveSmokeStatus: { status in
+                activeSmokeStatus = status
+            }
+        )
+        await M10SmokeRunner.runIfRequested(context: context)
+        #endif
+    }
+
     private enum SmokeFailure: LocalizedError {
         case step(String)
         var errorDescription: String? {
@@ -5561,17 +5778,16 @@ struct RootIDEView: View {
         .changes,
         .browser,
         .pages,
-        .settings,
     ]
 
     private var keyboardShortcutsView: some View {
-        let modalActive = isShowingCommandPalette || isShowingPaywallSheet
+        let modalActive = isShowingCommandPalette || isShowingPaywallSheet || isShowingSettingsSheet
         return ZStack {
             Button("Command Palette") {
                 isShowingCommandPalette.toggle()
             }
             .keyboardShortcut("k", modifiers: .command)
-            .disabled(isShowingPaywallSheet)
+            .disabled(isShowingPaywallSheet || isShowingSettingsSheet)
 
             Button("New Tab") {
                 openNewWorkspaceTerminalTab()
@@ -5606,10 +5822,11 @@ struct RootIDEView: View {
             }
 
             Button("Settings") {
-                selectedSection = .settings
+                settingsInitialCategory = .general
+                isShowingSettingsSheet.toggle()
             }
             .keyboardShortcut(",", modifiers: .command)
-            .disabled(modalActive)
+            .disabled(isShowingCommandPalette || isShowingPaywallSheet)
         }
         .opacity(0)
         .frame(width: 0, height: 0)
@@ -5764,7 +5981,6 @@ struct RootIDEView: View {
         case .changes: return "section.changes"
         case .browser: return "section.browser"
         case .pages: return "section.pages"
-        case .settings: return "section.settings"
         #if DEBUG
         case .diagnostics: return "section.diagnostics"
         #endif
@@ -5847,6 +6063,14 @@ struct RootIDEView: View {
                 shortcutHint: nil
             ),
             CommandPaletteItem(
+                id: "app.settings",
+                title: "Settings",
+                subtitle: "Open VibeArbor Settings (⌘,)",
+                category: "App",
+                systemImage: "gearshape.fill",
+                shortcutHint: "⌘,"
+            ),
+            CommandPaletteItem(
                 id: "app.paywall",
                 title: "VibeArbor Pro / Paywall",
                 subtitle: "View VibeArbor Pro trial, subscription, and lifetime unlock options",
@@ -5880,6 +6104,12 @@ struct RootIDEView: View {
             openExternalPreviewWindow()
         case "workspace.exportZip":
             Task { await exportCurrentWorkspace() }
+        case "app.settings":
+            settingsInitialCategory = .general
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(300))
+                isShowingSettingsSheet = true
+            }
         case "app.paywall":
             isShowingPaywallSheet = true
         default:

@@ -13,6 +13,7 @@ public struct CodeEditorPaneView: View {
     private let worktreePath: String
     private let initialFilePath: String?
     private let isReadOnly: Bool
+    private let fontSize: CGFloat
     private let diagnosticsService: TypeScriptDiagnosticsService
     private let onSaveFile: (@MainActor (_ filePath: String, _ content: String) async throws -> Void)?
 
@@ -42,12 +43,14 @@ public struct CodeEditorPaneView: View {
         worktreePath: String,
         initialFilePath: String? = nil,
         isReadOnly: Bool = false,
+        fontSize: CGFloat = 13.5,
         diagnosticsService: TypeScriptDiagnosticsService = TypeScriptDiagnosticsService(),
         onSaveFile: (@MainActor (_ filePath: String, _ content: String) async throws -> Void)? = nil
     ) {
         self.worktreePath = worktreePath
         self.initialFilePath = initialFilePath
         self.isReadOnly = isReadOnly
+        self.fontSize = fontSize
         self.diagnosticsService = diagnosticsService
         self.onSaveFile = onSaveFile
     }
@@ -343,6 +346,7 @@ public struct CodeEditorPaneView: View {
                 activeTabID: tab.id,
                 filePath: tab.filePath,
                 isReadOnly: isReadOnly,
+                fontSize: fontSize,
                 colorScheme: colorScheme,
                 jumpRequest: $jumpRequest,
                 completionInsertRequest: $completionInsertRequest,
@@ -853,6 +857,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
     let activeTabID: UUID?
     let filePath: String
     let isReadOnly: Bool
+    let fontSize: CGFloat
     let colorScheme: ColorScheme
     @Binding var jumpRequest: EditorJumpRequest?
     @Binding var completionInsertRequest: EditorCompletionInsertRequest?
@@ -863,6 +868,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         activeTabID: UUID? = nil,
         filePath: String,
         isReadOnly: Bool,
+        fontSize: CGFloat = 13.5,
         colorScheme: ColorScheme = .light,
         jumpRequest: Binding<EditorJumpRequest?>,
         completionInsertRequest: Binding<EditorCompletionInsertRequest?>,
@@ -872,6 +878,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         self.activeTabID = activeTabID
         self.filePath = filePath
         self.isReadOnly = isReadOnly
+        self.fontSize = fontSize
         self.colorScheme = colorScheme
         self._jumpRequest = jumpRequest
         self._completionInsertRequest = completionInsertRequest
@@ -887,9 +894,11 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         let textView = container.textView
         textView.isEditable = !isReadOnly
         textView.isSelectable = true
+        container.updateEditorFont(size: fontSize)
         container.applyTheme(colorScheme: colorScheme)
         context.coordinator.isSyncingFromSwiftUI = true
         context.coordinator.lastColorScheme = colorScheme
+        context.coordinator.lastFontSize = fontSize
         textView.text = text
         context.coordinator.lastSyncedText = text
         context.coordinator.lastUTF8ByteCount = text.utf8.count
@@ -911,6 +920,13 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         let textView = container.textView
         if textView.isEditable == isReadOnly {
             textView.isEditable = !isReadOnly
+        }
+
+        let fontChanged = abs(context.coordinator.lastFontSize - fontSize) > 0.01
+        if fontChanged {
+            context.coordinator.lastFontSize = fontSize
+            context.coordinator.lastHighlightedRange = nil
+            container.updateEditorFont(size: fontSize)
         }
 
         let themeChanged = context.coordinator.lastColorScheme != colorScheme
@@ -937,8 +953,11 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
             context.coordinator.applySyntaxHighlighting(in: container, forceFull: true)
             container.gutterView.invalidateLineCache()
             container.gutterView.setNeedsDisplay()
-        } else if themeChanged && textView.markedTextRange == nil {
-            context.coordinator.applySyntaxHighlighting(in: container, forceFull: false)
+        } else if (themeChanged || fontChanged) && textView.markedTextRange == nil {
+            context.coordinator.applySyntaxHighlighting(in: container, forceFull: fontChanged)
+            if fontChanged {
+                container.gutterView.invalidateLineCache()
+            }
             container.gutterView.setNeedsDisplay()
         }
 
@@ -972,6 +991,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         var lastHighlightedRange: NSRange?
         var lastTabID: UUID?
         var lastColorScheme: ColorScheme?
+        var lastFontSize: CGFloat = 13.5
         var lastHandledJumpID: UUID?
         var lastHandledInsertID: UUID?
 
@@ -1026,7 +1046,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
             lastHighlightedRange = SyntaxHighlighter.applyHighlighting(
                 to: textView.textStorage,
                 filePath: parent.filePath,
-                baseFont: CodeEditorContainerView.editorFont,
+                baseFont: container.editorFont,
                 visibleRange: visibleRange,
                 userInterfaceStyle: uiStyle
             )
@@ -1139,10 +1159,10 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
 }
 
 private final class CodeEditorContainerView: UIView {
-    static let editorFont = UIFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
     static let gutterFont = UIFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
     private static let gutterWidth: CGFloat = 46
 
+    var editorFont: UIFont = UIFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
     let gutterView: LineNumberGutterView
     let textView: UITextView
 
@@ -1153,7 +1173,7 @@ private final class CodeEditorContainerView: UIView {
 
         backgroundColor = .systemBackground
 
-        textView.font = Self.editorFont
+        textView.font = editorFont
         textView.textColor = .label
         textView.backgroundColor = .systemBackground
         textView.autocapitalizationType = .none
@@ -1190,6 +1210,15 @@ private final class CodeEditorContainerView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    func updateEditorFont(size: CGFloat) {
+        let updatedFont = UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        editorFont = updatedFont
+        textView.font = updatedFont
+        var attributes = textView.typingAttributes
+        attributes[.font] = updatedFont
+        textView.typingAttributes = attributes
+    }
+
     func applyTheme(colorScheme: ColorScheme) {
         let isDark = colorScheme == .dark
         let uiStyle: UIUserInterfaceStyle = isDark ? .dark : .light
@@ -1204,7 +1233,7 @@ private final class CodeEditorContainerView: UIView {
         textView.textColor = editorFG
         textView.tintColor = caret
         textView.typingAttributes = [
-            .font: Self.editorFont,
+            .font: editorFont,
             .foregroundColor: editorFG,
         ]
         gutterView.applyTheme(isDark: isDark)

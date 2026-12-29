@@ -187,6 +187,13 @@ public final class LLMProviderStore: @unchecked Sendable {
         return normalized
     }
 
+    public func hasStoredAPIKey(for provider: LLMProviderConfig) -> Bool {
+        guard !provider.keychainTag.isEmpty else {
+            return false
+        }
+        return (try? keychain.listTags(prefix: provider.keychainTag))?.contains(provider.keychainTag) ?? false
+    }
+
     public func loadAPIKey(for provider: LLMProviderConfig) throws -> String? {
         guard let data = try keychain.getData(forTag: provider.keychainTag) else {
             return nil

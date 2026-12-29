@@ -39,6 +39,8 @@ public struct TerminalPaneView: View {
     private let initialCwd: String
     private let shellBridge: ShellRuntimeBridge
     private let tuiBridge: TerminalTUIBridge?
+    private let fontChoice: TerminalFontChoice
+    private let fontSize: CGFloat
     private let onCwdChanged: @MainActor (String) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -53,12 +55,16 @@ public struct TerminalPaneView: View {
         initialCwd: String,
         shellBridge: ShellRuntimeBridge,
         tuiBridge: TerminalTUIBridge? = nil,
+        fontChoice: TerminalFontChoice = .hackNerdFont,
+        fontSize: CGFloat = 13.5,
         onCwdChanged: @escaping @MainActor (String) -> Void = { _ in }
     ) {
         self.title = title
         self.initialCwd = initialCwd
         self.shellBridge = shellBridge
         self.tuiBridge = tuiBridge
+        self.fontChoice = fontChoice
+        self.fontSize = fontSize
         self.onCwdChanged = onCwdChanged
         self._currentCwd = State(initialValue: initialCwd)
     }
@@ -73,6 +79,8 @@ public struct TerminalPaneView: View {
                 tuiBridge: tuiBridge,
                 controller: controller,
                 colorScheme: colorScheme,
+                fontChoice: fontChoice,
+                fontSize: fontSize,
                 onCwdChanged: { updatedCwd in
                     currentCwd = updatedCwd
                     onCwdChanged(updatedCwd)
@@ -281,6 +289,8 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
     let tuiBridge: TerminalTUIBridge?
     let controller: TerminalPaneController
     let colorScheme: ColorScheme
+    let fontChoice: TerminalFontChoice
+    let fontSize: CGFloat
     let onCwdChanged: @MainActor (String) -> Void
     let onControlStateChanged: @MainActor (Bool) -> Void
     let onTUIPassthroughChanged: @MainActor (Bool) -> Void
@@ -298,16 +308,16 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         )
     }
 
-    static var terminalFont: UIFont {
-        UIFont(name: "HackNFM-Regular", size: 13.5)
-            ?? UIFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
+    static func resolveTerminalFont(choice: TerminalFontChoice, size: CGFloat) -> UIFont {
+        UIFont(name: choice.postScriptName, size: size)
+            ?? UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
     }
 
     func makeUIView(context: Context) -> TerminalHostView {
         let view = TerminalHostView(frame: .zero)
         view.terminalDelegate = context.coordinator
-        view.font = Self.terminalFont
         view.inputAccessoryView = nil
+        context.coordinator.applyFontIfNeeded(choice: fontChoice, size: fontSize, to: view)
         context.coordinator.applyTheme(colorScheme: colorScheme, to: view)
 
         controller.terminalView = view
@@ -321,6 +331,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         context.coordinator.onControlStateChanged = onControlStateChanged
         context.coordinator.onTUIPassthroughChanged = onTUIPassthroughChanged
         context.coordinator.onDedicatedTUIExitedChanged = onDedicatedTUIExitedChanged
+        context.coordinator.applyFontIfNeeded(choice: fontChoice, size: fontSize, to: uiView)
         context.coordinator.applyTheme(colorScheme: colorScheme, to: uiView)
         context.coordinator.updateCwdIfNeeded(initialCwd, on: uiView)
     }
@@ -358,6 +369,8 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         private var isEvaluating = false
         private var hasSeededBanner = false
         private var lastAppliedColorScheme: ColorScheme?
+        private var lastAppliedFontName: String?
+        private var lastAppliedFontSize: CGFloat?
         private var escapeBuffer: [UInt8] = []
         private var pendingUTF8Bytes: [UInt8] = []
         private var bannerTask: Task<Void, Never>?
@@ -397,6 +410,19 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             self.onControlStateChanged = onControlStateChanged
             self.onTUIPassthroughChanged = onTUIPassthroughChanged
             self.onDedicatedTUIExitedChanged = onDedicatedTUIExitedChanged
+        }
+
+        func applyFontIfNeeded(choice: TerminalFontChoice, size: CGFloat, to view: TerminalHostView) {
+            let resolved = SwiftTermRepresentable.resolveTerminalFont(choice: choice, size: size)
+            if lastAppliedFontName == resolved.fontName,
+               let lastAppliedFontSize,
+               abs(lastAppliedFontSize - resolved.pointSize) <= 0.01
+            {
+                return
+            }
+            lastAppliedFontName = resolved.fontName
+            lastAppliedFontSize = resolved.pointSize
+            view.font = resolved
         }
 
         func applyTheme(colorScheme: ColorScheme, to view: TerminalHostView) {

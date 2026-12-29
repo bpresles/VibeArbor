@@ -269,7 +269,7 @@ enum M6SmokeRunner {
         }
 
         let countBeforeSwitch = orchestrator.messages.count
-        context.setSelectedSection(.settings)
+        context.setSelectedSection(.changes)
         try? await Task.sleep(for: .milliseconds(150))
         context.setSelectedSection(.agent)
         try? await Task.sleep(for: .milliseconds(150))

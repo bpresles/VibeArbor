@@ -15,12 +15,13 @@ public struct LLMProvidersView: View {
     @State private var selectedKind: LLMProviderKind = .anthropic
     @State private var displayName: String = "Anthropic"
     @State private var baseURL: String = LLMProviderConfig.defaultBaseURL(for: .anthropic)
+    @State private var isEditingBaseURL: Bool = false
     @State private var defaultModel: String = LLMProviderConfig.defaultModel(for: .anthropic)
     @State private var isLANEndpoint: Bool = false
     @State private var allowPlaintextLAN: Bool = false
     @State private var apiKeyInput: String = ""
-    @State private var loadedEditorInitialKey: String = ""
-    @State private var apiKeyWasModified: Bool = false
+    @State private var editingHasStoredKey: Bool = false
+    @State private var clearStoredKey: Bool = false
     @State private var requireBiometrics: Bool = false
 
     @State private var statusMessage: String?
@@ -69,13 +70,21 @@ public struct LLMProvidersView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(providers) { provider in
+                ForEach(Array(providers.enumerated()), id: \.element.id) { index, provider in
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack {
+                        HStack(spacing: 6) {
                             Text(provider.displayName)
                                 .font(.headline)
+                            if index == 0 {
+                                Text("#1 Primary")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.green.opacity(0.16), in: Capsule())
+                                    .foregroundStyle(.green)
+                            }
                             Spacer()
-                            Text(provider.isLANEndpoint ? "LAN / Tailscale" : "Cloud BYOK")
+                            Text(providerBadgeText(for: provider))
                                 .font(.caption2.weight(.semibold))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
@@ -98,6 +107,28 @@ public struct LLMProvidersView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .disabled(isTestingConnection)
+
+                            Button {
+                                moveProvider(at: index, offset: -1)
+                            } label: {
+                                Image(systemName: "chevron.up")
+                            }
+                            .buttonStyle(.bordered)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                            .disabled(index == 0)
+                            .accessibilityLabel("Move \(provider.displayName) up")
+
+                            Button {
+                                moveProvider(at: index, offset: 1)
+                            } label: {
+                                Image(systemName: "chevron.down")
+                            }
+                            .buttonStyle(.bordered)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                            .disabled(index >= providers.count - 1)
+                            .accessibilityLabel("Move \(provider.displayName) down")
 
                             Spacer()
 
@@ -127,12 +158,13 @@ public struct LLMProvidersView: View {
                 Text("Google Gemini").tag(LLMProviderKind.googleGemini)
                 Text("OpenRouter").tag(LLMProviderKind.openRouter)
                 Text("Mistral").tag(LLMProviderKind.mistral)
-                Text("LAN / Tailscale (Ollama, LM Studio)").tag(LLMProviderKind.customOpenAILAN)
+                Text("Local LAN (Ollama, LM Studio, ...) / OpenAI compatible API").tag(LLMProviderKind.customOpenAILAN)
             }
             .onChange(of: selectedKind) { _, newKind in
                 guard editingProviderID == nil else { return }
                 displayName = presetName(for: newKind)
                 baseURL = LLMProviderConfig.defaultBaseURL(for: newKind)
+                isEditingBaseURL = false
                 defaultModel = LLMProviderConfig.defaultModel(for: newKind)
                 isLANEndpoint = (newKind == .customOpenAILAN)
                 if !isLANEndpoint {
@@ -143,31 +175,48 @@ public struct LLMProvidersView: View {
             TextField("Display Name", text: $displayName)
                 .textFieldStyle(.roundedBorder)
 
-            TextField("Endpoint Base URL", text: $baseURL)
-                .textFieldStyle(.roundedBorder)
-                .autocorrectionDisabled()
+            endpointBaseURLField
 
             TextField("Default Model", text: $defaultModel)
                 .textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled()
 
             if selectedKind == .customOpenAILAN || isLANEndpoint {
-                Toggle("LAN / Tailscale Endpoint", isOn: $isLANEndpoint)
-                Toggle("Allow Plaintext HTTP (LAN / Tailscale 100.64.0.0/10 / .local Only)", isOn: $allowPlaintextLAN)
-                    .font(.caption)
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("Local LAN / Tailscale VPN Endpoint", isOn: $isLANEndpoint)
+                    Text("Makes the API key optional and allows plaintext HTTP for local/VPN addresses only. Uncheck for cloud OpenAI-compatible APIs (e.g. Alibaba DashScope, DeepSeek, Groq).")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .onChange(of: isLANEndpoint) { _, enabled in
+                    if !enabled {
+                        allowPlaintextLAN = false
+                    }
+                }
+                if isLANEndpoint {
+                    Toggle("Allow Plaintext HTTP (Local LAN / Tailscale 100.64.0.0/10 / .local Only)", isOn: $allowPlaintextLAN)
+                        .font(.caption)
+                }
             }
 
             SecureField(
-                editingProviderID != nil && !apiKeyWasModified
-                    ? "Unchanged (stored in Keychain — type to replace)"
+                editingProviderID != nil && editingHasStoredKey && !clearStoredKey
+                    ? "Stored in Keychain — type to replace"
                     : (isLANEndpoint ? "API Key (Optional for Ollama / LM Studio)" : "API Key (Stored ThisDeviceOnly)"),
                 text: $apiKeyInput
             )
             .textFieldStyle(.roundedBorder)
-            .onChange(of: apiKeyInput) { _, newValue in
-                if editingProviderID != nil {
-                    apiKeyWasModified = (newValue != loadedEditorInitialKey)
-                }
+            .disabled(clearStoredKey)
+
+            if editingProviderID != nil && editingHasStoredKey {
+                Toggle("Remove Stored API Key on Save", isOn: $clearStoredKey)
+                    .font(.caption)
+                    .tint(.red)
+                    .onChange(of: clearStoredKey) { _, shouldClear in
+                        if shouldClear {
+                            apiKeyInput = ""
+                        }
+                    }
             }
 
             Toggle("Gate API Key with Face ID / Biometrics", isOn: $requireBiometrics)
@@ -212,6 +261,64 @@ public struct LLMProvidersView: View {
         }
     }
 
+    @ViewBuilder
+    private var endpointBaseURLField: some View {
+        if selectedKind == .customOpenAILAN {
+            TextField("Endpoint Base URL", text: $baseURL)
+                .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled()
+        } else {
+            let officialURL = LLMProviderConfig.defaultBaseURL(for: selectedKind)
+            let isModified = baseURL.trimmingCharacters(in: .whitespacesAndNewlines) != officialURL
+
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Endpoint Base URL")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if isEditingBaseURL {
+                        TextField("Endpoint Base URL", text: $baseURL)
+                            .textFieldStyle(.roundedBorder)
+                            .autocorrectionDisabled()
+                    } else {
+                        Text(baseURL)
+                            .font(.callout.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if isModified {
+                    Button {
+                        baseURL = officialURL
+                        isEditingBaseURL = false
+                    } label: {
+                        Image(systemName: "arrow.counterclockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+                    .accessibilityLabel("Reset Endpoint URL to Default")
+                    .help("Reset to official endpoint URL")
+                }
+
+                Button {
+                    isEditingBaseURL.toggle()
+                } label: {
+                    Image(systemName: isEditingBaseURL ? "checkmark" : "pencil")
+                }
+                .buttonStyle(.bordered)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+                .accessibilityLabel(isEditingBaseURL ? "Lock Endpoint URL" : "Edit Endpoint URL")
+                .help(isEditingBaseURL ? "Done editing endpoint URL" : "Edit endpoint URL")
+            }
+        }
+    }
+
     // MARK: - Actions
 
     private func reloadProviders() {
@@ -228,13 +335,14 @@ public struct LLMProvidersView: View {
         selectedKind = provider.kind
         displayName = provider.displayName
         baseURL = provider.baseURL
+        isEditingBaseURL = false
         defaultModel = provider.defaultModel
         isLANEndpoint = provider.isLANEndpoint
         allowPlaintextLAN = provider.allowPlaintextLAN
-        let loaded = (try? providerStore.loadAPIKey(for: provider)) ?? ""
-        loadedEditorInitialKey = loaded
-        apiKeyInput = loaded
-        apiKeyWasModified = false
+        apiKeyInput = ""
+        editingHasStoredKey = providerStore.hasStoredAPIKey(for: provider)
+        clearStoredKey = false
+        requireBiometrics = false
     }
 
     private func resetEditor() {
@@ -242,12 +350,14 @@ public struct LLMProvidersView: View {
         selectedKind = .anthropic
         displayName = "Anthropic"
         baseURL = LLMProviderConfig.defaultBaseURL(for: .anthropic)
+        isEditingBaseURL = false
         defaultModel = LLMProviderConfig.defaultModel(for: .anthropic)
         isLANEndpoint = false
         allowPlaintextLAN = false
-        loadedEditorInitialKey = ""
         apiKeyInput = ""
-        apiKeyWasModified = false
+        editingHasStoredKey = false
+        clearStoredKey = false
+        requireBiometrics = false
     }
 
     private func buildEditorConfig() -> LLMProviderConfig {
@@ -269,7 +379,17 @@ public struct LLMProvidersView: View {
         statusMessage = nil
         do {
             // Preserve existing Keychain secret & biometric protection when editing without key changes.
-            let keyToPersist: String? = (editingProviderID != nil && !apiKeyWasModified) ? nil : apiKeyInput
+            let keyToPersist: String?
+            if editingProviderID != nil {
+                if clearStoredKey {
+                    keyToPersist = ""
+                } else {
+                    let trimmed = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    keyToPersist = trimmed.isEmpty ? nil : apiKeyInput
+                }
+            } else {
+                keyToPersist = apiKeyInput
+            }
             let saved = try providerStore.saveProvider(
                 buildEditorConfig(),
                 apiKey: keyToPersist,
@@ -278,6 +398,22 @@ public struct LLMProvidersView: View {
             statusMessage = "Saved provider '\(saved.displayName)'."
             resetEditor()
             reloadProviders()
+            onProvidersChanged()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func moveProvider(at index: Int, offset: Int) {
+        let destination = index + offset
+        guard providers.indices.contains(index), providers.indices.contains(destination) else {
+            return
+        }
+        errorMessage = nil
+        var reordered = providers
+        reordered.swapAt(index, destination)
+        do {
+            providers = try providerStore.reorderProviders(orderedIDs: reordered.map(\.id))
             onProvidersChanged()
         } catch {
             errorMessage = error.localizedDescription
@@ -306,8 +442,9 @@ public struct LLMProvidersView: View {
 
     private func testEditorConnection() async {
         let config = buildEditorConfig()
+        let trimmedInput = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let key: String?
-        if editingProviderID != nil && !apiKeyWasModified {
+        if editingProviderID != nil && trimmedInput.isEmpty && !clearStoredKey {
             key = try? providerStore.loadAPIKey(for: config)
         } else {
             key = apiKeyInput
@@ -334,6 +471,16 @@ public struct LLMProvidersView: View {
         }
     }
 
+    private func providerBadgeText(for provider: LLMProviderConfig) -> String {
+        if provider.isLANEndpoint {
+            return "Local LAN / Tailscale"
+        }
+        if provider.kind == .customOpenAILAN {
+            return "OpenAI-Compatible"
+        }
+        return "Cloud BYOK"
+    }
+
     private func presetName(for kind: LLMProviderKind) -> String {
         switch kind {
         case .anthropic: return "Anthropic"
@@ -341,7 +488,7 @@ public struct LLMProvidersView: View {
         case .googleGemini: return "Google Gemini"
         case .openRouter: return "OpenRouter"
         case .mistral: return "Mistral"
-        case .customOpenAILAN: return "LAN / Tailscale LLM"
+        case .customOpenAILAN: return "OpenAI-Compatible / Local LAN"
         }
     }
 }

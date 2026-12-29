@@ -99,7 +99,7 @@ public struct LLMProviderConfig: Codable, Sendable, Equatable, Identifiable {
             case .mistral:
                 displayName = "Mistral"
             case .customOpenAILAN:
-                displayName = "LAN / Tailscale OpenAI-Compatible"
+                displayName = "OpenAI-Compatible / Local LAN"
             }
 
             return LLMProviderConfig(

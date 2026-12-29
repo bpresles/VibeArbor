@@ -141,7 +141,7 @@ public final class MCPServerStore: @unchecked Sendable {
                     }
                 } else {
                     let hasExistingSecret = (existingRecord?.authHeaderKeychainTag == newTag)
-                        || ((try? keychain.getData(forTag: newTag))?.isEmpty == false)
+                        || ((try? keychain.listTags(prefix: newTag))?.contains(newTag) ?? false)
                     resolvedTag = hasExistingSecret ? newTag : nil
                 }
             } else {
@@ -218,14 +218,18 @@ public final class MCPServerStore: @unchecked Sendable {
     }
 
     public func hasStoredSecret(for record: MCPServerRecord) -> Bool {
-        if let tag = record.authHeaderKeychainTag, !tag.isEmpty {
-            return (try? keychain.getData(forTag: tag))?.isEmpty == false
+        let tag: String?
+        if let explicitTag = record.authHeaderKeychainTag, !explicitTag.isEmpty {
+            tag = explicitTag
+        } else if let header = record.authHeaderName, !header.isEmpty {
+            tag = Self.keychainTag(for: record.id, headerName: header)
+        } else {
+            tag = nil
         }
-        if let header = record.authHeaderName, !header.isEmpty {
-            let tag = Self.keychainTag(for: record.id, headerName: header)
-            return (try? keychain.getData(forTag: tag))?.isEmpty == false
+        guard let tag, !tag.isEmpty else {
+            return false
         }
-        return false
+        return (try? keychain.listTags(prefix: tag))?.contains(tag) ?? false
     }
 
     public func lookupMetadataForEndpoint(
@@ -272,8 +276,15 @@ public final class MCPServerStore: @unchecked Sendable {
 
     /// Runs an ephemeral `OmpMCPClient` connection test (`resolve` + `attach` + JSON-RPC `initialize`)
     /// with timeout cancellation and secret redaction on all returned error strings.
+    ///
+    /// - Parameter overrideAuthHeaderValue:
+    ///   - `nil`: reads stored auth header secret from Keychain (if configured).
+    ///   - `""` (empty/whitespace): overrides to send no auth header secret without reading Keychain.
+    ///   - non-empty: injects the unsaved secret in-memory via an ephemeral Keychain without persisting it,
+    ///     and redacts the secret (plus any whitespace-separated token suffix >= 8 chars) from error messages.
     public func testServerConnection(
         _ record: MCPServerRecord,
+        overrideAuthHeaderValue: String? = nil,
         transport: HTTPTransport? = nil,
         urlSession: URLSession? = nil,
         timeoutSeconds: TimeInterval = 10
@@ -295,8 +306,28 @@ public final class MCPServerStore: @unchecked Sendable {
 
         var headerTags: [String: String] = [:]
         var secretsToRedact: [String] = []
-        if let headerName = record.authHeaderName?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !headerName.isEmpty
+        var clientKeychain: KeychainStoring = keychain
+
+        if let overrideAuthHeaderValue {
+            let trimmedOverride = overrideAuthHeaderValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedOverride.isEmpty {
+                Self.appendRedactionCandidates(from: trimmedOverride, into: &secretsToRedact)
+                if let headerName = record.authHeaderName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !headerName.isEmpty
+                {
+                    let ephemeralKeychain = InMemoryKeychainStore()
+                    let ephemeralTag = "\(OmpMCPClient.keychainTagPrefix)test-ephemeral.\(UUID().uuidString)"
+                    try? ephemeralKeychain.setData(
+                        Data(trimmedOverride.utf8),
+                        forTag: ephemeralTag,
+                        requireBiometrics: false
+                    )
+                    clientKeychain = ephemeralKeychain
+                    headerTags[headerName] = ephemeralTag
+                }
+            }
+        } else if let headerName = record.authHeaderName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !headerName.isEmpty
         {
             let tag: String
             if let explicitTag = record.authHeaderKeychainTag, !explicitTag.isEmpty {
@@ -310,15 +341,7 @@ public final class MCPServerStore: @unchecked Sendable {
                !secretString.isEmpty
             {
                 headerTags[headerName] = tag
-                secretsToRedact.append(secretString)
-                let schemeAndToken = secretString.split(
-                    maxSplits: 1,
-                    omittingEmptySubsequences: true,
-                    whereSeparator: \.isWhitespace
-                )
-                if schemeAndToken.count == 2, schemeAndToken[1].count >= 8 {
-                    secretsToRedact.append(String(schemeAndToken[1]))
-                }
+                Self.appendRedactionCandidates(from: secretString, into: &secretsToRedact)
             } else if record.authHeaderKeychainTag != nil {
                 headerTags[headerName] = tag
             }
@@ -343,7 +366,7 @@ public final class MCPServerStore: @unchecked Sendable {
         }
 
         let client = OmpMCPClient(
-            keychain: keychain,
+            keychain: clientKeychain,
             transport: resolvedTransport,
             urlSession: urlSession,
             onData: { _, payload in
@@ -560,6 +583,19 @@ public final class MCPServerStore: @unchecked Sendable {
             path: path,
             query: components.percentEncodedQuery ?? ""
         )
+    }
+
+    private static func appendRedactionCandidates(from secret: String, into secrets: inout [String]) {
+        guard !secret.isEmpty else { return }
+        secrets.append(secret)
+        let schemeAndToken = secret.split(
+            maxSplits: 1,
+            omittingEmptySubsequences: true,
+            whereSeparator: \.isWhitespace
+        )
+        if schemeAndToken.count == 2, schemeAndToken[1].count >= 8 {
+            secrets.append(String(schemeAndToken[1]))
+        }
     }
 
     private static func redactSecrets(_ message: String, secrets: [String]) -> String {
