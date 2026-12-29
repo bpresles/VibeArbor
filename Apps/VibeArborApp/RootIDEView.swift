@@ -1004,6 +1004,7 @@ struct RootIDEView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .ignoresSafeArea(.container, edges: .bottom)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(columnVisibility == .detailOnly ? .visible : .hidden, for: .navigationBar)
     }
