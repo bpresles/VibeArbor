@@ -67,7 +67,7 @@ public struct EnhancedBrowserPaneView: View {
     @State private var isLoading: Bool = false
     @State private var statusErrorMessage: String?
 
-    @State private var isDevToolsExpanded: Bool = true
+    @State private var isDevToolsExpanded: Bool = false
     @State private var selectedDevToolsTab: DevToolsTab = .console
     @State private var consoleFilter: ConsoleFilter = .all
     @State private var jsEvalInput: String = ""

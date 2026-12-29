@@ -15,11 +15,17 @@ public protocol KeychainStoring: Sendable {
     func getDataNonInteractive(forTag tag: String) throws -> Data?
     func deleteData(forTag tag: String) throws
     func listTags(prefix: String) throws -> [String]
+    func hasData(forTag tag: String) throws -> Bool
 }
 
 public extension KeychainStoring {
     func getDataNonInteractive(forTag tag: String) throws -> Data? {
         try getData(forTag: tag)
+    }
+
+    func hasData(forTag tag: String) throws -> Bool {
+        guard !tag.isEmpty else { return false }
+        return try listTags(prefix: tag).contains(tag)
     }
 
     func lockBiometricSession() {}
@@ -109,6 +115,11 @@ public final class InMemoryKeychainStore: KeychainStoring, @unchecked Sendable {
             return allKeys.sorted()
         }
         return allKeys.filter { $0.hasPrefix(prefix) }.sorted()
+    }
+
+    public func hasData(forTag tag: String) throws -> Bool {
+        guard !tag.isEmpty else { return false }
+        return lock.withLock { entries[tag] != nil }
     }
 
     /// Inspection helper for unit tests verifying biometric gating metadata.
@@ -237,19 +248,95 @@ public final class KeychainSessionCache: @unchecked Sendable {
 public final class SecurityKeychainStore: KeychainStoring, @unchecked Sendable {
     public static let defaultService = "app.vibearbor.ios.vault"
 
+    private final class SharedSessionCacheRegistry: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cachesByService: [String: KeychainSessionCache] = [:]
+
+        func cache(for service: String, ttl: TimeInterval) -> KeychainSessionCache {
+            lock.withLock {
+                if let existing = cachesByService[service] {
+                    return existing
+                }
+                let created = KeychainSessionCache(ttl: ttl)
+                cachesByService[service] = created
+                return created
+            }
+        }
+    }
+
+    private static let sharedCacheRegistry = SharedSessionCacheRegistry()
+
+    private static func sharedSessionCache(for service: String, ttl: TimeInterval) -> KeychainSessionCache {
+        sharedCacheRegistry.cache(for: service, ttl: ttl)
+    }
+
     public let service: String
     private let sessionCache: KeychainSessionCache
 
     public init(
         service: String = SecurityKeychainStore.defaultService,
-        sessionTTL: TimeInterval = 15 * 60
+        sessionTTL: TimeInterval = 15 * 60,
+        sessionCache: KeychainSessionCache? = nil
     ) {
         self.service = service
-        self.sessionCache = KeychainSessionCache(ttl: sessionTTL)
+        self.sessionCache = sessionCache ?? Self.sharedSessionCache(for: service, ttl: sessionTTL)
+    }
+
+    internal var sessionCacheForTesting: KeychainSessionCache {
+        sessionCache
     }
 
     public func lockBiometricSession() {
         sessionCache.lockAll()
+    }
+
+    #if canImport(Security)
+    internal static func shouldTreatAsExistingNonInteractive(status: OSStatus) -> Bool {
+        status == errSecSuccess
+            || status == errSecInteractionNotAllowed
+            || status == errSecAuthFailed
+    }
+
+    internal static func shouldTreatAsNonInteractiveMiss(status: OSStatus) -> Bool {
+        status == errSecItemNotFound
+            || status == errSecInteractionNotAllowed
+            || status == errSecAuthFailed
+    }
+    #endif
+
+    public func hasData(forTag tag: String) throws -> Bool {
+        guard !tag.isEmpty else { return false }
+        if sessionCache.cachedData(forTag: tag) != nil {
+            return true
+        }
+
+        #if canImport(Security)
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: tag,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+            kSecReturnAttributes as String: kCFBooleanTrue as Any,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        #if canImport(LocalAuthentication)
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        query[kSecUseAuthenticationContext as String] = context
+        #endif
+
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if Self.shouldTreatAsExistingNonInteractive(status: status) {
+            return true
+        }
+        if status == errSecItemNotFound {
+            return false
+        }
+        throw KeychainStoreError.unhandledStatus(status)
+        #else
+        throw KeychainStoreError.unavailableOnPlatform
+        #endif
     }
 
     public func setData(_ data: Data, forTag tag: String, requireBiometrics: Bool) throws {
@@ -339,7 +426,11 @@ public final class SecurityKeychainStore: KeychainStoring, @unchecked Sendable {
 
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound || (!allowInteraction && status == errSecInteractionNotAllowed) {
+        if allowInteraction {
+            if status == errSecItemNotFound {
+                return nil
+            }
+        } else if Self.shouldTreatAsNonInteractiveMiss(status: status) {
             return nil
         }
         guard status == errSecSuccess else {
@@ -380,17 +471,22 @@ public final class SecurityKeychainStore: KeychainStoring, @unchecked Sendable {
 
     public func listTags(prefix: String) throws -> [String] {
         #if canImport(Security)
-        let query: [String: Any] = [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
             kSecReturnAttributes as String: kCFBooleanTrue as Any,
             kSecMatchLimit as String: kSecMatchLimitAll,
         ]
+        #if canImport(LocalAuthentication)
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        query[kSecUseAuthenticationContext as String] = context
+        #endif
 
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound {
+        if Self.shouldTreatAsNonInteractiveMiss(status: status) {
             return []
         }
         guard status == errSecSuccess else {

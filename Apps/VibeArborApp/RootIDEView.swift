@@ -88,6 +88,7 @@ struct RootIDEView: View {
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openURL) private var openExternalURL
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var bunWorkerHost = BunWorkerHost()
@@ -155,12 +156,16 @@ struct RootIDEView: View {
     @State private var isExportingWorkspace: Bool = false
     @State private var exportedArchiveItem: ExportedArchiveItem?
     @State private var alertMessage: String?
+    @State private var pendingTerminalLinkURL: URL?
     @State private var activeSmokeStatus: String?
 
-    init(telemetryStore: MetricKitTelemetryStore = MetricKitTelemetryStore()) {
+    init(
+        telemetryStore: MetricKitTelemetryStore = MetricKitTelemetryStore(),
+        keychainStore: SecurityKeychainStore = SecurityKeychainStore()
+    ) {
         let container = AppGroupContainer()
         let layoutURLs = container.layoutURLs()
-        let keychain = SecurityKeychainStore()
+        let keychain = keychainStore
         let policy = ACPPermissionPolicy(appGroupContainer: container)
         let providerStore = LLMProviderStore(keychain: keychain, appGroupContainer: container)
         let searchStore = WebSearchConfigStore(keychain: keychain, appGroupContainer: container)
@@ -700,6 +705,39 @@ struct RootIDEView: View {
         } message: {
             Text(alertMessage ?? "")
         }
+        .confirmationDialog(
+            "Open Link",
+            isPresented: Binding(
+                get: { pendingTerminalLinkURL != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        pendingTerminalLinkURL = nil
+                    }
+                }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingTerminalLinkURL
+        ) { url in
+            Button("Open in Right Sidebar Browser") {
+                pendingTerminalLinkURL = nil
+                openURLInRightSidebarBrowser(url)
+            }
+            Button("Open in Safari") {
+                pendingTerminalLinkURL = nil
+                openExternalURL(url)
+            }
+            #if os(iOS)
+            Button("Copy URL") {
+                pendingTerminalLinkURL = nil
+                UIPasteboard.general.string = url.absoluteString
+            }
+            #endif
+            Button("Cancel", role: .cancel) {
+                pendingTerminalLinkURL = nil
+            }
+        } message: { url in
+            Text(url.absoluteString)
+        }
     }
 
     // MARK: - Sidebar
@@ -1068,7 +1106,7 @@ struct RootIDEView: View {
                             activeShellCwd = updatedCwd
                         },
                         onOpenURL: { url in
-                            openURLInRightSidebarBrowser(url)
+                            pendingTerminalLinkURL = url
                         }
                     )
                 } else {

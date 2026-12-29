@@ -141,7 +141,7 @@ public final class MCPServerStore: @unchecked Sendable {
                     }
                 } else {
                     let hasExistingSecret = (existingRecord?.authHeaderKeychainTag == newTag)
-                        || ((try? keychain.listTags(prefix: newTag))?.contains(newTag) ?? false)
+                        || ((try? keychain.hasData(forTag: newTag)) ?? false)
                     resolvedTag = hasExistingSecret ? newTag : nil
                 }
             } else {
@@ -229,7 +229,7 @@ public final class MCPServerStore: @unchecked Sendable {
         guard let tag, !tag.isEmpty else {
             return false
         }
-        return (try? keychain.listTags(prefix: tag))?.contains(tag) ?? false
+        return (try? keychain.hasData(forTag: tag)) ?? false
     }
 
     public func lookupMetadataForEndpoint(

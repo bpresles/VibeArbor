@@ -29,6 +29,7 @@ extension AppExtensionPoint {
 @main
 struct VibeArborApp: App {
     private let telemetryStore: MetricKitTelemetryStore
+    private let keychainStore = SecurityKeychainStore()
     #if canImport(MetricKit) && os(iOS)
     private let metricKitObserver: MetricKitTelemetryObserver
     #endif
@@ -46,7 +47,7 @@ struct VibeArborApp: App {
 
     var body: some Scene {
         WindowGroup(id: "ide-main") {
-            RootIDEView(telemetryStore: telemetryStore)
+            RootIDEView(telemetryStore: telemetryStore, keychainStore: keychainStore)
         }
 
         WindowGroup("External Preview", id: "external-preview", for: SceneWindowPayload.self) { $payload in

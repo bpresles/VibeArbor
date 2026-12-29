@@ -223,7 +223,7 @@ public final class LLMProviderStore: @unchecked Sendable {
         guard !provider.keychainTag.isEmpty else {
             return false
         }
-        return (try? keychain.listTags(prefix: provider.keychainTag))?.contains(provider.keychainTag) ?? false
+        return (try? keychain.hasData(forTag: provider.keychainTag)) ?? false
     }
 
     public func loadAPIKey(for provider: LLMProviderConfig) throws -> String? {

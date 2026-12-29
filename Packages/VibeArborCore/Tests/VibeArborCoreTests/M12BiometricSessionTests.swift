@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Security)
+import Security
+#endif
 import Testing
 @testable import VibeArborCore
 
@@ -325,4 +328,62 @@ struct M12BiometricSessionTests {
         #expect(spy.getDataNonInteractiveCount == 0)
         #expect(spy.listTagsCount > 0)
     }
+
+    @Test("InMemoryKeychainStore.hasData reflects biometric and non-biometric items without getData")
+    func inMemoryHasDataBehavior() throws {
+        let store = InMemoryKeychainStore()
+        #expect(try store.hasData(forTag: "") == false)
+        #expect(try store.hasData(forTag: "missing") == false)
+
+        try store.setData(Data("plain".utf8), forTag: "plain.tag", requireBiometrics: false)
+        try store.setData(Data("bio".utf8), forTag: "bio.tag", requireBiometrics: true)
+
+        #expect(try store.hasData(forTag: "plain.tag") == true)
+        #expect(try store.hasData(forTag: "bio.tag") == true)
+
+        try store.deleteData(forTag: "bio.tag")
+        #expect(try store.hasData(forTag: "bio.tag") == false)
+    }
+
+    @Test("SecurityKeychainStore shares KeychainSessionCache per service and isolates distinct services")
+    func securityKeychainSharedSessionCachePerService() throws {
+        let serviceA = "app.vibearbor.tests.shared.\(UUID().uuidString)"
+        let serviceB = "app.vibearbor.tests.isolated.\(UUID().uuidString)"
+
+        let storeA1 = SecurityKeychainStore(service: serviceA)
+        let storeA2 = SecurityKeychainStore(service: serviceA)
+        let storeB = SecurityKeychainStore(service: serviceB)
+
+        #expect(storeA1.sessionCacheForTesting === storeA2.sessionCacheForTesting)
+        #expect(storeA1.sessionCacheForTesting !== storeB.sessionCacheForTesting)
+
+        _ = try storeA1.sessionCacheForTesting.getOrLoad(forTag: "api.key") {
+            Data("secret-a".utf8)
+        }
+        _ = try storeB.sessionCacheForTesting.getOrLoad(forTag: "api.key") {
+            Data("secret-b".utf8)
+        }
+
+        #expect(storeA2.sessionCacheForTesting.cachedData(forTag: "api.key") == Data("secret-a".utf8))
+        storeA1.lockBiometricSession()
+        #expect(storeA2.sessionCacheForTesting.cachedData(forTag: "api.key") == nil)
+        #expect(storeB.sessionCacheForTesting.cachedData(forTag: "api.key") == Data("secret-b".utf8))
+    }
+
+    #if canImport(Security)
+    @Test("SecurityKeychainStore non-interactive status classification handles interaction and auth failures")
+    func securityKeychainNonInteractiveStatusClassification() {
+        #expect(SecurityKeychainStore.shouldTreatAsExistingNonInteractive(status: errSecSuccess) == true)
+        #expect(SecurityKeychainStore.shouldTreatAsExistingNonInteractive(status: errSecInteractionNotAllowed) == true)
+        #expect(SecurityKeychainStore.shouldTreatAsExistingNonInteractive(status: errSecAuthFailed) == true)
+        #expect(SecurityKeychainStore.shouldTreatAsExistingNonInteractive(status: errSecItemNotFound) == false)
+        #expect(SecurityKeychainStore.shouldTreatAsExistingNonInteractive(status: errSecParam) == false)
+
+        #expect(SecurityKeychainStore.shouldTreatAsNonInteractiveMiss(status: errSecItemNotFound) == true)
+        #expect(SecurityKeychainStore.shouldTreatAsNonInteractiveMiss(status: errSecInteractionNotAllowed) == true)
+        #expect(SecurityKeychainStore.shouldTreatAsNonInteractiveMiss(status: errSecAuthFailed) == true)
+        #expect(SecurityKeychainStore.shouldTreatAsNonInteractiveMiss(status: errSecSuccess) == false)
+        #expect(SecurityKeychainStore.shouldTreatAsNonInteractiveMiss(status: errSecParam) == false)
+    }
+    #endif
 }

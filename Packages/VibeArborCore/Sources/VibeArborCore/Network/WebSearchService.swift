@@ -217,7 +217,7 @@ public final class WebSearchConfigStore: @unchecked Sendable {
         let tag = (try? lock.withLock {
             try loadMetadataUnlocked().providers.first(where: { $0.kind == kind })?.keychainRef
         }) ?? Self.keychainRef(for: kind)
-        return (try? keychain.listTags(prefix: tag))?.contains(tag) ?? false
+        return (try? keychain.hasData(forTag: tag)) ?? false
     }
 
     /// Resolves the provider kind that would handle an incoming search request (useful for policy scoping).
