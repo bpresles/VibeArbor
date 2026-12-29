@@ -98,6 +98,19 @@ export interface VcsGitResult {
 	stderr: string;
 }
 
+export interface HostDiscoveredModel {
+	id: string;
+	name?: string;
+	contextWindow?: number;
+	maxTokens?: number;
+	reasoning?: boolean;
+	vision?: boolean;
+	inputCostPerMillion?: number;
+	outputCostPerMillion?: number;
+	cacheReadCostPerMillion?: number;
+	cacheWriteCostPerMillion?: number;
+}
+
 export interface HostProviderEntry {
 	id: string;
 	kind: string;
@@ -105,6 +118,7 @@ export interface HostProviderEntry {
 	baseURL: string;
 	defaultModel: string;
 	models: string[];
+	modelCatalog?: HostDiscoveredModel[];
 	isLANEndpoint: boolean;
 	hasKey: boolean;
 }
@@ -112,6 +126,7 @@ export interface HostProviderEntry {
 export interface ProvidersSyncPayload {
 	providers: HostProviderEntry[];
 	selectedProviderId: string | null;
+	selectedModelId?: string | null;
 }
 
 export interface AgentsResult {
@@ -523,9 +538,11 @@ export class HostBridge {
 		}
 
 		if (type === "providers.sync") {
+			const rawSelectedModelId = typeof payload.selectedModelId === "string" ? payload.selectedModelId.trim() : "";
 			const syncPayload: ProvidersSyncPayload = {
 				providers: Array.isArray(payload.providers) ? (payload.providers as HostProviderEntry[]) : [],
 				selectedProviderId: typeof payload.selectedProviderId === "string" ? payload.selectedProviderId : null,
+				selectedModelId: rawSelectedModelId || null,
 			};
 			for (const listener of this.#providersSyncListeners) listener(syncPayload);
 			return;

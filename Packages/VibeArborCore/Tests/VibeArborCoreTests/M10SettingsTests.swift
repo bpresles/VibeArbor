@@ -323,7 +323,7 @@ struct M10SettingsTests {
                 id: sseID,
                 name: "MacStudioLAN",
                 transport: "sse",
-                url: "http://100.64.10.5:8080/sse",
+                url: "http://192.168.10.5:8080/sse",
                 isLANEndpoint: true,
                 allowPlaintextLAN: true
             ),
@@ -416,7 +416,7 @@ struct M10SettingsTests {
         // LAN SSE server spec omits isLANEndpoint/allowPlaintextLAN -> augmented from store so plaintext LAN succeeds
         let resLAN = await client.resolve(
             serverId: "mac-lan",
-            spec: MCPServerSpec(transport: "sse", url: "http://100.64.10.5:8080/sse")
+            spec: MCPServerSpec(transport: "sse", url: "http://192.168.10.5:8080/sse")
         )
         #expect(resLAN.ok)
 

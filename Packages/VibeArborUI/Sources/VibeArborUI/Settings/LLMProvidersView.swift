@@ -6,17 +6,149 @@ import VibeArborCore
 /// Settings manager for Cloud BYOK (Anthropic, OpenAI, Gemini, OpenRouter, Mistral)
 /// and LAN/Tailscale OpenAI-compatible endpoints (Ollama, LM Studio).
 public struct LLMProvidersView: View {
+    private struct ProviderQuickPreset: Identifiable, Sendable {
+        enum Group: String, Sendable {
+            case localSelfHosted = "Local / Self-Hosted"
+            case cloudOpenAICompatible = "Cloud OpenAI-Compatible / Coding Plans"
+        }
+
+        let id: String
+        let menuTitle: String
+        let group: Group
+        let kind: LLMProviderKind
+        let displayName: String
+        let baseURL: String
+        let isLANEndpoint: Bool
+        let allowPlaintextLAN: Bool
+    }
+
+    private struct ProviderCatalogBrowserItem: Identifiable, Sendable {
+        let id: UUID
+        let provider: LLMProviderConfig
+        let models: [DiscoveredModelMetadata]
+    }
+
+    private static let quickPresets: [ProviderQuickPreset] = [
+        ProviderQuickPreset(
+            id: "ollama-lan",
+            menuTitle: "Ollama (Local LAN)",
+            group: .localSelfHosted,
+            kind: .customOpenAILAN,
+            displayName: "Ollama (Local LAN)",
+            baseURL: "http://mac-studio.local:11434/v1",
+            isLANEndpoint: true,
+            allowPlaintextLAN: true
+        ),
+        ProviderQuickPreset(
+            id: "lm-studio-lan",
+            menuTitle: "LM Studio (Local LAN)",
+            group: .localSelfHosted,
+            kind: .customOpenAILAN,
+            displayName: "LM Studio (Local LAN)",
+            baseURL: "http://mac-studio.local:1234/v1",
+            isLANEndpoint: true,
+            allowPlaintextLAN: true
+        ),
+        ProviderQuickPreset(
+            id: "tailscale-https",
+            menuTitle: "Tailscale HTTPS (tailscale serve)",
+            group: .localSelfHosted,
+            kind: .customOpenAILAN,
+            displayName: "Tailscale HTTPS",
+            baseURL: "https://mac-studio.tailnet.ts.net/v1",
+            isLANEndpoint: true,
+            allowPlaintextLAN: false
+        ),
+        ProviderQuickPreset(
+            id: "dashscope",
+            menuTitle: "Alibaba DashScope",
+            group: .cloudOpenAICompatible,
+            kind: .customOpenAILAN,
+            displayName: "Alibaba DashScope",
+            baseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+            isLANEndpoint: false,
+            allowPlaintextLAN: false
+        ),
+        ProviderQuickPreset(
+            id: "deepseek",
+            menuTitle: "DeepSeek",
+            group: .cloudOpenAICompatible,
+            kind: .customOpenAILAN,
+            displayName: "DeepSeek",
+            baseURL: "https://api.deepseek.com/v1",
+            isLANEndpoint: false,
+            allowPlaintextLAN: false
+        ),
+        ProviderQuickPreset(
+            id: "zai-glm",
+            menuTitle: "Z.ai (GLM)",
+            group: .cloudOpenAICompatible,
+            kind: .customOpenAILAN,
+            displayName: "Z.ai (GLM)",
+            baseURL: "https://api.z.ai/api/paas/v4",
+            isLANEndpoint: false,
+            allowPlaintextLAN: false
+        ),
+        ProviderQuickPreset(
+            id: "minimax",
+            menuTitle: "MiniMax",
+            group: .cloudOpenAICompatible,
+            kind: .customOpenAILAN,
+            displayName: "MiniMax",
+            baseURL: "https://api.minimax.io/v1",
+            isLANEndpoint: false,
+            allowPlaintextLAN: false
+        ),
+        ProviderQuickPreset(
+            id: "groq",
+            menuTitle: "Groq",
+            group: .cloudOpenAICompatible,
+            kind: .customOpenAILAN,
+            displayName: "Groq",
+            baseURL: "https://api.groq.com/openai/v1",
+            isLANEndpoint: false,
+            allowPlaintextLAN: false
+        ),
+        ProviderQuickPreset(
+            id: "nanogpt",
+            menuTitle: "NanoGPT",
+            group: .cloudOpenAICompatible,
+            kind: .customOpenAILAN,
+            displayName: "NanoGPT",
+            baseURL: "https://nano-gpt.com/api/v1",
+            isLANEndpoint: false,
+            allowPlaintextLAN: false
+        ),
+        ProviderQuickPreset(
+            id: "synthetic",
+            menuTitle: "Synthetic",
+            group: .cloudOpenAICompatible,
+            kind: .customOpenAILAN,
+            displayName: "Synthetic",
+            baseURL: "https://api.synthetic.new/openai/v1",
+            isLANEndpoint: false,
+            allowPlaintextLAN: false
+        ),
+    ]
+
     private let providerStore: LLMProviderStore
     private let llmClient: UnifiedLLMClient
+    private let modelCatalogService: ProviderModelCatalogService
     private let onProvidersChanged: @Sendable () -> Void
 
     @State private var providers: [LLMProviderConfig] = []
+    @State private var catalogCountsByProviderID: [UUID: Int] = [:]
+    @State private var browsingCatalog: ProviderCatalogBrowserItem?
+    @State private var refreshingCatalogProviderID: UUID?
+
     @State private var editingProviderID: UUID?
     @State private var selectedKind: LLMProviderKind = .anthropic
+    @State private var suppressNextKindChange: Bool = false
     @State private var displayName: String = "Anthropic"
     @State private var baseURL: String = LLMProviderConfig.defaultBaseURL(for: .anthropic)
     @State private var isEditingBaseURL: Bool = false
-    @State private var defaultModel: String = LLMProviderConfig.defaultModel(for: .anthropic)
+    @State private var defaultModel: String = ""
+    @State private var isAdvancedExpanded: Bool = false
     @State private var isLANEndpoint: Bool = false
     @State private var allowPlaintextLAN: Bool = false
     @State private var apiKeyInput: String = ""
@@ -31,10 +163,12 @@ public struct LLMProvidersView: View {
     public init(
         providerStore: LLMProviderStore = LLMProviderStore(),
         llmClient: UnifiedLLMClient = UnifiedLLMClient(),
+        modelCatalogService: ProviderModelCatalogService = ProviderModelCatalogService(),
         onProvidersChanged: @escaping @Sendable () -> Void = {}
     ) {
         self.providerStore = providerStore
         self.llmClient = llmClient
+        self.modelCatalogService = modelCatalogService
         self.onProvidersChanged = onProvidersChanged
     }
 
@@ -61,6 +195,12 @@ public struct LLMProvidersView: View {
         .task {
             reloadProviders()
         }
+        .sheet(item: $browsingCatalog) { item in
+            ProviderModelsBrowserSheet(
+                providerName: item.provider.displayName,
+                models: item.models
+            )
+        }
     }
 
     private var configuredProvidersSection: some View {
@@ -71,7 +211,7 @@ public struct LLMProvidersView: View {
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(Array(providers.enumerated()), id: \.element.id) { index, provider in
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 6) {
                             Text(provider.displayName)
                                 .font(.headline)
@@ -84,17 +224,18 @@ public struct LLMProvidersView: View {
                                     .foregroundStyle(.green)
                             }
                             Spacer()
+                            catalogCountBadge(for: provider.id)
                             Text(providerBadgeText(for: provider))
                                 .font(.caption2.weight(.semibold))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
                                 .background(Color.accentColor.opacity(0.14), in: Capsule())
                         }
-                        Text("\(provider.defaultModel) · \(provider.baseURL)")
+                        Text("\(providerModelSummary(for: provider)) · \(provider.baseURL)")
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
 
-                        HStack(spacing: 10) {
+                        HStack(spacing: 8) {
                             Button("Edit") {
                                 loadIntoEditor(provider)
                             }
@@ -107,6 +248,29 @@ public struct LLMProvidersView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .disabled(isTestingConnection)
+
+                            Button("Models") {
+                                openModelsBrowser(for: provider)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button {
+                                Task { await refreshCatalog(for: provider) }
+                            } label: {
+                                if refreshingCatalogProviderID == provider.id {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                            .disabled(refreshingCatalogProviderID != nil || isTestingConnection)
+                            .accessibilityLabel("Refresh models for \(provider.displayName)")
+                            .help("Refresh model catalog")
 
                             Button {
                                 moveProvider(at: index, offset: -1)
@@ -140,7 +304,7 @@ public struct LLMProvidersView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                         }
-                        .padding(.top, 4)
+                        .padding(.top, 2)
                     }
                     .padding(.vertical, 4)
                 }
@@ -152,6 +316,38 @@ public struct LLMProvidersView: View {
 
     private var providerEditorSection: some View {
         Section {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Menu {
+                        Section(ProviderQuickPreset.Group.localSelfHosted.rawValue) {
+                            ForEach(Self.quickPresets.filter { $0.group == .localSelfHosted }) { preset in
+                                Button(preset.menuTitle) {
+                                    applyQuickPreset(preset)
+                                }
+                            }
+                        }
+                        Section(ProviderQuickPreset.Group.cloudOpenAICompatible.rawValue) {
+                            ForEach(Self.quickPresets.filter { $0.group == .cloudOpenAICompatible }) { preset in
+                                Button(preset.menuTitle) {
+                                    applyQuickPreset(preset)
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("Quick Presets", systemImage: "sparkles.rectangle.stack")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Spacer()
+                }
+
+                Text("Endpoints using the Anthropic Messages dialect should pick Anthropic and tap the URL edit button.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 2)
+
             Picker("Provider Type", selection: $selectedKind) {
                 Text("Anthropic").tag(LLMProviderKind.anthropic)
                 Text("OpenAI").tag(LLMProviderKind.openAI)
@@ -161,11 +357,15 @@ public struct LLMProvidersView: View {
                 Text("Local LAN (Ollama, LM Studio, ...) / OpenAI compatible API").tag(LLMProviderKind.customOpenAILAN)
             }
             .onChange(of: selectedKind) { _, newKind in
+                if suppressNextKindChange {
+                    suppressNextKindChange = false
+                    return
+                }
                 guard editingProviderID == nil else { return }
                 displayName = presetName(for: newKind)
                 baseURL = LLMProviderConfig.defaultBaseURL(for: newKind)
                 isEditingBaseURL = false
-                defaultModel = LLMProviderConfig.defaultModel(for: newKind)
+                defaultModel = ""
                 isLANEndpoint = (newKind == .customOpenAILAN)
                 if !isLANEndpoint {
                     allowPlaintextLAN = false
@@ -176,10 +376,6 @@ public struct LLMProvidersView: View {
                 .textFieldStyle(.roundedBorder)
 
             endpointBaseURLField
-
-            TextField("Default Model", text: $defaultModel)
-                .textFieldStyle(.roundedBorder)
-                .autocorrectionDisabled()
 
             if selectedKind == .customOpenAILAN || isLANEndpoint {
                 VStack(alignment: .leading, spacing: 2) {
@@ -194,8 +390,13 @@ public struct LLMProvidersView: View {
                     }
                 }
                 if isLANEndpoint {
-                    Toggle("Allow Plaintext HTTP (Local LAN / Tailscale 100.64.0.0/10 / .local Only)", isOn: $allowPlaintextLAN)
-                        .font(.caption)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("Allow Plaintext HTTP (Local LAN / .local Only)", isOn: $allowPlaintextLAN)
+                            .font(.caption)
+                        Text("For Tailscale VPN, enable HTTPS via 'tailscale serve' and use https://<host>.ts.net (iOS ATS blocks plaintext HTTP on 100.64.0.0/10).")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 
@@ -220,6 +421,21 @@ public struct LLMProvidersView: View {
             }
 
             Toggle("Gate API Key with Face ID / Biometrics", isOn: $requireBiometrics)
+
+            DisclosureGroup("Advanced (Optional Default Model)", isExpanded: $isAdvancedExpanded) {
+                VStack(alignment: .leading, spacing: 4) {
+                    TextField("Auto — choose in Oh My Pi (/model)", text: $defaultModel)
+                        .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                    Text("Leave blank to auto-discover models authorized for your API key and switch anytime in Oh My Pi via /model.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 4)
+            }
 
             HStack(spacing: 12) {
                 Button {
@@ -267,6 +483,10 @@ public struct LLMProvidersView: View {
             TextField("Endpoint Base URL", text: $baseURL)
                 .textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .keyboardType(.URL)
+                #endif
         } else {
             let officialURL = LLMProviderConfig.defaultBaseURL(for: selectedKind)
             let isModified = baseURL.trimmingCharacters(in: .whitespacesAndNewlines) != officialURL
@@ -280,6 +500,10 @@ public struct LLMProvidersView: View {
                         TextField("Endpoint Base URL", text: $baseURL)
                             .textFieldStyle(.roundedBorder)
                             .autocorrectionDisabled()
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .keyboardType(.URL)
+                            #endif
                     } else {
                         Text(baseURL)
                             .font(.callout.monospaced())
@@ -323,7 +547,17 @@ public struct LLMProvidersView: View {
 
     private func reloadProviders() {
         do {
-            providers = try providerStore.listProviders()
+            let loaded = try providerStore.listProviders()
+            providers = loaded
+            let cached = modelCatalogService.allCachedCatalogs()
+            var counts: [UUID: Int] = [:]
+            counts.reserveCapacity(loaded.count)
+            for provider in loaded {
+                if let entry = cached[provider.id] {
+                    counts[provider.id] = entry.models.count
+                }
+            }
+            catalogCountsByProviderID = counts
             errorMessage = nil
         } catch {
             errorMessage = error.localizedDescription
@@ -337,6 +571,7 @@ public struct LLMProvidersView: View {
         baseURL = provider.baseURL
         isEditingBaseURL = false
         defaultModel = provider.defaultModel
+        isAdvancedExpanded = false
         isLANEndpoint = provider.isLANEndpoint
         allowPlaintextLAN = provider.allowPlaintextLAN
         apiKeyInput = ""
@@ -347,17 +582,46 @@ public struct LLMProvidersView: View {
 
     private func resetEditor() {
         editingProviderID = nil
-        selectedKind = .anthropic
+        if selectedKind != .anthropic {
+            suppressNextKindChange = true
+            selectedKind = .anthropic
+        }
         displayName = "Anthropic"
         baseURL = LLMProviderConfig.defaultBaseURL(for: .anthropic)
         isEditingBaseURL = false
-        defaultModel = LLMProviderConfig.defaultModel(for: .anthropic)
+        defaultModel = ""
+        isAdvancedExpanded = false
         isLANEndpoint = false
         allowPlaintextLAN = false
         apiKeyInput = ""
         editingHasStoredKey = false
         clearStoredKey = false
         requireBiometrics = false
+    }
+
+    private func applyQuickPreset(_ preset: ProviderQuickPreset) {
+        let wasEditing = editingProviderID != nil
+        editingProviderID = nil
+        editingHasStoredKey = false
+        clearStoredKey = false
+        apiKeyInput = ""
+        requireBiometrics = false
+        isAdvancedExpanded = false
+
+        if selectedKind != preset.kind {
+            suppressNextKindChange = true
+            selectedKind = preset.kind
+        }
+        displayName = preset.displayName
+        baseURL = preset.baseURL
+        isEditingBaseURL = false
+        defaultModel = ""
+        isLANEndpoint = preset.isLANEndpoint
+        allowPlaintextLAN = preset.allowPlaintextLAN
+        errorMessage = nil
+        if wasEditing {
+            statusMessage = "Switched to new provider preset '\(preset.displayName)'."
+        }
     }
 
     private func buildEditorConfig() -> LLMProviderConfig {
@@ -378,10 +642,12 @@ public struct LLMProvidersView: View {
         errorMessage = nil
         statusMessage = nil
         do {
+            let wasEditing = editingProviderID != nil
+            let shouldClearStoredKey = clearStoredKey
             // Preserve existing Keychain secret & biometric protection when editing without key changes.
             let keyToPersist: String?
-            if editingProviderID != nil {
-                if clearStoredKey {
+            if wasEditing {
+                if shouldClearStoredKey {
                     keyToPersist = ""
                 } else {
                     let trimmed = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -395,10 +661,42 @@ public struct LLMProvidersView: View {
                 apiKey: keyToPersist,
                 requireBiometrics: requireBiometrics
             )
+            // Keep plaintext key strictly in a local variable for background model discovery (never in @State).
+            var inMemoryKey: String?
+            var shouldAutoRefresh = false
+            if let keyToPersist {
+                let trimmed = keyToPersist.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    inMemoryKey = trimmed
+                    shouldAutoRefresh = true
+                } else {
+                    shouldAutoRefresh = saved.isLANEndpoint
+                }
+            } else if !shouldClearStoredKey, providerStore.hasStoredAPIKey(for: saved) {
+                if let nonInteractiveKey = (try? providerStore.loadAPIKeyNonInteractive(for: saved)) ?? nil {
+                    inMemoryKey = nonInteractiveKey
+                    shouldAutoRefresh = true
+                }
+            } else {
+                shouldAutoRefresh = saved.isLANEndpoint
+            }
+
             statusMessage = "Saved provider '\(saved.displayName)'."
             resetEditor()
             reloadProviders()
             onProvidersChanged()
+
+            if shouldAutoRefresh {
+                let catalogService = modelCatalogService
+                Task {
+                    if let catalog = try? await catalogService.refreshModels(for: saved, apiKey: inMemoryKey) {
+                        await MainActor.run {
+                            catalogCountsByProviderID[saved.id] = catalog.models.count
+                            onProvidersChanged()
+                        }
+                    }
+                }
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -424,6 +722,8 @@ public struct LLMProvidersView: View {
         errorMessage = nil
         do {
             try providerStore.deleteProvider(id: provider.id)
+            try? modelCatalogService.deleteCatalog(for: provider.id)
+            catalogCountsByProviderID.removeValue(forKey: provider.id)
             if editingProviderID == provider.id {
                 resetEditor()
             }
@@ -435,9 +735,39 @@ public struct LLMProvidersView: View {
         }
     }
 
+    private func openModelsBrowser(for provider: LLMProviderConfig) {
+        let models = modelCatalogService.cachedCatalog(for: provider.id)?.models ?? []
+        browsingCatalog = ProviderCatalogBrowserItem(
+            id: provider.id,
+            provider: provider,
+            models: models
+        )
+    }
+
+    private func refreshCatalog(for provider: LLMProviderConfig) async {
+        refreshingCatalogProviderID = provider.id
+        defer { refreshingCatalogProviderID = nil }
+        errorMessage = nil
+        statusMessage = nil
+
+        do {
+            let apiKey: String? = providerStore.hasStoredAPIKey(for: provider)
+                ? try providerStore.loadAPIKey(for: provider)
+                : nil
+            let catalog = try await modelCatalogService.refreshModels(for: provider, apiKey: apiKey)
+            catalogCountsByProviderID[provider.id] = catalog.models.count
+            statusMessage = "Cached \(catalog.models.count) models for '\(provider.displayName)'."
+            onProvidersChanged()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     private func testSavedProvider(_ provider: LLMProviderConfig) async {
-        let key = try? providerStore.loadAPIKey(for: provider)
-        await runConnectionTest(config: provider, apiKey: key)
+        let key: String? = providerStore.hasStoredAPIKey(for: provider)
+            ? (try? providerStore.loadAPIKey(for: provider))
+            : nil
+        await runConnectionTest(config: provider, apiKey: key, persistCatalog: true)
     }
 
     private func testEditorConnection() async {
@@ -445,14 +775,20 @@ public struct LLMProvidersView: View {
         let trimmedInput = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let key: String?
         if editingProviderID != nil && trimmedInput.isEmpty && !clearStoredKey {
-            key = try? providerStore.loadAPIKey(for: config)
+            key = providerStore.hasStoredAPIKey(for: config)
+                ? (try? providerStore.loadAPIKey(for: config))
+                : nil
         } else {
             key = apiKeyInput
         }
-        await runConnectionTest(config: config, apiKey: key)
+        await runConnectionTest(config: config, apiKey: key, persistCatalog: editingProviderID != nil)
     }
 
-    private func runConnectionTest(config: LLMProviderConfig, apiKey: String?) async {
+    private func runConnectionTest(
+        config: LLMProviderConfig,
+        apiKey: String?,
+        persistCatalog: Bool
+    ) async {
         isTestingConnection = true
         defer { isTestingConnection = false }
         errorMessage = nil
@@ -464,11 +800,53 @@ public struct LLMProvidersView: View {
                 isLANEndpoint: config.isLANEndpoint,
                 allowPlaintextLAN: config.allowPlaintextLAN
             )
-            let response = try await llmClient.testConnection(provider: config, apiKey: apiKey)
-            statusMessage = "Connection OK (\(config.displayName)): \(response.prefix(80))"
+            let trimmedDefaultModel = config.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if persistCatalog && trimmedDefaultModel.isEmpty {
+                let catalog = try await modelCatalogService.refreshModels(for: config, apiKey: apiKey)
+                catalogCountsByProviderID[config.id] = catalog.models.count
+                onProvidersChanged()
+                statusMessage = "Connection OK (\(config.displayName)): \(catalog.models.count) models available"
+            } else {
+                let response = try await llmClient.testConnection(
+                    provider: config,
+                    apiKey: apiKey,
+                    catalogService: modelCatalogService
+                )
+                if persistCatalog {
+                    if let catalog = try? await modelCatalogService.refreshModels(for: config, apiKey: apiKey) {
+                        catalogCountsByProviderID[config.id] = catalog.models.count
+                        onProvidersChanged()
+                    }
+                }
+                statusMessage = "Connection OK (\(config.displayName)): \(response.prefix(80))"
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    @ViewBuilder
+    private func catalogCountBadge(for providerID: UUID) -> some View {
+        if let count = catalogCountsByProviderID[providerID] {
+            Text("\(count) models")
+                .font(.caption2.weight(.semibold).monospacedDigit())
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.secondary.opacity(0.14), in: Capsule())
+                .foregroundStyle(.secondary)
+        } else {
+            Text("No models cached")
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.orange.opacity(0.14), in: Capsule())
+                .foregroundStyle(.orange)
+        }
+    }
+
+    private func providerModelSummary(for provider: LLMProviderConfig) -> String {
+        let trimmed = provider.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Auto (/model)" : trimmed
     }
 
     private func providerBadgeText(for provider: LLMProviderConfig) -> String {
@@ -490,5 +868,115 @@ public struct LLMProvidersView: View {
         case .mistral: return "Mistral"
         case .customOpenAILAN: return "OpenAI-Compatible / Local LAN"
         }
+    }
+}
+
+/// Searchable modal browser for cached provider models and capabilities.
+public struct ProviderModelsBrowserSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    private let providerName: String
+    private let models: [DiscoveredModelMetadata]
+
+    @State private var searchText = ""
+
+    public init(
+        providerName: String,
+        models: [DiscoveredModelMetadata]
+    ) {
+        self.providerName = providerName
+        self.models = models
+    }
+
+    private var filteredModels: [DiscoveredModelMetadata] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else { return models }
+        return models.filter {
+            $0.name.lowercased().contains(query) || $0.id.lowercased().contains(query)
+        }
+    }
+
+    public var body: some View {
+        NavigationStack {
+            Group {
+                if models.isEmpty {
+                    ContentUnavailableView(
+                        "No Models Cached",
+                        systemImage: "cpu",
+                        description: Text("Tap the Refresh button on \(providerName) to fetch models authorized for your API key.")
+                    )
+                } else if filteredModels.isEmpty {
+                    ContentUnavailableView.search(text: searchText)
+                } else {
+                    List(filteredModels) { model in
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(model.name)
+                                .font(.headline)
+
+                            Text(model.id)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+
+                            if model.contextWindow != nil || model.supportsReasoning == true || model.supportsVision == true {
+                                HStack(spacing: 6) {
+                                    if let contextWindow = model.contextWindow {
+                                        badge(
+                                            Self.formatContextWindow(contextWindow),
+                                            tint: .blue
+                                        )
+                                    }
+                                    if model.supportsReasoning == true {
+                                        badge("Reasoning", tint: .purple)
+                                    }
+                                    if model.supportsVision == true {
+                                        badge("Vision", tint: .teal)
+                                    }
+                                }
+                                .padding(.top, 2)
+                            }
+                        }
+                        .padding(.vertical, 3)
+                    }
+                }
+            }
+            .navigationTitle("\(providerName) Models")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .searchable(text: $searchText, prompt: "Search models")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
+
+    private func badge(_ text: String, tint: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.14), in: Capsule())
+            .foregroundStyle(tint)
+    }
+
+    private static func formatContextWindow(_ tokens: Int) -> String {
+        if tokens >= 1_000_000 {
+            if tokens % 1_000_000 == 0 {
+                return "\(tokens / 1_000_000)M"
+            }
+            return String(format: "%.1fM", Double(tokens) / 1_000_000.0)
+        }
+        if tokens >= 1_000 {
+            if tokens % 1_000 == 0 {
+                return "\(tokens / 1_000)K"
+            }
+            return "\(Int((Double(tokens) / 1_000.0).rounded()))K"
+        }
+        return "\(tokens)"
     }
 }

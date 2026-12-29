@@ -67,6 +67,7 @@ targets:
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         NSLocalNetworkUsageDescription: "VibeArbor uses the local network when you opt in to expose a local dev server or connect to a LAN LLM server."
+        NSFaceIDUsageDescription: "VibeArbor uses Face ID to protect access to your stored SSH private keys and API keys in the device Keychain."
     dependencies:
       - package: VibeArborContracts
       - package: VibeArborCore

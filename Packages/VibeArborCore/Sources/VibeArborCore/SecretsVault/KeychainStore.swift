@@ -4,12 +4,23 @@ import Foundation
 import Security
 #endif
 
+#if canImport(LocalAuthentication)
+import LocalAuthentication
+#endif
+
 /// Storage abstraction for device-local secrets (private SSH keys, OAuth tokens, PATs).
 public protocol KeychainStoring: Sendable {
     func setData(_ data: Data, forTag tag: String, requireBiometrics: Bool) throws
     func getData(forTag tag: String) throws -> Data?
+    func getDataNonInteractive(forTag tag: String) throws -> Data?
     func deleteData(forTag tag: String) throws
     func listTags(prefix: String) throws -> [String]
+}
+
+public extension KeychainStoring {
+    func getDataNonInteractive(forTag tag: String) throws -> Data? {
+        try getData(forTag: tag)
+    }
 }
 
 public enum KeychainStoreError: Error, LocalizedError, Sendable, Equatable {
@@ -63,6 +74,19 @@ public final class InMemoryKeychainStore: KeychainStoring, @unchecked Sendable {
         lock.lock()
         let entry = entries[tag]
         lock.unlock()
+        return entry?.data
+    }
+
+    public func getDataNonInteractive(forTag tag: String) throws -> Data? {
+        guard !tag.isEmpty else {
+            throw KeychainStoreError.invalidTag
+        }
+        lock.lock()
+        let entry = entries[tag]
+        lock.unlock()
+        if entry?.requireBiometrics == true {
+            return nil
+        }
         return entry?.data
     }
 
@@ -154,12 +178,21 @@ public final class SecurityKeychainStore: KeychainStoring, @unchecked Sendable {
     }
 
     public func getData(forTag tag: String) throws -> Data? {
+        try copyData(forTag: tag, allowInteraction: true)
+    }
+
+    /// Reads an item without prompting for Face ID / Touch ID; returns `nil` when user interaction is required.
+    public func getDataNonInteractive(forTag tag: String) throws -> Data? {
+        try copyData(forTag: tag, allowInteraction: false)
+    }
+
+    private func copyData(forTag tag: String, allowInteraction: Bool) throws -> Data? {
         guard !tag.isEmpty else {
             throw KeychainStoreError.invalidTag
         }
 
         #if canImport(Security)
-        let query: [String: Any] = [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: tag,
@@ -167,10 +200,17 @@ public final class SecurityKeychainStore: KeychainStoring, @unchecked Sendable {
             kSecReturnData as String: kCFBooleanTrue as Any,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
+        #if canImport(LocalAuthentication)
+        if !allowInteraction {
+            let context = LAContext()
+            context.interactionNotAllowed = true
+            query[kSecUseAuthenticationContext as String] = context
+        }
+        #endif
 
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound {
+        if status == errSecItemNotFound || (!allowInteraction && status == errSecInteractionNotAllowed) {
             return nil
         }
         guard status == errSecSuccess else {

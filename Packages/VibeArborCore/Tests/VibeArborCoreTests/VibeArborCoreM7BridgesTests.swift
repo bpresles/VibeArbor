@@ -402,7 +402,7 @@ struct VibeArborCoreM7BridgesTests {
             serverId: "lan-mcp",
             spec: MCPServerSpec(
                 transport: "http",
-                url: "http://100.64.1.10:8080/mcp",
+                url: "http://192.168.1.10:8080/mcp",
                 isLANEndpoint: true,
                 allowPlaintextLAN: true
             )

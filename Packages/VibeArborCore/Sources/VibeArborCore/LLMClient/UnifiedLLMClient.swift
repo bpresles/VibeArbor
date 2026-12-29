@@ -215,8 +215,28 @@ public struct UnifiedLLMClient: Sendable {
         }
     }
 
-    /// Sends a lightweight 1-turn verification probe against the configured provider.
-    public func testConnection(provider: LLMProviderConfig, apiKey: String?) async throws -> String {
+    /// Verifies connectivity for the configured provider.
+    /// When `provider.defaultModel` is empty, performs a zero-token model catalog probe via `ProviderModelCatalogService`.
+    /// When a non-empty `defaultModel` is configured, sends a lightweight 1-turn verification probe.
+    public func testConnection(
+        provider: LLMProviderConfig,
+        apiKey: String?,
+        catalogService: ProviderModelCatalogService? = nil
+    ) async throws -> String {
+        let trimmedDefaultModel = provider.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedDefaultModel.isEmpty {
+            let service: ProviderModelCatalogService
+            if let catalogService {
+                service = catalogService
+            } else if transport is URLSessionHTTPTransport {
+                service = ProviderModelCatalogService()
+            } else {
+                service = ProviderModelCatalogService(transport: transport)
+            }
+            let models = try await service.fetchModels(for: provider, apiKey: apiKey)
+            return "Connected (\(models.count) models available)"
+        }
+
         var collected = ""
         let stream = streamChat(
             provider: provider,
@@ -229,7 +249,7 @@ public struct UnifiedLLMClient: Sendable {
                 collected += delta
             }
         }
-        return collected.isEmpty ? "Connected (\(provider.defaultModel))" : collected
+        return collected.isEmpty ? "Connected (\(trimmedDefaultModel))" : collected
     }
 
     // MARK: - Anthropic (/v1/messages)

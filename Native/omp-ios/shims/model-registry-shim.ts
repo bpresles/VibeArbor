@@ -4,6 +4,7 @@ import {
 	getDefaultHostBridge,
 	onDefaultHostBridgeChange,
 	type HostBridge,
+	type HostDiscoveredModel,
 	type HostProviderEntry,
 	type ProvidersSyncPayload,
 } from "../src/host-bridge";
@@ -21,9 +22,61 @@ export interface SanitizedHostProvider {
 	baseURL: string;
 	defaultModel: string;
 	models: string[];
+	modelCatalog: HostDiscoveredModel[];
 	isLANEndpoint: boolean;
 	hasKey: boolean;
 	apiKeySentinel: typeof NATIVE_KEYCHAIN_SENTINEL | null;
+}
+
+function positiveFiniteInt(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && Number.isInteger(value) && value > 0
+		? value
+		: undefined;
+}
+
+function nonNegativeFiniteNumber(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function sanitizeModelCatalog(rawCatalog: unknown): HostDiscoveredModel[] {
+	if (!Array.isArray(rawCatalog)) return [];
+	const seen = new Set<string>();
+	const catalog: HostDiscoveredModel[] = [];
+	for (const item of rawCatalog) {
+		if (!item || typeof item !== "object") continue;
+		const raw = item as Record<string, unknown>;
+		const id = typeof raw.id === "string" ? raw.id.trim() : "";
+		if (!id || seen.has(id)) continue;
+		seen.add(id);
+
+		const entry: HostDiscoveredModel = { id };
+		const name = typeof raw.name === "string" ? raw.name.trim() : "";
+		if (name) entry.name = name;
+
+		const contextWindow = positiveFiniteInt(raw.contextWindow);
+		if (contextWindow !== undefined) entry.contextWindow = contextWindow;
+
+		const maxTokens = positiveFiniteInt(raw.maxTokens);
+		if (maxTokens !== undefined) entry.maxTokens = maxTokens;
+
+		if (typeof raw.reasoning === "boolean") entry.reasoning = raw.reasoning;
+		if (typeof raw.vision === "boolean") entry.vision = raw.vision;
+
+		const inputCost = nonNegativeFiniteNumber(raw.inputCostPerMillion);
+		if (inputCost !== undefined) entry.inputCostPerMillion = inputCost;
+
+		const outputCost = nonNegativeFiniteNumber(raw.outputCostPerMillion);
+		if (outputCost !== undefined) entry.outputCostPerMillion = outputCost;
+
+		const cacheReadCost = nonNegativeFiniteNumber(raw.cacheReadCostPerMillion);
+		if (cacheReadCost !== undefined) entry.cacheReadCostPerMillion = cacheReadCost;
+
+		const cacheWriteCost = nonNegativeFiniteNumber(raw.cacheWriteCostPerMillion);
+		if (cacheWriteCost !== undefined) entry.cacheWriteCostPerMillion = cacheWriteCost;
+
+		catalog.push(entry);
+	}
+	return catalog;
 }
 
 function inferApiFromKind(kind: string): Api {
@@ -58,34 +111,69 @@ function catalogProviderForKind(kind: string, providerId: string): string {
 	return providerId;
 }
 
-function buildModelEntry(provider: SanitizedHostProvider, modelId: string): Model {
+function buildModelEntry(
+	provider: SanitizedHostProvider,
+	modelId: string,
+	discovered?: HostDiscoveredModel,
+): Model {
 	const catalogProvider = catalogProviderForKind(provider.kind, provider.id);
 	const bundled =
 		getBundledModel(catalogProvider, modelId) ??
 		getBundledModel(provider.id, modelId);
 
-	if (bundled) {
-		return {
-			...bundled,
-			id: modelId,
-			provider: provider.id,
-			baseUrl: provider.baseURL || bundled.baseUrl,
-		} as Model;
+	const baseModel: Model = bundled
+		? ({
+				...bundled,
+				id: modelId,
+				provider: provider.id,
+				baseUrl: provider.baseURL || bundled.baseUrl,
+			} as Model)
+		: ({
+				id: modelId,
+				name: modelId,
+				api: inferApiFromKind(provider.kind),
+				provider: provider.id,
+				baseUrl: provider.baseURL || "",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128_000,
+				maxTokens: 8_192,
+				identity: { class: "unknown", family: modelId },
+			} as unknown as Model);
+
+	if (!discovered) {
+		return baseModel;
 	}
 
+	const discoveredName = typeof discovered.name === "string" ? discovered.name.trim() : "";
+	const contextWindow = positiveFiniteInt(discovered.contextWindow) ?? baseModel.contextWindow;
+	const maxTokens = positiveFiniteInt(discovered.maxTokens) ?? baseModel.maxTokens;
+	const reasoning = typeof discovered.reasoning === "boolean" ? discovered.reasoning : baseModel.reasoning;
+	const input: Model["input"] =
+		discovered.vision === true
+			? ["text", "image"]
+			: discovered.vision === false
+				? ["text"]
+				: [...baseModel.input];
+
+	const baseCost = baseModel.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	const cost = {
+		input: nonNegativeFiniteNumber(discovered.inputCostPerMillion) ?? baseCost.input,
+		output: nonNegativeFiniteNumber(discovered.outputCostPerMillion) ?? baseCost.output,
+		cacheRead: nonNegativeFiniteNumber(discovered.cacheReadCostPerMillion) ?? baseCost.cacheRead,
+		cacheWrite: nonNegativeFiniteNumber(discovered.cacheWriteCostPerMillion) ?? baseCost.cacheWrite,
+	};
+
 	return {
-		id: modelId,
-		name: modelId,
-		api: inferApiFromKind(provider.kind),
-		provider: provider.id,
-		baseUrl: provider.baseURL || "",
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 128_000,
-		maxTokens: 8_192,
-		identity: { class: "unknown", family: modelId },
-	} as unknown as Model;
+		...baseModel,
+		name: discoveredName || baseModel.name,
+		contextWindow,
+		maxTokens,
+		reasoning,
+		input,
+		cost,
+	} as Model;
 }
 
 function sanitizeProviderEntry(raw: HostProviderEntry): SanitizedHostProvider {
@@ -104,6 +192,7 @@ function sanitizeProviderEntry(raw: HostProviderEntry): SanitizedHostProvider {
 		seen.add(defaultModel);
 		models.unshift(defaultModel);
 	}
+	const modelCatalog = sanitizeModelCatalog(raw.modelCatalog);
 	return {
 		id: String(raw.id ?? ""),
 		kind: String(raw.kind ?? "custom"),
@@ -111,6 +200,7 @@ function sanitizeProviderEntry(raw: HostProviderEntry): SanitizedHostProvider {
 		baseURL: String(raw.baseURL ?? ""),
 		defaultModel,
 		models,
+		modelCatalog,
 		isLANEndpoint: Boolean(raw.isLANEndpoint),
 		hasKey,
 		apiKeySentinel: hasKey ? NATIVE_KEYCHAIN_SENTINEL : null,
@@ -162,16 +252,27 @@ export class ModelRegistryShim {
 			const provider = sanitizeProviderEntry(raw);
 			this.#providers.set(provider.id, provider);
 
-			let modelIds = provider.models;
-			if (modelIds.length === 0) {
+			let built: Model[];
+			if (provider.modelCatalog.length > 0) {
+				const discoveredIds = new Set(provider.modelCatalog.map(m => m.id));
+				built = [];
+				if (provider.defaultModel && !discoveredIds.has(provider.defaultModel)) {
+					built.push(buildModelEntry(provider, provider.defaultModel));
+				}
+				for (const discovered of provider.modelCatalog) {
+					built.push(buildModelEntry(provider, discovered.id, discovered));
+				}
+			} else if (provider.models.length > 0) {
+				built = provider.models.map(id => buildModelEntry(provider, id));
+			} else {
 				const catalogProvider = catalogProviderForKind(provider.kind, provider.id);
 				const curated = getBundledModels(catalogProvider);
-				modelIds = curated.map(m => m.id);
+				const modelIds = curated.map(m => m.id);
 				if (modelIds.length > 0 && !provider.defaultModel) {
 					provider.defaultModel = modelIds[0]!;
 				}
+				built = modelIds.map(id => buildModelEntry(provider, id));
 			}
-			const built = modelIds.map(id => buildModelEntry(provider, id));
 			this.#modelsByProvider.set(provider.id, built);
 		}
 
@@ -185,12 +286,18 @@ export class ModelRegistryShim {
 		if (this.#selectedProviderId) {
 			const p = this.#providers.get(this.#selectedProviderId);
 			const list = this.#modelsByProvider.get(this.#selectedProviderId) ?? [];
-			const keepCurrent =
-				prevSelectedProviderId === this.#selectedProviderId &&
-				this.#selectedModelId &&
-				list.some(m => m.id === this.#selectedModelId);
-			if (!keepCurrent) {
-				this.#selectedModelId = p?.defaultModel || list[0]?.id || null;
+			const explicitModelId =
+				typeof payload.selectedModelId === "string" ? payload.selectedModelId.trim() : "";
+			if (explicitModelId && list.some(m => m.id === explicitModelId)) {
+				this.#selectedModelId = explicitModelId;
+			} else {
+				const keepCurrent =
+					prevSelectedProviderId === this.#selectedProviderId &&
+					this.#selectedModelId &&
+					list.some(m => m.id === this.#selectedModelId);
+				if (!keepCurrent) {
+					this.#selectedModelId = p?.defaultModel || list[0]?.id || null;
+				}
 			}
 		} else {
 			this.#selectedModelId = null;
@@ -249,7 +356,8 @@ export class ModelRegistryShim {
 		}
 		const provider = this.#providers.get(providerId);
 		if (provider) {
-			return buildModelEntry(provider, modelId);
+			const discovered = provider.modelCatalog.find(m => m.id === modelId);
+			return buildModelEntry(provider, modelId, discovered);
 		}
 		return undefined;
 	}
@@ -298,6 +406,7 @@ export class ModelRegistryShim {
 				baseURL: "",
 				defaultModel: modelId,
 				models: [modelId],
+				modelCatalog: [],
 				isLANEndpoint: false,
 				hasKey: false,
 				apiKeySentinel: null,

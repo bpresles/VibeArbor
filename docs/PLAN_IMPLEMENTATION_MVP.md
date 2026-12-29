@@ -348,14 +348,14 @@ Découpé en **3 phases** :
 Découpé en **3 phases** :
 
 - **M10.1 *(Livré — `8870811`)* — Contrats & stores Core :** `AppSettingsSnapshot`, `AppPreferencesStore`, `GitIdentityInjector`, `KnownHostsStore`, `MCPServerStore` (miroir `<ompConfigRoot>/agent/mcp.json` sans secret + secret Keychain `ThisDeviceOnly` + fusion automatique dans `OmpMCPClient.resolve`), `LLMProviderStore.reorderProviders`, et `RuntimeMaintenanceService` (mesure/purge cache sûre contre les symlinks + rapport diagnostics anonymisé).
-- **M10.2 *(En cours)* — Navigation split-view en popover / sheet large (`NavigationSplitView` 2 colonnes, `.presentationSizing(.page)`, raccourci `⌘,`) :** Accessible depuis la barre latérale sans réinitialiser ni masquer l'état du workspace actif, avec 6 catégories à badges SF Symbols colorés style iPadOS séparant nettement Git et Oh My Pi :
+- **M10.2 *(Livré — `33c0f16`)* — Navigation split-view en popover / sheet large (`NavigationSplitView` 2 colonnes, `.presentationSizing(.page)`, raccourci `⌘,`) :** Accessible depuis la barre latérale sans réinitialiser ni masquer l'état du workspace actif, avec 6 catégories à badges SF Symbols colorés style iPadOS séparant nettement Git et Oh My Pi :
   1. **Général & Apparence** — Thème, maintien d'écran actif (`isIdleTimerDisabled`), police/taille du terminal et de l'éditeur.
   2. **Git & Forges** — Identité (`user.name` / `user.email`), clés SSH (Keychain `ThisDeviceOnly` / Face ID) + `known_hosts` TOFU, comptes GitHub (Device Flow / PAT) & GitLab (Cloud / Self-Hosted).
   3. **Oh My Pi (Agent IA)** — Providers BYOK/LAN & ordre de priorité, Web Search BYOK, RTK & statistiques, statusline & apparence TUI, permissions & budgets de session, serveurs MCP HTTP/SSE, et accès vers Agents & Rôles (M11).
   4. **Runtime & Réseau local** — Cache global Bun + purge, exposition LAN du serveur dev, gestion `PGlite`.
   5. **Abonnement VibeArbor Pro** — État StoreKit 2, changement d'offre, *Restaurer les achats*, `.offerCodeRedemption`.
   6. **Diagnostics & Mémoire** — `MemoryGovernor`, télémétrie Jetsam, export de journaux anonymisés, licences open-source.
-- **M10.3 — Configuration par clé API uniquement, découverte dynamique des modèles, correctif ATS Tailscale, presets & `NSFaceIDUsageDescription` :**
+- **M10.3 *(Livré & vérifié)* — Configuration par clé API uniquement, découverte dynamique des modèles, correctif ATS Tailscale, presets & `NSFaceIDUsageDescription` :**
   - Suppression du champ obligatoire *Default Model* lors de l'ajout/édition d'un provider : l'utilisateur renseigne simplement sa clé API (Keychain `ThisDeviceOnly`) et le type de provider (modèle par défaut optionnel replié dans *Advanced* ; URL des providers prédéfinis en lecture seule avec bouton d'édition `pencil` + réinitialisation).
   - **Presets rapides pré-remplis** dans `LLMProvidersView` (`Ollama LAN`, `LM Studio LAN`, `Tailscale HTTPS (tailscale serve)`, `Alibaba DashScope`, `DeepSeek`, `Z.ai (GLM)`, `MiniMax`, `Groq`, `NanoGPT`, `Synthetic`) en plus des 5 providers majeurs ; dialecte Anthropic couvert via `Anthropic` + édition d'URL.
   - **Correctif ATS Tailscale** (sans `NSAllowsArbitraryLoads`, en s'appuyant sur l'app Tailscale VPN iPadOS existante) : rejet explicite de `http://100.64.0.0/10` dans `LLMProviderStore.validateEndpointURL` avec message actionnable invitant à utiliser **`tailscale serve` en `https://<host>.ts.net`** (certificat TLS reconnu nativement par iOS), et reconnaissance des hôtes `*.ts.net` comme endpoints Tailscale HTTPS.
@@ -396,3 +396,19 @@ Objectif : aligner l'ergonomie d'iPadOS sur **Paradev Desktop** tout en restant 
 - **Audit complet des barres d'outils de tous les panneaux** (*Code Editor*, *Browser*, *Changes*, *Terminal*, *Pages*, *Split Pane*) aux largeurs étroites (Right Sidebar, iPad Split View 1/3, écran 11").
 - **Remplacement des boutons larges à libellé qui se coupent** (ex. `Fil/es`, `Se/arc/h`, `Sa/ve` dans la barre d'outils de `Code Editor`) par des **boutons compacts icône seule** (`36–40 pt`, SF Symbols nets, style cohérent, fond subtil au tap/état actif) accompagnés de `.accessibilityLabel` (VoiceOver) et `.help(...)` (survol trackpad / iPadOS pointer).
 - Vérification visuelle par captures d'écran simulateur en mode sombre et clair, à plusieurs largeurs de panneau.
+
+### 6.8 Jalon M14 — Préparation automatisée de la Release App Store 1.0
+
+Plan dédié regroupant toutes les vérifications et livrables techniques réalisables directement dans le dépôt avant les actions humaines d'App Store Connect (cf. checklist utilisateur `APP_STORE_SUBMISSION_CHECKLIST.md`).
+
+- **M14.1 — Conformité bundle, `Info.plist`, icône & `PrivacyInfo.xcprivacy` :**
+  - Vérifier `NSFaceIDUsageDescription` (livré dès M10.3), `NSLocalNetworkUsageDescription`, `UIRequiredDeviceCapabilities` (`arm64`, `metal`, `ipad-minimum-performance-m1`), `TARGETED_DEVICE_FAMILY = 2`, et `NSAppTransportSecurity` (`NSAllowsLocalNetworking = true`, **zéro `NSAllowsArbitraryLoads`**).
+  - Vérifier l'icône `1024×1024` (opaque, sans canal alpha), exécuter `plutil -lint` sur les **6/6 `PrivacyInfo.xcprivacy`**, et préparer `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION` dans `Config/Base.xcconfig`.
+- **M14.2 — Audit binaire Release 6 binaires & sécurité finale :**
+  - Build Release `generic/platform=iOS` (`CODE_SIGNING_ALLOWED=NO`), audit `nm -u -m` (zéro `_fork`/`_exec*`/`_posix_spawn`/`MAP_JIT`), audit `strings` (zéro chaîne DEBUG/smoke), intégrité `OmpRuntime/` (strictement 3 fichiers) et `BunRuntime/` (strictement 3 fichiers).
+  - Audit d'absence de secrets sur disque/logs/exports diagnostics (`mcp.json`, `llm-providers.json`, `web-search-providers.json`, `provider-model-catalogs.json`, `diagnostics.json`).
+  - Non-régression complète (`cargo test` shell/git/runtime, `swift test` Contracts/Core, `bun Native/omp-ios/test-bundle.ts`, suites smoke M8/M9/M10).
+- **M14.3 — Kit de soumission généré automatiquement :**
+  - Pages HTML statiques prêtes à héberger (`docs/legal/privacy-policy.html`, `docs/legal/terms-of-service.html`, `docs/legal/support.html`).
+  - Mise à jour finale de `docs/APP_STORE_REVIEW_NOTES.md` avec les métriques Release 1.0 exactes et le parcours pas-à-pas.
+  - Gabarit de dépôt Git public de démonstration léger (React + Vite + TS + `bun test`) et jeu de captures d'écran propres sur simulateur iPad Pro 13" et 11" (mode sombre & clair, zéro bannière DEBUG) prêtes pour App Store Connect.

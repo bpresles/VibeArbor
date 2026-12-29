@@ -151,7 +151,7 @@ struct VibeArborCoreM2AgentTests {
 
     // MARK: - LLMProviderStore
 
-    @Test("LLMProviderStore enforces HTTPS for cloud and permits Tailscale CGNAT HTTP only with opt-in")
+    @Test("LLMProviderStore enforces HTTPS for cloud & Tailscale and permits local LAN HTTP only with opt-in")
     func llmProviderStoreEndpointValidationAndPersistence() throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("vibearbor-llm-store-\(UUID().uuidString)", isDirectory: true)
@@ -189,20 +189,40 @@ struct VibeArborCoreM2AgentTests {
             _ = try store.saveProvider(badPublicLAN, apiKey: nil)
         }
 
-        // Tailscale 100.64.0.5 and RFC 1918 192.168.1.10 allowed when isLANEndpoint && allowPlaintextLAN
-        let tailscale = LLMProviderConfig(
+        // Plaintext HTTP to Tailscale CGNAT (100.64.0.0/10) is blocked by iOS ATS and must guide to tailscale serve / .ts.net
+        let badTailscaleHTTP = LLMProviderConfig(
             kind: .customOpenAILAN,
-            displayName: "Mac Studio Tailscale",
+            displayName: "Mac Studio Tailscale HTTP",
             baseURL: "http://100.64.0.5:11434/v1",
             defaultModel: "qwen2.5-coder:32b",
             isLANEndpoint: true,
-            keychainTag: "llm.tailscale",
+            keychainTag: "llm.tailscale.http",
             allowPlaintextLAN: true
         )
-        let saved = try store.saveProvider(tailscale, apiKey: "lan-secret-xyz")
-        #expect(saved.baseURL == "http://100.64.0.5:11434/v1")
+        #expect {
+            _ = try store.saveProvider(badTailscaleHTTP, apiKey: nil)
+        } throws: { error in
+            guard case let .insecureEndpoint(message) = error as? LLMProviderStore.StoreError else {
+                return false
+            }
+            return message.contains("tailscale serve") && message.contains("ts.net")
+        }
+
+        // Tailscale HTTPS (*.ts.net) is allowed without plaintext LAN opt-in
+        let tailscaleHTTPS = LLMProviderConfig(
+            kind: .customOpenAILAN,
+            displayName: "Mac Studio Tailscale HTTPS",
+            baseURL: "https://mac-studio.tailnet.ts.net/v1",
+            defaultModel: "qwen2.5-coder:32b",
+            isLANEndpoint: true,
+            keychainTag: "llm.tailscale",
+            allowPlaintextLAN: false
+        )
+        let saved = try store.saveProvider(tailscaleHTTPS, apiKey: "lan-secret-xyz")
+        #expect(saved.baseURL == "https://mac-studio.tailnet.ts.net/v1")
         #expect(try store.loadAPIKey(for: saved) == "lan-secret-xyz")
 
+        // RFC 1918 and .local HTTP remain allowed when isLANEndpoint && allowPlaintextLAN
         let lan192 = LLMProviderConfig(
             kind: .customOpenAILAN,
             displayName: "Local 192.168",
@@ -212,7 +232,20 @@ struct VibeArborCoreM2AgentTests {
             keychainTag: "llm.lan192",
             allowPlaintextLAN: true
         )
-        _ = try store.saveProvider(lan192, apiKey: nil)
+        let saved192 = try store.saveProvider(lan192, apiKey: nil)
+        #expect(saved192.baseURL == "http://192.168.1.10:11434/v1")
+
+        let lanBonjour = LLMProviderConfig(
+            kind: .customOpenAILAN,
+            displayName: "Local Bonjour",
+            baseURL: "http://mac-studio.local:11434/v1",
+            defaultModel: "qwen2.5-coder:7b",
+            isLANEndpoint: true,
+            keychainTag: "llm.bonjour",
+            allowPlaintextLAN: true
+        )
+        let savedBonjour = try store.saveProvider(lanBonjour, apiKey: nil)
+        #expect(savedBonjour.baseURL == "http://mac-studio.local:11434/v1")
 
         // Domain-prefix spoofing of private/CGNAT IPs must be rejected
         for spoofed in [
@@ -320,7 +353,7 @@ struct VibeArborCoreM2AgentTests {
         let ollama = LLMProviderConfig(
             kind: .customOpenAILAN,
             displayName: "Ollama",
-            baseURL: "http://100.64.0.5:11434/v1",
+            baseURL: "http://192.168.1.10:11434/v1",
             defaultModel: "qwen2.5-coder:32b",
             isLANEndpoint: true,
             keychainTag: "ollama",

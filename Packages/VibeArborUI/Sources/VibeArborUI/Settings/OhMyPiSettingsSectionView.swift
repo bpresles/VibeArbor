@@ -9,6 +9,7 @@ public struct OhMyPiSettingsSectionView: View {
     @Bindable private var preferencesStore: AppPreferencesStore
     private let llmProviderStore: LLMProviderStore
     private let llmClient: UnifiedLLMClient
+    private let modelCatalogService: ProviderModelCatalogService
     private let webSearchStore: WebSearchConfigStore
     private let mcpServerStore: MCPServerStore
     private let rtkFilter: any RTKOutputFiltering
@@ -41,6 +42,7 @@ public struct OhMyPiSettingsSectionView: View {
         preferencesStore: AppPreferencesStore,
         llmProviderStore: LLMProviderStore = LLMProviderStore(),
         llmClient: UnifiedLLMClient = UnifiedLLMClient(),
+        modelCatalogService: ProviderModelCatalogService = ProviderModelCatalogService(),
         webSearchStore: WebSearchConfigStore = WebSearchConfigStore(),
         mcpServerStore: MCPServerStore = MCPServerStore(),
         rtkFilter: any RTKOutputFiltering = FallbackRTKOutputFilter(),
@@ -54,6 +56,7 @@ public struct OhMyPiSettingsSectionView: View {
         self.preferencesStore = preferencesStore
         self.llmProviderStore = llmProviderStore
         self.llmClient = llmClient
+        self.modelCatalogService = modelCatalogService
         self.webSearchStore = webSearchStore
         self.mcpServerStore = mcpServerStore
         self.rtkFilter = rtkFilter
@@ -111,6 +114,7 @@ public struct OhMyPiSettingsSectionView: View {
                 LLMProvidersView(
                     providerStore: llmProviderStore,
                     llmClient: llmClient,
+                    modelCatalogService: modelCatalogService,
                     onProvidersChanged: {
                         onCredentialsChanged()
                         Task { @MainActor in

@@ -49,6 +49,7 @@ struct RootIDEView: View {
     private let knownHostsStore: KnownHostsStore
     private let forgeAccountStore: ForgeAccountStore
     private let llmProviderStore: LLMProviderStore
+    private let providerModelCatalogService: ProviderModelCatalogService
     private let mcpServerStore: MCPServerStore
     private let runtimeMaintenanceService: RuntimeMaintenanceService
     private let llmClient = UnifiedLLMClient()
@@ -126,6 +127,9 @@ struct RootIDEView: View {
     @State private var selectedProviderID: UUID?
     @State private var activeModelID: String?
     @State private var pendingOmpSyncedProviderID: UUID?
+    @State private var suppressNextProviderChangeReset: Bool = false
+    @State private var modelCatalogRefreshTask: Task<Void, Never>?
+    @State private var modelCatalogRefreshGeneration: Int = 0
     @State private var isShowingPaywallSheet: Bool = false
     @State private var isShowingCommandPalette: Bool = false
     @State private var isShowingSettingsSheet: Bool = false
@@ -157,6 +161,7 @@ struct RootIDEView: View {
         self.knownHostsStore = KnownHostsStore(appGroupContainer: container)
         self.forgeAccountStore = ForgeAccountStore(keychain: keychain, appGroupContainer: container)
         self.llmProviderStore = providerStore
+        self.providerModelCatalogService = ProviderModelCatalogService(appGroupContainer: container)
         self.mcpServerStore = MCPServerStore(
             keychain: keychain,
             metadataFileURL: layoutURLs.db.appendingPathComponent("mcp-servers.json", isDirectory: false),
@@ -254,17 +259,29 @@ struct RootIDEView: View {
             }
         }
         .onChange(of: selectedProviderID) { _, newProviderID in
+            preferencesStore.lastSelectedProviderID = newProviderID?.uuidString
             if let newProviderID, newProviderID == pendingOmpSyncedProviderID {
                 pendingOmpSyncedProviderID = nil
+                preferencesStore.lastSelectedModelID = activeModelID
+                return
+            }
+            if suppressNextProviderChangeReset {
+                suppressNextProviderChangeReset = false
+                preferencesStore.lastSelectedModelID = activeModelID
+                Task {
+                    await syncOmpProviders()
+                }
                 return
             }
             if let newProviderID,
                let provider = llmProviders.first(where: { $0.id == newProviderID })
             {
-                activeModelID = provider.defaultModel
+                let trimmedDefault = provider.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                activeModelID = trimmedDefault.isEmpty ? nil : trimmedDefault
             } else {
                 activeModelID = nil
             }
+            preferencesStore.lastSelectedModelID = activeModelID
             Task {
                 await syncOmpProviders()
             }
@@ -279,16 +296,7 @@ struct RootIDEView: View {
             await entitlementGate.refreshAll()
             #if DEBUG
             let launchArgs = ProcessInfo.processInfo.arguments
-            let isAutomatedSmoke = launchArgs.contains("--auto-m1-smoke")
-                || launchArgs.contains("--auto-m2-smoke")
-                || launchArgs.contains("--auto-m3-smoke")
-                || launchArgs.contains("--auto-m4-smoke")
-                || launchArgs.contains("--auto-m5-smoke")
-                || launchArgs.contains("--auto-m6-smoke")
-                || launchArgs.contains("--auto-m7-smoke")
-                || launchArgs.contains("--auto-m8-smoke")
-                || launchArgs.contains("--auto-m9-smoke")
-                || launchArgs.contains("--auto-m10-smoke")
+            let isAutomatedSmoke = Self.isAutomatedSmokeLaunch
             if !isAutomatedSmoke && !launchArgs.contains("--debug-force-readonly") && entitlementGate.isReadOnly {
                 entitlementGate.setDebugOverrideStatus(.lifetimeUnlocked)
             }
@@ -459,6 +467,7 @@ struct RootIDEView: View {
                 githubClient: githubClient,
                 gitlabClient: gitlabClient,
                 llmClient: llmClient,
+                modelCatalogService: providerModelCatalogService,
                 rtkFilter: rtkFilter,
                 permissionPolicy: permissionPolicy,
                 networkAuditLog: networkAuditLog,
@@ -1442,7 +1451,19 @@ struct RootIDEView: View {
         let previousSelectedID = selectedProviderID
 
         llmProviders = (try? llmProviderStore.listProviders()) ?? []
-        if selectedProviderID == nil || !llmProviders.contains(where: { $0.id == selectedProviderID }) {
+        var restoredPersistedSelection = false
+        if selectedProviderID == nil {
+            if let persistedID = preferencesStore.lastSelectedProviderID,
+               let persistedUUID = UUID(uuidString: persistedID),
+               llmProviders.contains(where: { $0.id == persistedUUID })
+            {
+                restoredPersistedSelection = true
+                suppressNextProviderChangeReset = true
+                selectedProviderID = persistedUUID
+            } else if let firstID = llmProviders.first?.id {
+                selectedProviderID = firstID
+            }
+        } else if !llmProviders.contains(where: { $0.id == selectedProviderID }) {
             selectedProviderID = llmProviders.first?.id
         }
 
@@ -1450,14 +1471,29 @@ struct RootIDEView: View {
             previousProviders.first(where: { $0.id == id })
         }
         if let currentProvider = llmProviders.first(where: { $0.id == selectedProviderID }) {
-            let providerChanged = selectedProviderID != previousSelectedID
-            let defaultModelChanged = previousProvider.map { $0.defaultModel != currentProvider.defaultModel } ?? true
-            if activeModelID == nil || activeModelID?.isEmpty == true || providerChanged || defaultModelChanged {
-                activeModelID = currentProvider.defaultModel
+            if restoredPersistedSelection {
+                if let persistedModel = preferencesStore.lastSelectedModelID,
+                   !persistedModel.isEmpty
+                {
+                    activeModelID = persistedModel
+                } else {
+                    let trimmedDefault = currentProvider.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    activeModelID = trimmedDefault.isEmpty ? nil : trimmedDefault
+                }
+            } else {
+                let providerChanged = selectedProviderID != previousSelectedID
+                let defaultModelChanged = previousProvider.map { $0.defaultModel != currentProvider.defaultModel } ?? true
+                if activeModelID == nil || activeModelID?.isEmpty == true || providerChanged || defaultModelChanged {
+                    let trimmedDefault = currentProvider.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    activeModelID = trimmedDefault.isEmpty ? nil : trimmedDefault
+                }
             }
         } else {
             activeModelID = nil
         }
+
+        preferencesStore.lastSelectedProviderID = selectedProviderID?.uuidString
+        preferencesStore.lastSelectedModelID = activeModelID
 
         #if os(iOS)
         if ompHost.isReady {
@@ -1465,6 +1501,7 @@ struct RootIDEView: View {
                 await syncOmpProviders()
             }
         }
+        refreshStaleModelCatalogsIfNeeded()
         #endif
     }
 
@@ -1486,30 +1523,169 @@ struct RootIDEView: View {
         if !cleanModelID.isEmpty {
             activeModelID = cleanModelID
         } else if let matchedProvider {
-            activeModelID = matchedProvider.defaultModel
+            let trimmedDefault = matchedProvider.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            activeModelID = trimmedDefault.isEmpty ? nil : trimmedDefault
         } else if let current = llmProviders.first(where: { $0.id == selectedProviderID }) {
-            activeModelID = current.defaultModel
+            let trimmedDefault = current.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            activeModelID = trimmedDefault.isEmpty ? nil : trimmedDefault
         }
+        preferencesStore.lastSelectedProviderID = selectedProviderID?.uuidString
+        preferencesStore.lastSelectedModelID = activeModelID
     }
 
     #if os(iOS)
     private func syncOmpProviders() async {
         let descriptors: [[String: Any]] = llmProviders.map { provider in
-            let apiKey = (try? llmProviderStore.loadAPIKey(for: provider))?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let hasKey = (apiKey?.isEmpty == false)
-            return [
-                "id": provider.id.uuidString,
-                "kind": provider.kind.rawValue,
-                "displayName": provider.displayName,
-                "baseURL": provider.baseURL,
-                "defaultModel": provider.defaultModel,
-                "models": Self.curatedModels(for: provider),
-                "isLANEndpoint": provider.isLANEndpoint,
-                "hasKey": hasKey,
-            ]
+            let hasKey = llmProviderStore.hasStoredAPIKey(for: provider)
+            let cachedModels = providerModelCatalogService.cachedCatalog(for: provider.id)?.models ?? []
+            return Self.buildOmpProviderDescriptor(
+                for: provider,
+                hasKey: hasKey,
+                cachedModels: cachedModels
+            )
         }
-        await ompHost.syncProviders(descriptors, selectedProviderID: selectedProviderID?.uuidString)
+        await ompHost.syncProviders(
+            descriptors,
+            selectedProviderID: selectedProviderID?.uuidString,
+            selectedModelID: activeModelID
+        )
+    }
+
+    private func refreshStaleModelCatalogsIfNeeded() {
+        #if DEBUG
+        if Self.isAutomatedSmokeLaunch {
+            return
+        }
+        #endif
+
+        modelCatalogRefreshTask?.cancel()
+        modelCatalogRefreshGeneration &+= 1
+        let generation = modelCatalogRefreshGeneration
+        let providersSnapshot = llmProviders
+        let catalogService = providerModelCatalogService
+        let providerStore = llmProviderStore
+        let staleThresholdMs: Int64 = 21_600_000
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+        var targets: [CatalogRefreshTarget] = []
+        for provider in providersSnapshot {
+            let hasKey = providerStore.hasStoredAPIKey(for: provider)
+            guard hasKey || provider.isLANEndpoint else { continue }
+            if let cached = catalogService.cachedCatalog(for: provider.id),
+               (nowMs - cached.fetchedAtMs) < staleThresholdMs
+            {
+                continue
+            }
+            let apiKey: String?
+            if hasKey {
+                guard let nonInteractiveKey = (try? providerStore.loadAPIKeyNonInteractive(for: provider)) ?? nil else {
+                    continue
+                }
+                apiKey = nonInteractiveKey
+            } else {
+                apiKey = nil
+            }
+            targets.append(CatalogRefreshTarget(provider: provider, apiKey: apiKey))
+        }
+
+        guard !targets.isEmpty else { return }
+
+        modelCatalogRefreshTask = Task {
+            let refreshedAny = await Self.refreshCatalogTargetsOffMainActor(
+                targets,
+                catalogService: catalogService
+            )
+
+            guard !Task.isCancelled,
+                  generation == modelCatalogRefreshGeneration,
+                  refreshedAny,
+                  ompHost.isReady
+            else {
+                return
+            }
+            await syncOmpProviders()
+        }
+    }
+
+    private struct CatalogRefreshTarget: Sendable {
+        let provider: LLMProviderConfig
+        let apiKey: String?
+    }
+
+    private nonisolated static func refreshCatalogTargetsOffMainActor(
+        _ targets: [CatalogRefreshTarget],
+        catalogService: ProviderModelCatalogService
+    ) async -> Bool {
+        await Task.detached(priority: .utility) {
+            var didRefresh = false
+            for target in targets {
+                if Task.isCancelled { break }
+                if (try? await catalogService.refreshModels(for: target.provider, apiKey: target.apiKey)) != nil {
+                    didRefresh = true
+                }
+            }
+            return didRefresh
+        }.value
+    }
+
+    nonisolated static func buildOmpProviderDescriptor(
+        for provider: LLMProviderConfig,
+        hasKey: Bool,
+        cachedModels: [DiscoveredModelMetadata]
+    ) -> [String: Any] {
+        var descriptor: [String: Any] = [
+            "id": provider.id.uuidString,
+            "kind": provider.kind.rawValue,
+            "displayName": provider.displayName,
+            "baseURL": provider.baseURL,
+            "defaultModel": provider.defaultModel,
+            "isLANEndpoint": provider.isLANEndpoint,
+            "hasKey": hasKey,
+        ]
+        if !cachedModels.isEmpty {
+            var modelIDs = cachedModels.map(\.id)
+            let trimmedDefault = provider.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedDefault.isEmpty && !modelIDs.contains(trimmedDefault) {
+                modelIDs.insert(trimmedDefault, at: 0)
+            }
+            descriptor["models"] = modelIDs
+            descriptor["modelCatalog"] = cachedModels.map(mapModelCatalogEntry)
+        } else {
+            descriptor["models"] = curatedModels(for: provider)
+        }
+        return descriptor
+    }
+
+    private nonisolated static func mapModelCatalogEntry(_ model: DiscoveredModelMetadata) -> [String: Any] {
+        var entry: [String: Any] = [
+            "id": model.id,
+            "name": model.name,
+        ]
+        if let contextWindow = model.contextWindow {
+            entry["contextWindow"] = contextWindow
+        }
+        if let maxOutputTokens = model.maxOutputTokens {
+            entry["maxTokens"] = maxOutputTokens
+        }
+        if let supportsReasoning = model.supportsReasoning {
+            entry["reasoning"] = supportsReasoning
+        }
+        if let supportsVision = model.supportsVision {
+            entry["vision"] = supportsVision
+        }
+        if let inputCost = model.inputCostPerMillionUSD {
+            entry["inputCostPerMillion"] = inputCost
+        }
+        if let outputCost = model.outputCostPerMillionUSD {
+            entry["outputCostPerMillion"] = outputCost
+        }
+        if let cacheReadCost = model.cacheReadCostPerMillionUSD {
+            entry["cacheReadCostPerMillion"] = cacheReadCost
+        }
+        if let cacheWriteCost = model.cacheWriteCostPerMillionUSD {
+            entry["cacheWriteCostPerMillion"] = cacheWriteCost
+        }
+        return entry
     }
 
     private nonisolated static func curatedModels(for provider: LLMProviderConfig) -> [String] {
@@ -1526,7 +1702,7 @@ struct RootIDEView: View {
         case .mistral:
             base = ["codestral-latest", "mistral-large-latest"]
         case .customOpenAILAN:
-            base = [provider.defaultModel]
+            base = []
         }
         var models: [String] = []
         let trimmedDefault = provider.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5738,6 +5914,10 @@ struct RootIDEView: View {
             memoryGovernor: memoryGovernor,
             telemetryStore: telemetryStore,
             rtkFilter: rtkFilter,
+            ompHost: ompHost,
+            restoreProviders: {
+                await syncOmpProviders()
+            },
             getSelectedSection: {
                 selectedSection
             },
@@ -5756,6 +5936,20 @@ struct RootIDEView: View {
         )
         await M10SmokeRunner.runIfRequested(context: context)
         #endif
+    }
+
+    private nonisolated static var isAutomatedSmokeLaunch: Bool {
+        let launchArgs = ProcessInfo.processInfo.arguments
+        return launchArgs.contains("--auto-m1-smoke")
+            || launchArgs.contains("--auto-m2-smoke")
+            || launchArgs.contains("--auto-m3-smoke")
+            || launchArgs.contains("--auto-m4-smoke")
+            || launchArgs.contains("--auto-m5-smoke")
+            || launchArgs.contains("--auto-m6-smoke")
+            || launchArgs.contains("--auto-m7-smoke")
+            || launchArgs.contains("--auto-m8-smoke")
+            || launchArgs.contains("--auto-m9-smoke")
+            || launchArgs.contains("--auto-m10-smoke")
     }
 
     private enum SmokeFailure: LocalizedError {

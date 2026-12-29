@@ -412,12 +412,17 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
     }
 
     /// Pushes sanitized LLM provider descriptors (without raw API keys) to the JS runtime.
-    public func syncProviders(_ providers: [[String: Any]], selectedProviderID: String?) async {
+    public func syncProviders(
+        _ providers: [[String: Any]],
+        selectedProviderID: String?,
+        selectedModelID: String? = nil
+    ) async {
         var payload: [String: Any] = [
             "type": "providers.sync",
             "providers": providers,
         ]
         payload["selectedProviderId"] = selectedProviderID.map { $0 as Any } ?? NSNull()
+        payload["selectedModelId"] = selectedModelID.map { $0 as Any } ?? NSNull()
         await sendToJS(payload)
     }
 

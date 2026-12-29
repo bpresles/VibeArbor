@@ -10,7 +10,6 @@ public final class LLMProviderStore: @unchecked Sendable {
         case invalidEndpointURL(String)
         case insecureEndpoint(String)
         case emptyDisplayName
-        case emptyModel
 
         public var errorDescription: String? {
             switch self {
@@ -20,8 +19,6 @@ public final class LLMProviderStore: @unchecked Sendable {
                 return message
             case .emptyDisplayName:
                 return "Provider display name cannot be empty."
-            case .emptyModel:
-                return "Default model identifier cannot be empty."
             }
         }
     }
@@ -47,8 +44,9 @@ public final class LLMProviderStore: @unchecked Sendable {
         self.metadataFileURL = metadataFileURL
     }
 
-    /// Validates that cloud providers strictly use `https://`, while `http://` is allowed ONLY
-    /// when `isLANEndpoint && allowPlaintextLAN` and host is loopback, RFC 1918, Tailscale CGNAT (`100.64.0.0/10`), or `.local`.
+    /// Validates that cloud and Tailscale endpoints strictly use `https://`, while `http://` is allowed ONLY
+    /// when `isLANEndpoint && allowPlaintextLAN` and host is permitted by iOS `NSAllowsLocalNetworking`
+    /// (loopback, `.local`, or RFC 1918 private IPv4 — never Tailscale CGNAT `100.64.0.0/10`).
     public static func validateEndpointURL(
         _ rawURL: String,
         isLANEndpoint: Bool,
@@ -57,6 +55,7 @@ public final class LLMProviderStore: @unchecked Sendable {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let components = URLComponents(string: trimmed),
+              components.user == nil && components.password == nil,
               let scheme = components.scheme?.lowercased(),
               let host = components.host?.lowercased(),
               !host.isEmpty
@@ -75,9 +74,15 @@ public final class LLMProviderStore: @unchecked Sendable {
             throw StoreError.invalidEndpointURL(rawURL)
         }
 
-        guard isLANEndpoint, allowPlaintextLAN, isPermittedLANOrTailscaleHost(host) else {
+        if isTailscaleCGNATHost(host) {
             throw StoreError.insecureEndpoint(
-                "Plaintext HTTP is blocked for '\(host)'. Cloud providers require https://; http:// is permitted only for loopback, RFC 1918 LAN, Tailscale CGNAT (100.64.0.0/10), or .local hosts with explicit opt-in."
+                "iOS App Transport Security (ATS) blocks plaintext HTTP to Tailscale CGNAT IPs (100.64.0.0/10). Enable HTTPS with 'tailscale serve' and use https://<host>.ts.net instead (no ATS exception needed)."
+            )
+        }
+
+        guard isLANEndpoint, allowPlaintextLAN, isPermittedLocalLANHost(host) else {
+            throw StoreError.insecureEndpoint(
+                "Plaintext HTTP is blocked for '\(host)'. Cloud providers and Tailscale endpoints require https://; http:// is permitted only for loopback, RFC 1918 LAN, or .local hosts with explicit opt-in."
             )
         }
 
@@ -87,16 +92,55 @@ public final class LLMProviderStore: @unchecked Sendable {
         return url
     }
 
-    /// Returns `true` for loopback, `.local`, RFC 1918 private IPv4, and Tailscale CGNAT (`100.64.0.0/10`).
-    public static func isPermittedLANOrTailscaleHost(_ host: String) -> Bool {
-        let lower = host.lowercased()
-        if lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower.hasSuffix(".local") {
+    /// Returns `true` for Tailscale CGNAT IPv4 addresses (`100.64.0.0/10`).
+    public static func isTailscaleCGNATHost(_ host: String) -> Bool {
+        guard let octets = parseIPv4Octets(host) else {
+            return false
+        }
+        return octets[0] == 100 && (64...127).contains(octets[1])
+    }
+
+    /// Returns `true` for Tailscale MagicDNS HTTPS hostnames (`*.ts.net`).
+    public static func isTailscaleHTTPSHost(_ host: String) -> Bool {
+        let lower = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.count > 7 && lower.hasSuffix(".ts.net")
+    }
+
+    /// Returns `true` for local LAN hosts permitted by iOS `NSAllowsLocalNetworking`:
+    /// loopback (`localhost`, `127.0.0.1`, `::1`), `.local` Bonjour hosts, and RFC 1918 private IPv4
+    /// (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). Excludes Tailscale CGNAT (`100.64.0.0/10`).
+    public static func isPermittedLocalLANHost(_ host: String) -> Bool {
+        let lower = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower == "[::1]" {
+            return true
+        }
+        if lower.count > 6 && lower.hasSuffix(".local") {
             return true
         }
 
+        guard let octets = parseIPv4Octets(lower) else {
+            return false
+        }
+
+        // RFC 1918: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+        if octets[0] == 10 { return true }
+        if octets[0] == 172 && (16...31).contains(octets[1]) { return true }
+        if octets[0] == 192 && octets[1] == 168 { return true }
+
+        return false
+    }
+
+    /// Legacy symbol retained for source compatibility; delegates to `isPermittedLocalLANHost(_:)`
+    /// (loopback, `.local`, and RFC 1918 private IPv4 only — Tailscale CGNAT `100.64.0.0/10` is excluded).
+    public static func isPermittedLANOrTailscaleHost(_ host: String) -> Bool {
+        isPermittedLocalLANHost(host)
+    }
+
+    private static func parseIPv4Octets(_ host: String) -> [Int]? {
+        let lower = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let parts = lower.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 4 else {
-            return false
+            return nil
         }
 
         var octets: [Int] = []
@@ -107,20 +151,11 @@ public final class LLMProviderStore: @unchecked Sendable {
                   let value = Int(part),
                   (0...255).contains(value)
             else {
-                return false
+                return nil
             }
             octets.append(value)
         }
-
-        // RFC 1918: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
-        if octets[0] == 10 { return true }
-        if octets[0] == 172 && (16...31).contains(octets[1]) { return true }
-        if octets[0] == 192 && octets[1] == 168 { return true }
-
-        // Tailscale CGNAT: 100.64.0.0/10 (second octet 64..127)
-        if octets[0] == 100 && (64...127).contains(octets[1]) { return true }
-
-        return false
+        return octets
     }
 
     public func listProviders() throws -> [LLMProviderConfig] {
@@ -140,9 +175,6 @@ public final class LLMProviderStore: @unchecked Sendable {
             throw StoreError.emptyDisplayName
         }
         let model = config.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !model.isEmpty else {
-            throw StoreError.emptyModel
-        }
 
         let validatedURL = try Self.validateEndpointURL(
             config.baseURL,
@@ -196,6 +228,13 @@ public final class LLMProviderStore: @unchecked Sendable {
 
     public func loadAPIKey(for provider: LLMProviderConfig) throws -> String? {
         guard let data = try keychain.getData(forTag: provider.keychainTag) else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    public func loadAPIKeyNonInteractive(for provider: LLMProviderConfig) throws -> String? {
+        guard let data = try keychain.getDataNonInteractive(forTag: provider.keychainTag) else {
             return nil
         }
         return String(data: data, encoding: .utf8)

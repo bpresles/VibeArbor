@@ -154,6 +154,7 @@ public struct SettingsView: View {
     private let githubClient: GitHubForgeClient
     private let gitlabClient: GitLabForgeClient
     private let llmClient: UnifiedLLMClient
+    private let modelCatalogService: ProviderModelCatalogService
     private let rtkFilter: any RTKOutputFiltering
     private let permissionPolicy: ACPPermissionPolicy
     private let networkAuditLog: NetworkAuditLog
@@ -192,6 +193,7 @@ public struct SettingsView: View {
         githubClient: GitHubForgeClient = GitHubForgeClient(),
         gitlabClient: GitLabForgeClient = GitLabForgeClient(),
         llmClient: UnifiedLLMClient = UnifiedLLMClient(),
+        modelCatalogService: ProviderModelCatalogService = ProviderModelCatalogService(),
         rtkFilter: any RTKOutputFiltering = FallbackRTKOutputFilter(),
         permissionPolicy: ACPPermissionPolicy = ACPPermissionPolicy(),
         networkAuditLog: NetworkAuditLog = NetworkAuditLog(),
@@ -222,6 +224,7 @@ public struct SettingsView: View {
         self.githubClient = githubClient
         self.gitlabClient = gitlabClient
         self.llmClient = llmClient
+        self.modelCatalogService = modelCatalogService
         self.rtkFilter = rtkFilter
         self.permissionPolicy = permissionPolicy
         self.networkAuditLog = networkAuditLog
@@ -353,7 +356,7 @@ public struct SettingsView: View {
             }
             return "Bun · Dev Server · PGlite"
         case .subscription:
-            return "Plan, Restore & Offer Codes"
+            return "Plan & Restore"
         case .diagnostics:
             return "Memory · Telemetry · Licenses"
         }
@@ -398,6 +401,7 @@ public struct SettingsView: View {
                         preferencesStore: activePreferencesStore,
                         llmProviderStore: llmProviderStore,
                         llmClient: llmClient,
+                        modelCatalogService: modelCatalogService,
                         webSearchStore: webSearchStore,
                         mcpServerStore: mcpServerStore,
                         rtkFilter: rtkFilter,

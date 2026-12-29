@@ -179,8 +179,13 @@ public struct MCPServersSettingsView: View {
                     }
                 }
             if isLANEndpoint {
-                Toggle("Allow Plaintext HTTP (LAN / Tailscale / .local Only)", isOn: $allowPlaintextLAN)
-                    .font(.caption)
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("Allow Plaintext HTTP (Local LAN / .local Only)", isOn: $allowPlaintextLAN)
+                        .font(.caption)
+                    Text("For Tailscale VPN, enable HTTPS via 'tailscale serve' and use https://<host>.ts.net (iOS ATS blocks plaintext HTTP on 100.64.0.0/10).")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             TextField("Auth Header Name (Optional, e.g. Authorization)", text: $authHeaderNameInput)

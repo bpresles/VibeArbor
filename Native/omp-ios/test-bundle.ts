@@ -729,6 +729,202 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 	);
 	unsubSilent();
 
+	// M10.3-JS: HostDiscoveredModel + modelCatalog support in ModelRegistryShim
+	modelRegistryShim.resetForTest();
+	handleHostMessage({
+		type: "providers.sync",
+		providers: [
+			{
+				id: "openrouter-main",
+				kind: "openRouter",
+				displayName: "OpenRouter",
+				baseURL: "https://openrouter.ai/api/v1",
+				defaultModel: "",
+				models: [],
+				apiKey: "sk-raw-secret-key-999",
+				modelCatalog: [
+					{
+						id: "anthropic/claude-sonnet-4.5",
+						name: "Claude Sonnet 4.5 (1M)",
+						contextWindow: 1_000_000,
+						maxTokens: 64_000,
+						reasoning: true,
+						vision: true,
+						inputCostPerMillion: 3,
+						outputCostPerMillion: 15,
+					},
+					{
+						id: "  deepseek/deepseek-v4.1-flash-1214  ",
+						name: "DeepSeek V4.1 Flash",
+						contextWindow: 1_000_000,
+						maxTokens: 65_536,
+						reasoning: true,
+						vision: true,
+						inputCostPerMillion: 0.14,
+						outputCostPerMillion: 0.28,
+						cacheReadCostPerMillion: 0.014,
+						cacheWriteCostPerMillion: 0.14,
+					},
+					{
+						id: "deepseek/deepseek-v4.1-flash-1214",
+						name: "Duplicate Should Be Deduped",
+						contextWindow: 4_096,
+					},
+					{
+						id: "meta-llama/llama-4-scout",
+						name: "Llama 4 Scout",
+						contextWindow: Number.NaN,
+						maxTokens: -10,
+						reasoning: false,
+						vision: false,
+						inputCostPerMillion: -1,
+						outputCostPerMillion: Number.POSITIVE_INFINITY,
+					},
+				],
+				isLANEndpoint: false,
+				hasKey: true,
+			},
+		],
+		selectedProviderId: "openrouter-main",
+	});
+
+	const availableCatalogModels = modelRegistryShim.getAvailableModels();
+	assert.equal(availableCatalogModels.length, 3, "modelCatalog should deduplicate by trimmed id");
+	assert.deepEqual(
+		availableCatalogModels.map((m: any) => m.id),
+		["anthropic/claude-sonnet-4.5", "deepseek/deepseek-v4.1-flash-1214", "meta-llama/llama-4-scout"],
+	);
+	assert.equal(
+		modelRegistryShim.getSelectedModelId(),
+		"anthropic/claude-sonnet-4.5",
+		"Empty defaultModel should fall back to first modelCatalog entry",
+	);
+
+	const deepseekModel = availableCatalogModels.find((m: any) => m.id === "deepseek/deepseek-v4.1-flash-1214")!;
+	assert.ok(deepseekModel, "Expected deepseek/deepseek-v4.1-flash-1214 in getAvailableModels()");
+	assert.equal(deepseekModel.name, "DeepSeek V4.1 Flash");
+	assert.equal(deepseekModel.contextWindow, 1_000_000);
+	assert.equal(deepseekModel.maxTokens, 65_536);
+	assert.equal(deepseekModel.reasoning, true);
+	assert.ok(Array.isArray(deepseekModel.input) && deepseekModel.input.includes("image"), "vision=true must include 'image'");
+	assert.deepEqual(deepseekModel.cost, {
+		input: 0.14,
+		output: 0.28,
+		cacheRead: 0.014,
+		cacheWrite: 0.14,
+	});
+
+	const sonnetOverride = availableCatalogModels.find((m: any) => m.id === "anthropic/claude-sonnet-4.5")!;
+	assert.equal(sonnetOverride.contextWindow, 1_000_000, "modelCatalog must override bundled contextWindow");
+
+	const llamaFallback = availableCatalogModels.find((m: any) => m.id === "meta-llama/llama-4-scout")!;
+	assert.equal(llamaFallback.contextWindow, 128_000, "NaN contextWindow must fall back to 128_000");
+	assert.equal(llamaFallback.maxTokens, 8_192, "Negative maxTokens must fall back to 8_192");
+	assert.deepEqual(llamaFallback.input, ["text"], "vision=false must produce ['text']");
+	assert.deepEqual(llamaFallback.cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+
+	// Verify zero raw API keys in getProviders() and getAvailableModels()
+	const serializedProviders = JSON.stringify(modelRegistryShim.getProviders());
+	const serializedAvailable = JSON.stringify(modelRegistryShim.getAvailableModels());
+	assert.equal(serializedProviders.includes("sk-raw-secret-key-999"), false, "Raw API key must never appear in getProviders()");
+	assert.equal(serializedAvailable.includes("sk-raw-secret-key-999"), false, "Raw API key must never appear in getAvailableModels()");
+	assert.equal(modelRegistryShim.getProvider("openrouter-main")?.apiKeySentinel, NATIVE_KEYCHAIN_SENTINEL);
+
+	// Select deepseek model and re-sync with non-empty defaultModel not in catalog -> keeps selected model & prepends defaultModel
+	modelRegistryShim.selectModel("openrouter-main", "deepseek/deepseek-v4.1-flash-1214");
+	assert.equal(modelRegistryShim.getSelectedModelId(), "deepseek/deepseek-v4.1-flash-1214");
+	handleHostMessage({
+		type: "providers.sync",
+		providers: [
+			{
+				id: "openrouter-main",
+				kind: "openRouter",
+				displayName: "OpenRouter",
+				baseURL: "https://openrouter.ai/api/v1",
+				defaultModel: "explicit/override-model",
+				models: [],
+				modelCatalog: [
+					{
+						id: "anthropic/claude-sonnet-4.5",
+						name: "Claude Sonnet 4.5",
+						contextWindow: 200_000,
+					},
+					{
+						id: "deepseek/deepseek-v4.1-flash-1214",
+						name: "DeepSeek V4.1 Flash",
+						contextWindow: 1_000_000,
+						maxTokens: 65_536,
+						reasoning: true,
+						vision: true,
+						inputCostPerMillion: 0.14,
+						outputCostPerMillion: 0.28,
+						cacheReadCostPerMillion: 0.014,
+						cacheWriteCostPerMillion: 0.14,
+					},
+				],
+				isLANEndpoint: false,
+				hasKey: true,
+			},
+		],
+		selectedProviderId: "openrouter-main",
+	});
+	assert.equal(
+		modelRegistryShim.getSelectedModelId(),
+		"deepseek/deepseek-v4.1-flash-1214",
+		"Re-syncing must keep currently selected model when still present in modelCatalog",
+	);
+	assert.equal(
+		modelRegistryShim.getAvailableModels("openrouter-main")[0]?.id,
+		"explicit/override-model",
+		"Explicit defaultModel not in modelCatalog must be prepended",
+	);
+
+	// Major #1: syncProviders with selectedModelId pointing to the 2nd model in modelCatalog selects it before onChange fires
+	modelRegistryShim.resetForTest();
+	let observedSelectedInOnChange: string | null = null;
+	const unsubSelectedModelCheck = modelRegistryShim.onChange(() => {
+		observedSelectedInOnChange = modelRegistryShim.getSelectedModelId();
+	});
+	handleHostMessage({
+		type: "providers.sync",
+		providers: [
+			{
+				id: "openrouter-main",
+				kind: "openRouter",
+				displayName: "OpenRouter",
+				baseURL: "https://openrouter.ai/api/v1",
+				defaultModel: "anthropic/claude-sonnet-4.5",
+				models: [],
+				modelCatalog: [
+					{
+						id: "anthropic/claude-sonnet-4.5",
+						name: "Claude Sonnet 4.5",
+						contextWindow: 200_000,
+					},
+					{
+						id: "deepseek/deepseek-v4.1-flash-1214",
+						name: "DeepSeek V4.1 Flash",
+						contextWindow: 1_000_000,
+						maxTokens: 65_536,
+						reasoning: true,
+						vision: true,
+					},
+				],
+				isLANEndpoint: false,
+				hasKey: true,
+			},
+		],
+		selectedProviderId: "openrouter-main",
+		selectedModelId: "deepseek/deepseek-v4.1-flash-1214",
+	});
+	unsubSelectedModelCheck();
+	assert.equal(
+		observedSelectedInOnChange,
+		"deepseek/deepseek-v4.1-flash-1214",
+		"syncProviders must update #selectedModelId from payload.selectedModelId before firing onChange",
+	);
+	assert.equal(modelRegistryShim.getSelectedModelId(), "deepseek/deepseek-v4.1-flash-1214");
+
 	console.log("[4/5] llm.streamUsage (costUsd>0) + mcp-host-access-shim + pi-natives-vcs-shim + providers.sync + agents.* OK");
 }
 

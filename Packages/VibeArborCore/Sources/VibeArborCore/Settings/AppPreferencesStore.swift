@@ -19,6 +19,8 @@ public final class AppPreferencesBacking: @unchecked Sendable {
         public static let ompSessionMaxCostUSD = "\(keyPrefix)ompSessionMaxCostUSD"
         public static let gitUserName = "\(keyPrefix)gitUserName"
         public static let gitUserEmail = "\(keyPrefix)gitUserEmail"
+        public static let lastSelectedProviderID = "\(keyPrefix)lastSelectedProviderID"
+        public static let lastSelectedModelID = "\(keyPrefix)lastSelectedModelID"
 
         public static let all: [String] = [
             appearanceMode,
@@ -33,6 +35,8 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             ompSessionMaxCostUSD,
             gitUserName,
             gitUserEmail,
+            lastSelectedProviderID,
+            lastSelectedModelID,
         ]
     }
 
@@ -198,6 +202,50 @@ public final class AppPreferencesBacking: @unchecked Sendable {
         return sanitized
     }
 
+    public func lastSelectedProviderID() -> String? {
+        lock.withLock {
+            Self.sanitizeOptionalSelection(defaults.string(forKey: Keys.lastSelectedProviderID))
+        }
+    }
+
+    @discardableResult
+    public func setLastSelectedProviderID(_ providerID: String?) -> String? {
+        let sanitized = Self.sanitizeOptionalSelection(providerID)
+        lock.withLock {
+            if let sanitized {
+                defaults.set(sanitized, forKey: Keys.lastSelectedProviderID)
+            } else {
+                defaults.removeObject(forKey: Keys.lastSelectedProviderID)
+            }
+        }
+        return sanitized
+    }
+
+    public func lastSelectedModelID() -> String? {
+        lock.withLock {
+            Self.sanitizeOptionalSelection(defaults.string(forKey: Keys.lastSelectedModelID))
+        }
+    }
+
+    @discardableResult
+    public func setLastSelectedModelID(_ modelID: String?) -> String? {
+        let sanitized = Self.sanitizeOptionalSelection(modelID)
+        lock.withLock {
+            if let sanitized {
+                defaults.set(sanitized, forKey: Keys.lastSelectedModelID)
+            } else {
+                defaults.removeObject(forKey: Keys.lastSelectedModelID)
+            }
+        }
+        return sanitized
+    }
+
+    private static func sanitizeOptionalSelection(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let sanitized = AppSettingsSnapshot.sanitizeGitIdentityValue(raw)
+        return sanitized.isEmpty ? nil : sanitized
+    }
+
     // MARK: - Private
 
     private func loadSnapshotUnlocked() -> AppSettingsSnapshot {
@@ -361,6 +409,26 @@ public final class AppPreferencesStore {
         }
     }
 
+    public var lastSelectedProviderID: String? {
+        didSet {
+            guard !isSynchronizing else { return }
+            let sanitized = backing.setLastSelectedProviderID(lastSelectedProviderID)
+            if sanitized != lastSelectedProviderID {
+                withSynchronizing { lastSelectedProviderID = sanitized }
+            }
+        }
+    }
+
+    public var lastSelectedModelID: String? {
+        didSet {
+            guard !isSynchronizing else { return }
+            let sanitized = backing.setLastSelectedModelID(lastSelectedModelID)
+            if sanitized != lastSelectedModelID {
+                withSynchronizing { lastSelectedModelID = sanitized }
+            }
+        }
+    }
+
     @ObservationIgnored
     private let backing: AppPreferencesBacking
 
@@ -382,6 +450,8 @@ public final class AppPreferencesStore {
         self.ompSessionMaxCostUSD = initial.ompSessionMaxCostUSD
         self.gitUserName = initial.gitUserName
         self.gitUserEmail = initial.gitUserEmail
+        self.lastSelectedProviderID = backing.lastSelectedProviderID()
+        self.lastSelectedModelID = backing.lastSelectedModelID()
     }
 
     public convenience init(defaults: UserDefaults) {
@@ -420,6 +490,8 @@ public final class AppPreferencesStore {
             ompSessionMaxCostUSD = defaults.ompSessionMaxCostUSD
             gitUserName = defaults.gitUserName
             gitUserEmail = defaults.gitUserEmail
+            lastSelectedProviderID = nil
+            lastSelectedModelID = nil
         }
     }
 

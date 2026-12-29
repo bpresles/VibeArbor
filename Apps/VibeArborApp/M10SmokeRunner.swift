@@ -14,6 +14,8 @@ struct M10SmokeContext {
     let memoryGovernor: MemoryGovernor
     let telemetryStore: MetricKitTelemetryStore
     let rtkFilter: any RTKOutputFiltering
+    let ompHost: OmpWebKitHost
+    let restoreProviders: @MainActor () async -> Void
     let getSelectedSection: @MainActor () -> RootIDEView.SectionDestination
     let setSelectedSection: @MainActor (RootIDEView.SectionDestination) -> Void
     let getSelectedWorkspacePath: @MainActor () -> String
@@ -66,8 +68,11 @@ enum M10SmokeRunner {
             // Check 5: RuntimeMaintenanceService cache measure/purge + anonymized diagnostics JSON
             try await runCheck5RuntimeMaintenanceAndDiagnostics(context: context, internalRoot: layout.internalRoot)
 
+            // Check 6: Dynamic ProviderModelCatalogService + empty defaultModel + JS modelRegistryShim sync
+            try await runCheck6DynamicModelCatalog(context: context, internalRoot: layout.internalRoot)
+
             context.setActiveSmokeStatus("M10_SMOKE_ALL_PASS")
-            logger.notice("M10_SMOKE_ALL_PASS")
+            logger.notice("M10_SMOKE_ALL_PASS (6/6 checks)")
         } catch {
             let message = "M10_SMOKE_FAIL: \(error.localizedDescription)"
             context.setActiveSmokeStatus(message)
@@ -102,7 +107,7 @@ enum M10SmokeRunner {
             )
         }
 
-        logger.notice("Check 1/5 OK: Modal Settings sheet preserves active section (.agent) and workspace path")
+        logger.notice("Check 1/6 OK: Modal Settings sheet preserves active section (.agent) and workspace path")
     }
 
     // MARK: - Check 2: AppPreferencesStore Round-Trip
@@ -178,7 +183,7 @@ enum M10SmokeRunner {
             throw SmokeError.failed("Check 2 failed: second AppPreferencesStore instance did not read persisted values")
         }
 
-        logger.notice("Check 2/5 OK: AppPreferencesStore round-trip, warn<=max clamping, and BackgroundRunGuardian sync verified")
+        logger.notice("Check 2/6 OK: AppPreferencesStore round-trip, warn<=max clamping, and BackgroundRunGuardian sync verified")
     }
 
     // MARK: - Check 3: KnownHostsStore
@@ -229,7 +234,7 @@ enum M10SmokeRunner {
             throw SmokeError.failed("Check 3 failed: clearAll left \(afterClear.count) entries")
         }
 
-        logger.notice("Check 3/5 OK: KnownHostsStore list, single-entry removal (preserving 3+ tokens), and clearAll verified")
+        logger.notice("Check 3/6 OK: KnownHostsStore list, single-entry removal (preserving 3+ tokens), and clearAll verified")
     }
 
     // MARK: - Check 4: MCPServerStore & Secret-Free Mirror
@@ -309,7 +314,7 @@ enum M10SmokeRunner {
             throw SmokeError.failed("Check 4 failed: Keychain secret or server record remained after deleteServer")
         }
 
-        logger.notice("Check 4/5 OK: MCPServerStore stdio rejection, secret-free mcp.json mirror, and Keychain cleanup verified")
+        logger.notice("Check 4/6 OK: MCPServerStore stdio rejection, secret-free mcp.json mirror, and Keychain cleanup verified")
     }
 
     // MARK: - Check 5: RuntimeMaintenanceService & Anonymized Diagnostics
@@ -407,7 +412,154 @@ enum M10SmokeRunner {
             throw SmokeError.failed("Check 5 failed: anonymized diagnostics JSON leaked secret or local path")
         }
 
-        logger.notice("Check 5/5 OK: RuntimeMaintenanceService cache purge (repos untouched) & anonymized diagnostics JSON verified")
+        logger.notice("Check 5/6 OK: RuntimeMaintenanceService cache purge (repos untouched) & anonymized diagnostics JSON verified")
+    }
+
+    // MARK: - Check 6: Dynamic Provider Model Catalog & Empty Default Model
+
+    @MainActor
+    private static func runCheck6DynamicModelCatalog(
+        context: M10SmokeContext,
+        internalRoot: URL
+    ) async throws {
+        let ready = await context.ompHost.waitUntilReady(timeoutSeconds: 20)
+        guard ready else {
+            throw SmokeError.failed(
+                "Check 6 failed: ompHost.waitUntilReady(20) returned false (\(context.ompHost.lastError ?? "unknown"))"
+            )
+        }
+        // Let any initial .onChange(of: ompHost.isReady) sync settle before pushing the isolated test catalog.
+        try? await Task.sleep(for: .milliseconds(400))
+
+        let tempDir = internalRoot
+            .appendingPathComponent("m10-smoke-catalog-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keychain = InMemoryKeychainStore()
+        let metadataURL = tempDir.appendingPathComponent("llm-providers.json", isDirectory: false)
+        let cacheURL = tempDir.appendingPathComponent("provider-model-catalogs.json", isDirectory: false)
+
+        let providerStore = LLMProviderStore(keychain: keychain, metadataFileURL: metadataURL)
+        let catalogService = ProviderModelCatalogService(cacheFileURL: cacheURL)
+
+        let secretKey = "sk-or-m10-smoke-secret-99887766"
+        let providerID = UUID()
+        let savedProvider = try providerStore.saveProvider(
+            LLMProviderConfig(
+                id: providerID,
+                kind: .openRouter,
+                displayName: "Smoke OpenRouter",
+                baseURL: LLMProviderConfig.defaultBaseURL(for: .openRouter),
+                defaultModel: "",
+                isLANEndpoint: false,
+                keychainTag: "\(LLMProviderStore.keyTagPrefix)\(providerID.uuidString)"
+            ),
+            apiKey: secretKey
+        )
+
+        guard savedProvider.defaultModel.isEmpty,
+              providerStore.hasStoredAPIKey(for: savedProvider)
+        else {
+            throw SmokeError.failed("Check 6 failed: OpenRouter provider with empty defaultModel did not persist cleanly")
+        }
+
+        let deepseekID = "deepseek/deepseek-v4.1-flash-1214"
+        let catalog = CachedProviderModelCatalog(
+            providerID: savedProvider.id,
+            models: [
+                DiscoveredModelMetadata(
+                    id: deepseekID,
+                    name: "DeepSeek V4.1 Flash",
+                    contextWindow: 1_000_000,
+                    maxOutputTokens: 65_536,
+                    supportsReasoning: true,
+                    supportsVision: true,
+                    inputCostPerMillionUSD: 0.14,
+                    outputCostPerMillionUSD: 0.28
+                ),
+                DiscoveredModelMetadata(
+                    id: "anthropic/claude-sonnet-4.5",
+                    name: "Claude Sonnet 4.5",
+                    contextWindow: 200_000,
+                    maxOutputTokens: 16_384,
+                    supportsReasoning: true,
+                    supportsVision: true,
+                    inputCostPerMillionUSD: 3.0,
+                    outputCostPerMillionUSD: 15.0
+                ),
+            ]
+        )
+        try catalogService.saveCatalog(catalog)
+
+        guard let reloadedCatalog = catalogService.cachedCatalog(for: savedProvider.id),
+              reloadedCatalog.models.count == 2
+        else {
+            throw SmokeError.failed("Check 6 failed: ProviderModelCatalogService did not persist 2 models offline")
+        }
+
+        let descriptor = RootIDEView.buildOmpProviderDescriptor(
+            for: savedProvider,
+            hasKey: true,
+            cachedModels: reloadedCatalog.models
+        )
+
+        do {
+            await context.ompHost.syncProviders([descriptor], selectedProviderID: savedProvider.id.uuidString)
+
+            let rawResult = try await context.ompHost.webView.callAsyncJavaScript(
+                """
+                const shim = window.__vaOmp?.modelRegistryShim;
+                if (!shim) return null;
+                const models = shim.getAvailableModels();
+                const providers = shim.getProviders();
+                return {
+                    models,
+                    serialized: JSON.stringify({ models, providers })
+                };
+                """,
+                arguments: [:],
+                in: nil,
+                contentWorld: .page
+            ) as? [String: Any]
+
+            guard let result = rawResult,
+                  let models = result["models"] as? [[String: Any]],
+                  let serialized = result["serialized"] as? String
+            else {
+                throw SmokeError.failed("Check 6 failed: window.__vaOmp.modelRegistryShim.getAvailableModels() returned invalid payload")
+            }
+
+            guard models.count == 2 else {
+                throw SmokeError.failed("Check 6 failed: expected 2 available models in modelRegistryShim, got \(models.count)")
+            }
+
+            guard let deepseek = models.first(where: { ($0["id"] as? String) == deepseekID }) else {
+                throw SmokeError.failed("Check 6 failed: \(deepseekID) missing from getAvailableModels()")
+            }
+
+            let contextWindow = (deepseek["contextWindow"] as? NSNumber)?.intValue
+            let maxTokens = (deepseek["maxTokens"] as? NSNumber)?.intValue
+            let reasoning = deepseek["reasoning"] as? Bool
+            guard contextWindow == 1_000_000,
+                  maxTokens == 65_536,
+                  reasoning == true
+            else {
+                throw SmokeError.failed(
+                    "Check 6 failed: unexpected metadata for \(deepseekID): contextWindow=\(String(describing: contextWindow)) maxTokens=\(String(describing: maxTokens)) reasoning=\(String(describing: reasoning))"
+                )
+            }
+
+            guard !serialized.contains(secretKey) else {
+                throw SmokeError.failed("Check 6 failed: raw API key leaked into JS modelRegistryShim state")
+            }
+        } catch {
+            await context.restoreProviders()
+            throw error
+        }
+
+        await context.restoreProviders()
+        logger.notice("Check 6/6 OK: Dynamic provider model catalog (empty defaultModel, metadata sync, zero secret leak) verified")
     }
 }
 #endif
