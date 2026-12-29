@@ -158,12 +158,24 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             )
 
         case .webSearch:
-            if isToolApproved(.webSearch, forWorktree: canonicalWorktree.path)
-                || isToolApproved(.webFetch, forWorktree: canonicalWorktree.path)
-            {
+            let scopedHost = Self.normalizeHost(action.host ?? "")
+            if let scopedHost {
+                if isHostDenied(scopedHost, forWorktree: canonicalWorktree.path) {
+                    return ACPPolicyEvaluation(
+                        decision: .deny(reason: "Outbound web search '\(scopedHost)' is denied for this worktree."),
+                        isDestructive: false,
+                        resolvedTargetPath: resolvedTarget?.path
+                    )
+                }
+                if isHostApproved(scopedHost, forWorktree: canonicalWorktree.path)
+                    || isToolApproved(.webSearch, forWorktree: canonicalWorktree.path)
+                {
+                    return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
+                }
+            } else if isToolApproved(.webSearch, forWorktree: canonicalWorktree.path) {
                 return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
             }
-            let queryDesc = action.host ?? action.commandLine ?? "web search"
+            let queryDesc = scopedHost ?? action.commandLine ?? "web search"
             return ACPPolicyEvaluation(
                 decision: .requireUserConfirmation(reason: "Outbound web search '\(queryDesc)' requires confirmation."),
                 isDestructive: false,

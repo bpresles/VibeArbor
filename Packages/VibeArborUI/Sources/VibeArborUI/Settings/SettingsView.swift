@@ -20,6 +20,7 @@ public struct SettingsView: View {
     private let sshKeyManager: SSHKeyManager
     private let forgeAccountStore: ForgeAccountStore
     private let llmProviderStore: LLMProviderStore
+    private let webSearchStore: WebSearchConfigStore
     private let githubClient: GitHubForgeClient
     private let gitlabClient: GitLabForgeClient
     private let llmClient: UnifiedLLMClient
@@ -29,6 +30,10 @@ public struct SettingsView: View {
     @State private var sshKeys: [SSHKeyMetadata] = []
     @State private var accounts: [ForgeAccount] = []
     @State private var llmProvidersCount: Int = 0
+    @State private var webSearchConfigs: [WebSearchProviderConfig] = []
+    @State private var preferredWebSearchProvider: WebSearchProviderKind?
+    @State private var selectedWebSearchProvider: WebSearchProviderKind = .brave
+    @State private var webSearchAPIKey = ""
     @State private var statusBanner: String?
     @State private var errorBanner: String?
 
@@ -56,6 +61,7 @@ public struct SettingsView: View {
         sshKeyManager: SSHKeyManager = SSHKeyManager(),
         forgeAccountStore: ForgeAccountStore = ForgeAccountStore(),
         llmProviderStore: LLMProviderStore = LLMProviderStore(),
+        webSearchStore: WebSearchConfigStore = WebSearchConfigStore(),
         githubClient: GitHubForgeClient = GitHubForgeClient(),
         gitlabClient: GitLabForgeClient = GitLabForgeClient(),
         llmClient: UnifiedLLMClient = UnifiedLLMClient(),
@@ -64,6 +70,7 @@ public struct SettingsView: View {
         self.sshKeyManager = sshKeyManager
         self.forgeAccountStore = forgeAccountStore
         self.llmProviderStore = llmProviderStore
+        self.webSearchStore = webSearchStore
         self.githubClient = githubClient
         self.gitlabClient = gitlabClient
         self.llmClient = llmClient
@@ -88,6 +95,7 @@ public struct SettingsView: View {
                 }
 
                 aiProvidersSection
+                webSearchSection
                 sshKeysSection
                 githubSection
                 gitlabSection
@@ -133,6 +141,77 @@ public struct SettingsView: View {
             }
         } header: {
             Text("Agent Models (Cloud BYOK & Tailscale / LAN)")
+        }
+    }
+
+    // MARK: - Web Search (BYOK)
+
+    private var webSearchSection: some View {
+        Section {
+            if webSearchConfigs.isEmpty {
+                Text("Optional BYOK keys (Brave, Tavily, or Exa) are stored strictly in device-only Keychain and never enter JavaScript memory. You can also connect a remote HTTP/SSE MCP search server.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(webSearchConfigs) { config in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(config.kind.displayName)
+                                    .font(.headline)
+                                if preferredWebSearchProvider == config.kind {
+                                    Text("Default")
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(Color.accentColor.opacity(0.16), in: Capsule())
+                                }
+                            }
+                            Text(config.kind.endpointURL.host ?? config.kind.rawValue)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if preferredWebSearchProvider != config.kind {
+                            Button("Set Default") {
+                                setPreferredWebSearchProvider(config.kind)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        Button(role: .destructive) {
+                            deleteWebSearchProvider(config.kind)
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                Picker("Provider", selection: $selectedWebSearchProvider) {
+                    ForEach(WebSearchProviderKind.allCases) { kind in
+                        Text(kind.displayName).tag(kind)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                SecureField("\(selectedWebSearchProvider.displayName) API Key (\(selectedWebSearchProvider.apiKeyPlaceholder))", text: $webSearchAPIKey)
+                    .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+
+                Button {
+                    saveWebSearchKey()
+                } label: {
+                    Label("Save \(selectedWebSearchProvider.displayName) Key", systemImage: "magnifyingglass.circle.fill")
+                }
+                .buttonStyle(.bordered)
+                .disabled(webSearchAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding(.vertical, 4)
+        } header: {
+            Text("Web Search (BYOK)")
         }
     }
 
@@ -386,7 +465,46 @@ public struct SettingsView: View {
             sshKeys = try sshKeyManager.listKeys()
             accounts = try forgeAccountStore.listAccounts()
             llmProvidersCount = try llmProviderStore.listProviders().count
+            webSearchConfigs = try webSearchStore.listProviders()
+            preferredWebSearchProvider = try webSearchStore.preferredProvider()
             errorBanner = nil
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    private func saveWebSearchKey() {
+        errorBanner = nil
+        do {
+            _ = try webSearchStore.saveAPIKey(webSearchAPIKey, for: selectedWebSearchProvider)
+            webSearchAPIKey = ""
+            statusBanner = "Saved \(selectedWebSearchProvider.displayName) API key in device-only Keychain."
+            reloadData()
+            onCredentialsChanged()
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    private func setPreferredWebSearchProvider(_ kind: WebSearchProviderKind) {
+        errorBanner = nil
+        do {
+            try webSearchStore.setPreferredProvider(kind)
+            statusBanner = "Default web search provider set to \(kind.displayName)."
+            reloadData()
+            onCredentialsChanged()
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    private func deleteWebSearchProvider(_ kind: WebSearchProviderKind) {
+        errorBanner = nil
+        do {
+            try webSearchStore.deleteProvider(kind)
+            statusBanner = "Removed \(kind.displayName) API key."
+            reloadData()
+            onCredentialsChanged()
         } catch {
             errorBanner = error.localizedDescription
         }

@@ -304,6 +304,20 @@ const TOOL_SPECS: Array<{ name: string; label: string; description: string; para
 			required: ["url"],
 		},
 	},
+	{
+		name: "web_search",
+		label: "Web Search",
+		description: "Search the web via user-configured BYOK Brave, Tavily, or Exa key stored in Keychain.",
+		parameters: {
+			type: "object",
+			properties: {
+				query: { type: "string" },
+				maxResults: { type: "number" },
+				provider: { type: "string", enum: ["brave", "tavily", "exa"] },
+			},
+			required: ["query"],
+		},
+	},
 ];
 
 const DEFAULT_TOOL_OUTPUT_MAX_CHARS = 48_000;
@@ -315,6 +329,7 @@ const TOOL_OUTPUT_CHAR_LIMITS: Readonly<Record<string, number>> = {
 	grep: 24_000,
 	find: 24_000,
 	web_fetch: 24_000,
+	web_search: 24_000,
 };
 
 function isHighSurrogate(code: number): boolean {
@@ -1853,6 +1868,18 @@ function attachGlobalRuntime(): void {
 			runtime.resolvePermission(permissionId, decision),
 		flushVfsWrites: () => runtime.flushVfsWrites(),
 		smokeCheck: () => runtime.smokeCheck(),
+		hasHostDefaultStreamFn: () => typeof getHostDefaultStreamFn() === "function",
+		getToolNames: () => (runtime.agent?.state.tools ?? []).map((t: any) => String(t.name)),
+		probeStreamSimpleDispatch: async () => {
+			const msg = await completeSimple(
+				makeFallbackModel("m9-smoke-probe", "probe"),
+				{ messages: [{ role: "user", content: "ping", timestamp: Date.now() }] },
+			);
+			return {
+				stopReason: msg.stopReason,
+				errorMessage: msg.errorMessage ?? null,
+			};
+		},
 		shellReservedCommandNames: () => shellReservedCommandNames(),
 		modelRegistryShim,
 		getProviders: () => modelRegistryShim.getProviders(),

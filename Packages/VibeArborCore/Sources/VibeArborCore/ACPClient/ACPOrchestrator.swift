@@ -951,9 +951,9 @@ public final class ACPOrchestrator {
                             status: "denied"
                         )
                     } else {
-                        if action.toolKind == .webFetch {
+                        if action.toolKind == .webFetch || action.toolKind == .webSearch {
                             permissionPolicy.recordApproval(
-                                for: .webFetch,
+                                for: action.toolKind,
                                 response: response,
                                 worktreeRoot: worktreeRoot,
                                 host: action.host ?? ACPPermissionPolicy.extractHost(fromCommandLine: action.commandLine)
@@ -1235,6 +1235,8 @@ extension ACPOrchestrator {
         let parsedURLHost = rawURL.flatMap { URL(string: $0)?.host }.flatMap(ACPPermissionPolicy.normalizeHost)
         let host: String? = if kind == .webFetch {
             parsedURLHost
+        } else if kind == .webSearch {
+            WebSearchService.scopedPolicyHost(fromArguments: args)
         } else {
             parsedURLHost ?? (args["host"] as? String).flatMap(ACPPermissionPolicy.normalizeHost)
         }

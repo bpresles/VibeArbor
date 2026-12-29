@@ -865,14 +865,19 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 		"completeSimple must route through HostBridge streamFn during session runtime",
 	);
 
-	// Verify TOOL_SPECS.execute applies capToolOutput (24_000 for bash & web_fetch, 48_000 for read)
+	// Verify TOOL_SPECS.execute applies capToolOutput (24_000 for bash, web_fetch & web_search, 48_000 for read)
 	{
 		const bashTool = runtime.agent!.state.tools.find((t: any) => t.name === "bash")!;
 		const readTool = runtime.agent!.state.tools.find((t: any) => t.name === "read")!;
 		const webFetchTool = runtime.agent!.state.tools.find((t: any) => t.name === "web_fetch")!;
+		const webSearchTool = runtime.agent!.state.tools.find((t: any) => t.name === "web_search")!;
 		assert.ok(webFetchTool, "Expected web_fetch tool in agent tools");
 		assert.deepEqual(webFetchTool.parameters?.required, ["url"]);
 		assert.deepEqual(webFetchTool.parameters?.properties?.format?.enum, ["markdown", "text", "raw"]);
+		assert.ok(webSearchTool, "Expected web_search tool in agent tools");
+		assert.deepEqual(webSearchTool.parameters?.required, ["query"]);
+		assert.deepEqual(webSearchTool.parameters?.properties?.provider?.enum, ["brave", "tavily", "exa"]);
+		assert.equal(webSearchTool.parameters?.properties?.maxResults?.type, "number");
 		const origCallHostTool = runtime.bridge.callHostTool.bind(runtime.bridge);
 		const hugeOutput = "B".repeat(200_000);
 		(runtime.bridge as any).callHostTool = async () => ({
@@ -893,6 +898,15 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 			const webFetchText = (webFetchRes.content[0] as { text: string }).text;
 			assert.ok(webFetchText.length < 24_000, `Expected web_fetch tool output < 24000, got ${webFetchText.length}`);
 			assert.ok(webFetchText.includes("output truncated by VibeArbor safety cap"));
+
+			const webSearchRes = await webSearchTool.execute("tc-cap-websearch", {
+				query: "swift concurrency",
+				maxResults: 5,
+				provider: "brave",
+			});
+			const webSearchText = (webSearchRes.content[0] as { text: string }).text;
+			assert.ok(webSearchText.length < 24_000, `Expected web_search tool output < 24000, got ${webSearchText.length}`);
+			assert.ok(webSearchText.includes("output truncated by VibeArbor safety cap"));
 
 			const readRes = await readTool.execute("tc-cap-read", { path: "big.txt" });
 			const readText = (readRes.content[0] as { text: string }).text;

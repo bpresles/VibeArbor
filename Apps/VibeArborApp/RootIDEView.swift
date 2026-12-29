@@ -120,6 +120,8 @@ struct RootIDEView: View {
     @State private var shellBridge: (any ShellRuntimeBridge)?
     @State private var entitlementExpiryTask: Task<Void, Never>?
     @State private var llmProviders: [LLMProviderConfig] = []
+    @State private var webSearchStore: WebSearchConfigStore
+    @State private var webSearchService: WebSearchService
     @State private var selectedProviderID: UUID?
     @State private var activeModelID: String?
     @State private var pendingOmpSyncedProviderID: UUID?
@@ -135,6 +137,7 @@ struct RootIDEView: View {
         let keychain = SecurityKeychainStore()
         let policy = ACPPermissionPolicy(appGroupContainer: container)
         let providerStore = LLMProviderStore(keychain: keychain, appGroupContainer: container)
+        let searchStore = WebSearchConfigStore(keychain: keychain, appGroupContainer: container)
         let pagesRoot = container.layoutURLs().internalRoot
             .appendingPathComponent("pages", isDirectory: true)
 
@@ -143,6 +146,8 @@ struct RootIDEView: View {
         self.sshKeyManager = SSHKeyManager(keychain: keychain, appGroupContainer: container)
         self.forgeAccountStore = ForgeAccountStore(keychain: keychain, appGroupContainer: container)
         self.llmProviderStore = providerStore
+        self._webSearchStore = State(initialValue: searchStore)
+        self._webSearchService = State(initialValue: WebSearchService(configStore: searchStore))
         self.permissionPolicy = policy
         self.localPageStore = LocalPageStore(pagesRoot: pagesRoot)
         self.telemetryStore = telemetryStore
@@ -263,6 +268,7 @@ struct RootIDEView: View {
                 || launchArgs.contains("--auto-m6-smoke")
                 || launchArgs.contains("--auto-m7-smoke")
                 || launchArgs.contains("--auto-m8-smoke")
+                || launchArgs.contains("--auto-m9-smoke")
             if !isAutomatedSmoke && !launchArgs.contains("--debug-force-readonly") && entitlementGate.isReadOnly {
                 entitlementGate.setDebugOverrideStatus(.lifetimeUnlocked)
             }
@@ -282,6 +288,7 @@ struct RootIDEView: View {
             await runAutoM6SmokeIfRequested()
             await runAutoM7SmokeIfRequested()
             await runAutoM8SmokeIfRequested()
+            await runAutoM9SmokeIfRequested()
             if launchArgs.contains("--debug-open-omp-tui") {
                 selectedSection = .agent
                 acpOrchestrator.mode = .terminalTUI
@@ -744,6 +751,7 @@ struct RootIDEView: View {
                 sshKeyManager: sshKeyManager,
                 forgeAccountStore: forgeAccountStore,
                 llmProviderStore: llmProviderStore,
+                webSearchStore: webSearchStore,
                 githubClient: githubClient,
                 gitlabClient: gitlabClient,
                 llmClient: llmClient,
@@ -1590,6 +1598,11 @@ struct RootIDEView: View {
         #if os(iOS)
         ompHost.llmClient = llmClient
         ompHost.providerResolver = { providerID in
+            #if DEBUG
+            if providerID == "m9-smoke-probe" {
+                return nil
+            }
+            #endif
             let targetUUID = UUID(uuidString: providerID)
             let matched = targetUUID.flatMap { id in
                 llmProviders.first(where: { $0.id == id })
@@ -1641,6 +1654,8 @@ struct RootIDEView: View {
             gitWorkerHost,
             bunWorkerHost,
             webFetchService,
+            webSearchStore,
+            webSearchService,
             networkAuditLog,
             entitlementGate,
             permissionPolicy,
@@ -1672,11 +1687,11 @@ struct RootIDEView: View {
                 name: toolName,
                 argumentsJSON: normalizedArgsJSON
             )
-            let action = Self.actionDescriptor(from: call)
+            let action = Self.actionDescriptor(from: call, webSearchStore: webSearchStore)
             let curlTargets = action.toolKind == .runShell
                 ? ACPPermissionPolicy.extractCurlTargets(from: action.commandLine)
                 : []
-            let networkTargetHost: String? = if action.toolKind == .webFetch {
+            let networkTargetHost: String? = if action.toolKind == .webFetch || action.toolKind == .webSearch {
                 action.host ?? ACPPermissionPolicy.extractHost(fromCommandLine: action.commandLine)
             } else if action.toolKind == .runShell {
                 ACPPermissionPolicy.extractCurlHost(from: action.commandLine)
@@ -1723,9 +1738,9 @@ struct RootIDEView: View {
                     },
                     onDecision: { response in
                         if response == .approveForWorktree {
-                            if action.toolKind == .webFetch {
+                            if action.toolKind == .webFetch || action.toolKind == .webSearch {
                                 permissionPolicy.recordApproval(
-                                    for: .webFetch,
+                                    for: action.toolKind,
                                     response: .approveForWorktree,
                                     worktreeRoot: worktreeRoot,
                                     host: networkTargetHost
@@ -1780,6 +1795,7 @@ struct RootIDEView: View {
                     entitlementGate: entitlementGate,
                     rtkFilter: activeRTKFilter,
                     webFetchService: webFetchService,
+                    webSearchService: webSearchService,
                     networkAuditLog: networkAuditLog,
                     permissionPolicy: permissionPolicy
                 )
@@ -2111,7 +2127,7 @@ struct RootIDEView: View {
         #endif
 
         // Wire live out-of-process tools onto the existing @State ACPOrchestrator and attach OmpWebKitHost.
-        acpOrchestrator.setToolExecutor { [agentWorkerHost, gitWorkerHost, bunWorkerHost, webFetchService, networkAuditLog, permissionPolicy, entitlementGate, activeRTKFilter] toolCall, worktreeRoot in
+        acpOrchestrator.setToolExecutor { [agentWorkerHost, gitWorkerHost, bunWorkerHost, webFetchService, webSearchService, networkAuditLog, permissionPolicy, entitlementGate, activeRTKFilter] toolCall, worktreeRoot in
             try await Self.executeACPTool(
                 toolCall: toolCall,
                 worktreeRoot: worktreeRoot,
@@ -2122,6 +2138,7 @@ struct RootIDEView: View {
                 entitlementGate: entitlementGate,
                 rtkFilter: activeRTKFilter,
                 webFetchService: webFetchService,
+                webSearchService: webSearchService,
                 networkAuditLog: networkAuditLog,
                 permissionPolicy: permissionPolicy
             )
@@ -2520,6 +2537,21 @@ struct RootIDEView: View {
             )
             return
         }
+        if action.toolKind == .webSearch {
+            let providerName = fallbackHost?
+                .replacingOccurrences(of: "web-search:", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? "brave"
+            let provider = WebSearchProviderKind(rawValue: providerName) ?? .brave
+            auditLog.record(
+                tool: "web_search",
+                method: provider == .brave ? "GET" : "POST",
+                url: provider.endpointURL.absoluteString,
+                host: provider.endpointURL.host,
+                decision: .denied,
+                errorSummary: reason
+            )
+            return
+        }
         if !curlTargets.isEmpty {
             for target in curlTargets {
                 auditLog.record(
@@ -2549,7 +2581,10 @@ struct RootIDEView: View {
         }
     }
 
-    private nonisolated static func actionDescriptor(from toolCall: LLMToolCall) -> ACPActionDescriptor {
+    nonisolated static func actionDescriptor(
+        from toolCall: LLMToolCall,
+        webSearchStore: WebSearchConfigStore? = nil
+    ) -> ACPActionDescriptor {
         let kind = resolveToolKind(from: toolCall.name)
         let args = (try? JSONSerialization.jsonObject(with: Data(toolCall.argumentsJSON.utf8)) as? [String: Any]) ?? [:]
         let targetPath = (args["path"] as? String)
@@ -2562,6 +2597,8 @@ struct RootIDEView: View {
         let parsedURLHost = rawURL.flatMap { URL(string: $0)?.host }.flatMap(ACPPermissionPolicy.normalizeHost)
         let host: String? = if kind == .webFetch {
             parsedURLHost
+        } else if kind == .webSearch {
+            WebSearchService.scopedPolicyHost(fromArguments: args, store: webSearchStore)
         } else {
             parsedURLHost ?? (args["host"] as? String).flatMap(ACPPermissionPolicy.normalizeHost)
         }
@@ -2825,6 +2862,7 @@ struct RootIDEView: View {
         entitlementGate: EntitlementGate,
         rtkFilter: (any RTKOutputFiltering)? = nil,
         webFetchService: WebFetchService = WebFetchService(),
+        webSearchService: WebSearchService = WebSearchService(),
         networkAuditLog: NetworkAuditLog? = nil,
         permissionPolicy: ACPPermissionPolicy? = nil
     ) async throws -> ACPToolExecutionOutput {
@@ -3196,6 +3234,71 @@ struct RootIDEView: View {
                 return ACPToolExecutionOutput(
                     toolKind: .webFetch,
                     title: "Fetch \(hostLabel)",
+                    outputSummary: error.localizedDescription,
+                    diffPatch: nil,
+                    status: "failed"
+                )
+            }
+
+        case .webSearch:
+            let query = (args["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !query.isEmpty else {
+                return ACPToolExecutionOutput(
+                    toolKind: .webSearch,
+                    title: "web_search",
+                    outputSummary: "Missing required 'query' string for web_search.",
+                    diffPatch: nil,
+                    status: "failed"
+                )
+            }
+            let maxResults = (args["maxResults"] as? Int)
+                ?? (args["max_results"] as? Int)
+                ?? (args["maxResults"] as? Double).map(Int.init)
+                ?? WebSearchService.defaultMaxResults
+            let rawProvider = (args["provider"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let requestedProvider = rawProvider.flatMap(WebSearchProviderKind.init(rawValue:))
+            if let rawProvider, !rawProvider.isEmpty, requestedProvider == nil {
+                return ACPToolExecutionOutput(
+                    toolKind: .webSearch,
+                    title: "web_search",
+                    outputSummary: "Unsupported web_search provider '\(rawProvider)'. Supported providers: brave, tavily, exa.",
+                    diffPatch: nil,
+                    status: "failed"
+                )
+            }
+            do {
+                let response = try await webSearchService.search(
+                    query: query,
+                    maxResults: maxResults,
+                    provider: requestedProvider,
+                    auditLog: networkAuditLog
+                )
+                let markdown = WebSearchService.formatMarkdown(
+                    response,
+                    maxChars: RTKToolLimits.defaultMaxChars
+                )
+                let filtered = Self.filterToolOutput(
+                    markdown,
+                    commandLabel: "web_search \(response.provider.rawValue)",
+                    toolName: toolCall.name,
+                    toolKind: .webSearch,
+                    rtkFilter: rtkFilter
+                )
+                let capped = RTKToolLimits.truncatePreservingFormatting(
+                    filtered,
+                    maxChars: RTKToolLimits.defaultMaxChars
+                )
+                return ACPToolExecutionOutput(
+                    toolKind: .webSearch,
+                    title: "Web Search (\(response.provider.displayName))",
+                    outputSummary: capped,
+                    diffPatch: nil,
+                    status: "completed"
+                )
+            } catch {
+                return ACPToolExecutionOutput(
+                    toolKind: .webSearch,
+                    title: "Web Search",
                     outputSummary: error.localizedDescription,
                     diffPatch: nil,
                     status: "failed"
@@ -5397,6 +5500,44 @@ struct RootIDEView: View {
             }
         )
         await M8SmokeRunner.runIfRequested(context: context)
+        #endif
+    }
+
+    // MARK: - M9 Automated Simulator Smoke Hook
+
+    private func runAutoM9SmokeIfRequested() async {
+        #if os(iOS)
+        let context = M9SmokeContext(
+            appGroupContainer: appGroupContainer,
+            entitlementGate: entitlementGate,
+            ompHost: ompHost,
+            rtkFilter: rtkFilter,
+            webFetchService: webFetchService,
+            webSearchStore: webSearchStore,
+            webSearchService: webSearchService,
+            networkAuditLog: networkAuditLog,
+            executeExternalCommand: { argv, cwd in
+                guard let router = externalCommandRouter else {
+                    return (1, "", "External command router is not initialized.\n")
+                }
+                return await router.executeExternalCommand(argv: argv, cwd: cwd, stdin: nil)
+            },
+            evalShellCommand: { command in
+                guard let bridge = shellBridge else {
+                    return ShellExecutionResult(
+                        exitCode: 1,
+                        stdout: "",
+                        stderr: "Shell bridge is not initialized.\n",
+                        updatedCwd: ""
+                    )
+                }
+                return await bridge.eval(command)
+            },
+            setActiveSmokeStatus: { status in
+                activeSmokeStatus = status
+            }
+        )
+        await M9SmokeRunner.runIfRequested(context: context)
         #endif
     }
 
