@@ -95,6 +95,9 @@ public enum SettingsCategory: String, CaseIterable, Identifiable, Hashable, Send
                 "brave", "tavily", "exa", "rtk", "compression", "tokens", "statusline",
                 "thinking", "cost", "budget", "mcp", "http", "sse", "permission",
                 "network", "audit", "roles",
+                "agents", "skills", "prompts", "agents.md", "claude.md",
+                "overrides", "context", "profile", "export", "import",
+                "zip", "preset", "rules",
             ]
         case .runtimeAndNetwork:
             return [
@@ -151,6 +154,7 @@ public struct SettingsView: View {
     private let llmProviderStore: LLMProviderStore
     private let webSearchStore: WebSearchConfigStore
     private let mcpServerStore: MCPServerStore
+    private let ompConfigStore: OmpConfigurationStore
     private let githubClient: GitHubForgeClient
     private let gitlabClient: GitLabForgeClient
     private let llmClient: UnifiedLLMClient
@@ -172,6 +176,8 @@ public struct SettingsView: View {
     private let onCredentialsChanged: @Sendable () -> Void
     private let onMCPServersChanged: @Sendable () -> Void
     private let onRTKChanged: @Sendable () -> Void
+    private let onOmpConfigChanged: @Sendable () -> Void
+    private let onOmpAppearanceChanged: (@Sendable () -> Void)?
     private let onDismiss: @MainActor () -> Void
 
     @State private var fallbackPreferencesStore = AppPreferencesStore()
@@ -190,6 +196,7 @@ public struct SettingsView: View {
         llmProviderStore: LLMProviderStore = LLMProviderStore(),
         webSearchStore: WebSearchConfigStore = WebSearchConfigStore(),
         mcpServerStore: MCPServerStore = MCPServerStore(),
+        ompConfigStore: OmpConfigurationStore = OmpConfigurationStore(),
         githubClient: GitHubForgeClient = GitHubForgeClient(),
         gitlabClient: GitLabForgeClient = GitLabForgeClient(),
         llmClient: UnifiedLLMClient = UnifiedLLMClient(),
@@ -211,6 +218,8 @@ public struct SettingsView: View {
         onCredentialsChanged: @escaping @Sendable () -> Void = {},
         onMCPServersChanged: @escaping @Sendable () -> Void = {},
         onRTKChanged: @escaping @Sendable () -> Void = {},
+        onOmpConfigChanged: @escaping @Sendable () -> Void = {},
+        onOmpAppearanceChanged: (@Sendable () -> Void)? = nil,
         onDismiss: @escaping @MainActor () -> Void = {}
     ) {
         self._selectedCategory = State(initialValue: initialCategory)
@@ -221,6 +230,7 @@ public struct SettingsView: View {
         self.llmProviderStore = llmProviderStore
         self.webSearchStore = webSearchStore
         self.mcpServerStore = mcpServerStore
+        self.ompConfigStore = ompConfigStore
         self.githubClient = githubClient
         self.gitlabClient = gitlabClient
         self.llmClient = llmClient
@@ -242,6 +252,8 @@ public struct SettingsView: View {
         self.onCredentialsChanged = onCredentialsChanged
         self.onMCPServersChanged = onMCPServersChanged
         self.onRTKChanged = onRTKChanged
+        self.onOmpConfigChanged = onOmpConfigChanged
+        self.onOmpAppearanceChanged = onOmpAppearanceChanged
         self.onDismiss = onDismiss
     }
 
@@ -404,10 +416,12 @@ public struct SettingsView: View {
                         modelCatalogService: modelCatalogService,
                         webSearchStore: webSearchStore,
                         mcpServerStore: mcpServerStore,
+                        ompConfigStore: ompConfigStore,
                         rtkFilter: rtkFilter,
                         permissionPolicy: permissionPolicy,
                         networkAuditLog: networkAuditLog,
                         activeWorktreePath: activeWorktreePath,
+                        isReadOnly: isReadOnly,
                         onCredentialsChanged: {
                             onCredentialsChanged()
                             Task { @MainActor in
@@ -415,7 +429,9 @@ public struct SettingsView: View {
                             }
                         },
                         onMCPServersChanged: onMCPServersChanged,
-                        onRTKChanged: onRTKChanged
+                        onRTKChanged: onRTKChanged,
+                        onOmpConfigChanged: onOmpConfigChanged,
+                        onOmpAppearanceChanged: onOmpAppearanceChanged
                     )
                 case .runtimeAndNetwork:
                     RuntimeNetworkSettingsSectionView(

@@ -12,13 +12,22 @@ public struct OhMyPiSettingsSectionView: View {
     private let modelCatalogService: ProviderModelCatalogService
     private let webSearchStore: WebSearchConfigStore
     private let mcpServerStore: MCPServerStore
+    private let ompConfigStore: OmpConfigurationStore
     private let rtkFilter: any RTKOutputFiltering
     private let permissionPolicy: ACPPermissionPolicy
     private let networkAuditLog: NetworkAuditLog
     private let activeWorktreePath: String
+    private let isReadOnly: Bool
+    private enum LimitField: Hashable {
+        case weekly
+        case monthly
+    }
+
     private let onCredentialsChanged: @Sendable () -> Void
     private let onMCPServersChanged: @Sendable () -> Void
     private let onRTKChanged: @Sendable () -> Void
+    private let onOmpConfigChanged: @Sendable () -> Void
+    private let onOmpAppearanceChanged: (@Sendable () -> Void)?
 
     @State private var providers: [LLMProviderConfig] = []
     @State private var webSearchConfigs: [WebSearchProviderConfig] = []
@@ -29,6 +38,12 @@ public struct OhMyPiSettingsSectionView: View {
     @State private var rtkEnabled = true
     @State private var rtkStats: RTKStatsSnapshot?
     @State private var mcpServers: [MCPServerRecord] = []
+
+    @State private var ompSnapshot = OmpConfigurationSnapshot()
+    @State private var appearance = OmpTUIAppearanceConfig()
+    @State private var weeklyLimitText = ""
+    @State private var monthlyLimitText = ""
+    @FocusState private var focusedLimitField: LimitField?
 
     @State private var approvedHosts: [String] = []
     @State private var deniedHosts: [String] = []
@@ -45,13 +60,17 @@ public struct OhMyPiSettingsSectionView: View {
         modelCatalogService: ProviderModelCatalogService = ProviderModelCatalogService(),
         webSearchStore: WebSearchConfigStore = WebSearchConfigStore(),
         mcpServerStore: MCPServerStore = MCPServerStore(),
+        ompConfigStore: OmpConfigurationStore = OmpConfigurationStore(),
         rtkFilter: any RTKOutputFiltering = FallbackRTKOutputFilter(),
         permissionPolicy: ACPPermissionPolicy = ACPPermissionPolicy(),
         networkAuditLog: NetworkAuditLog = NetworkAuditLog(),
         activeWorktreePath: String = "",
+        isReadOnly: Bool = false,
         onCredentialsChanged: @escaping @Sendable () -> Void = {},
         onMCPServersChanged: @escaping @Sendable () -> Void = {},
-        onRTKChanged: @escaping @Sendable () -> Void = {}
+        onRTKChanged: @escaping @Sendable () -> Void = {},
+        onOmpConfigChanged: @escaping @Sendable () -> Void = {},
+        onOmpAppearanceChanged: (@Sendable () -> Void)? = nil
     ) {
         self.preferencesStore = preferencesStore
         self.llmProviderStore = llmProviderStore
@@ -59,13 +78,17 @@ public struct OhMyPiSettingsSectionView: View {
         self.modelCatalogService = modelCatalogService
         self.webSearchStore = webSearchStore
         self.mcpServerStore = mcpServerStore
+        self.ompConfigStore = ompConfigStore
         self.rtkFilter = rtkFilter
         self.permissionPolicy = permissionPolicy
         self.networkAuditLog = networkAuditLog
         self.activeWorktreePath = activeWorktreePath
+        self.isReadOnly = isReadOnly
         self.onCredentialsChanged = onCredentialsChanged
         self.onMCPServersChanged = onMCPServersChanged
         self.onRTKChanged = onRTKChanged
+        self.onOmpConfigChanged = onOmpConfigChanged
+        self.onOmpAppearanceChanged = onOmpAppearanceChanged
     }
 
     public var body: some View {
@@ -85,12 +108,12 @@ public struct OhMyPiSettingsSectionView: View {
             }
 
             aiProvidersSection
+            customizationSection
             webSearchSection
             rtkSection
             tuiAndStatuslineSection
             mcpServersSection
             permissionsAndAuditSection
-            agentsAndRolesSection
         }
         .navigationTitle("Oh My Pi (AI Agent)")
         .task {
@@ -287,14 +310,147 @@ public struct OhMyPiSettingsSectionView: View {
 
     private var tuiAndStatuslineSection: some View {
         Section {
-            Toggle("Enable Oh My Pi Statusline", isOn: $preferencesStore.ompStatuslineEnabled)
-            Toggle("Show Thinking Blocks", isOn: $preferencesStore.ompShowThinkingBlocks)
+            Picker(
+                "Statusline Preset",
+                selection: Binding(
+                    get: { appearance.statuslinePreset },
+                    set: { newPreset in
+                        appearance.statuslinePreset = newPreset
+                        preferencesStore.ompStatuslineEnabled = (newPreset != .hidden)
+                        persistAppearanceAndNotify()
+                    }
+                )
+            ) {
+                ForEach(OmpStatuslinePreset.allCases) { preset in
+                    Text(preset.displayName).tag(preset)
+                }
+            }
+
+            Text(appearance.statuslinePreset.shortDescription)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if appearance.statuslinePreset == .pastelOpenRouter {
+                HStack(spacing: 8) {
+                    Text("Weekly Limit (USD)")
+                    Spacer()
+                    TextField("Auto (OpenRouter key)", text: $weeklyLimitText)
+                        .multilineTextAlignment(.trailing)
+                        .frame(maxWidth: 180)
+                        .textFieldStyle(.roundedBorder)
+                        .focused($focusedLimitField, equals: .weekly)
+                        #if os(iOS)
+                        .keyboardType(.decimalPad)
+                        #endif
+                        .onSubmit {
+                            commitValidOpenRouterLimits()
+                        }
+                }
+                if !weeklyLimitValidation.valid {
+                    Text("Weekly limit must be a positive number (or empty to use live OpenRouter key limits).")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
+                HStack(spacing: 8) {
+                    Text("Monthly Limit (USD)")
+                    Spacer()
+                    TextField("Auto (OpenRouter key)", text: $monthlyLimitText)
+                        .multilineTextAlignment(.trailing)
+                        .frame(maxWidth: 180)
+                        .textFieldStyle(.roundedBorder)
+                        .focused($focusedLimitField, equals: .monthly)
+                        #if os(iOS)
+                        .keyboardType(.decimalPad)
+                        #endif
+                        .onSubmit {
+                            commitValidOpenRouterLimits()
+                        }
+                }
+                if !monthlyLimitValidation.valid {
+                    Text("Monthly limit must be a positive number (or empty to use live OpenRouter key limits).")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
+                Button {
+                    focusedLimitField = nil
+                    commitValidOpenRouterLimits()
+                } label: {
+                    Label("Apply OpenRouter Limits", systemImage: "checkmark.circle")
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .disabled(!hasPendingValidLimitChanges)
+                .onChange(of: focusedLimitField) { oldField, newField in
+                    if oldField != nil, oldField != newField {
+                        commitValidOpenRouterLimits()
+                    }
+                }
+            }
+
+            Picker(
+                "Symbol Preset",
+                selection: Binding(
+                    get: { appearance.symbolPreset },
+                    set: { newPreset in
+                        appearance.symbolPreset = newPreset
+                        persistAppearanceAndNotify()
+                    }
+                )
+            ) {
+                ForEach(OmpSymbolPreset.allCases) { preset in
+                    Text(preset.displayName).tag(preset)
+                }
+            }
+
+            Picker(
+                "Dark Theme",
+                selection: Binding(
+                    get: { appearance.darkTheme },
+                    set: { newTheme in
+                        appearance.darkTheme = newTheme
+                        persistAppearanceAndNotify()
+                    }
+                )
+            ) {
+                Text("Titanium").tag("titanium")
+                Text("Dark").tag("dark")
+            }
+
+            Picker(
+                "Light Theme",
+                selection: Binding(
+                    get: { appearance.lightTheme },
+                    set: { newTheme in
+                        appearance.lightTheme = newTheme
+                        persistAppearanceAndNotify()
+                    }
+                )
+            ) {
+                Text("Light").tag("light")
+            }
+
+            Toggle(
+                "Show Thinking Blocks",
+                isOn: Binding(
+                    get: { preferencesStore.ompShowThinkingBlocks },
+                    set: { show in
+                        preferencesStore.ompShowThinkingBlocks = show
+                        appearance.hideThinkingBlock = !show
+                        persistAppearanceAndNotify()
+                    }
+                )
+            )
 
             Stepper(
                 value: Binding(
                     get: { preferencesStore.ompSessionWarnCostUSD },
                     set: { newValue in
-                        preferencesStore.ompSessionWarnCostUSD = min(newValue, preferencesStore.ompSessionMaxCostUSD)
+                        let clamped = min(newValue, preferencesStore.ompSessionMaxCostUSD)
+                        preferencesStore.ompSessionWarnCostUSD = clamped
+                        appearance.sessionWarnCostUSD = clamped > 0 ? clamped : nil
+                        persistAppearanceAndNotify()
                     }
                 ),
                 in: 0.0...max(0.0, preferencesStore.ompSessionMaxCostUSD),
@@ -303,29 +459,50 @@ public struct OhMyPiSettingsSectionView: View {
                 HStack {
                     Text("Session Warn Cost")
                     Spacer()
-                    Text(preferencesStore.ompSessionWarnCostUSD, format: .currency(code: "USD"))
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    if preferencesStore.ompSessionWarnCostUSD <= 0 {
+                        Text("$0 (Unlimited)")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(preferencesStore.ompSessionWarnCostUSD, format: .currency(code: "USD"))
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 
             Stepper(
-                value: $preferencesStore.ompSessionMaxCostUSD,
+                value: Binding(
+                    get: { preferencesStore.ompSessionMaxCostUSD },
+                    set: { newValue in
+                        preferencesStore.ompSessionMaxCostUSD = newValue
+                        let warn = preferencesStore.ompSessionWarnCostUSD
+                        appearance.sessionMaxCostUSD = newValue > 0 ? newValue : nil
+                        appearance.sessionWarnCostUSD = warn > 0 ? warn : nil
+                        persistAppearanceAndNotify()
+                    }
+                ),
                 in: AppSettingsSnapshot.sessionCostRange,
                 step: 1.0
             ) {
                 HStack {
                     Text("Session Max Cost")
                     Spacer()
-                    Text(preferencesStore.ompSessionMaxCostUSD, format: .currency(code: "USD"))
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    if preferencesStore.ompSessionMaxCostUSD <= 0 {
+                        Text("$0 (Unlimited)")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(preferencesStore.ompSessionMaxCostUSD, format: .currency(code: "USD"))
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         } header: {
             Text("TUI, Statusline & Cost Guardrails")
         } footer: {
-            Text("Warn cost is automatically kept less than or equal to Max cost ($0–$1,000). Statusline, thinking block, and cost-limit preferences are saved now and will be applied dynamically to the TUI runtime with M11 profiles & roles.")
+            Text("Cost caps of $0 mean unlimited (no cap). Leave OpenRouter Weekly/Monthly limits empty to use live OpenRouter API key limits only. Changes apply live to the Oh My Pi TUI runtime.")
         }
     }
 
@@ -418,6 +595,28 @@ public struct OhMyPiSettingsSectionView: View {
             }
 
             NavigationLink {
+                OmpApprovalRulesView(
+                    ompConfigStore: ompConfigStore,
+                    onChanged: {
+                        onOmpConfigChanged()
+                        Task { @MainActor in
+                            reloadData()
+                        }
+                    }
+                )
+            } label: {
+                HStack {
+                    Label("Fine-Grained Approval Rules", systemImage: "checklist")
+                    Spacer()
+                    let enabledRuleCount = ompSnapshot.approvalRules.filter(\.enabled).count
+                    Text("\(enabledRuleCount) enabled")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .frame(minHeight: 44)
+            }
+
+            NavigationLink {
                 NetworkAuditLogView(networkAuditLog: networkAuditLog) {
                     auditEntryCount = networkAuditLog.count
                 }
@@ -429,35 +628,135 @@ public struct OhMyPiSettingsSectionView: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
+                .frame(minHeight: 44)
             }
         } header: {
             Text("Permissions & Outbound Network Audit")
         }
     }
 
-    // MARK: - Agents & Roles (M11)
+    // MARK: - Customization (Agents, Roles & Templates)
 
-    private var agentsAndRolesSection: some View {
+    private var customizationSection: some View {
         Section {
-            Label {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Agents & Roles (Coming in M11)")
-                        .font(.subheadline.weight(.semibold))
-                    Text("Custom `agents/*.md` definitions, specialized agent roles, and `contextWindow` auto-discovery will appear here in M11.")
-                        .font(.caption)
+            NavigationLink {
+                OmpModelRolesView(
+                    ompConfigStore: ompConfigStore,
+                    llmProviderStore: llmProviderStore,
+                    modelCatalogService: modelCatalogService,
+                    onChanged: {
+                        onOmpConfigChanged()
+                        Task { @MainActor in
+                            reloadData()
+                        }
+                    }
+                )
+            } label: {
+                HStack {
+                    Label("Model Roles & Metadata Overrides", systemImage: "slider.horizontal.3")
+                    Spacer()
+                    Text("\(ompSnapshot.modelRoles.count) roles · \(ompSnapshot.modelOverrides.count) overrides")
+                        .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
-            } icon: {
-                Image(systemName: "person.3.sequence")
-                    .foregroundStyle(.purple)
+                .frame(minHeight: 44)
             }
-            .padding(.vertical, 2)
+
+            NavigationLink {
+                OmpAgentsEditorView(
+                    ompConfigStore: ompConfigStore,
+                    llmProviderStore: llmProviderStore,
+                    modelCatalogService: modelCatalogService,
+                    onChanged: {
+                        onOmpConfigChanged()
+                        Task { @MainActor in
+                            reloadData()
+                        }
+                    }
+                )
+            } label: {
+                HStack {
+                    Label("Custom Agents (agents/*.md)", systemImage: "person.3.sequence")
+                    Spacer()
+                    Text("\(ompSnapshot.agents.count)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .frame(minHeight: 44)
+            }
+
+            NavigationLink {
+                OmpSkillsPromptsView(
+                    ompConfigStore: ompConfigStore,
+                    onChanged: {
+                        onOmpConfigChanged()
+                        Task { @MainActor in
+                            reloadData()
+                        }
+                    }
+                )
+            } label: {
+                HStack {
+                    Label("Skills & Prompt Templates", systemImage: "sparkles.rectangle.stack")
+                    Spacer()
+                    Text("\(ompSnapshot.skills.count + ompSnapshot.prompts.count)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .frame(minHeight: 44)
+            }
+
+            NavigationLink {
+                WorkspaceAgentsDocView(
+                    activeWorktreePath: activeWorktreePath,
+                    isReadOnly: isReadOnly,
+                    onChanged: onOmpConfigChanged
+                )
+            } label: {
+                Label("Repository AGENTS.md / CLAUDE.md", systemImage: "doc.text")
+                    .frame(minHeight: 44)
+            }
+
+            NavigationLink {
+                OmpProfileTransferView(
+                    ompConfigStore: ompConfigStore,
+                    isReadOnly: isReadOnly,
+                    onChanged: {
+                        Task { @MainActor in
+                            syncPreferencesFromImportedProfile()
+                            onOmpConfigChanged()
+                            reloadData()
+                        }
+                    }
+                )
+            } label: {
+                Label("Profile Backup & Transfer (Mac ↔ iPad)", systemImage: "arrow.up.arrow.down.circle")
+                    .frame(minHeight: 44)
+            }
         } header: {
-            Text("Agents & Roles")
+            Text("Customization (Agents, Roles & Templates)")
+        } footer: {
+            Text("Stored in <ompConfigRoot>/agent/ without API keys and synchronized live with Oh My Pi.")
         }
     }
 
     // MARK: - Data & Actions
+
+    private var weeklyLimitValidation: (valid: Bool, value: Double?) {
+        Self.parseOptionalPositiveLimit(weeklyLimitText)
+    }
+
+    private var monthlyLimitValidation: (valid: Bool, value: Double?) {
+        Self.parseOptionalPositiveLimit(monthlyLimitText)
+    }
+
+    private var hasPendingValidLimitChanges: Bool {
+        let weeklyChanged = weeklyLimitValidation.valid
+            && appearance.openRouterWeeklyLimitUSD != weeklyLimitValidation.value
+        let monthlyChanged = monthlyLimitValidation.valid
+            && appearance.openRouterMonthlyLimitUSD != monthlyLimitValidation.value
+        return weeklyChanged || monthlyChanged
+    }
 
     private func reloadData() {
         do {
@@ -465,6 +764,14 @@ public struct OhMyPiSettingsSectionView: View {
             webSearchConfigs = try webSearchStore.listProviders()
             preferredWebSearchProvider = try webSearchStore.preferredProvider()
             mcpServers = try mcpServerStore.listServers()
+            ompSnapshot = try ompConfigStore.loadSnapshot()
+            var loadedAppearance = ompSnapshot.appearance
+            if !preferencesStore.ompStatuslineEnabled {
+                loadedAppearance.statuslinePreset = .hidden
+            }
+            appearance = loadedAppearance
+            weeklyLimitText = loadedAppearance.openRouterWeeklyLimitUSD.map { Self.formatLimit($0) } ?? ""
+            monthlyLimitText = loadedAppearance.openRouterMonthlyLimitUSD.map { Self.formatLimit($0) } ?? ""
             errorBanner = nil
         } catch {
             errorBanner = error.localizedDescription
@@ -473,6 +780,65 @@ public struct OhMyPiSettingsSectionView: View {
         rtkStats = rtkFilter.stats()
         reloadApprovals()
         auditEntryCount = networkAuditLog.count
+    }
+
+    private func syncPreferencesFromImportedProfile() {
+        guard let importedAppearance = try? ompConfigStore.loadSnapshot().appearance else {
+            return
+        }
+        preferencesStore.ompStatuslineEnabled = (importedAppearance.statuslinePreset != .hidden)
+        preferencesStore.ompShowThinkingBlocks = !importedAppearance.hideThinkingBlock
+        let maxCost = max(0, importedAppearance.sessionMaxCostUSD ?? 0)
+        let warnCost = max(0, importedAppearance.sessionWarnCostUSD ?? 0)
+        preferencesStore.ompSessionMaxCostUSD = maxCost
+        preferencesStore.ompSessionWarnCostUSD = maxCost > 0 ? min(warnCost, maxCost) : warnCost
+    }
+
+    private func persistAppearanceAndNotify() {
+        errorBanner = nil
+        do {
+            try ompConfigStore.saveAppearance(appearance)
+            (onOmpAppearanceChanged ?? onOmpConfigChanged)()
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    private func commitValidOpenRouterLimits() {
+        let weeklyCheck = weeklyLimitValidation
+        let monthlyCheck = monthlyLimitValidation
+        var didChange = false
+
+        if weeklyCheck.valid, appearance.openRouterWeeklyLimitUSD != weeklyCheck.value {
+            appearance.openRouterWeeklyLimitUSD = weeklyCheck.value
+            didChange = true
+        }
+        if monthlyCheck.valid, appearance.openRouterMonthlyLimitUSD != monthlyCheck.value {
+            appearance.openRouterMonthlyLimitUSD = monthlyCheck.value
+            didChange = true
+        }
+
+        if didChange {
+            persistAppearanceAndNotify()
+        }
+    }
+
+    private static func parseOptionalPositiveLimit(_ raw: String) -> (valid: Bool, value: Double?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return (true, nil)
+        }
+        guard let value = Double(trimmed), value.isFinite, value > 0 else {
+            return (false, nil)
+        }
+        return (true, value)
+    }
+
+    private static func formatLimit(_ value: Double) -> String {
+        if value.rounded() == value {
+            return String(Int(value))
+        }
+        return String(format: "%.2f", value)
     }
 
     private func reloadApprovals() {

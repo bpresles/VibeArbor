@@ -203,9 +203,9 @@ public struct OnboardingPaywallView: View {
         let badge: String? = {
             if descriptor.productID == .yearly {
                 if let savingsPercent {
-                    return "Save \(savingsPercent)% · 14-day free trial"
+                    return "Save \(savingsPercent)%"
                 }
-                return "Best Value · 14-day free trial"
+                return "Best Value"
             }
             return descriptor.badge
         }()
@@ -241,6 +241,8 @@ public struct OnboardingPaywallView: View {
                         if let badge {
                             Text(badge)
                                 .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 2)
                                 .background(

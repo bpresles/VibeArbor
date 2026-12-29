@@ -51,6 +51,7 @@ struct RootIDEView: View {
     private let llmProviderStore: LLMProviderStore
     private let providerModelCatalogService: ProviderModelCatalogService
     private let mcpServerStore: MCPServerStore
+    private let ompConfigStore: OmpConfigurationStore
     private let runtimeMaintenanceService: RuntimeMaintenanceService
     private let llmClient = UnifiedLLMClient()
     private let webFetchService = WebFetchService()
@@ -93,7 +94,7 @@ struct RootIDEView: View {
     @State private var acpOrchestrator: ACPOrchestrator
     @State private var wasiHost = WASIHost()
     #if os(iOS)
-    @State private var ompHost = OmpWebKitHost()
+    @State private var ompHost: OmpWebKitHost
     #endif
     @State private var tuiRoutingSink = OmpTUIRoutingSink()
     @State private var shellSessionManager = ShellSessionManager()
@@ -130,6 +131,7 @@ struct RootIDEView: View {
     @State private var suppressNextProviderChangeReset: Bool = false
     @State private var modelCatalogRefreshTask: Task<Void, Never>?
     @State private var modelCatalogRefreshGeneration: Int = 0
+    @State private var ompConfigSyncGeneration: UInt64 = 0
     @State private var isShowingPaywallSheet: Bool = false
     @State private var isShowingCommandPalette: Bool = false
     @State private var isShowingSettingsSheet: Bool = false
@@ -167,6 +169,13 @@ struct RootIDEView: View {
             metadataFileURL: layoutURLs.db.appendingPathComponent("mcp-servers.json", isDirectory: false),
             ompConfigRoot: ompConfigRoot
         )
+        #if os(iOS)
+        let host = OmpWebKitHost()
+        self._ompHost = State(initialValue: host)
+        self.ompConfigStore = OmpConfigurationStore(ompConfigRoot: host.vfsBridge.ompConfigRoot)
+        #else
+        self.ompConfigStore = OmpConfigurationStore(ompConfigRoot: ompConfigRoot)
+        #endif
         self.runtimeMaintenanceService = RuntimeMaintenanceService(appGroupContainer: container)
         self._webSearchStore = State(initialValue: searchStore)
         self._webSearchService = State(initialValue: WebSearchService(configStore: searchStore))
@@ -221,7 +230,37 @@ struct RootIDEView: View {
         self._focusedPaneID = State(initialValue: initialPane.id)
     }
 
+    private struct OmpTUIAppearanceSyncKey: Equatable {
+        let statuslineEnabled: Bool
+        let showThinkingBlocks: Bool
+        let warnCostUSD: Double
+        let maxCostUSD: Double
+    }
+
+    private var ompTUIAppearanceSyncKey: OmpTUIAppearanceSyncKey {
+        OmpTUIAppearanceSyncKey(
+            statuslineEnabled: preferencesStore.ompStatuslineEnabled,
+            showThinkingBlocks: preferencesStore.ompShowThinkingBlocks,
+            warnCostUSD: preferencesStore.ompSessionWarnCostUSD,
+            maxCostUSD: preferencesStore.ompSessionMaxCostUSD
+        )
+    }
+
     var body: some View {
+        applyOmpPreferenceObserver(to: rootSplitViewWithLifecycle)
+    }
+
+    @ViewBuilder
+    private func applyOmpPreferenceObserver<Content: View>(to content: Content) -> some View {
+        content
+            .onChange(of: ompTUIAppearanceSyncKey) { _, _ in
+                Task {
+                    await syncOmpConfigurationToRuntime(reloadDiscovery: false, rehydrateVFS: false)
+                }
+            }
+    }
+
+    private var rootSplitViewWithLifecycle: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebarContent
         } detail: {
@@ -252,6 +291,7 @@ struct RootIDEView: View {
             guard ready else { return }
             Task {
                 await syncOmpProviders()
+                await syncOmpConfigurationToRuntime(reloadDiscovery: false, rehydrateVFS: false)
                 let root = currentOmpWorktreeRoot()
                 if let snap = await ompHost.vcsSnapshotCache.refresh(worktreeRoot: root) {
                     await ompHost.pushVcsSnapshot(snap)
@@ -305,6 +345,9 @@ struct RootIDEView: View {
             multiSceneSyncCoordinator.startObserving()
             _ = await fileProviderSyncNotifier.registerDomainIfNeeded()
             reloadLLMProviders()
+            if let rules = try? ompConfigStore.loadApprovalRules() {
+                permissionPolicy.setCustomRules(rules)
+            }
             await bootstrapWorkspaceShell()
             await refreshOrchestrationState()
             #if DEBUG
@@ -318,10 +361,16 @@ struct RootIDEView: View {
             await runAutoM8SmokeIfRequested()
             await runAutoM9SmokeIfRequested()
             await runAutoM10SmokeIfRequested()
+            await runAutoM11SmokeIfRequested()
             if launchArgs.contains("--debug-open-omp-tui") {
                 selectedSection = .agent
                 acpOrchestrator.mode = .terminalTUI
             }
+            #if os(iOS)
+            if launchArgs.contains("--debug-open-paywall") {
+                isShowingPaywallSheet = true
+            }
+            #endif
             if launchArgs.contains("--debug-open-settings") {
                 if let categoryArg = launchArgs.first(where: { $0.hasPrefix("--debug-settings-category=") }) {
                     let raw = String(categoryArg.dropFirst("--debug-settings-category=".count))
@@ -464,6 +513,7 @@ struct RootIDEView: View {
                 llmProviderStore: llmProviderStore,
                 webSearchStore: webSearchStore,
                 mcpServerStore: mcpServerStore,
+                ompConfigStore: ompConfigStore,
                 githubClient: githubClient,
                 gitlabClient: gitlabClient,
                 llmClient: llmClient,
@@ -514,6 +564,16 @@ struct RootIDEView: View {
                     #endif
                 },
                 onRTKChanged: {},
+                onOmpConfigChanged: {
+                    Task { @MainActor in
+                        await syncOmpConfigurationToRuntime(reloadDiscovery: true, rehydrateVFS: true)
+                    }
+                },
+                onOmpAppearanceChanged: {
+                    Task { @MainActor in
+                        await syncOmpConfigurationToRuntime(reloadDiscovery: false, rehydrateVFS: false)
+                    }
+                },
                 onDismiss: {
                     isShowingSettingsSheet = false
                 }
@@ -1551,6 +1611,25 @@ struct RootIDEView: View {
         )
     }
 
+    private func syncOmpConfigurationToRuntime(reloadDiscovery: Bool, rehydrateVFS: Bool) async {
+        ompConfigSyncGeneration &+= 1
+        let generation = ompConfigSyncGeneration
+        if let rules = try? ompConfigStore.loadApprovalRules() {
+            permissionPolicy.setCustomRules(rules)
+        }
+        #if os(iOS)
+        if rehydrateVFS {
+            await ompHost.rehydrateWorkspace(worktreeRoot: currentOmpWorktreeRoot())
+            guard generation == ompConfigSyncGeneration else { return }
+        }
+        let payload = ompConfigStore.buildJSConfigSyncPayload(
+            appPreferences: preferencesStore.snapshot(),
+            reloadDiscovery: reloadDiscovery
+        )
+        await ompHost.syncOmpConfiguration(payload, reloadDiscovery: reloadDiscovery)
+        #endif
+    }
+
     private func refreshStaleModelCatalogsIfNeeded() {
         #if DEBUG
         if Self.isAutomatedSmokeLaunch {
@@ -2165,6 +2244,12 @@ struct RootIDEView: View {
         ompHost.canMutateWorktreeProvider = { [entitlementGate] in
             entitlementGate.canMutate && entitlementGate.canExecute
         }
+        ompHost.ompConfigProvider = {
+            self.ompConfigStore.buildJSConfigSyncPayload(
+                appPreferences: self.preferencesStore.snapshot(),
+                reloadDiscovery: false
+            )
+        }
         ompHost.vfsBridge.onFilesMutated = { [bunWorkerHost] paths in
             Task { @MainActor in
                 guard bunWorkerHost.boundServerPort != nil else { return }
@@ -2528,6 +2613,7 @@ struct RootIDEView: View {
         }
         if ompHost.isReady {
             await syncOmpProviders()
+            await syncOmpConfigurationToRuntime(reloadDiscovery: false, rehydrateVFS: false)
         }
         if let initialSnapshot = await ompHost.vcsSnapshotCache.refresh(worktreeRoot: currentOmpWorktreeRoot()) {
             await ompHost.pushVcsSnapshot(initialSnapshot)
@@ -5938,6 +6024,33 @@ struct RootIDEView: View {
         #endif
     }
 
+    // MARK: - M11 Automated Simulator Smoke Hook
+
+    private func runAutoM11SmokeIfRequested() async {
+        #if os(iOS)
+        let context = M11SmokeContext(
+            appGroupContainer: appGroupContainer,
+            entitlementGate: entitlementGate,
+            preferencesStore: preferencesStore,
+            ompConfigStore: ompConfigStore,
+            ompHost: ompHost,
+            getSelectedWorkspacePath: {
+                selectedWorkspacePath
+            },
+            restoreProviders: {
+                await syncOmpProviders()
+            },
+            restoreOmpConfig: {
+                await syncOmpConfigurationToRuntime(reloadDiscovery: true, rehydrateVFS: true)
+            },
+            setActiveSmokeStatus: { status in
+                activeSmokeStatus = status
+            }
+        )
+        await M11SmokeRunner.runIfRequested(context: context)
+        #endif
+    }
+
     private nonisolated static var isAutomatedSmokeLaunch: Bool {
         let launchArgs = ProcessInfo.processInfo.arguments
         return launchArgs.contains("--auto-m1-smoke")
@@ -5950,6 +6063,7 @@ struct RootIDEView: View {
             || launchArgs.contains("--auto-m8-smoke")
             || launchArgs.contains("--auto-m9-smoke")
             || launchArgs.contains("--auto-m10-smoke")
+            || launchArgs.contains("--auto-m11-smoke")
     }
 
     private enum SmokeFailure: LocalizedError {
