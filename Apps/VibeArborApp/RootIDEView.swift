@@ -154,6 +154,7 @@ struct RootIDEView: View {
     @State private var exportedArchiveItem: ExportedArchiveItem?
     @State private var alertMessage: String?
     @State private var pendingTerminalLinkURL: URL?
+    @State private var changesRefreshToken: Int = 0
     @State private var activeSmokeStatus: String?
 
     init(
@@ -1236,6 +1237,7 @@ struct RootIDEView: View {
                 }
             },
             onWorkspaceFilesMutated: { paths in
+                changesRefreshToken &+= 1
                 await fileProviderSyncNotifier.scheduleWorkingSetSignal()
                 if hostBunRuntime.boundServerPort != nil {
                     Task {
@@ -1261,6 +1263,7 @@ struct RootIDEView: View {
                     throw ReadOnlyMutationError.blocked(Self.readOnlyMutationMessage)
                 }
                 try content.write(toFile: filePath, atomically: true, encoding: .utf8)
+                changesRefreshToken &+= 1
                 await fileProviderSyncNotifier.scheduleWorkingSetSignal()
                 if hostBunRuntime.boundServerPort != nil {
                     Task {
@@ -1299,28 +1302,41 @@ struct RootIDEView: View {
             isReadOnly: entitlementGate.isReadOnly,
             defaultBaseBranch: "main",
             workspacePath: selectedWorkspacePath,
-            onRefresh: {
+            refreshTrigger: changesRefreshToken,
+            onRefresh: { [nativeGit] in
                 let (repoPath, isContainerRoot) = await MainActor.run {
                     (self.selectedWorkspacePath, self.isContainerRootWorkspacePath(self.selectedWorkspacePath))
                 }
                 guard !isContainerRoot else {
                     return (nil, [], Self.noRepositorySelectedMessage)
                 }
-                switch nativeGit.status(repoPath: repoPath) {
-                case let .success(status):
-                    switch nativeGit.diff(repoPath: repoPath) {
-                    case let .success(diffs):
-                        return (status, diffs, nil)
-                    case let .failure(diffError):
-                        return (status, [], diffError.localizedDescription)
+                return await Task.detached(priority: .userInitiated) {
+                    switch nativeGit.status(repoPath: repoPath) {
+                    case let .success(status):
+                        switch nativeGit.diff(repoPath: repoPath) {
+                        case let .success(diffs):
+                            let merged = GitUntrackedDiffBuilder.mergeUntrackedDiffs(
+                                status: status,
+                                existingDiffs: diffs,
+                                repoPath: repoPath
+                            )
+                            return (status, merged, nil)
+                        case let .failure(diffError):
+                            let merged = GitUntrackedDiffBuilder.mergeUntrackedDiffs(
+                                status: status,
+                                existingDiffs: [],
+                                repoPath: repoPath
+                            )
+                            return (status, merged, diffError.localizedDescription)
+                        }
+                    case let .failure(statusError):
+                        let lower = statusError.localizedDescription.lowercased()
+                        if lower.contains("could not find repository") || lower.contains("not a git repository") {
+                            return (nil, [], Self.noRepositorySelectedMessage)
+                        }
+                        return (nil, [], statusError.localizedDescription)
                     }
-                case let .failure(statusError):
-                    let lower = statusError.localizedDescription.lowercased()
-                    if lower.contains("could not find repository") || lower.contains("not a git repository") {
-                        return (nil, [], Self.noRepositorySelectedMessage)
-                    }
-                    return (nil, [], statusError.localizedDescription)
-                }
+                }.value
             },
             onStageAll: {
                 let allowed = await MainActor.run { self.entitlementGate.canMutate }
@@ -2391,6 +2407,7 @@ struct RootIDEView: View {
         }
         ompHost.vfsBridge.onFilesMutated = { [hostBunRuntime, bunWorkerHost] paths in
             Task { @MainActor in
+                changesRefreshToken &+= 1
                 if hostBunRuntime.boundServerPort != nil {
                     _ = await hostBunRuntime.notifyFilesChanged(paths: paths)
                 }

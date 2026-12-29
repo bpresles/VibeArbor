@@ -8,6 +8,7 @@ public struct ChangesPaneView: View {
     private let isReadOnly: Bool
     private let defaultBaseBranch: String
     private let workspacePath: String
+    private let refreshTrigger: Int
     private let onRefresh: @Sendable () async -> (GitRepoStatus?, [GitDiffEntry], String?)
     private let onStageAll: @Sendable () async -> String?
     private let onCommit: @Sendable (_ message: String) async -> String?
@@ -35,6 +36,7 @@ public struct ChangesPaneView: View {
         isReadOnly: Bool = false,
         defaultBaseBranch: String = "main",
         workspacePath: String = "",
+        refreshTrigger: Int = 0,
         onRefresh: @escaping @Sendable () async -> (GitRepoStatus?, [GitDiffEntry], String?),
         onStageAll: @escaping @Sendable () async -> String?,
         onCommit: @escaping @Sendable (_ message: String) async -> String?,
@@ -44,6 +46,7 @@ public struct ChangesPaneView: View {
         self.isReadOnly = isReadOnly
         self.defaultBaseBranch = defaultBaseBranch
         self.workspacePath = workspacePath
+        self.refreshTrigger = refreshTrigger
         self.onRefresh = onRefresh
         self.onStageAll = onStageAll
         self.onCommit = onCommit
@@ -111,6 +114,9 @@ public struct ChangesPaneView: View {
             await performRefresh()
         }
         .onChange(of: workspacePath) { _, _ in
+            Task { await performRefresh() }
+        }
+        .onChange(of: refreshTrigger) { _, _ in
             Task { await performRefresh() }
         }
         .sheet(isPresented: $showCreatePRSheet) {
@@ -675,7 +681,13 @@ private struct DiffLineStyle {
                 isBold: true
             )
         }
-        if line.hasPrefix("+++") || line.hasPrefix("---") || line.hasPrefix("diff ") || line.hasPrefix("index ") {
+        if line.hasPrefix("+++")
+            || line.hasPrefix("---")
+            || line.hasPrefix("diff ")
+            || line.hasPrefix("index ")
+            || line.hasPrefix("new file mode ")
+            || line.hasPrefix("deleted file mode ")
+        {
             return DiffLineStyle(
                 foregroundColor: .secondary,
                 backgroundColor: Color(.tertiarySystemBackground).opacity(0.5),
