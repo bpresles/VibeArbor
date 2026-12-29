@@ -8,6 +8,10 @@ import Security
 import LocalAuthentication
 #endif
 
+#if canImport(OSLog)
+import OSLog
+#endif
+
 /// Storage abstraction for device-local secrets (private SSH keys, OAuth tokens, PATs).
 public protocol KeychainStoring: Sendable {
     func setData(_ data: Data, forTag tag: String, requireBiometrics: Bool) throws
@@ -16,6 +20,8 @@ public protocol KeychainStoring: Sendable {
     func deleteData(forTag tag: String) throws
     func listTags(prefix: String) throws -> [String]
     func hasData(forTag tag: String) throws -> Bool
+    func unlockBiometricTags(_ tags: [String], reason: String) async -> Int
+    func lockBiometricSession()
 }
 
 public extension KeychainStoring {
@@ -285,6 +291,10 @@ public final class KeychainSessionCache: @unchecked Sendable {
 public final class SecurityKeychainStore: KeychainStoring, @unchecked Sendable {
     public static let defaultService = "app.vibearbor.ios.vault"
 
+    #if canImport(OSLog)
+    private static let biometricLogger = Logger(subsystem: "app.vibearbor.ios", category: "keychain-biometrics")
+    #endif
+
     private final class SharedSessionCacheRegistry: @unchecked Sendable {
         private let lock = NSLock()
         private var cachesByService: [String: KeychainSessionCache] = [:]
@@ -399,10 +409,13 @@ public final class SecurityKeychainStore: KeychainStoring, @unchecked Sendable {
                     let context = contextBox.context
                     var policyError: NSError?
                     guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &policyError) else {
+                        #if canImport(OSLog)
+                        let code = policyError?.code ?? -1
+                        Self.biometricLogger.error("Biometric policy unavailable (code=\(code, privacy: .public))")
+                        #endif
                         return false
                     }
                     context.localizedReason = reason
-                    context.touchIDAuthenticationAllowableReuseDuration = 60
                     do {
                         let ok = try await context.evaluatePolicy(
                             .deviceOwnerAuthenticationWithBiometrics,
@@ -413,17 +426,30 @@ public final class SecurityKeychainStore: KeychainStoring, @unchecked Sendable {
                         }
                         return ok
                     } catch {
+                        #if canImport(OSLog)
+                        let code = (error as NSError).code
+                        Self.biometricLogger.error("Biometric evaluation failed (code=\(code, privacy: .public))")
+                        #endif
                         return false
                     }
                 }.value
             },
             readAuthenticated: { [weak self] tag in
                 guard let self else { return nil }
-                return try? self.copyData(
-                    forTag: tag,
-                    allowInteraction: false,
-                    authenticatedContext: contextBox.context
-                )
+                do {
+                    return try self.copyData(
+                        forTag: tag,
+                        allowInteraction: false,
+                        authenticatedContext: contextBox.context
+                    )
+                } catch KeychainStoreError.unhandledStatus(let status) {
+                    #if canImport(OSLog)
+                    Self.biometricLogger.error("Authenticated Keychain read failed (OSStatus=\(status, privacy: .public))")
+                    #endif
+                    return nil
+                } catch {
+                    return nil
+                }
             }
         )
         #else

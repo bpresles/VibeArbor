@@ -142,7 +142,7 @@ struct RootIDEView: View {
     @State private var lastSyncedFromOmpKey: OmpTUIAppearanceSyncKey?
     @State private var biometricUnlockTask: Task<Int, Never>?
     @State private var biometricUnlockID: UUID?
-    @State private var didLockBiometricsInBackground: Bool = false
+    @State private var needsBiometricUnlockOnActive: Bool = false
     @State private var isShowingPaywallSheet: Bool = false
     @State private var isShowingCommandPalette: Bool = false
     @State private var isShowingSettingsSheet: Bool = false
@@ -355,6 +355,13 @@ struct RootIDEView: View {
         }
         .task {
             backgroundRunGuardian.keepAwakeDuringAgentRuns = preferencesStore.keepAwakeDuringAgentRuns
+            reloadLLMProviders()
+            if scenePhase == .active {
+                needsBiometricUnlockOnActive = false
+                _ = triggerSinglePromptBiometricUnlockIfNeeded()
+            } else {
+                needsBiometricUnlockOnActive = true
+            }
             entitlementGate.startTransactionListener()
             await entitlementGate.refreshAll()
             #if DEBUG
@@ -367,8 +374,6 @@ struct RootIDEView: View {
             scheduleEntitlementExpiryRefresh()
             multiSceneSyncCoordinator.startObserving()
             _ = await fileProviderSyncNotifier.registerDomainIfNeeded()
-            reloadLLMProviders()
-            _ = triggerSinglePromptBiometricUnlockIfNeeded()
             if (try? ompConfigStore.loadRawConfigFiles()["config.yml"]) != nil {
                 syncPreferencesFromOmpConfigStore()
             }
@@ -430,7 +435,7 @@ struct RootIDEView: View {
                 biometricUnlockTask?.cancel()
                 biometricUnlockTask = nil
                 biometricUnlockID = nil
-                didLockBiometricsInBackground = true
+                needsBiometricUnlockOnActive = true
                 keychainStore.lockBiometricSession()
                 hostBunRuntime.setDevServerWatcherPaused(true)
                 bunWorkerHost.setDevServerWatcherPaused(true)
@@ -466,8 +471,8 @@ struct RootIDEView: View {
                 hostBunRuntime.setDevServerWatcherPaused(false)
                 bunWorkerHost.setDevServerWatcherPaused(false)
                 backgroundRunGuardian.handleSceneDidBecomeActive()
-                if didLockBiometricsInBackground {
-                    didLockBiometricsInBackground = false
+                if needsBiometricUnlockOnActive {
+                    needsBiometricUnlockOnActive = false
                     _ = triggerSinglePromptBiometricUnlockIfNeeded()
                 }
                 Task {
@@ -492,7 +497,7 @@ struct RootIDEView: View {
             biometricUnlockTask?.cancel()
             biometricUnlockTask = nil
             biometricUnlockID = nil
-            didLockBiometricsInBackground = true
+            needsBiometricUnlockOnActive = true
             keychainStore.lockBiometricSession()
         }
         #endif

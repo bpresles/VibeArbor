@@ -365,9 +365,59 @@ struct M12BiometricSessionTests {
         }
 
         #expect(storeA2.sessionCacheForTesting.cachedData(forTag: "api.key") == Data("secret-a".utf8))
-        storeA1.lockBiometricSession()
+        let existentialA1: any KeychainStoring = storeA1
+        existentialA1.lockBiometricSession()
         #expect(storeA2.sessionCacheForTesting.cachedData(forTag: "api.key") == nil)
         #expect(storeB.sessionCacheForTesting.cachedData(forTag: "api.key") == Data("secret-b".utf8))
+    }
+
+    @Test("KeychainStoring existential dynamically dispatches unlockBiometricTags and lockBiometricSession")
+    func existentialDynamicDispatchForBiometricMethods() async {
+        final class BiometricDispatchSpy: KeychainStoring, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _unlockCalls = 0
+            private var _lockCalls = 0
+            private var _lastTags: [String] = []
+            private var _lastReason: String = ""
+
+            var unlockCalls: Int { lock.withLock { _unlockCalls } }
+            var lockCalls: Int { lock.withLock { _lockCalls } }
+            var lastTags: [String] { lock.withLock { _lastTags } }
+            var lastReason: String { lock.withLock { _lastReason } }
+
+            func setData(_ data: Data, forTag tag: String, requireBiometrics: Bool) throws {}
+            func getData(forTag tag: String) throws -> Data? { nil }
+            func getDataNonInteractive(forTag tag: String) throws -> Data? { nil }
+            func deleteData(forTag tag: String) throws {}
+            func listTags(prefix: String) throws -> [String] { [] }
+            func hasData(forTag tag: String) throws -> Bool { false }
+
+            func unlockBiometricTags(_ tags: [String], reason: String) async -> Int {
+                lock.withLock {
+                    _unlockCalls += 1
+                    _lastTags = tags
+                    _lastReason = reason
+                }
+                return tags.count
+            }
+
+            func lockBiometricSession() {
+                lock.withLock {
+                    _lockCalls += 1
+                }
+            }
+        }
+
+        let spy = BiometricDispatchSpy()
+        let existential: any KeychainStoring = spy
+        let unlocked = await existential.unlockBiometricTags(["tag.1", "tag.2"], reason: "Unlock keys")
+        existential.lockBiometricSession()
+
+        #expect(unlocked == 2)
+        #expect(spy.unlockCalls == 1)
+        #expect(spy.lastTags == ["tag.1", "tag.2"])
+        #expect(spy.lastReason == "Unlock keys")
+        #expect(spy.lockCalls == 1)
     }
 
     #if canImport(Security)
