@@ -1046,6 +1046,7 @@ export class OmpAgentRuntime {
 					void this.session.setModel(selected as unknown as Model).catch(() => {});
 				}
 				this.#pastelStatusline?.refresh();
+				this.#pastelStatusline?.retryLimitIfErrored();
 			}),
 			this.sessionManager.onSessionNameChanged(() => {
 				const sid = this.sessionManager?.getSessionId() ?? null;

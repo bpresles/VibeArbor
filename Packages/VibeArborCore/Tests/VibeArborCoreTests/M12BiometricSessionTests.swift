@@ -386,4 +386,92 @@ struct M12BiometricSessionTests {
         #expect(SecurityKeychainStore.shouldTreatAsNonInteractiveMiss(status: errSecParam) == false)
     }
     #endif
+
+    @Test("performBatchBiometricUnlock skips prompts when unlocked, uses 1 prompt for N locked tags, and respects lockAll/cancel")
+    func batchBiometricUnlockBehavior() async {
+        // 1. Zero locked tags -> zero biometric prompts
+        do {
+            let cache = KeychainSessionCache(ttl: 900)
+            let evalCount = AtomicCounter()
+            _ = try? cache.getOrLoad(forTag: "cached.tag") { Data("cached".utf8) }
+            let count = await SecurityKeychainStore.performBatchBiometricUnlock(
+                tags: ["cached.tag", "plain.tag", "missing.tag", ""],
+                cache: cache,
+                hasTag: { $0 != "missing.tag" },
+                readNonInteractive: { $0 == "plain.tag" ? Data("plain".utf8) : nil },
+                evaluateBiometrics: {
+                    evalCount.increment()
+                    return true
+                },
+                readAuthenticated: { _ in nil }
+            )
+            #expect(count == 0)
+            #expect(evalCount.get() == 0)
+        }
+
+        // 2. Three locked tags (+ duplicates, non-bio, cached) -> exactly 1 evaluation unlocks all 3
+        do {
+            let cache = KeychainSessionCache(ttl: 900)
+            let evalCount = AtomicCounter()
+            _ = try? cache.getOrLoad(forTag: "already.cached") { Data("ok".utf8) }
+            let locked = Set(["bio.1", "bio.2", "bio.3"])
+            let count = await SecurityKeychainStore.performBatchBiometricUnlock(
+                tags: ["bio.1", "bio.2", "bio.1", "plain.tag", "already.cached", "bio.3"],
+                cache: cache,
+                hasTag: { _ in true },
+                readNonInteractive: { $0 == "plain.tag" ? Data("plain".utf8) : nil },
+                evaluateBiometrics: {
+                    evalCount.increment()
+                    return true
+                },
+                readAuthenticated: { tag in
+                    locked.contains(tag) ? Data("secret-\(tag)".utf8) : nil
+                }
+            )
+            #expect(count == 3)
+            #expect(evalCount.get() == 1)
+            #expect(cache.cachedData(forTag: "bio.1") == Data("secret-bio.1".utf8))
+            #expect(cache.cachedData(forTag: "bio.2") == Data("secret-bio.2".utf8))
+            #expect(cache.cachedData(forTag: "bio.3") == Data("secret-bio.3".utf8))
+        }
+
+        // 3. Cancelled biometric prompt -> 0 tags cached
+        do {
+            let cache = KeychainSessionCache(ttl: 900)
+            let readAuthCount = AtomicCounter()
+            let count = await SecurityKeychainStore.performBatchBiometricUnlock(
+                tags: ["bio.1", "bio.2"],
+                cache: cache,
+                hasTag: { _ in true },
+                readNonInteractive: { _ in nil },
+                evaluateBiometrics: { false },
+                readAuthenticated: { _ in
+                    readAuthCount.increment()
+                    return Data("secret".utf8)
+                }
+            )
+            #expect(count == 0)
+            #expect(readAuthCount.get() == 0)
+            #expect(cache.cachedData(forTag: "bio.1") == nil)
+        }
+
+        // 4. lockAll() called while biometric prompt is in-flight -> 0 stale secrets cached
+        do {
+            let cache = KeychainSessionCache(ttl: 900)
+            let count = await SecurityKeychainStore.performBatchBiometricUnlock(
+                tags: ["bio.1", "bio.2"],
+                cache: cache,
+                hasTag: { _ in true },
+                readNonInteractive: { _ in nil },
+                evaluateBiometrics: {
+                    cache.lockAll()
+                    return true
+                },
+                readAuthenticated: { tag in Data("stale-\(tag)".utf8) }
+            )
+            #expect(count == 0)
+            #expect(cache.cachedData(forTag: "bio.1") == nil)
+            #expect(cache.cachedData(forTag: "bio.2") == nil)
+        }
+    }
 }

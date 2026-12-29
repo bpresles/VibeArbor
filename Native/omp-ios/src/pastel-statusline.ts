@@ -699,6 +699,15 @@ export class PastelStatuslineController {
 		void this.#fetchAgentsCount(AGENTS_AFTER_TURN_MS);
 	}
 
+	retryLimitIfErrored(): void {
+		if (this.#disposed || !hasOpenRouterKey()) return;
+		if (this.#limitState.status !== "error") return;
+		this.#limitState = { status: "loading" };
+		this.#lastLimitFetch = 0;
+		this.refresh(true);
+		void this.#fetchLimit(0);
+	}
+
 	recordStreamUsage(ev: StreamUsageEvent): void {
 		if (this.#disposed) return;
 		const u = ev.usage;

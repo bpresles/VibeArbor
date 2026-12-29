@@ -28,6 +28,10 @@ public extension KeychainStoring {
         return try listTags(prefix: tag).contains(tag)
     }
 
+    func unlockBiometricTags(_ tags: [String], reason: String) async -> Int {
+        0
+    }
+
     func lockBiometricSession() {}
 }
 
@@ -212,6 +216,39 @@ public final class KeychainSessionCache: @unchecked Sendable {
         stateLock.unlock()
     }
 
+    public func currentGenerationSnapshot(forTags tags: [String]) -> (global: UInt64, perTag: [String: UInt64]) {
+        stateLock.withLock {
+            var perTag: [String: UInt64] = [:]
+            for tag in tags {
+                perTag[tag] = tagGenerations[tag] ?? 0
+            }
+            return (generation, perTag)
+        }
+    }
+
+    @discardableResult
+    public func storeIfUnchanged(
+        _ data: Data,
+        forTag tag: String,
+        expectedGlobalGeneration: UInt64,
+        expectedTagGeneration: UInt64
+    ) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard generation == expectedGlobalGeneration,
+              (tagGenerations[tag] ?? 0) == expectedTagGeneration
+        else {
+            var discarded = data
+            zeroAndClear(&discarded)
+            return false
+        }
+        if var previous = entries.removeValue(forKey: tag) {
+            zeroAndClear(&previous.data)
+        }
+        entries[tag] = (data: data, unlockedAt: nowProvider())
+        return true
+    }
+
     private func cachedDataUnlocked(forTag tag: String, now: Date) -> Data? {
         guard var entry = entries[tag] else {
             return nil
@@ -288,6 +325,110 @@ public final class SecurityKeychainStore: KeychainStoring, @unchecked Sendable {
 
     public func lockBiometricSession() {
         sessionCache.lockAll()
+    }
+
+    static func performBatchBiometricUnlock(
+        tags: [String],
+        cache: KeychainSessionCache,
+        hasTag: @Sendable (String) -> Bool,
+        readNonInteractive: @Sendable (String) -> Data?,
+        evaluateBiometrics: @Sendable () async -> Bool,
+        readAuthenticated: @Sendable (String) -> Data?
+    ) async -> Int {
+        var seen = Set<String>()
+        var lockedTags: [String] = []
+        for tag in tags where !tag.isEmpty && seen.insert(tag).inserted {
+            if cache.cachedData(forTag: tag) != nil {
+                continue
+            }
+            guard hasTag(tag) else {
+                continue
+            }
+            if readNonInteractive(tag) == nil {
+                lockedTags.append(tag)
+            }
+        }
+        guard !lockedTags.isEmpty else {
+            return 0
+        }
+
+        let genSnap = cache.currentGenerationSnapshot(forTags: lockedTags)
+        guard await evaluateBiometrics(), !Task.isCancelled else {
+            return 0
+        }
+
+        var unlockedCount = 0
+        for tag in lockedTags {
+            if Task.isCancelled { break }
+            guard let data = readAuthenticated(tag) else {
+                continue
+            }
+            if cache.storeIfUnchanged(
+                data,
+                forTag: tag,
+                expectedGlobalGeneration: genSnap.global,
+                expectedTagGeneration: genSnap.perTag[tag] ?? 0
+            ) {
+                unlockedCount += 1
+            }
+        }
+        return unlockedCount
+    }
+
+    public func unlockBiometricTags(_ tags: [String], reason: String) async -> Int {
+        #if canImport(Security) && canImport(LocalAuthentication)
+        guard !tags.isEmpty else { return 0 }
+        final class ContextBox: @unchecked Sendable {
+            let context = LAContext()
+        }
+        let contextBox = ContextBox()
+        let cache = self.sessionCache
+        return await Self.performBatchBiometricUnlock(
+            tags: tags,
+            cache: cache,
+            hasTag: { [weak self] tag in
+                guard let self else { return false }
+                return (try? self.hasData(forTag: tag)) ?? false
+            },
+            readNonInteractive: { [weak self] tag in
+                guard let self else { return nil }
+                return try? self.copyData(forTag: tag, allowInteraction: false)
+            },
+            evaluateBiometrics: {
+                await Task.detached(priority: .userInitiated) {
+                    let context = contextBox.context
+                    var policyError: NSError?
+                    guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &policyError) else {
+                        return false
+                    }
+                    context.localizedReason = reason
+                    context.touchIDAuthenticationAllowableReuseDuration = 60
+                    do {
+                        let ok = try await context.evaluatePolicy(
+                            .deviceOwnerAuthenticationWithBiometrics,
+                            localizedReason: reason
+                        )
+                        if ok {
+                            context.interactionNotAllowed = true
+                        }
+                        return ok
+                    } catch {
+                        return false
+                    }
+                }.value
+            },
+            readAuthenticated: { [weak self] tag in
+                guard let self else { return nil }
+                return try? self.copyData(
+                    forTag: tag,
+                    allowInteraction: false,
+                    authenticatedContext: contextBox.context
+                )
+            }
+        )
+        #else
+        return 0
+        #endif
     }
 
     #if canImport(Security)
@@ -402,7 +543,11 @@ public final class SecurityKeychainStore: KeychainStoring, @unchecked Sendable {
         return try copyData(forTag: tag, allowInteraction: false)
     }
 
-    private func copyData(forTag tag: String, allowInteraction: Bool) throws -> Data? {
+    private func copyData(
+        forTag tag: String,
+        allowInteraction: Bool,
+        authenticatedContext: AnyObject? = nil
+    ) throws -> Data? {
         guard !tag.isEmpty else {
             throw KeychainStoreError.invalidTag
         }
@@ -417,7 +562,9 @@ public final class SecurityKeychainStore: KeychainStoring, @unchecked Sendable {
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
         #if canImport(LocalAuthentication)
-        if !allowInteraction {
+        if let authCtx = authenticatedContext as? LAContext {
+            query[kSecUseAuthenticationContext as String] = authCtx
+        } else if !allowInteraction {
             let context = LAContext()
             context.interactionNotAllowed = true
             query[kSecUseAuthenticationContext as String] = context

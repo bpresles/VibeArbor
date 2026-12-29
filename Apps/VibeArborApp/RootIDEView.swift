@@ -140,6 +140,9 @@ struct RootIDEView: View {
     @State private var modelCatalogRefreshGeneration: Int = 0
     @State private var ompConfigSyncGeneration: UInt64 = 0
     @State private var lastSyncedFromOmpKey: OmpTUIAppearanceSyncKey?
+    @State private var biometricUnlockTask: Task<Int, Never>?
+    @State private var biometricUnlockID: UUID?
+    @State private var didLockBiometricsInBackground: Bool = false
     @State private var isShowingPaywallSheet: Bool = false
     @State private var isShowingCommandPalette: Bool = false
     @State private var isShowingSettingsSheet: Bool = false
@@ -365,6 +368,7 @@ struct RootIDEView: View {
             multiSceneSyncCoordinator.startObserving()
             _ = await fileProviderSyncNotifier.registerDomainIfNeeded()
             reloadLLMProviders()
+            _ = triggerSinglePromptBiometricUnlockIfNeeded()
             if (try? ompConfigStore.loadRawConfigFiles()["config.yml"]) != nil {
                 syncPreferencesFromOmpConfigStore()
             }
@@ -423,6 +427,10 @@ struct RootIDEView: View {
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
             case .background:
+                biometricUnlockTask?.cancel()
+                biometricUnlockTask = nil
+                biometricUnlockID = nil
+                didLockBiometricsInBackground = true
                 keychainStore.lockBiometricSession()
                 hostBunRuntime.setDevServerWatcherPaused(true)
                 bunWorkerHost.setDevServerWatcherPaused(true)
@@ -458,6 +466,10 @@ struct RootIDEView: View {
                 hostBunRuntime.setDevServerWatcherPaused(false)
                 bunWorkerHost.setDevServerWatcherPaused(false)
                 backgroundRunGuardian.handleSceneDidBecomeActive()
+                if didLockBiometricsInBackground {
+                    didLockBiometricsInBackground = false
+                    _ = triggerSinglePromptBiometricUnlockIfNeeded()
+                }
                 Task {
                     await entitlementGate.refreshEntitlements()
                 }
@@ -477,6 +489,10 @@ struct RootIDEView: View {
         .onReceive(
             NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)
         ) { _ in
+            biometricUnlockTask?.cancel()
+            biometricUnlockTask = nil
+            biometricUnlockID = nil
+            didLockBiometricsInBackground = true
             keychainStore.lockBiometricSession()
         }
         #endif
@@ -1780,6 +1796,72 @@ struct RootIDEView: View {
         preferencesStore.ompSessionWarnCostUSD = newKey.warnCostUSD
     }
 
+    @MainActor
+    private func collectAllConfiguredKeychainTags() -> [String] {
+        var tags: [String] = []
+        tags.append(contentsOf: llmProviders.map(\.keychainTag))
+        if let webConfigs = try? webSearchStore.listProviders() {
+            tags.append(contentsOf: webConfigs.map(\.keychainRef))
+        }
+        if let mcpRecords = try? mcpServerStore.listServers() {
+            for record in mcpRecords {
+                if let explicitTag = record.authHeaderKeychainTag, !explicitTag.isEmpty {
+                    tags.append(explicitTag)
+                } else if let headerName = record.authHeaderName, !headerName.isEmpty {
+                    tags.append(MCPServerStore.keychainTag(for: record.id, headerName: headerName))
+                }
+            }
+        }
+        if let forgeAccounts = try? forgeAccountStore.listAccounts() {
+            tags.append(contentsOf: forgeAccounts.map(\.keychainTag))
+        }
+        if let sshKeys = try? sshKeyManager.listKeys() {
+            tags.append(contentsOf: sshKeys.map(\.keychainTag))
+        }
+        var seen = Set<String>()
+        return tags.filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    @MainActor
+    @discardableResult
+    private func triggerSinglePromptBiometricUnlockIfNeeded(
+        reason: String = "Unlock your saved VibeArbor API keys and credentials"
+    ) -> Task<Int, Never> {
+        #if DEBUG
+        if Self.isAutomatedSmokeLaunch {
+            return Task { 0 }
+        }
+        #endif
+        if let existing = biometricUnlockTask {
+            return existing
+        }
+        let tags = collectAllConfiguredKeychainTags()
+        guard !tags.isEmpty else {
+            return Task { 0 }
+        }
+        let store = keychainStore
+        let unlockID = UUID()
+        biometricUnlockID = unlockID
+        let task = Task<Int, Never> { @MainActor in
+            let unlocked = await store.unlockBiometricTags(tags, reason: reason)
+            guard self.biometricUnlockID == unlockID else { return 0 }
+            self.biometricUnlockTask = nil
+            self.biometricUnlockID = nil
+            guard !Task.isCancelled else { return 0 }
+            if unlocked > 0 {
+                self.refreshStaleModelCatalogsIfNeeded()
+                #if os(iOS)
+                if self.ompHost.isReady {
+                    await self.syncOmpProviders()
+                }
+                #endif
+            }
+            return unlocked
+        }
+        biometricUnlockTask = task
+        return task
+    }
+
     private func refreshStaleModelCatalogsIfNeeded() {
         #if DEBUG
         if Self.isAutomatedSmokeLaunch {
@@ -2231,32 +2313,36 @@ struct RootIDEView: View {
         }
         let openRouterKeyClient = OpenRouterKeyInfoClient()
         ompHost.openRouterKeyInfoFetcher = { [llmProviderStore] in
-            let apiKey: String? = await MainActor.run {
+            if let pendingUnlock = await MainActor.run(body: { self.biometricUnlockTask }) {
+                _ = await pendingUnlock.value
+            }
+            let (apiKey, hasStoredOpenRouterKey): (String?, Bool) = await MainActor.run {
                 let openRouterProviders = self.llmProviders.filter { $0.kind == .openRouter }
+                let hasAnyStored = openRouterProviders.contains { llmProviderStore.hasStoredAPIKey(for: $0) }
                 if let selectedID = self.selectedProviderID,
                    let selected = openRouterProviders.first(where: { $0.id == selectedID }),
                    let key = try? llmProviderStore.loadAPIKeyNonInteractive(for: selected)?
                        .trimmingCharacters(in: .whitespacesAndNewlines),
                    !key.isEmpty
                 {
-                    return key
+                    return (key, hasAnyStored)
                 }
                 for provider in openRouterProviders {
                     if let key = try? llmProviderStore.loadAPIKeyNonInteractive(for: provider)?
                         .trimmingCharacters(in: .whitespacesAndNewlines),
                        !key.isEmpty
                     {
-                        return key
+                        return (key, hasAnyStored)
                     }
                 }
-                return nil
+                return (nil, hasAnyStored)
             }
             guard let apiKey else {
                 return OpenRouterKeyInfoResult(
                     ok: false,
                     status: 0,
                     sanitizedJSON: nil,
-                    error: "no OpenRouter key"
+                    error: hasStoredOpenRouterKey ? "OpenRouter key locked (Face ID)" : "no OpenRouter key"
                 )
             }
             return await openRouterKeyClient.fetchKeyInfo(apiKey: apiKey)

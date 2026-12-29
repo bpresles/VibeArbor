@@ -1797,6 +1797,16 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 		assert.ok(errJoined.includes("1.5$ / 30"), `Expected weekly limit even on 401 keyInfo error, got:\n${errJoined}`);
 		assert.ok(errJoined.includes("1.5$ / 90"), `Expected monthly limit even on 401 keyInfo error, got:\n${errJoined}`);
 
+		// retryLimitIfErrored() recovers cleanly once openrouter.keyInfo succeeds again
+		returnRejectedKeyInfo = false;
+		nanStatusline.retryLimitIfErrored();
+		await new Promise(r => setTimeout(r, 40));
+		const recoveredJoined = nanStatusline.getLastRenderedLines().join("\n");
+		assert.ok(
+			!recoveredJoined.includes("key rejected"),
+			`Expected retryLimitIfErrored() to clear previous error state, got:\n${recoveredJoined}`,
+		);
+
 		nanStatusline.dispose();
 		modelRegistryShim.resetForTest();
 	}
