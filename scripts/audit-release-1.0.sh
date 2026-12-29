@@ -99,8 +99,10 @@ plutil -lint "${INFO_PLIST}" >/dev/null || fail "plutil -lint failed on ${INFO_P
 short_version="$(plist_print "${INFO_PLIST}" "CFBundleShortVersionString")" || fail "Missing CFBundleShortVersionString"
 [[ "${short_version}" == "1.0" ]] || fail "CFBundleShortVersionString expected '1.0', got '${short_version}'"
 
+expected_bundle_version="$(awk -F'=' '/^CURRENT_PROJECT_VERSION[[:space:]]*=/{gsub(/[[:space:]]/,"",$2); print $2; exit}' "${REPO_ROOT}/Config/Base.xcconfig")"
+[[ -n "${expected_bundle_version}" ]] || fail "Could not read CURRENT_PROJECT_VERSION from Config/Base.xcconfig"
 bundle_version="$(plist_print "${INFO_PLIST}" "CFBundleVersion")" || fail "Missing CFBundleVersion"
-[[ "${bundle_version}" == "1" ]] || fail "CFBundleVersion expected '1', got '${bundle_version}'"
+[[ "${bundle_version}" == "${expected_bundle_version}" ]] || fail "CFBundleVersion expected '${expected_bundle_version}', got '${bundle_version}'"
 
 device_family_count="$(plist_array_count "${INFO_PLIST}" "UIDeviceFamily")"
 device_family_0="$(plist_print "${INFO_PLIST}" "UIDeviceFamily:0")" || fail "Missing UIDeviceFamily[0]"
