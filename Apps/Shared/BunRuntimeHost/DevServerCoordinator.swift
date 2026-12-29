@@ -48,6 +48,7 @@ struct DynamicHTTPResponse: Sendable {
 /// `TailwindCompilerHost`, prebundled dependency build, and HMR file-change pipeline.
 final class DevServerCoordinator: @unchecked Sendable {
     private static let maxLogLines = 300
+    private static let maxConcurrentServers = 6
     private static let proxyTimeoutSeconds: TimeInterval = 15.0
     private static let hopByHopHeaders: Set<String> = [
         "connection",
@@ -66,20 +67,29 @@ final class DevServerCoordinator: @unchecked Sendable {
         "html", "htm", "json", "svg",
     ]
 
-    private struct ActiveServerState: Sendable {
+    private struct ManagedServer: @unchecked Sendable {
         let rootPath: String
         let workspaceRoots: [String]
         let proxyRules: [DevServerProxyRule]
         let serverEnv: [String: String]
         let allowLAN: Bool
-        let port: UInt16
+        var port: UInt16
+        var trackedCSSURLs: [String: String] // canonical fsPath -> urlPath
+        var retainedCallbackBox: Unmanaged<CallbackContextBox>?
+        var status: DevServerStatus
+        var lastActiveAt: UInt64
+        var bunServeHandler: (@Sendable (DynamicHTTPRequest) -> DynamicHTTPResponse?)?
+        var bunServeServerID: Int?
+        var bunServeStop: (@Sendable () -> Void)?
     }
 
     private final class CallbackContextBox: @unchecked Sendable {
         weak var coordinator: DevServerCoordinator?
+        let rootPath: String
 
-        init(coordinator: DevServerCoordinator) {
+        init(coordinator: DevServerCoordinator, rootPath: String) {
             self.coordinator = coordinator
+            self.rootPath = rootPath
         }
     }
 
@@ -89,19 +99,15 @@ final class DevServerCoordinator: @unchecked Sendable {
 
     // Serializes start/stop/FFI server lifecycle operations; NEVER acquired inside `dynamic_cb`.
     private let lifecycleLock = NSLock()
-    private var retainedCallbackBox: Unmanaged<CallbackContextBox>?
 
     // Short-lived state lock; NEVER held across FFI calls, Tailwind compilation, or network I/O.
     private let stateLock = NSLock()
-    private var activeServer: ActiveServerState?
-    private var currentStatus = DevServerStatus(running: false)
+    private var serversByRoot: [String: ManagedServer] = [:]
+    private var lastKnownStatus = DevServerStatus(running: false)
     private var watcherPaused = false
     private var cachedViteClientJS: String?
-    private var trackedCSSURLs: [String: String] = [:] // canonical fsPath -> urlPath
     private var _onStatusChanged: (@Sendable (DevServerStatus) -> Void)?
-    private var _bunServeHandler: (@Sendable (DynamicHTTPRequest) -> DynamicHTTPResponse?)?
-    private var _activeBunServeServerID: Int?
-    private var _activeBunServeStop: (@Sendable () -> Void)?
+    private var _onStatusesChanged: (@Sendable ([String: DevServerStatus]) -> Void)?
 
     private let logLock = NSLock()
     private var logRingBuffer: [String] = []
@@ -136,10 +142,9 @@ final class DevServerCoordinator: @unchecked Sendable {
         set { stateLock.withLock { _onStatusChanged = newValue } }
     }
 
-    /// Extension point for M8.4 `Bun.serve` dynamic request dispatch.
-    var bunServeHandler: (@Sendable (DynamicHTTPRequest) -> DynamicHTTPResponse?)? {
-        get { stateLock.withLock { _bunServeHandler } }
-        set { stateLock.withLock { _bunServeHandler = newValue } }
+    var onStatusesChanged: (@Sendable ([String: DevServerStatus]) -> Void)? {
+        get { stateLock.withLock { _onStatusesChanged } }
+        set { stateLock.withLock { _onStatusesChanged = newValue } }
     }
 
     init(
@@ -164,9 +169,7 @@ final class DevServerCoordinator: @unchecked Sendable {
 
     @discardableResult
     func start(config: DevServerConfig, extraEnv: [String: String] = [:]) -> DevServerStatus {
-        let status: DevServerStatus = lifecycleLock.withLock {
-            stopServerLocked(emitUpdate: false)
-
+        let outcome: (status: DevServerStatus, snapshot: [String: DevServerStatus]) = lifecycleLock.withLock {
             let rawRoot = config.rootPath.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !rawRoot.isEmpty else {
                 let errStatus = makeErrorStatus(
@@ -174,12 +177,14 @@ final class DevServerCoordinator: @unchecked Sendable {
                     rootPath: config.rootPath,
                     message: "DevServerConfig.rootPath must not be empty."
                 )
-                setStatus(errStatus)
+                setLastKnownStatus(errStatus)
                 appendLog("Start failed: empty rootPath")
-                return errStatus
+                return (errStatus, snapshotStatusesLocked())
             }
 
             let normalizedRoot = Self.canonicalizePath(rawRoot)
+            _ = stopServerLocked(forRootPath: normalizedRoot, emitUpdate: false)
+
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: normalizedRoot, isDirectory: &isDir), isDir.boolValue else {
                 let errStatus = makeErrorStatus(
@@ -187,10 +192,12 @@ final class DevServerCoordinator: @unchecked Sendable {
                     rootPath: normalizedRoot,
                     message: "Workspace directory does not exist at '\(normalizedRoot)'."
                 )
-                setStatus(errStatus)
+                setLastKnownStatus(errStatus)
                 appendLog("Start failed: missing root directory \(normalizedRoot)")
-                return errStatus
+                return (errStatus, snapshotStatusesLocked())
             }
+
+            evictOldestServerIfNeededLocked(excludingRoot: normalizedRoot)
 
             let workspaceRoots = Self.normalizeWorkspaceRoots(
                 config.workspaceRoots,
@@ -256,6 +263,8 @@ final class DevServerCoordinator: @unchecked Sendable {
                 "watch": true,
                 "watchIntervalMs": 600,
                 "watcherPaused": isPaused,
+                "replaceExisting": false,
+                "autoIncrementPort": true,
             ]
             if let tsconfigPath {
                 rustConfig["tsconfigPath"] = tsconfigPath
@@ -269,25 +278,34 @@ final class DevServerCoordinator: @unchecked Sendable {
                     rootPath: normalizedRoot,
                     message: "Failed to serialize dev server configuration JSON."
                 )
-                setStatus(errStatus)
-                return errStatus
+                setLastKnownStatus(errStatus)
+                return (errStatus, snapshotStatusesLocked())
             }
 
-            let ctxBox = CallbackContextBox(coordinator: self)
+            let ctxBox = CallbackContextBox(coordinator: self, rootPath: normalizedRoot)
             let retained = Unmanaged.passRetained(ctxBox)
-            retainedCallbackBox = retained
-
-            let serverState = ActiveServerState(
+            let initialStatus = makeErrorStatus(
+                allowLAN: config.allowLAN,
+                rootPath: normalizedRoot,
+                message: "Starting..."
+            )
+            let managed = ManagedServer(
                 rootPath: normalizedRoot,
                 workspaceRoots: workspaceRoots,
                 proxyRules: config.proxyRules,
                 serverEnv: dotEnv.serverEnv,
                 allowLAN: config.allowLAN,
-                port: config.port
+                port: 0,
+                trackedCSSURLs: [:],
+                retainedCallbackBox: retained,
+                status: initialStatus,
+                lastActiveAt: Self.nowUptimeNanos(),
+                bunServeHandler: nil,
+                bunServeServerID: nil,
+                bunServeStop: nil
             )
             stateLock.withLock {
-                activeServer = serverState
-                trackedCSSURLs.removeAll()
+                serversByRoot[normalizedRoot] = managed
             }
 
             let startOutcome = ffiAdapter.startDevServer(
@@ -297,48 +315,44 @@ final class DevServerCoordinator: @unchecked Sendable {
             )
 
             guard startOutcome.error == nil, startOutcome.boundPort > 0 else {
-                // Rust failed to start; stop any partial state and safely release the context box.
-                ffiAdapter.stopHTTPServer()
-                retainedCallbackBox?.release()
-                retainedCallbackBox = nil
-                stateLock.withLock {
-                    activeServer = nil
+                let removed = stateLock.withLock {
+                    serversByRoot.removeValue(forKey: normalizedRoot)
                 }
+                removed?.retainedCallbackBox?.release()
                 let message = startOutcome.error ?? "Failed to start dev server."
                 let errStatus = makeErrorStatus(
                     allowLAN: config.allowLAN,
                     rootPath: normalizedRoot,
                     message: message
                 )
-                setStatus(errStatus)
+                setLastKnownStatus(errStatus)
                 appendLog("Dev server failed: \(message)")
-                return errStatus
+                return (errStatus, snapshotStatusesLocked())
             }
 
             let boundPort = startOutcome.boundPort
-            stateLock.withLock {
-                activeServer = ActiveServerState(
-                    rootPath: normalizedRoot,
-                    workspaceRoots: workspaceRoots,
-                    proxyRules: config.proxyRules,
-                    serverEnv: dotEnv.serverEnv,
-                    allowLAN: config.allowLAN,
-                    port: boundPort
-                )
-            }
-
             let runningStatus = makeRunningStatus(
                 port: boundPort,
                 allowLAN: config.allowLAN,
                 rootPath: normalizedRoot
             )
-            setStatus(runningStatus)
+            stateLock.withLock {
+                if var entry = serversByRoot[normalizedRoot] {
+                    entry.port = boundPort
+                    entry.status = runningStatus
+                    entry.lastActiveAt = Self.nowUptimeNanos()
+                    serversByRoot[normalizedRoot] = entry
+                }
+                lastKnownStatus = runningStatus
+            }
+
             appendLog("Vite dev server started on \(runningStatus.urlString ?? "http://127.0.0.1:\(boundPort)") (root: \(normalizedRoot))")
-            return runningStatus
+            return (runningStatus, snapshotStatusesLocked())
         }
 
-        emitStatus(status)
-        return status
+        emitStatus(outcome.status)
+        emitStatuses(outcome.snapshot)
+        return outcome.status
     }
 
     func start(request: DevServerLaunchRequest) async -> DevServerLaunchResult {
@@ -381,9 +395,7 @@ final class DevServerCoordinator: @unchecked Sendable {
 
     /// Starts the Rust HTTP server in `"bun_serve"` mode forwarding every HTTP request to `Bun.serve`'s JS `fetch(Request)`.
     func startBunServe(registration: BunServeRegistration) -> String? {
-        let outcome: (status: DevServerStatus, error: String?) = lifecycleLock.withLock {
-            stopServerLocked(emitUpdate: false)
-
+        let outcome: (status: DevServerStatus, snapshot: [String: DevServerStatus], error: String?) = lifecycleLock.withLock {
             let rawRoot = registration.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
             let candidateRoot = rawRoot.isEmpty ? FileManager.default.temporaryDirectory.path : rawRoot
             let normalizedRoot = Self.canonicalizePath(candidateRoot)
@@ -394,6 +406,9 @@ final class DevServerCoordinator: @unchecked Sendable {
             } else {
                 effectiveRoot = Self.canonicalizePath(FileManager.default.temporaryDirectory.path)
             }
+
+            _ = stopServerLocked(forRootPath: effectiveRoot, emitUpdate: false)
+            evictOldestServerIfNeededLocked(excludingRoot: effectiveRoot)
 
             let trimmedHost = registration.hostname.trimmingCharacters(in: .whitespacesAndNewlines)
             let allowLAN = (trimmedHost == "0.0.0.0" || trimmedHost == "::" || trimmedHost == "[::]")
@@ -408,6 +423,8 @@ final class DevServerCoordinator: @unchecked Sendable {
                     .appendingPathComponent(".vibearbor/deps"),
                 "workspaceRoots": [effectiveRoot],
                 "watch": false,
+                "replaceExisting": false,
+                "autoIncrementPort": true,
             ]
 
             guard let cfgData = try? JSONSerialization.data(withJSONObject: rustConfig, options: [.withoutEscapingSlashes]),
@@ -415,45 +432,51 @@ final class DevServerCoordinator: @unchecked Sendable {
             else {
                 let errMsg = "Failed to serialize bun_serve configuration JSON."
                 let errStatus = makeErrorStatus(allowLAN: allowLAN, rootPath: effectiveRoot, message: errMsg)
-                setStatus(errStatus)
-                return (errStatus, errMsg)
+                setLastKnownStatus(errStatus)
+                return (errStatus, snapshotStatusesLocked(), errMsg)
             }
 
-            let ctxBox = CallbackContextBox(coordinator: self)
+            let ctxBox = CallbackContextBox(coordinator: self, rootPath: effectiveRoot)
             let retained = Unmanaged.passRetained(ctxBox)
-            retainedCallbackBox = retained
-
-            let serverState = ActiveServerState(
+            let initialStatus = makeErrorStatus(
+                allowLAN: allowLAN,
+                rootPath: effectiveRoot,
+                message: "Starting..."
+            )
+            let serveHandler: @Sendable (DynamicHTTPRequest) -> DynamicHTTPResponse? = { request in
+                let payload = BunServeRequestPayload(
+                    method: request.method,
+                    path: request.path,
+                    query: request.query,
+                    headers: request.headers,
+                    body: request.body
+                )
+                guard let resp = registration.dispatchRequest(payload) else {
+                    return DynamicHTTPResponse.json(["error": "Bun.serve handler is not active"], status: 503)
+                }
+                return DynamicHTTPResponse(
+                    status: resp.status,
+                    headers: resp.headers,
+                    body: resp.body
+                )
+            }
+            let managed = ManagedServer(
                 rootPath: effectiveRoot,
                 workspaceRoots: [effectiveRoot],
                 proxyRules: [],
                 serverEnv: [:],
                 allowLAN: allowLAN,
-                port: registration.port
+                port: 0,
+                trackedCSSURLs: [:],
+                retainedCallbackBox: retained,
+                status: initialStatus,
+                lastActiveAt: Self.nowUptimeNanos(),
+                bunServeHandler: serveHandler,
+                bunServeServerID: registration.serverID,
+                bunServeStop: registration.stopSession
             )
-
             stateLock.withLock {
-                activeServer = serverState
-                trackedCSSURLs.removeAll()
-                _activeBunServeServerID = registration.serverID
-                _activeBunServeStop = registration.stopSession
-                _bunServeHandler = { request in
-                    let payload = BunServeRequestPayload(
-                        method: request.method,
-                        path: request.path,
-                        query: request.query,
-                        headers: request.headers,
-                        body: request.body
-                    )
-                    guard let resp = registration.dispatchRequest(payload) else {
-                        return DynamicHTTPResponse.json(["error": "Bun.serve handler is not active"], status: 503)
-                    }
-                    return DynamicHTTPResponse(
-                        status: resp.status,
-                        headers: resp.headers,
-                        body: resp.body
-                    )
-                }
+                serversByRoot[effectiveRoot] = managed
             }
 
             let startOutcome = ffiAdapter.startDevServer(
@@ -463,56 +486,50 @@ final class DevServerCoordinator: @unchecked Sendable {
             )
 
             guard startOutcome.error == nil, startOutcome.boundPort > 0 else {
-                ffiAdapter.stopHTTPServer()
-                retainedCallbackBox?.release()
-                retainedCallbackBox = nil
-                stateLock.withLock {
-                    activeServer = nil
-                    _bunServeHandler = nil
-                    _activeBunServeServerID = nil
-                    _activeBunServeStop = nil
+                let removed = stateLock.withLock {
+                    serversByRoot.removeValue(forKey: effectiveRoot)
                 }
+                removed?.retainedCallbackBox?.release()
                 let message = startOutcome.error ?? "Failed to start Bun.serve HTTP server."
                 let errStatus = makeErrorStatus(allowLAN: allowLAN, rootPath: effectiveRoot, message: message)
-                setStatus(errStatus)
+                setLastKnownStatus(errStatus)
                 appendLog("Bun.serve failed: \(message)")
-                return (errStatus, message)
+                return (errStatus, snapshotStatusesLocked(), message)
             }
 
             let boundPort = startOutcome.boundPort
             registration.setBoundPort(boundPort)
-            stateLock.withLock {
-                activeServer = ActiveServerState(
-                    rootPath: effectiveRoot,
-                    workspaceRoots: [effectiveRoot],
-                    proxyRules: [],
-                    serverEnv: [:],
-                    allowLAN: allowLAN,
-                    port: boundPort
-                )
-            }
-
             let runningStatus = makeRunningStatus(
                 port: boundPort,
                 allowLAN: allowLAN,
                 rootPath: effectiveRoot
             )
-            setStatus(runningStatus)
+            stateLock.withLock {
+                if var entry = serversByRoot[effectiveRoot] {
+                    entry.port = boundPort
+                    entry.status = runningStatus
+                    entry.lastActiveAt = Self.nowUptimeNanos()
+                    serversByRoot[effectiveRoot] = entry
+                }
+                lastKnownStatus = runningStatus
+            }
+
             appendLog("Bun.serve listening on \(runningStatus.urlString ?? "http://127.0.0.1:\(boundPort)") (root: \(effectiveRoot))")
-            return (runningStatus, nil)
+            return (runningStatus, snapshotStatusesLocked(), nil)
         }
 
         emitStatus(outcome.status)
+        emitStatuses(outcome.snapshot)
         return outcome.error
     }
 
     func stopBunServeIfMatching(serverID: Int) {
-        let shouldStop = stateLock.withLock {
-            _activeBunServeServerID == serverID
+        let matchingRoot: String? = stateLock.withLock {
+            serversByRoot.first(where: { $0.value.bunServeServerID == serverID })?.key
         }
-        guard shouldStop else { return }
+        guard let matchingRoot else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.stop()
+            self?.stop(rootPath: matchingRoot)
         }
     }
 
@@ -523,8 +540,8 @@ final class DevServerCoordinator: @unchecked Sendable {
         rootPath: String,
         allowLAN: Bool
     ) -> (statusCode: Int32, boundPort: UInt16, status: DevServerStatus) {
-        let outcome: (statusCode: Int32, boundPort: UInt16, status: DevServerStatus) = lifecycleLock.withLock {
-            stopServerLocked(emitUpdate: false)
+        let outcome: (statusCode: Int32, boundPort: UInt16, status: DevServerStatus, snapshot: [String: DevServerStatus]) = lifecycleLock.withLock {
+            _ = stopAllServersLocked()
 
             var boundPort: UInt16 = 0
             let rc: Int32 = rootPath.withCString { rootPtr in
@@ -543,6 +560,27 @@ final class DevServerCoordinator: @unchecked Sendable {
                     allowLAN: allowLAN,
                     rootPath: rootPath
                 )
+                let canonRoot = rootPath.isEmpty ? rootPath : Self.canonicalizePath(rootPath)
+                if !canonRoot.isEmpty {
+                    let managed = ManagedServer(
+                        rootPath: canonRoot,
+                        workspaceRoots: [canonRoot],
+                        proxyRules: [],
+                        serverEnv: [:],
+                        allowLAN: allowLAN,
+                        port: boundPort,
+                        trackedCSSURLs: [:],
+                        retainedCallbackBox: nil,
+                        status: nextStatus,
+                        lastActiveAt: Self.nowUptimeNanos(),
+                        bunServeHandler: nil,
+                        bunServeServerID: nil,
+                        bunServeStop: nil
+                    )
+                    stateLock.withLock {
+                        serversByRoot[canonRoot] = managed
+                    }
+                }
                 appendLog("Loopback HTTP server started on http://127.0.0.1:\(boundPort)")
             } else {
                 nextStatus = makeErrorStatus(
@@ -552,45 +590,83 @@ final class DevServerCoordinator: @unchecked Sendable {
                 )
                 appendLog("Loopback HTTP server failed with code \(rc)")
             }
-            setStatus(nextStatus)
-            return (rc, boundPort, nextStatus)
+            setLastKnownStatus(nextStatus)
+            return (rc, boundPort, nextStatus, snapshotStatusesLocked())
         }
 
         emitStatus(outcome.status)
-        return outcome
+        emitStatuses(outcome.snapshot)
+        return (outcome.statusCode, outcome.boundPort, outcome.status)
     }
 
     func stop() {
-        let stoppedStatus = lifecycleLock.withLock {
-            stopServerLocked(emitUpdate: false)
+        let outcome = lifecycleLock.withLock {
+            (status: stopAllServersLocked(), snapshot: snapshotStatusesLocked())
         }
-        emitStatus(stoppedStatus)
+        emitStatus(outcome.status)
+        emitStatuses(outcome.snapshot)
+    }
+
+    func stop(rootPath: String) {
+        let normalizedRoot = Self.canonicalizePath(rootPath)
+        let outcome = lifecycleLock.withLock { () -> (status: DevServerStatus?, snapshot: [String: DevServerStatus]) in
+            let stopped = stopServerLocked(forRootPath: normalizedRoot, emitUpdate: false)
+            return (stopped, snapshotStatusesLocked())
+        }
+        if let stopped = outcome.status {
+            emitStatus(stopped)
+        }
+        emitStatuses(outcome.snapshot)
+    }
+
+    func stop(port: UInt16) {
+        let outcome = lifecycleLock.withLock { () -> (status: DevServerStatus?, snapshot: [String: DevServerStatus]) in
+            let matchingRoot = stateLock.withLock {
+                serversByRoot.first(where: { $0.value.port == port })?.key
+            }
+            if let matchingRoot {
+                let stopped = stopServerLocked(forRootPath: matchingRoot, emitUpdate: false)
+                return (stopped, snapshotStatusesLocked())
+            }
+            ffiAdapter.stopHTTPServer(onPort: port)
+            return (nil, snapshotStatusesLocked())
+        }
+        if let stopped = outcome.status {
+            emitStatus(stopped)
+        }
+        emitStatuses(outcome.snapshot)
+    }
+
+    private func evictOldestServerIfNeededLocked(excludingRoot normalizedRoot: String) {
+        while true {
+            let victimRoot: String? = stateLock.withLock {
+                guard serversByRoot.count >= Self.maxConcurrentServers else { return nil }
+                return serversByRoot
+                    .filter { $0.key != normalizedRoot }
+                    .min(by: { $0.value.lastActiveAt < $1.value.lastActiveAt })?
+                    .key
+            }
+            guard let victimRoot else { break }
+            appendLog("Evicting oldest dev server (root: \(victimRoot)) at capacity \(Self.maxConcurrentServers).")
+            _ = stopServerLocked(forRootPath: victimRoot, emitUpdate: false)
+        }
     }
 
     @discardableResult
-    private func stopServerLocked(emitUpdate: Bool) -> DevServerStatus {
-        let bunServeStop = stateLock.withLock { () -> (@Sendable () -> Void)? in
-            let stopFn = _activeBunServeStop
-            _bunServeHandler = nil
-            _activeBunServeServerID = nil
-            _activeBunServeStop = nil
-            return stopFn
+    private func stopAllServersLocked() -> DevServerStatus {
+        let roots = stateLock.withLock { Array(serversByRoot.keys) }
+        var lastStopped: DevServerStatus?
+        for root in roots {
+            if let stopped = stopServerLocked(forRootPath: root, emitUpdate: false) {
+                lastStopped = stopped
+            }
         }
-        // Wake any in-flight `Bun.serve` request waiters before joining Rust HTTP worker threads.
-        bunServeStop?()
-
+        // Ensure any unmanaged M0 loopback listener is also stopped.
         ffiAdapter.stopHTTPServer()
-        // All Rust HTTP worker and stat-poll watcher threads have been joined before releasing `cb_ctx`.
-        retainedCallbackBox?.release()
-        retainedCallbackBox = nil
-
-        let prevRoot = stateLock.withLock { () -> String in
-            let root = currentStatus.rootPath
-            activeServer = nil
-            trackedCSSURLs.removeAll()
-            return root
+        if let lastStopped {
+            return lastStopped
         }
-
+        let prevRoot = stateLock.withLock { lastKnownStatus.rootPath }
         let stoppedStatus = DevServerStatus(
             running: false,
             port: 0,
@@ -602,41 +678,157 @@ final class DevServerCoordinator: @unchecked Sendable {
             hmrClientCount: 0,
             updatedAtMs: Self.nowMs()
         )
-        setStatus(stoppedStatus)
-        appendLog("Dev server stopped.")
+        setLastKnownStatus(stoppedStatus)
+        return stoppedStatus
+    }
+
+    @discardableResult
+    private func stopServerLocked(forRootPath rootPath: String, emitUpdate: Bool) -> DevServerStatus? {
+        guard let removed = stateLock.withLock({ serversByRoot.removeValue(forKey: rootPath) }) else {
+            return nil
+        }
+
+        // Wake any in-flight `Bun.serve` request waiters before joining Rust HTTP worker threads.
+        removed.bunServeStop?()
+
+        if removed.port > 0 {
+            ffiAdapter.stopHTTPServer(onPort: removed.port)
+        }
+        // All Rust HTTP worker and stat-poll watcher threads for this port have been joined before releasing `cb_ctx`.
+        removed.retainedCallbackBox?.release()
+
+        let stoppedStatus = DevServerStatus(
+            running: false,
+            port: 0,
+            allowLAN: false,
+            rootPath: removed.rootPath,
+            urlString: nil,
+            lanURLString: nil,
+            lastError: nil,
+            hmrClientCount: 0,
+            updatedAtMs: Self.nowMs()
+        )
+        setLastKnownStatus(stoppedStatus)
+        appendLog("Dev server stopped (root: \(removed.rootPath)).")
         if emitUpdate {
             emitStatus(stoppedStatus)
+            emitStatuses(snapshotStatusesLocked())
         }
         return stoppedStatus
     }
 
     func status() -> DevServerStatus {
-        let snapshot = stateLock.withLock { currentStatus }
-        guard snapshot.running else {
-            return snapshot
+        let candidate = stateLock.withLock { () -> DevServerStatus in
+            if let mostRecent = serversByRoot.values
+                .filter({ $0.status.running && $0.port > 0 })
+                .max(by: { $0.lastActiveAt < $1.lastActiveAt })
+            {
+                return mostRecent.status
+            }
+            return lastKnownStatus
         }
-        let clientCount = ffiAdapter.hmrClientCount()
+        guard candidate.running, candidate.port > 0 else {
+            return candidate
+        }
+        let clientCount = ffiAdapter.hmrClientCount(onPort: candidate.port)
+        let canonRoot = Self.canonicalizePath(candidate.rootPath)
         return stateLock.withLock {
-            guard currentStatus.running,
-                  currentStatus.port == snapshot.port,
-                  currentStatus.updatedAtMs == snapshot.updatedAtMs
+            guard var entry = serversByRoot[canonRoot],
+                  entry.status.running,
+                  entry.port == candidate.port,
+                  entry.status.updatedAtMs == candidate.updatedAtMs
             else {
-                return currentStatus
+                return candidate
             }
             let updated = DevServerStatus(
-                running: currentStatus.running,
-                port: currentStatus.port,
-                allowLAN: currentStatus.allowLAN,
-                rootPath: currentStatus.rootPath,
-                urlString: currentStatus.urlString,
-                lanURLString: currentStatus.lanURLString,
-                lastError: currentStatus.lastError,
+                running: entry.status.running,
+                port: entry.status.port,
+                allowLAN: entry.status.allowLAN,
+                rootPath: entry.status.rootPath,
+                urlString: entry.status.urlString,
+                lanURLString: entry.status.lanURLString,
+                lastError: entry.status.lastError,
                 hmrClientCount: clientCount,
-                updatedAtMs: currentStatus.updatedAtMs
+                updatedAtMs: entry.status.updatedAtMs
             )
-            currentStatus = updated
+            entry.status = updated
+            serversByRoot[canonRoot] = entry
+            lastKnownStatus = updated
             return updated
         }
+    }
+
+    func status(forRootPath rootPath: String) -> DevServerStatus? {
+        let canonRoot = Self.canonicalizePath(rootPath)
+        let snapshot = stateLock.withLock { serversByRoot[canonRoot]?.status }
+        guard let snapshot else { return nil }
+        guard snapshot.running, snapshot.port > 0 else { return snapshot }
+        let clientCount = ffiAdapter.hmrClientCount(onPort: snapshot.port)
+        return stateLock.withLock {
+            guard var entry = serversByRoot[canonRoot],
+                  entry.status.running,
+                  entry.port == snapshot.port,
+                  entry.status.updatedAtMs == snapshot.updatedAtMs
+            else {
+                return snapshot
+            }
+            let updated = DevServerStatus(
+                running: entry.status.running,
+                port: entry.status.port,
+                allowLAN: entry.status.allowLAN,
+                rootPath: entry.status.rootPath,
+                urlString: entry.status.urlString,
+                lanURLString: entry.status.lanURLString,
+                lastError: entry.status.lastError,
+                hmrClientCount: clientCount,
+                updatedAtMs: entry.status.updatedAtMs
+            )
+            entry.status = updated
+            serversByRoot[canonRoot] = entry
+            return updated
+        }
+    }
+
+    func allStatuses() -> [DevServerStatus] {
+        let entries = stateLock.withLock {
+            serversByRoot.values
+                .sorted { $0.lastActiveAt > $1.lastActiveAt }
+                .map { ($0.rootPath, $0.status) }
+        }
+        var results: [DevServerStatus] = []
+        results.reserveCapacity(entries.count)
+        for (root, st) in entries {
+            if st.running && st.port > 0 {
+                let clientCount = ffiAdapter.hmrClientCount(onPort: st.port)
+                let updated = stateLock.withLock { () -> DevServerStatus in
+                    guard var entry = serversByRoot[root],
+                          entry.status.running,
+                          entry.port == st.port,
+                          entry.status.updatedAtMs == st.updatedAtMs
+                    else {
+                        return st
+                    }
+                    let refreshed = DevServerStatus(
+                        running: entry.status.running,
+                        port: entry.status.port,
+                        allowLAN: entry.status.allowLAN,
+                        rootPath: entry.status.rootPath,
+                        urlString: entry.status.urlString,
+                        lanURLString: entry.status.lanURLString,
+                        lastError: entry.status.lastError,
+                        hmrClientCount: clientCount,
+                        updatedAtMs: entry.status.updatedAtMs
+                    )
+                    entry.status = refreshed
+                    serversByRoot[root] = entry
+                    return refreshed
+                }
+                results.append(updated)
+            } else {
+                results.append(st)
+            }
+        }
+        return results
     }
 
     func recentLogs(limit: Int = 100) -> [String] {
@@ -665,84 +857,102 @@ final class DevServerCoordinator: @unchecked Sendable {
     // MARK: - File Changes & HMR Pipeline
 
     @discardableResult
-    func handleFilesChanged(paths: [String]) -> Int32 {
-        let serverState = stateLock.withLock { activeServer }
-        guard let serverState else {
+    func handleFilesChanged(paths: [String], rootPath: String? = nil) -> Int32 {
+        let targetServers: [ManagedServer] = stateLock.withLock {
+            if let rootPath {
+                let canon = Self.canonicalizePath(rootPath)
+                if let server = serversByRoot[canon], server.status.running, server.port > 0 {
+                    return [server]
+                }
+                return []
+            }
+            return serversByRoot.values.filter { $0.status.running && $0.port > 0 }
+        }
+        guard !targetServers.isEmpty else {
             return 0
         }
 
-        let cleanedPaths = Self.normalizeChangedPaths(paths, relativeTo: serverState.rootPath)
-        guard !cleanedPaths.isEmpty else {
-            return 0
-        }
+        let allowRelativeFallback = (rootPath != nil || targetServers.count == 1)
+        var totalProcessed: Int32 = 0
 
-        ffiAdapter.notifyFilesChanged(paths: cleanedPaths)
+        for server in targetServers {
+            let cleanedPaths = Self.filterAndNormalizeChangedPaths(
+                paths,
+                forRootPath: server.rootPath,
+                allowRelative: allowRelativeFallback
+            )
+            guard !cleanedPaths.isEmpty else { continue }
+            totalProcessed += Int32(cleanedPaths.count)
 
-        let hasCSSChange = cleanedPaths.contains { $0.lowercased().hasSuffix(".css") }
-        let hasCodeOrAssetChange = cleanedPaths.contains { path in
-            let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
-            return Self.codeOrAssetExtensions.contains(ext)
-        }
+            ffiAdapter.notifyFilesChanged(onPort: server.port, paths: cleanedPaths)
 
-        if hasCSSChange {
-            let tracked = trackedStylesheetsForProject(rootPath: serverState.rootPath)
-            var cssSucceeded = false
-            for (fsPath, urlPath) in tracked {
-                let compiled = tailwindHost.compileStylesheet(
-                    entryCSSPath: fsPath,
-                    projectRoot: serverState.rootPath,
-                    workspaceRoots: serverState.workspaceRoots,
-                    changedPaths: cleanedPaths
-                )
-                if let err = compiled.error {
-                    appendLog("CSS HMR error (\(urlPath)): \(err)")
+            let hasCSSChange = cleanedPaths.contains { $0.lowercased().hasSuffix(".css") }
+            let hasCodeOrAssetChange = cleanedPaths.contains { path in
+                let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+                return Self.codeOrAssetExtensions.contains(ext)
+            }
+
+            if hasCSSChange {
+                let tracked = trackedStylesheetsForProject(rootPath: server.rootPath)
+                var cssSucceeded = false
+                for (fsPath, urlPath) in tracked {
+                    let compiled = tailwindHost.compileStylesheet(
+                        entryCSSPath: fsPath,
+                        projectRoot: server.rootPath,
+                        workspaceRoots: server.workspaceRoots,
+                        changedPaths: cleanedPaths
+                    )
+                    if let err = compiled.error {
+                        appendLog("CSS HMR error (\(urlPath)): \(err)")
+                        broadcastHMRJSON([
+                            "type": "error",
+                            "message": "Tailwind CSS compilation failed for \(urlPath): \(err)",
+                        ], onPort: server.port)
+                    } else {
+                        cssSucceeded = true
+                        broadcastHMRJSON([
+                            "type": "css-update",
+                            "path": urlPath,
+                            "css": compiled.css,
+                            "ts": Self.nowMs(),
+                        ], onPort: server.port)
+                    }
+                }
+                if !cssSucceeded && tracked.isEmpty {
                     broadcastHMRJSON([
-                        "type": "error",
-                        "message": "Tailwind CSS compilation failed for \(urlPath): \(err)",
-                    ])
-                } else {
-                    cssSucceeded = true
-                    broadcastHMRJSON([
-                        "type": "css-update",
-                        "path": urlPath,
-                        "css": compiled.css,
-                        "ts": Self.nowMs(),
-                    ])
+                        "type": "full-reload",
+                        "paths": cleanedPaths,
+                    ], onPort: server.port)
                 }
             }
-            if !cssSucceeded && tracked.isEmpty {
+
+            if hasCodeOrAssetChange {
+                // Pre-warm Tailwind v4 incremental compiler with new candidates from edited TSX/JSX/HTML
+                // files before triggering `full-reload`, ensuring new utility classes are ready on reload.
+                let tracked = trackedStylesheetsForProject(rootPath: server.rootPath)
+                for (fsPath, _) in tracked {
+                    _ = tailwindHost.compileStylesheet(
+                        entryCSSPath: fsPath,
+                        projectRoot: server.rootPath,
+                        workspaceRoots: server.workspaceRoots,
+                        changedPaths: cleanedPaths
+                    )
+                }
                 broadcastHMRJSON([
                     "type": "full-reload",
                     "paths": cleanedPaths,
-                ])
+                ], onPort: server.port)
             }
+
+            appendLog("Processed \(cleanedPaths.count) changed file(s) on :\(server.port): \(cleanedPaths.prefix(3).joined(separator: ", "))")
         }
 
-        if hasCodeOrAssetChange {
-            // Pre-warm Tailwind v4 incremental compiler with new candidates from edited TSX/JSX/HTML
-            // files before triggering `full-reload`, ensuring new utility classes are ready on reload.
-            let tracked = trackedStylesheetsForProject(rootPath: serverState.rootPath)
-            for (fsPath, _) in tracked {
-                _ = tailwindHost.compileStylesheet(
-                    entryCSSPath: fsPath,
-                    projectRoot: serverState.rootPath,
-                    workspaceRoots: serverState.workspaceRoots,
-                    changedPaths: cleanedPaths
-                )
-            }
-            broadcastHMRJSON([
-                "type": "full-reload",
-                "paths": cleanedPaths,
-            ])
-        }
-
-        appendLog("Processed \(cleanedPaths.count) changed file(s): \(cleanedPaths.prefix(3).joined(separator: ", "))")
-        return Int32(cleanedPaths.count)
+        return totalProcessed
     }
 
     // MARK: - Dynamic Callback Dispatch
 
-    fileprivate func handleDynamicCallbackJSON(_ requestJSON: String) -> String? {
+    fileprivate func handleDynamicCallbackJSON(_ requestJSON: String, rootPath: String) -> String? {
         guard let data = requestJSON.data(using: .utf8),
               let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let kind = payload["kind"] as? String
@@ -755,19 +965,19 @@ final class DevServerCoordinator: @unchecked Sendable {
             return encodeDynamicResponse(handleViteClientRequest())
 
         case "css":
-            return encodeDynamicResponse(handleCSSRequest(payload: payload, asModule: false))
+            return encodeDynamicResponse(handleCSSRequest(payload: payload, asModule: false, rootPath: rootPath))
 
         case "css_module":
-            return encodeDynamicResponse(handleCSSRequest(payload: payload, asModule: true))
+            return encodeDynamicResponse(handleCSSRequest(payload: payload, asModule: true, rootPath: rootPath))
 
         case "dynamic_request":
-            return encodeDynamicResponse(handleDynamicHTTPRequest(payload: payload))
+            return encodeDynamicResponse(handleDynamicHTTPRequest(payload: payload, rootPath: rootPath))
 
         case "files_changed":
             let paths = payload["paths"] as? [String] ?? []
             if !paths.isEmpty {
                 watcherDispatchQueue.async { [weak self] in
-                    _ = self?.handleFilesChanged(paths: paths)
+                    _ = self?.handleFilesChanged(paths: paths, rootPath: rootPath)
                 }
             }
             return nil
@@ -813,21 +1023,23 @@ final class DevServerCoordinator: @unchecked Sendable {
         )
     }
 
-    private func handleCSSRequest(payload: [String: Any], asModule: Bool) -> DynamicHTTPResponse {
-        guard let serverState = stateLock.withLock({ activeServer }) else {
+    private func handleCSSRequest(payload: [String: Any], asModule: Bool, rootPath: String) -> DynamicHTTPResponse {
+        let reqPath = (payload["path"] as? String) ?? "/index.css"
+        let fsPath = (payload["fsPath"] as? String) ?? reqPath
+        let canonicalFSPath = Self.canonicalizePath(fsPath)
+
+        guard let serverState = stateLock.withLock({ () -> ManagedServer? in
+            guard var entry = serversByRoot[rootPath] else { return nil }
+            entry.trackedCSSURLs[canonicalFSPath] = reqPath
+            entry.lastActiveAt = Self.nowUptimeNanos()
+            serversByRoot[rootPath] = entry
+            return entry
+        }) else {
             return DynamicHTTPResponse.text(
                 "/* Dev server is not active */\n",
                 status: 503,
                 contentType: asModule ? "text/javascript; charset=utf-8" : "text/css; charset=utf-8"
             )
-        }
-
-        let reqPath = (payload["path"] as? String) ?? "/index.css"
-        let fsPath = (payload["fsPath"] as? String) ?? reqPath
-        let canonicalFSPath = Self.canonicalizePath(fsPath)
-
-        stateLock.withLock {
-            trackedCSSURLs[canonicalFSPath] = reqPath
         }
 
         let compiled = tailwindHost.compileStylesheet(
@@ -884,7 +1096,7 @@ final class DevServerCoordinator: @unchecked Sendable {
         )
     }
 
-    private func handleDynamicHTTPRequest(payload: [String: Any]) -> DynamicHTTPResponse {
+    private func handleDynamicHTTPRequest(payload: [String: Any], rootPath: String) -> DynamicHTTPResponse {
         let method = ((payload["method"] as? String) ?? "GET").uppercased()
         let path = (payload["path"] as? String) ?? "/"
         let query = (payload["query"] as? String) ?? ""
@@ -899,11 +1111,14 @@ final class DevServerCoordinator: @unchecked Sendable {
             body: bodyData
         )
 
-        let (serverState, customServeHandler) = stateLock.withLock {
-            (activeServer, _bunServeHandler)
+        let serverState = stateLock.withLock { () -> ManagedServer? in
+            guard var entry = serversByRoot[rootPath] else { return nil }
+            entry.lastActiveAt = Self.nowUptimeNanos()
+            serversByRoot[rootPath] = entry
+            return entry
         }
 
-        if let customServeHandler, let response = customServeHandler(request) {
+        if let customServeHandler = serverState?.bunServeHandler, let response = customServeHandler(request) {
             return response
         }
 
@@ -1060,7 +1275,7 @@ final class DevServerCoordinator: @unchecked Sendable {
     private func executeLocalAPIHandler(
         filePath: String,
         request: DynamicHTTPRequest,
-        serverState: ActiveServerState
+        serverState: ManagedServer
     ) -> DynamicHTTPResponse {
         let sentinel = "__VA_API_RESP__:"
         let reqMeta: [String: Any] = [
@@ -1276,7 +1491,8 @@ final class DevServerCoordinator: @unchecked Sendable {
     // MARK: - Helpers
 
     private func trackedStylesheetsForProject(rootPath: String) -> [(fsPath: String, urlPath: String)] {
-        let existing = stateLock.withLock { trackedCSSURLs }
+        let canonRoot = Self.canonicalizePath(rootPath)
+        let existing = stateLock.withLock { serversByRoot[canonRoot]?.trackedCSSURLs ?? [:] }
         if !existing.isEmpty {
             return existing.map { ($0.key, $0.value) }.sorted { $0.urlPath < $1.urlPath }
         }
@@ -1288,11 +1504,11 @@ final class DevServerCoordinator: @unchecked Sendable {
             ("styles/globals.css", "/styles/globals.css"),
         ]
         for (relPath, urlPath) in candidates {
-            let full = (rootPath as NSString).appendingPathComponent(relPath)
+            let full = (canonRoot as NSString).appendingPathComponent(relPath)
             if FileManager.default.fileExists(atPath: full) {
                 let canon = Self.canonicalizePath(full)
                 stateLock.withLock {
-                    trackedCSSURLs[canon] = urlPath
+                    serversByRoot[canonRoot]?.trackedCSSURLs[canon] = urlPath
                 }
                 return [(canon, urlPath)]
             }
@@ -1300,13 +1516,13 @@ final class DevServerCoordinator: @unchecked Sendable {
         return []
     }
 
-    private func broadcastHMRJSON(_ object: [String: Any]) {
+    private func broadcastHMRJSON(_ object: [String: Any], onPort port: UInt16) {
         guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.withoutEscapingSlashes]),
               let json = String(data: data, encoding: .utf8)
         else {
             return
         }
-        ffiAdapter.hmrBroadcast(jsonPayload: json)
+        ffiAdapter.hmrBroadcast(onPort: port, jsonPayload: json)
     }
 
     private func encodeDynamicResponse(_ response: DynamicHTTPResponse) -> String? {
@@ -1341,7 +1557,7 @@ final class DevServerCoordinator: @unchecked Sendable {
             urlString: "http://127.0.0.1:\(port)",
             lanURLString: lanURLString,
             lastError: nil,
-            hmrClientCount: ffiAdapter.hmrClientCount(),
+            hmrClientCount: ffiAdapter.hmrClientCount(onPort: port),
             updatedAtMs: Self.nowMs()
         )
     }
@@ -1360,15 +1576,26 @@ final class DevServerCoordinator: @unchecked Sendable {
         )
     }
 
-    private func setStatus(_ status: DevServerStatus) {
+    private func setLastKnownStatus(_ status: DevServerStatus) {
         stateLock.withLock {
-            currentStatus = status
+            lastKnownStatus = status
+        }
+    }
+
+    private func snapshotStatusesLocked() -> [String: DevServerStatus] {
+        stateLock.withLock {
+            serversByRoot.mapValues(\.status)
         }
     }
 
     private func emitStatus(_ status: DevServerStatus) {
         let handler = stateLock.withLock { _onStatusChanged }
         handler?(status)
+    }
+
+    private func emitStatuses(_ snapshot: [String: DevServerStatus]) {
+        let handler = stateLock.withLock { _onStatusesChanged }
+        handler?(snapshot)
     }
 
     private func appendLog(_ message: String) {
@@ -1413,15 +1640,31 @@ final class DevServerCoordinator: @unchecked Sendable {
         return (rootPath as NSString).appendingPathComponent("public")
     }
 
-    private static func normalizeChangedPaths(_ paths: [String], relativeTo rootPath: String) -> [String] {
+    private static func filterAndNormalizeChangedPaths(
+        _ paths: [String],
+        forRootPath rootPath: String,
+        allowRelative: Bool
+    ) -> [String] {
+        let canonRoot = canonicalizePath(rootPath)
+        let rootPrefix = canonRoot.hasSuffix("/") ? canonRoot : canonRoot + "/"
         var seen: Set<String> = []
         var output: [String] = []
         for raw in paths {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
-            let abs = (trimmed as NSString).isAbsolutePath
-                ? canonicalizePath(trimmed)
-                : canonicalizePath((rootPath as NSString).appendingPathComponent(trimmed))
+            let abs: String
+            if (trimmed as NSString).isAbsolutePath {
+                abs = canonicalizePath(trimmed)
+                guard abs == canonRoot || abs.hasPrefix(rootPrefix) else {
+                    continue
+                }
+            } else {
+                guard allowRelative else { continue }
+                abs = canonicalizePath((canonRoot as NSString).appendingPathComponent(trimmed))
+                guard abs == canonRoot || abs.hasPrefix(rootPrefix) else {
+                    continue
+                }
+            }
             if seen.insert(abs).inserted {
                 output.append(abs)
             }
@@ -1482,6 +1725,10 @@ final class DevServerCoordinator: @unchecked Sendable {
         Int64(Date().timeIntervalSince1970 * 1000)
     }
 
+    private static func nowUptimeNanos() -> UInt64 {
+        DispatchTime.now().uptimeNanoseconds
+    }
+
     // MARK: - C Callback Trampoline
 
     private static let devServerDynamicCallback: VibeArborDynamicRequestCallback = { cbCtx, requestJSONPtr in
@@ -1489,7 +1736,7 @@ final class DevServerCoordinator: @unchecked Sendable {
         let box = Unmanaged<CallbackContextBox>.fromOpaque(cbCtx).takeUnretainedValue()
         guard let coordinator = box.coordinator else { return nil }
         let requestJSON = String(cString: requestJSONPtr)
-        guard let responseJSON = coordinator.handleDynamicCallbackJSON(requestJSON) else {
+        guard let responseJSON = coordinator.handleDynamicCallbackJSON(requestJSON, rootPath: box.rootPath) else {
             return nil
         }
         return responseJSON.withCString { cStr in

@@ -18,6 +18,7 @@ final class HostBunRuntimeEngine {
     private(set) var boundServerPort: UInt16?
     private(set) var allowLAN: Bool = false
     private(set) var devServerStatus: DevServerStatus?
+    private(set) var devServerStatusesByRoot: [String: DevServerStatus] = [:]
     private(set) var lastCommandOutput: String = ""
     private(set) var eventLogs: [String] = []
 
@@ -56,6 +57,13 @@ final class HostBunRuntimeEngine {
         devCoordinator.onStatusChanged = { [weak self] _ in
             Task { @MainActor [weak self] in
                 _ = self?.refreshDevServerStatus()
+            }
+        }
+        devCoordinator.onStatusesChanged = { [weak self] snapshot in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.devServerStatusesByRoot = snapshot
+                _ = self.refreshDevServerStatus()
             }
         }
         memoryPressureSource.setEventHandler {
@@ -101,7 +109,10 @@ final class HostBunRuntimeEngine {
         let status = await Task.detached(priority: .userInitiated) {
             devCoordinator.start(config: config)
         }.value
-        applyDevServerStatus(status)
+        _ = refreshDevServerStatus()
+        if !status.running {
+            applyDevServerStatus(status)
+        }
         return status
     }
 
@@ -111,20 +122,64 @@ final class HostBunRuntimeEngine {
             devCoordinator.stop()
         }.value
         boundServerPort = nil
+        devServerStatusesByRoot = [:]
         _ = refreshDevServerStatus()
+    }
+
+    func stopDevServer(forRootPath rootPath: String) async {
+        let devCoordinator = coordinator
+        await Task.detached(priority: .userInitiated) {
+            devCoordinator.stop(rootPath: rootPath)
+        }.value
+        _ = refreshDevServerStatus()
+    }
+
+    func devServerStatus(forRootPath rootPath: String) -> DevServerStatus? {
+        let trimmed = rootPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let canon = Self.canonicalizePath(trimmed)
+        if let cached = devServerStatusesByRoot[canon] {
+            return cached
+        }
+        return coordinator.status(forRootPath: canon)
+    }
+
+    func runningDevServers() -> [DevServerStatus] {
+        var seenRoots: Set<String> = []
+        var result: [DevServerStatus] = []
+        for status in coordinator.allStatuses() where status.running && status.port > 0 {
+            let canon = Self.canonicalizePath(status.rootPath)
+            if seenRoots.insert(canon).inserted {
+                result.append(status)
+            }
+        }
+        for (root, status) in devServerStatusesByRoot where status.running && status.port > 0 {
+            let canon = Self.canonicalizePath(root)
+            if seenRoots.insert(canon).inserted {
+                result.append(status)
+            }
+        }
+        return result
     }
 
     @discardableResult
     func refreshDevServerStatus() -> DevServerStatus {
+        let all = coordinator.allStatuses()
+        var updatedMap: [String: DevServerStatus] = [:]
+        for entry in all {
+            let canon = Self.canonicalizePath(entry.rootPath)
+            updatedMap[canon] = entry
+        }
+        devServerStatusesByRoot = updatedMap
         let status = coordinator.status()
         applyDevServerStatus(status)
         return status
     }
 
-    func notifyFilesChanged(paths: [String]) async -> Int32 {
+    func notifyFilesChanged(paths: [String], rootPath: String? = nil) async -> Int32 {
         let devCoordinator = coordinator
         return await Task.detached(priority: .userInitiated) {
-            devCoordinator.handleFilesChanged(paths: paths)
+            devCoordinator.handleFilesChanged(paths: paths, rootPath: rootPath)
         }.value
     }
 
@@ -155,6 +210,10 @@ final class HostBunRuntimeEngine {
         if let err = status.lastError, !err.isEmpty {
             appendLog("Host dev server error: \(err)")
         }
+    }
+
+    private static func canonicalizePath(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
     }
 
     private func appendLog(_ message: String) {

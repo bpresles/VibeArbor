@@ -23,7 +23,7 @@ use crate::http::{
     HttpResponseData,
 };
 use crate::oxc_engine::{get_or_create_resolver, js_str_lossy, source_type_for_filename, transform_module};
-use crate::ws::{base64_decode, base64_encode, hmr_broadcast, sha1};
+use crate::ws::{base64_decode, base64_encode, hmr_broadcast_on_port, sha1};
 
 const MAX_LRU_BYTES: usize = 32 * 1024 * 1024; // 32 MiB
 
@@ -69,6 +69,10 @@ export function __exportStar(fromMod, toExports) {
 }
 "#;
 
+fn default_replace_existing() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct DevServerConfig {
@@ -94,6 +98,10 @@ pub struct DevServerConfig {
     pub watch_interval_ms: Option<u64>,
     #[serde(alias = "watcherPaused")]
     pub watcher_paused: bool,
+    #[serde(default = "default_replace_existing", rename = "replaceExisting")]
+    pub replace_existing: bool,
+    #[serde(default, rename = "autoIncrementPort")]
+    pub auto_increment_port: bool,
 }
 
 impl Default for DevServerConfig {
@@ -112,6 +120,8 @@ impl Default for DevServerConfig {
             watch: None,
             watch_interval_ms: None,
             watcher_paused: false,
+            replace_existing: true,
+            auto_increment_port: false,
         }
     }
 }
@@ -868,7 +878,7 @@ fn serve_resolved_file(
                     "message": format!("{}: {}", req.path, err_msg),
                 })
                 .to_string();
-                let _ = hmr_broadcast(&payload);
+                let _ = hmr_broadcast_on_port(state.bound_port, &payload);
                 return text_response("500 Internal Server Error", &err_msg);
             }
             let raw_js = res.code.unwrap_or_default();

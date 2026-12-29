@@ -183,14 +183,28 @@ struct RustRuntimeFFIAdapter: JSModuleCompiling, TailwindCandidateScanning, Pack
         vibearbor_runtime_stop_http_server()
     }
 
+    func stopHTTPServer(onPort port: UInt16) {
+        vibearbor_runtime_stop_http_server_on_port(port)
+    }
+
     func hmrBroadcast(jsonPayload: String) {
         jsonPayload.withCString { ptr in
             vibearbor_runtime_hmr_broadcast(ptr)
         }
     }
 
+    func hmrBroadcast(onPort port: UInt16, jsonPayload: String) {
+        jsonPayload.withCString { ptr in
+            vibearbor_runtime_hmr_broadcast_on_port(port, ptr)
+        }
+    }
+
     func hmrClientCount() -> Int {
         Int(vibearbor_runtime_hmr_client_count())
+    }
+
+    func hmrClientCount(onPort port: UInt16) -> Int {
+        Int(vibearbor_runtime_hmr_client_count_on_port(port))
     }
 
     func notifyFilesChanged(paths: [String]) {
@@ -202,6 +216,18 @@ struct RustRuntimeFFIAdapter: JSModuleCompiling, TailwindCandidateScanning, Pack
         }
         json.withCString { ptr in
             vibearbor_runtime_notify_files_changed(ptr)
+        }
+    }
+
+    func notifyFilesChanged(onPort port: UInt16, paths: [String]) {
+        guard !paths.isEmpty,
+              let data = try? JSONEncoder().encode(paths),
+              let json = String(data: data, encoding: .utf8)
+        else {
+            return
+        }
+        json.withCString { ptr in
+            vibearbor_runtime_notify_files_changed_on_port(port, ptr)
         }
     }
 

@@ -33,6 +33,77 @@ public final class TerminalTUIBridge {
     }
 }
 
+/// Retains live SwiftTerm views and coordinators across workspace/tab switches so
+/// terminal scrollback, `cwd`, and command history stay preserved until panes are closed.
+@MainActor
+public final class TerminalSessionStore {
+    private var sessions: [String: CachedTerminalSession] = [:]
+
+    public init() {}
+
+    fileprivate func session(
+        forKey key: String,
+        create: () -> CachedTerminalSession
+    ) -> (session: CachedTerminalSession, isReattached: Bool) {
+        if let existing = sessions[key] {
+            return (existing, true)
+        }
+        let created = create()
+        sessions[key] = created
+        return (created, false)
+    }
+
+    public func prune(keeping activeKeys: Set<String>) {
+        let keysToRemove = sessions.keys.filter { !activeKeys.contains($0) }
+        for key in keysToRemove {
+            if let removed = sessions.removeValue(forKey: key) {
+                disposeSession(removed)
+            }
+        }
+    }
+
+    public func disposeSessions(withPrefix prefix: String) {
+        let keysToRemove = sessions.keys.filter { $0.hasPrefix(prefix) }
+        for key in keysToRemove {
+            if let removed = sessions.removeValue(forKey: key) {
+                disposeSession(removed)
+            }
+        }
+    }
+
+    public func exitTUIPassthroughSessions() {
+        for session in sessions.values {
+            session.coordinator.exitTUIPassthroughIfActive()
+        }
+    }
+
+    public func disposeAll() {
+        let all = Array(sessions.values)
+        sessions.removeAll()
+        for session in all {
+            disposeSession(session)
+        }
+    }
+
+    private func disposeSession(_ session: CachedTerminalSession) {
+        session.coordinator.cancelAllTasks()
+        session.terminalView.terminalDelegate = nil
+        session.terminalView.removeFromSuperview()
+        SwiftTermRepresentable.closeWhenMetalIsIdle(session.terminalView)
+    }
+}
+
+@MainActor
+fileprivate final class CachedTerminalSession {
+    let terminalView: TerminalHostView
+    let coordinator: SwiftTermRepresentable.SessionCoordinator
+
+    init(terminalView: TerminalHostView, coordinator: SwiftTermRepresentable.SessionCoordinator) {
+        self.terminalView = terminalView
+        self.coordinator = coordinator
+    }
+}
+
 /// Interactive SwiftTerm terminal pane paired with a native iPadOS keyboard accessory bar.
 public struct TerminalPaneView: View {
     private let title: String
@@ -42,6 +113,8 @@ public struct TerminalPaneView: View {
     private let fontChoice: TerminalFontChoice
     private let fontSize: CGFloat
     private let initialCommand: String?
+    private let sessionKey: String?
+    private let sessionStore: TerminalSessionStore?
     private let onInitialCommandConsumed: @MainActor () -> Void
     private let onCwdChanged: @MainActor (String) -> Void
     private let onOpenURL: @MainActor (URL) -> Void
@@ -61,6 +134,8 @@ public struct TerminalPaneView: View {
         fontChoice: TerminalFontChoice = .hackNerdFont,
         fontSize: CGFloat = 13.5,
         initialCommand: String? = nil,
+        sessionKey: String? = nil,
+        sessionStore: TerminalSessionStore? = nil,
         onInitialCommandConsumed: @escaping @MainActor () -> Void = {},
         onCwdChanged: @escaping @MainActor (String) -> Void = { _ in },
         onOpenURL: @escaping @MainActor (URL) -> Void = { _ in }
@@ -72,6 +147,8 @@ public struct TerminalPaneView: View {
         self.fontChoice = fontChoice
         self.fontSize = fontSize
         self.initialCommand = initialCommand
+        self.sessionKey = sessionKey
+        self.sessionStore = sessionStore
         self.onInitialCommandConsumed = onInitialCommandConsumed
         self.onCwdChanged = onCwdChanged
         self.onOpenURL = onOpenURL
@@ -91,6 +168,8 @@ public struct TerminalPaneView: View {
                 fontChoice: fontChoice,
                 fontSize: fontSize,
                 initialCommand: initialCommand,
+                sessionKey: sessionKey,
+                sessionStore: sessionStore,
                 onInitialCommandConsumed: onInitialCommandConsumed,
                 onCwdChanged: { updatedCwd in
                     currentCwd = updatedCwd
@@ -272,7 +351,7 @@ private struct AccessoryKeyButton: View {
 @MainActor
 private final class TerminalPaneController {
     weak var terminalView: TerminalHostView?
-    weak var coordinator: SwiftTermRepresentable.Coordinator?
+    weak var coordinator: SwiftTermRepresentable.SessionCoordinator?
 
     func sendText(_ text: String) {
         let bytes = Array(text.utf8)
@@ -295,6 +374,10 @@ private final class TerminalPaneController {
     }
 }
 
+fileprivate final class TerminalContainerView: UIView {
+    weak var attachedTerminalView: TerminalHostView?
+}
+
 private struct SwiftTermRepresentable: UIViewRepresentable {
     let initialCwd: String
     let shellBridge: ShellRuntimeBridge
@@ -304,6 +387,8 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
     let fontChoice: TerminalFontChoice
     let fontSize: CGFloat
     let initialCommand: String?
+    let sessionKey: String?
+    let sessionStore: TerminalSessionStore?
     let onInitialCommandConsumed: @MainActor () -> Void
     let onCwdChanged: @MainActor (String) -> Void
     let onControlStateChanged: @MainActor (Bool) -> Void
@@ -311,8 +396,53 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
     let onDedicatedTUIExitedChanged: @MainActor (Bool) -> Void
     let onOpenURL: @MainActor (URL) -> Void
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(
+    @MainActor
+    final class RepresentableHolder {
+        weak var session: CachedTerminalSession?
+        var fallbackSession: CachedTerminalSession?
+        let hasSessionStore: Bool
+
+        init(hasSessionStore: Bool) {
+            self.hasSessionStore = hasSessionStore
+        }
+    }
+
+    typealias Coordinator = RepresentableHolder
+
+    func makeCoordinator() -> RepresentableHolder {
+        RepresentableHolder(hasSessionStore: sessionStore != nil && sessionKey != nil)
+    }
+
+    static func resolveTerminalFont(choice: TerminalFontChoice, size: CGFloat) -> UIFont {
+        UIFont(name: choice.postScriptName, size: size)
+            ?? UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
+    }
+
+    private static func embedTerminalView(_ terminalView: TerminalHostView, into container: TerminalContainerView) {
+        if terminalView.superview !== container {
+            terminalView.removeFromSuperview()
+            terminalView.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(terminalView)
+            NSLayoutConstraint.activate([
+                terminalView.topAnchor.constraint(equalTo: container.topAnchor),
+                terminalView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+                terminalView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                terminalView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            ])
+        }
+        container.attachedTerminalView = terminalView
+        container.layoutIfNeeded()
+        terminalView.setNeedsLayout()
+        terminalView.setNeedsDisplay()
+    }
+
+    private func makeSession() -> CachedTerminalSession {
+        let view = TerminalHostView(frame: .zero)
+        view.inputAccessoryView = nil
+        view.linkReporting = .implicit
+        view.linkHighlightMode = .hover
+        view.touchLinkActivation = .tap
+        let coord = SessionCoordinator(
             initialCwd: initialCwd,
             shellBridge: shellBridge,
             tuiBridge: tuiBridge,
@@ -324,48 +454,101 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             onDedicatedTUIExitedChanged: onDedicatedTUIExitedChanged,
             onOpenURL: onOpenURL
         )
+        view.terminalDelegate = coord
+        return CachedTerminalSession(terminalView: view, coordinator: coord)
     }
 
-    static func resolveTerminalFont(choice: TerminalFontChoice, size: CGFloat) -> UIFont {
-        UIFont(name: choice.postScriptName, size: size)
-            ?? UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
+    func makeUIView(context: Context) -> TerminalContainerView {
+        let container = TerminalContainerView(frame: .zero)
+        container.backgroundColor = .clear
+
+        let session: CachedTerminalSession
+        let isReattached: Bool
+        if let sessionStore, let sessionKey {
+            let resolved = sessionStore.session(forKey: sessionKey) {
+                makeSession()
+            }
+            session = resolved.session
+            isReattached = resolved.isReattached
+            context.coordinator.session = session
+        } else {
+            let created = makeSession()
+            session = created
+            isReattached = false
+            context.coordinator.session = created
+            context.coordinator.fallbackSession = created
+        }
+
+        let termView = session.terminalView
+        let coord = session.coordinator
+        termView.terminalDelegate = coord
+        coord.onInitialCommandConsumed = onInitialCommandConsumed
+        coord.onCwdChanged = onCwdChanged
+        coord.onControlStateChanged = onControlStateChanged
+        coord.onTUIPassthroughChanged = onTUIPassthroughChanged
+        coord.onDedicatedTUIExitedChanged = onDedicatedTUIExitedChanged
+        coord.onOpenURL = onOpenURL
+
+        coord.applyFontIfNeeded(choice: fontChoice, size: fontSize, to: termView)
+        coord.applyTheme(colorScheme: colorScheme, to: termView)
+        Self.embedTerminalView(termView, into: container)
+
+        controller.terminalView = termView
+        controller.coordinator = coord
+        coord.attach(terminalView: termView)
+
+        if isReattached {
+            Task { @MainActor in
+                coord.syncLiveStateToCallbacks(terminalView: termView)
+            }
+        }
+        return container
     }
 
-    func makeUIView(context: Context) -> TerminalHostView {
-        let view = TerminalHostView(frame: .zero)
-        view.terminalDelegate = context.coordinator
-        view.inputAccessoryView = nil
-        view.linkReporting = .implicit
-        view.linkHighlightMode = .hover
-        view.touchLinkActivation = .tap
-        context.coordinator.applyFontIfNeeded(choice: fontChoice, size: fontSize, to: view)
-        context.coordinator.applyTheme(colorScheme: colorScheme, to: view)
-
-        controller.terminalView = view
-        controller.coordinator = context.coordinator
-        context.coordinator.attach(terminalView: view)
-        return view
+    func updateUIView(_ uiView: TerminalContainerView, context: Context) {
+        guard let session = context.coordinator.session ?? context.coordinator.fallbackSession else {
+            return
+        }
+        let termView = session.terminalView
+        let coord = session.coordinator
+        coord.onInitialCommandConsumed = onInitialCommandConsumed
+        coord.onCwdChanged = onCwdChanged
+        coord.onControlStateChanged = onControlStateChanged
+        coord.onTUIPassthroughChanged = onTUIPassthroughChanged
+        coord.onDedicatedTUIExitedChanged = onDedicatedTUIExitedChanged
+        coord.onOpenURL = onOpenURL
+        controller.terminalView = termView
+        controller.coordinator = coord
+        Self.embedTerminalView(termView, into: uiView)
+        coord.applyFontIfNeeded(choice: fontChoice, size: fontSize, to: termView)
+        coord.applyTheme(colorScheme: colorScheme, to: termView)
+        coord.updateCwdIfNeeded(initialCwd, on: termView)
     }
 
-    func updateUIView(_ uiView: TerminalHostView, context: Context) {
-        context.coordinator.onCwdChanged = onCwdChanged
-        context.coordinator.onControlStateChanged = onControlStateChanged
-        context.coordinator.onTUIPassthroughChanged = onTUIPassthroughChanged
-        context.coordinator.onDedicatedTUIExitedChanged = onDedicatedTUIExitedChanged
-        context.coordinator.onOpenURL = onOpenURL
-        context.coordinator.applyFontIfNeeded(choice: fontChoice, size: fontSize, to: uiView)
-        context.coordinator.applyTheme(colorScheme: colorScheme, to: uiView)
-        context.coordinator.updateCwdIfNeeded(initialCwd, on: uiView)
-    }
+    static func dismantleUIView(_ uiView: TerminalContainerView, coordinator: RepresentableHolder) {
+        if coordinator.hasSessionStore {
+            if let termView = coordinator.session?.terminalView ?? uiView.attachedTerminalView,
+               termView.superview === uiView
+            {
+                termView.removeFromSuperview()
+            }
+            uiView.attachedTerminalView = nil
+            return
+        }
 
-    static func dismantleUIView(_ uiView: TerminalHostView, coordinator: Coordinator) {
-        coordinator.cancelAllTasks()
-        uiView.terminalDelegate = nil
-        closeWhenMetalIsIdle(uiView)
+        if let fallback = coordinator.fallbackSession {
+            fallback.coordinator.cancelAllTasks()
+            fallback.terminalView.terminalDelegate = nil
+            if fallback.terminalView.superview === uiView {
+                fallback.terminalView.removeFromSuperview()
+            }
+            closeWhenMetalIsIdle(fallback.terminalView)
+        }
+        uiView.attachedTerminalView = nil
     }
 
     @MainActor
-    private static func closeWhenMetalIsIdle(_ view: TerminalHostView) {
+    fileprivate static func closeWhenMetalIsIdle(_ view: TerminalHostView) {
         guard !view.updateUiClosed() else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { @MainActor in
             closeWhenMetalIsIdle(view)
@@ -373,11 +556,11 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, TerminalViewDelegate {
+    final class SessionCoordinator: NSObject, TerminalViewDelegate {
         private let shellBridge: ShellRuntimeBridge
         private let tuiBridge: TerminalTUIBridge?
         private let initialCommand: String?
-        private let onInitialCommandConsumed: @MainActor () -> Void
+        var onInitialCommandConsumed: @MainActor () -> Void
         var onCwdChanged: @MainActor (String) -> Void
         var onControlStateChanged: @MainActor (Bool) -> Void
         var onTUIPassthroughChanged: @MainActor (Bool) -> Void
@@ -407,6 +590,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         private var isInTUIPassthrough = false
         private var hasStartedDedicatedTUI = false
         private var isDedicatedTUIActive = false
+        private var dedicatedTUIExited = false
         private var dedicatedStartGeneration: Int = 0
         private var lastCols: Int = 80
         private var lastRows: Int = 24
@@ -532,6 +716,26 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             termColor(241, 245, 249),  // bright white
         ]
 
+        func syncLiveStateToCallbacks(terminalView: TerminalHostView) {
+            onCwdChanged(currentCwd)
+            onControlStateChanged(terminalView.controlModifier)
+            onTUIPassthroughChanged(isInTUIPassthrough)
+            onDedicatedTUIExitedChanged(dedicatedTUIExited)
+        }
+
+        func exitTUIPassthroughIfActive() {
+            guard !isDedicatedTUI, isInTUIPassthrough else { return }
+            tuiStartTask?.cancel()
+            tuiStartTask = nil
+            tuiBridge?.stop()
+            if let view = terminalView {
+                exitTUIPassthrough(on: view)
+            } else {
+                isInTUIPassthrough = false
+                onTUIPassthroughChanged(false)
+            }
+        }
+
         func cancelAllTasks() {
             bannerTask?.cancel()
             bannerTask = nil
@@ -611,6 +815,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             tuiStartTask = Task { @MainActor [weak self, weak view] in
                 guard let self, let view, !Task.isCancelled else { return }
                 self.isDedicatedTUIActive = true
+                self.dedicatedTUIExited = false
                 self.onDedicatedTUIExitedChanged(false)
                 let started = await tuiBridge.start(
                     cols,
@@ -626,6 +831,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                     { [weak self, weak view] in
                         guard let self, self.dedicatedStartGeneration == generation else { return }
                         self.isDedicatedTUIActive = false
+                        self.dedicatedTUIExited = true
                         self.onDedicatedTUIExitedChanged(true)
                         view?.feed(text: "\r\n\u{1B}[90m[oh-my-pi TUI exited — tap Restart to relaunch]\u{1B}[0m\r\n")
                     }
@@ -633,6 +839,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                 guard !Task.isCancelled, self.dedicatedStartGeneration == generation else { return }
                 if !started {
                     self.isDedicatedTUIActive = false
+                    self.dedicatedTUIExited = true
                     self.onDedicatedTUIExitedChanged(true)
                     view.feed(text: "\r\n\u{1B}[31mUnable to start oh-my-pi TUI.\u{1B}[0m\r\n")
                     return
@@ -1256,7 +1463,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
     }
 }
 
-private final class TerminalHostView: TerminalView {
+fileprivate final class TerminalHostView: TerminalView {
     var inlinePredictionType: UITextInlinePredictionType {
         get { .no }
         set {}

@@ -131,6 +131,7 @@ struct RootIDEView: View {
     @State private var ompStatsServer: OmpStatsServer?
     @State private var ompStatsURL: URL?
     @State private var terminalBridgeRegistry = TerminalPaneBridgeRegistry()
+    @State private var terminalSessionStore = TerminalSessionStore()
     @State private var entitlementExpiryTask: Task<Void, Never>?
     @State private var llmProviders: [LLMProviderConfig] = []
     @State private var webSearchStore: WebSearchConfigStore
@@ -305,6 +306,9 @@ struct RootIDEView: View {
                 if abs(leftSidebarWidth - updated) > 0.5 {
                     leftSidebarWidth = updated
                 }
+            }
+            .onChange(of: workspaceLayout) { _, _ in
+                pruneClosedTerminalBridges()
             }
     }
 
@@ -594,12 +598,10 @@ struct RootIDEView: View {
             ompStatsServer?.stop()
             ompStatsServer = nil
             ompStatsURL = nil
+            terminalSessionStore.disposeAll()
         }
         .onChange(of: selectedWorkspacePath) { _, newPath in
             activateWorkspace(path: newPath)
-        }
-        .onChange(of: workspaceLayout) { _, _ in
-            pruneClosedTerminalBridges()
         }
         .onChange(of: activeBoundServerPort) { _, newPort in
             Task {
@@ -667,7 +669,7 @@ struct RootIDEView: View {
                 devServerStatus: activeDevServerStatus,
                 isReadOnly: entitlementGate.isReadOnly,
                 onStopDevServer: {
-                    await stopAllDevServers()
+                    await stopWorkspaceDevServer(for: selectedWorkspacePath)
                 },
                 onSuspendIdleServers: {
                     guard entitlementGate.canMutate else { return }
@@ -1317,13 +1319,14 @@ struct RootIDEView: View {
             gatedTerminalPaneView(
                 title: descriptor.title,
                 paneID: descriptor.id,
+                sessionKey: "terminal-\(descriptor.id.uuidString)",
                 tuiBridge: makeShellOmpTUIBridge(),
                 initialCommand: pendingInitialCommandByPaneID[descriptor.id],
                 onInitialCommandConsumed: {
                     pendingInitialCommandByPaneID.removeValue(forKey: descriptor.id)
                 }
             )
-            .id("terminal-\(descriptor.id.uuidString)-\(selectedWorkspacePath)")
+            .id("terminal-\(descriptor.id.uuidString)")
 
         case .omp:
             gatedOmpTUIPaneView(paneID: descriptor.id)
@@ -1340,7 +1343,7 @@ struct RootIDEView: View {
                 workspaceID: activeWorkspaceID,
                 title: descriptor.title,
                 initialURLString: descriptor.urlString ?? currentLoopbackURL?.absoluteString ?? defaultDetectedPreviewURLString,
-                detectedPorts: detectedPorts,
+                detectedPorts: combinedDetectedPorts,
                 allowLAN: descriptor.allowLAN,
                 browserBridge: browserBridge,
                 devServerStatus: activeDevServerStatus,
@@ -1351,7 +1354,7 @@ struct RootIDEView: View {
                 },
                 onStopDevServer: {
                     Task { @MainActor in
-                        await stopAllDevServers()
+                        await stopWorkspaceDevServer(for: selectedWorkspacePath)
                     }
                 },
                 onReloadDevServer: {
@@ -1360,6 +1363,7 @@ struct RootIDEView: View {
                     }
                 }
             )
+            .id("browser-\(descriptor.id.uuidString)-\(activeWorkspaceID.uuidString)")
         }
     }
 
@@ -1367,6 +1371,7 @@ struct RootIDEView: View {
     private func gatedOmpTUIPaneView(paneID: UUID) -> some View {
         gatedTerminalPaneView(
             title: "Oh My Pi · \(selectedWorkspaceTitle)",
+            sessionKey: "omp-\(paneID.uuidString)-\(selectedWorkspacePath)",
             tuiBridge: makeDedicatedOmpTUIBridge()
         )
         .id("omp-tui-\(paneID.uuidString)-\(selectedWorkspacePath)")
@@ -1376,6 +1381,7 @@ struct RootIDEView: View {
     private func gatedTerminalPaneView(
         title: String,
         paneID: UUID? = nil,
+        sessionKey: String? = nil,
         tuiBridge: TerminalTUIBridge? = nil,
         initialCommand: String? = nil,
         onInitialCommandConsumed: @escaping @MainActor () -> Void = {}
@@ -1400,6 +1406,8 @@ struct RootIDEView: View {
                         fontChoice: preferencesStore.terminalFont,
                         fontSize: CGFloat(preferencesStore.terminalFontSize),
                         initialCommand: initialCommand,
+                        sessionKey: sessionKey,
+                        sessionStore: terminalSessionStore,
                         onInitialCommandConsumed: onInitialCommandConsumed,
                         onCwdChanged: { updatedCwd in
                             activeShellCwd = updatedCwd
@@ -1458,11 +1466,28 @@ struct RootIDEView: View {
 
     @MainActor
     private func pruneClosedTerminalBridges() {
-        var activeIDs = Set(SplitPaneTreeEngine.allPanes(in: workspaceLayout).map(\.id))
-        for savedLayout in layoutsByWorkspacePath.values {
-            activeIDs.formUnion(SplitPaneTreeEngine.allPanes(in: savedLayout).map(\.id))
+        let currentPanes = SplitPaneTreeEngine.allPanes(in: workspaceLayout)
+        var activeIDs = Set(currentPanes.map(\.id))
+        var activeSessionKeys = Set<String>()
+        for pane in currentPanes {
+            switch pane.kind {
+            case .terminal:
+                activeSessionKeys.insert("terminal-\(pane.id.uuidString)")
+            case .omp:
+                activeSessionKeys.insert("omp-\(pane.id.uuidString)-\(selectedWorkspacePath)")
+            default:
+                break
+            }
+        }
+        for (path, savedLayout) in layoutsByWorkspacePath where path != selectedWorkspacePath {
+            let savedPanes = SplitPaneTreeEngine.allPanes(in: savedLayout)
+            activeIDs.formUnion(savedPanes.map(\.id))
+            for pane in savedPanes where pane.kind == .terminal {
+                activeSessionKeys.insert("terminal-\(pane.id.uuidString)")
+            }
         }
         terminalBridgeRegistry.prune(keeping: activeIDs)
+        terminalSessionStore.prune(keeping: activeSessionKeys)
         pendingInitialCommandByPaneID = pendingInitialCommandByPaneID.filter { activeIDs.contains($0.key) }
     }
 
@@ -1604,9 +1629,9 @@ struct RootIDEView: View {
             onWorkspaceFilesMutated: { paths in
                 changesRefreshToken &+= 1
                 await fileProviderSyncNotifier.scheduleWorkingSetSignal()
-                if hostBunRuntime.boundServerPort != nil {
+                if !hostBunRuntime.runningDevServers().isEmpty || hostBunRuntime.boundServerPort != nil {
                     Task {
-                        _ = await hostBunRuntime.notifyFilesChanged(paths: paths)
+                        _ = await hostBunRuntime.notifyFilesChanged(paths: paths, rootPath: workspacePath)
                     }
                 }
                 if bunWorkerHost.boundServerPort != nil {
@@ -1886,24 +1911,82 @@ struct RootIDEView: View {
 
     // MARK: - Helpers & Shell / Git / Agent Orchestration
 
+    private static func canonicalPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
     private var activeDevServerStatus: DevServerStatus? {
-        (hostBunRuntime.devServerStatus?.running == true ? hostBunRuntime.devServerStatus : nil)
-            ?? (bunWorkerHost.devServerStatus?.running == true ? bunWorkerHost.devServerStatus : nil)
-            ?? hostBunRuntime.devServerStatus
-            ?? bunWorkerHost.devServerStatus
+        if let hostStatus = hostBunRuntime.devServerStatus(forRootPath: selectedWorkspacePath) {
+            return hostStatus
+        }
+        if let workerStatus = bunWorkerHost.devServerStatus,
+           !selectedWorkspacePath.isEmpty,
+           !workerStatus.rootPath.isEmpty,
+           Self.canonicalPath(workerStatus.rootPath) == Self.canonicalPath(selectedWorkspacePath)
+        {
+            return workerStatus
+        }
+        return nil
     }
 
     private var activeBoundServerPort: UInt16? {
-        hostBunRuntime.boundServerPort ?? bunWorkerHost.boundServerPort
+        guard let status = activeDevServerStatus, status.running, status.port > 0 else {
+            return nil
+        }
+        return status.port
+    }
+
+    private func stopWorkspaceDevServer(for rootPath: String) async {
+        let trimmed = rootPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        await hostBunRuntime.stopDevServer(forRootPath: trimmed)
+        if let workerStatus = bunWorkerHost.devServerStatus,
+           !workerStatus.rootPath.isEmpty,
+           Self.canonicalPath(workerStatus.rootPath) == Self.canonicalPath(trimmed),
+           bunWorkerHost.boundServerPort != nil || workerStatus.running
+        {
+            await bunWorkerHost.stopDevServer()
+        }
     }
 
     private func stopAllDevServers() async {
-        if hostBunRuntime.boundServerPort != nil || hostBunRuntime.devServerStatus?.running == true {
+        if hostBunRuntime.boundServerPort != nil
+            || hostBunRuntime.devServerStatus?.running == true
+            || !hostBunRuntime.runningDevServers().isEmpty
+        {
             await hostBunRuntime.stopDevServer()
         }
-        if bunWorkerHost.boundServerPort != nil {
+        if bunWorkerHost.boundServerPort != nil || bunWorkerHost.devServerStatus?.running == true {
             await bunWorkerHost.stopDevServer()
         }
+    }
+
+    private var combinedDetectedPorts: [PortConfig] {
+        var result: [PortConfig] = []
+        var seenPorts: Set<UInt16> = []
+
+        if let activeStatus = activeDevServerStatus, activeStatus.running, activeStatus.port > 0 {
+            let name = URL(fileURLWithPath: activeStatus.rootPath).lastPathComponent
+            let label = name.isEmpty ? "Current Dev Server" : "\(name) (Active)"
+            if seenPorts.insert(activeStatus.port).inserted {
+                result.append(PortConfig(defaultPort: activeStatus.port, label: label, preview: true))
+            }
+        }
+
+        for running in hostBunRuntime.runningDevServers() where running.running && running.port > 0 {
+            guard seenPorts.insert(running.port).inserted else { continue }
+            let name = URL(fileURLWithPath: running.rootPath).lastPathComponent
+            let label = name.isEmpty ? "Dev Server" : name
+            result.append(PortConfig(defaultPort: running.port, label: label, preview: false))
+        }
+
+        for port in detectedPorts {
+            if seenPorts.insert(port.defaultPort).inserted {
+                result.append(port)
+            }
+        }
+
+        return result
     }
 
     private var currentLoopbackURL: URL? {
@@ -2893,7 +2976,7 @@ struct RootIDEView: View {
         ompHost.vfsBridge.onFilesMutated = { [hostBunRuntime, bunWorkerHost] paths in
             Task { @MainActor in
                 changesRefreshToken &+= 1
-                if hostBunRuntime.boundServerPort != nil {
+                if !hostBunRuntime.runningDevServers().isEmpty || hostBunRuntime.boundServerPort != nil {
                     _ = await hostBunRuntime.notifyFilesChanged(paths: paths)
                 }
                 if bunWorkerHost.boundServerPort != nil {
@@ -4672,11 +4755,8 @@ struct RootIDEView: View {
             if selectedWorkspacePath != newPath {
                 selectedWorkspacePath = newPath
             }
-            if !oldPath.isEmpty, !newPath.isEmpty, activeBoundServerPort != nil {
-                Task {
-                    await stopAllDevServers()
-                }
-            }
+            terminalSessionStore.disposeSessions(withPrefix: "omp-")
+            terminalSessionStore.exitTUIPassthroughSessions()
         }
 
         reloadDetectedPorts(for: newPath)
@@ -5968,29 +6048,47 @@ struct RootIDEView: View {
 
         switch action {
         case "status":
-            let status = await MainActor.run {
+            let (targetRoot, currentStatus, allRunning) = await MainActor.run {
                 _ = hostBunRuntime.refreshDevServerStatus()
-                return activeDevServerStatus
+                let root = !selectedWorkspacePath.isEmpty ? selectedWorkspacePath : cwd
+                let hostStatus = hostBunRuntime.devServerStatus(forRootPath: root)
+                let workerStatus: DevServerStatus? = {
+                    guard let ws = bunWorkerHost.devServerStatus,
+                          !ws.rootPath.isEmpty,
+                          Self.canonicalPath(ws.rootPath) == Self.canonicalPath(root)
+                    else {
+                        return nil
+                    }
+                    return ws
+                }()
+                return (root, hostStatus ?? workerStatus, hostBunRuntime.runningDevServers())
             }
-            guard let status, status.running else {
-                let errDetail = status?.lastError.map { " | lastError=\($0)" } ?? ""
-                return ShellExecutionResult(
-                    exitCode: 0,
-                    stdout: "Dev server: stopped\(errDetail)\n",
-                    stderr: "",
-                    updatedCwd: cwd
-                )
+            let canonTarget = Self.canonicalPath(targetRoot)
+            let otherRunning = allRunning.filter { Self.canonicalPath($0.rootPath) != canonTarget }
+
+            var lines: [String] = []
+            if let status = currentStatus, status.running {
+                lines.append("Dev server: running")
+                lines.append("  port: \(status.port)")
+                lines.append("  local: \(status.urlString ?? "http://127.0.0.1:\(status.port)")")
+                lines.append("  allowLAN: \(status.allowLAN)")
+                lines.append("  hmrClients: \(status.hmrClientCount)")
+                lines.append("  root: \(status.rootPath)")
+                if let lan = status.lanURLString {
+                    lines.append("  network: \(lan)")
+                }
+            } else {
+                let errDetail = currentStatus?.lastError.map { " | lastError=\($0)" } ?? ""
+                lines.append("Dev server: stopped\(errDetail)")
             }
-            var lines = [
-                "Dev server: running",
-                "  port: \(status.port)",
-                "  local: \(status.urlString ?? "http://127.0.0.1:\(status.port)")",
-                "  allowLAN: \(status.allowLAN)",
-                "  hmrClients: \(status.hmrClientCount)",
-                "  root: \(status.rootPath)",
-            ]
-            if let lan = status.lanURLString {
-                lines.append("  network: \(lan)")
+            if !otherRunning.isEmpty {
+                lines.append("Other running workspace dev servers (\(otherRunning.count)):")
+                for other in otherRunning {
+                    let name = URL(fileURLWithPath: other.rootPath).lastPathComponent
+                    let displayName = name.isEmpty ? other.rootPath : name
+                    let url = other.urlString ?? "http://127.0.0.1:\(other.port)"
+                    lines.append("  - \(displayName): port \(other.port) · \(url)")
+                }
             }
             return ShellExecutionResult(
                 exitCode: 0,
@@ -6111,7 +6209,25 @@ struct RootIDEView: View {
             guard canExecute else {
                 return ShellExecutionResult(exitCode: 1, stdout: "", stderr: Self.readOnlyExecuteMessage, updatedCwd: cwd)
             }
-            await stopAllDevServers()
+            let stopAll = rest.contains("--all") || rest.contains("-a")
+            if stopAll {
+                await stopAllDevServers()
+                return ShellExecutionResult(exitCode: 0, stdout: "All dev servers stopped.\n", stderr: "", updatedCwd: cwd)
+            }
+            let targetRoot = await MainActor.run { () -> String in
+                if hostBunRuntime.devServerStatus(forRootPath: cwd)?.running == true {
+                    return cwd
+                }
+                if let workerStatus = bunWorkerHost.devServerStatus,
+                   !workerStatus.rootPath.isEmpty,
+                   Self.canonicalPath(workerStatus.rootPath) == Self.canonicalPath(cwd),
+                   workerStatus.running || bunWorkerHost.boundServerPort != nil
+                {
+                    return cwd
+                }
+                return !selectedWorkspacePath.isEmpty ? selectedWorkspacePath : cwd
+            }
+            await stopWorkspaceDevServer(for: targetRoot)
             return ShellExecutionResult(exitCode: 0, stdout: "Dev server stopped.\n", stderr: "", updatedCwd: cwd)
 
         case "logs":
@@ -6168,7 +6284,11 @@ struct RootIDEView: View {
         let rootPath = (currentStatus?.rootPath.isEmpty == false ? currentStatus?.rootPath : nil) ?? selectedWorkspacePath
         guard !rootPath.isEmpty else { return }
         let port = currentStatus?.port ?? activeBoundServerPort ?? 5173
-        if bunWorkerHost.boundServerPort != nil {
+        if let workerStatus = bunWorkerHost.devServerStatus,
+           !workerStatus.rootPath.isEmpty,
+           Self.canonicalPath(workerStatus.rootPath) == Self.canonicalPath(rootPath),
+           bunWorkerHost.boundServerPort != nil || workerStatus.running
+        {
             await bunWorkerHost.stopDevServer()
         }
         let config = makeDevServerConfig(rootPath: rootPath, port: port, allowLAN: allowLAN)
@@ -6177,13 +6297,17 @@ struct RootIDEView: View {
 
     @MainActor
     private func reloadActiveDevServer() async {
-        let rootPath = activeDevServerStatus?.rootPath ?? selectedWorkspacePath
+        let rootPath = (activeDevServerStatus?.rootPath.isEmpty == false ? activeDevServerStatus?.rootPath : nil) ?? selectedWorkspacePath
         guard !rootPath.isEmpty, activeBoundServerPort != nil else { return }
         let indexPath = (rootPath as NSString).appendingPathComponent("index.html")
-        if hostBunRuntime.boundServerPort != nil {
-            _ = await hostBunRuntime.notifyFilesChanged(paths: [indexPath])
+        if hostBunRuntime.devServerStatus(forRootPath: rootPath)?.running == true {
+            _ = await hostBunRuntime.notifyFilesChanged(paths: [indexPath], rootPath: rootPath)
         }
-        if bunWorkerHost.boundServerPort != nil {
+        if let workerStatus = bunWorkerHost.devServerStatus,
+           !workerStatus.rootPath.isEmpty,
+           Self.canonicalPath(workerStatus.rootPath) == Self.canonicalPath(rootPath),
+           bunWorkerHost.boundServerPort != nil
+        {
             _ = await bunWorkerHost.notifyFilesChanged(paths: [indexPath])
         }
     }

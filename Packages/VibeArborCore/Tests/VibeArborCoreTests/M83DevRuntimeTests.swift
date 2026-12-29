@@ -546,6 +546,27 @@ struct M83DevRuntimeTests {
         #expect(unsupportedRes.exitCode == 1)
         #expect(unsupportedRes.stderr.contains("remotion"))
         #expect(unsupportedRes.stderr.contains("iPadOS"))
+
+        // 4. Port fallback prints "Port <requested> is in use, trying another one..."
+        let fallbackRuntime = VibeArborJSRuntime(
+            onStartDevServer: { req in
+                DevServerLaunchResult(
+                    started: true,
+                    port: req.port &+ 1,
+                    urlString: "http://127.0.0.1:\(req.port &+ 1)/",
+                    durationMs: 17
+                )
+            }
+        )
+        let fallbackRes = await fallbackRuntime.executeAsync(
+            argv: ["bun", "run", "dev"],
+            cwd: root.path,
+            env: ["VIBEARBOR_SANDBOX_ROOT": root.path]
+        )
+        #expect(fallbackRes.exitCode == 0, "stderr: \(fallbackRes.stderr)")
+        #expect(fallbackRes.stdout.contains("Port 5175 is in use, trying another one..."))
+        #expect(fallbackRes.stdout.contains("VITE (VibeArbor) ready in 17 ms"))
+        #expect(fallbackRes.stdout.contains("http://127.0.0.1:5176/"))
     }
 
     // MARK: - InternalCLIRouter `dev-server`

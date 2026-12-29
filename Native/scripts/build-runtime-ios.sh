@@ -84,6 +84,15 @@ REQUIRED_SYMBOLS=(
   "_vibearbor_runtime_extract_npm_tgz"
   "_vibearbor_runtime_evict_caches"
   "_vibearbor_runtime_string_free"
+  "_vibearbor_runtime_start_dev_server"
+  "_vibearbor_runtime_hmr_broadcast"
+  "_vibearbor_runtime_hmr_client_count"
+  "_vibearbor_runtime_notify_files_changed"
+  "_vibearbor_runtime_set_watcher_paused"
+  "_vibearbor_runtime_stop_http_server_on_port"
+  "_vibearbor_runtime_hmr_broadcast_on_port"
+  "_vibearbor_runtime_hmr_client_count_on_port"
+  "_vibearbor_runtime_notify_files_changed_on_port"
 )
 
 for slice_lib in \

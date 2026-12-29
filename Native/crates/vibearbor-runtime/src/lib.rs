@@ -163,6 +163,14 @@ pub extern "C" fn vibearbor_runtime_stop_http_server() {
     }));
 }
 
+/// Stops the runtime HTTP/WebSocket server bound on `port` (if any) and joins its threads.
+#[no_mangle]
+pub extern "C" fn vibearbor_runtime_stop_http_server_on_port(port: u16) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        http::stop_server_on_port(port);
+    }));
+}
+
 /// Executes a simulated runtime command (`--version`, `echo`, `eval`).
 ///
 /// # Safety
@@ -625,10 +633,32 @@ pub unsafe extern "C" fn vibearbor_runtime_hmr_broadcast(json_payload: *const c_
     }));
 }
 
+/// Broadcasts a JSON payload string only to `/__vibearbor_hmr` WebSocket clients connected on `port`.
+///
+/// # Safety
+/// `json_payload` must point to a valid NUL-terminated UTF-8 C string when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_runtime_hmr_broadcast_on_port(
+    port: u16,
+    json_payload: *const c_char,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(payload) = unsafe { read_required_c_str(json_payload, "json_payload") } {
+            let _ = ws::hmr_broadcast_on_port(port, payload);
+        }
+    }));
+}
+
 /// Returns the number of currently connected `/__vibearbor_hmr` WebSocket clients.
 #[no_mangle]
 pub extern "C" fn vibearbor_runtime_hmr_client_count() -> u32 {
     catch_unwind(AssertUnwindSafe(ws::hmr_client_count)).unwrap_or(0)
+}
+
+/// Returns the number of currently connected `/__vibearbor_hmr` WebSocket clients on `port`.
+#[no_mangle]
+pub extern "C" fn vibearbor_runtime_hmr_client_count_on_port(port: u16) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| ws::hmr_client_count_on_port(port))).unwrap_or(0)
 }
 
 /// Notifies the dev server that files changed, invalidating cached module transforms.
@@ -640,6 +670,22 @@ pub unsafe extern "C" fn vibearbor_runtime_notify_files_changed(paths_json: *con
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if let Ok(paths) = unsafe { read_required_c_str(paths_json, "paths_json") } {
             http::notify_files_changed(paths);
+        }
+    }));
+}
+
+/// Notifies the dev server on `port` that files changed, invalidating cached module transforms.
+///
+/// # Safety
+/// `paths_json` must point to a valid NUL-terminated UTF-8 C string when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_runtime_notify_files_changed_on_port(
+    port: u16,
+    paths_json: *const c_char,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(paths) = unsafe { read_required_c_str(paths_json, "paths_json") } {
+            http::notify_files_changed_on_port(port, paths);
         }
     }));
 }
@@ -2628,5 +2674,173 @@ mod tests {
         assert!(code.contains(".cls{fill:red}"), "missing style css: {code}");
         assert!(code.contains(".cls2 > path { stroke: blue; }"), "missing cdata style css: {code}");
         assert!(code.contains("1 < 2"), "missing cdata text: {code}");
+    }
+
+    #[test]
+    fn multi_server_auto_increment_isolated_hmr_and_per_port_stop() {
+        let _guard = TEST_SERVER_MUTEX.lock().unwrap();
+        vibearbor_runtime_stop_http_server();
+
+        let root_a = temp_test_dir("multi-a");
+        let root_b = temp_test_dir("multi-b");
+        fs::write(root_a.join("index.html"), "<html><body>WORKSPACE_A</body></html>").unwrap();
+        fs::write(root_b.join("index.html"), "<html><body>WORKSPACE_B</body></html>").unwrap();
+
+        // Find a consecutive free port pair (base_port, base_port + 1).
+        let base_port: u16 = {
+            let mut found = None;
+            for _ in 0..20 {
+                let l1 = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                let p = l1.local_addr().unwrap().port();
+                if p < 65000 {
+                    if let Ok(l2) = std::net::TcpListener::bind(("127.0.0.1", p + 1)) {
+                        drop(l2);
+                        drop(l1);
+                        found = Some(p);
+                        break;
+                    }
+                }
+            }
+            found.expect("should find two consecutive free loopback ports")
+        };
+
+        let cfg_a = serde_json::json!({
+            "mode": "vite",
+            "port": base_port,
+            "allowLan": false,
+            "rootDir": root_a.to_str().unwrap(),
+            "watch": false,
+            "replaceExisting": false,
+            "autoIncrementPort": true,
+        })
+        .to_string();
+        let cfg_b = serde_json::json!({
+            "mode": "vite",
+            "port": base_port,
+            "allowLan": false,
+            "rootDir": root_b.to_str().unwrap(),
+            "watch": false,
+            "replaceExisting": false,
+            "autoIncrementPort": true,
+        })
+        .to_string();
+
+        let (port_a, port_b) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                let c = CString::new(cfg_a).unwrap();
+                let mut p: u16 = 0;
+                let rc = unsafe {
+                    vibearbor_runtime_start_dev_server(
+                        c.as_ptr(),
+                        None,
+                        None,
+                        ptr::null_mut(),
+                        &mut p,
+                        ptr::null_mut(),
+                    )
+                };
+                assert_eq!(rc, 0);
+                p
+            });
+            let h2 = s.spawn(|| {
+                let c = CString::new(cfg_b).unwrap();
+                let mut p: u16 = 0;
+                let rc = unsafe {
+                    vibearbor_runtime_start_dev_server(
+                        c.as_ptr(),
+                        None,
+                        None,
+                        ptr::null_mut(),
+                        &mut p,
+                        ptr::null_mut(),
+                    )
+                };
+                assert_eq!(rc, 0);
+                p
+            });
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+
+        assert_ne!(port_a, port_b);
+        let mut ports = [port_a, port_b];
+        ports.sort_unstable();
+        assert_eq!(ports, [base_port, base_port + 1]);
+
+        let fetch_root = |port: u16| -> (String, String) {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let req = format!(
+                "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let (h, b) = read_single_http_response(&mut s);
+            (h, String::from_utf8_lossy(&b).into_owned())
+        };
+
+        let (ha, ba) = fetch_root(port_a);
+        let (hb, bb) = fetch_root(port_b);
+        assert!(ha.starts_with("HTTP/1.1 200 OK\r\n"), "ha={ha}");
+        assert!(hb.starts_with("HTTP/1.1 200 OK\r\n"), "hb={hb}");
+        assert!(ba.contains("WORKSPACE_A"), "ba={ba}");
+        assert!(bb.contains("WORKSPACE_B"), "bb={bb}");
+
+        // 2. Per-port HMR isolation
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(vibearbor_runtime_hmr_client_count_on_port(port_a), 0);
+        assert_eq!(vibearbor_runtime_hmr_client_count_on_port(port_b), 0);
+
+        let mut ws_a = ws_handshake(port_a, "/__vibearbor_hmr");
+        let mut ws_b = ws_handshake(port_b, "/__vibearbor_hmr");
+        assert_eq!(
+            String::from_utf8(ws::read_frame(&mut ws_a, &stop, false).unwrap().payload).unwrap(),
+            r#"{"type":"connected"}"#
+        );
+        assert_eq!(
+            String::from_utf8(ws::read_frame(&mut ws_b, &stop, false).unwrap().payload).unwrap(),
+            r#"{"type":"connected"}"#
+        );
+        assert_eq!(vibearbor_runtime_hmr_client_count_on_port(port_a), 1);
+        assert_eq!(vibearbor_runtime_hmr_client_count_on_port(port_b), 1);
+        assert_eq!(vibearbor_runtime_hmr_client_count(), 2);
+
+        let msg_a = CString::new(r#"{"type":"full-reload","paths":["a.ts"]}"#).unwrap();
+        unsafe { vibearbor_runtime_hmr_broadcast_on_port(port_a, msg_a.as_ptr()) };
+
+        let frame_a = ws::read_frame(&mut ws_a, &stop, false).unwrap();
+        assert_eq!(
+            String::from_utf8(frame_a.payload).unwrap(),
+            r#"{"type":"full-reload","paths":["a.ts"]}"#
+        );
+
+        // ws_b must NOT receive port_a's HMR broadcast
+        ws_b.set_read_timeout(Some(Duration::from_millis(120))).unwrap();
+        let mut peek = [0u8; 8];
+        let b_read = ws_b.read(&mut peek);
+        assert!(
+            matches!(b_read, Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut),
+            "port_b WS client should not receive port_a HMR message, got {b_read:?}"
+        );
+        ws_b.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+        // notify_files_changed_on_port should not panic or fail
+        let notify_c = CString::new(r#"["index.html"]"#).unwrap();
+        unsafe { vibearbor_runtime_notify_files_changed_on_port(port_a, notify_c.as_ptr()) };
+
+        send_masked_ws_frame(&mut ws_a, 0x8, &1000u16.to_be_bytes());
+        send_masked_ws_frame(&mut ws_b, 0x8, &1000u16.to_be_bytes());
+        drop(ws_a);
+        drop(ws_b);
+
+        // 3. Stop only port_a; port_b continues serving HTTP 200
+        vibearbor_runtime_stop_http_server_on_port(port_a);
+        assert!(TcpStream::connect(("127.0.0.1", port_a)).is_err());
+
+        let (hb2, bb2) = fetch_root(port_b);
+        assert!(hb2.starts_with("HTTP/1.1 200 OK\r\n"), "hb2={hb2}");
+        assert!(bb2.contains("WORKSPACE_B"), "bb2={bb2}");
+
+        vibearbor_runtime_stop_http_server();
+        let _ = fs::remove_dir_all(&root_a);
+        let _ = fs::remove_dir_all(&root_b);
     }
 }

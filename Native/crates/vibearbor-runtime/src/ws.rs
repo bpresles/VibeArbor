@@ -21,10 +21,15 @@ enum HubMsg {
     Shutdown,
 }
 
-static HMR_HUB: OnceLock<Mutex<HashMap<u64, mpsc::Sender<HubMsg>>>> = OnceLock::new();
+struct HubClient {
+    port: u16,
+    tx: mpsc::Sender<HubMsg>,
+}
+
+static HMR_HUB: OnceLock<Mutex<HashMap<u64, HubClient>>> = OnceLock::new();
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 
-fn hmr_hub() -> &'static Mutex<HashMap<u64, mpsc::Sender<HubMsg>>> {
+fn hmr_hub() -> &'static Mutex<HashMap<u64, HubClient>> {
     HMR_HUB.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -46,8 +51,8 @@ pub fn hmr_broadcast(json_payload: &str) -> usize {
     let mut dead_ids = Vec::new();
     let mut delivered = 0usize;
 
-    for (&id, sender) in hub.iter() {
-        if sender.send(HubMsg::Text(json_payload.to_owned())).is_ok() {
+    for (&id, client) in hub.iter() {
+        if client.tx.send(HubMsg::Text(json_payload.to_owned())).is_ok() {
             delivered += 1;
         } else {
             dead_ids.push(id);
@@ -61,10 +66,42 @@ pub fn hmr_broadcast(json_payload: &str) -> usize {
     delivered
 }
 
-/// Returns the number of active `/__vibearbor_hmr` WebSocket clients.
+/// Broadcasts a JSON text payload only to `/__vibearbor_hmr` clients connected on `port`.
+/// Disconnected clients on `port` are pruned automatically. Returns the number of clients reached.
+pub fn hmr_broadcast_on_port(port: u16, json_payload: &str) -> usize {
+    let mut hub = hmr_hub().lock().unwrap_or_else(|e| e.into_inner());
+    let mut dead_ids = Vec::new();
+    let mut delivered = 0usize;
+
+    for (&id, client) in hub.iter() {
+        if client.port != port {
+            continue;
+        }
+        if client.tx.send(HubMsg::Text(json_payload.to_owned())).is_ok() {
+            delivered += 1;
+        } else {
+            dead_ids.push(id);
+        }
+    }
+
+    for id in dead_ids {
+        hub.remove(&id);
+    }
+
+    delivered
+}
+
+/// Returns the number of active `/__vibearbor_hmr` WebSocket clients across all ports.
 pub fn hmr_client_count() -> u32 {
     let hub = hmr_hub().lock().unwrap_or_else(|e| e.into_inner());
     u32::try_from(hub.len()).unwrap_or(u32::MAX)
+}
+
+/// Returns the number of active `/__vibearbor_hmr` WebSocket clients connected on `port`.
+pub fn hmr_client_count_on_port(port: u16) -> u32 {
+    let hub = hmr_hub().lock().unwrap_or_else(|e| e.into_inner());
+    let count = hub.values().filter(|client| client.port == port).count();
+    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
 /// Computes the SHA-1 digest of `data` in pure Rust (RFC 3174).
@@ -383,10 +420,11 @@ fn write_upgrade_handshake(stream: &mut TcpStream, sec_websocket_key: &str) -> b
 }
 
 /// Runs the `/__vibearbor_hmr` WebSocket upgrade handshake, sends `{"type":"connected"}`,
-/// registers the client in the global broadcast hub, and processes control/close frames.
+/// registers the client in the global broadcast hub for `bound_port`, and processes control/close frames.
 pub fn handle_vibearbor_hmr_connection(
     mut stream: TcpStream,
     sec_websocket_key: &str,
+    bound_port: u16,
     stop_flag: &AtomicBool,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
@@ -413,7 +451,7 @@ pub fn handle_vibearbor_hmr_connection(
     let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
     {
         let mut hub = hmr_hub().lock().unwrap_or_else(|e| e.into_inner());
-        hub.insert(client_id, tx.clone());
+        hub.insert(client_id, HubClient { port: bound_port, tx: tx.clone() });
     }
     let _guard = HubClientGuard { id: client_id };
 

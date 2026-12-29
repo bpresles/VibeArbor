@@ -9,7 +9,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -138,7 +138,11 @@ impl ServerHandle {
     }
 }
 
-static SERVER_LIFECYCLE: Mutex<Option<ServerHandle>> = Mutex::new(None);
+static SERVER_REGISTRY: OnceLock<Mutex<BTreeMap<u16, ServerHandle>>> = OnceLock::new();
+
+fn server_registry() -> &'static Mutex<BTreeMap<u16, ServerHandle>> {
+    SERVER_REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
 
 struct ActiveConnectionGuard(Arc<AtomicUsize>);
 
@@ -148,32 +152,65 @@ impl Drop for ActiveConnectionGuard {
     }
 }
 
-/// Stops any active HTTP/dev server and its watcher, waiting cleanly for threads to exit.
+/// Stops all active HTTP/dev servers and their watchers, waiting cleanly for threads to exit.
 pub fn stop_server() {
-    let mut guard = SERVER_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(handle) = guard.take() {
+    let handles: Vec<ServerHandle> = {
+        let mut reg = server_registry().lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<u16> = reg.keys().copied().collect();
+        keys.into_iter().filter_map(|k| reg.remove(&k)).collect()
+    };
+    for handle in handles {
         handle.shutdown();
     }
 }
 
-/// Pauses or resumes the active stat-poll file watcher (if running).
+/// Stops the HTTP/dev server bound on `port` (if any) and joins its threads.
+pub fn stop_server_on_port(port: u16) {
+    let handle = {
+        let mut reg = server_registry().lock().unwrap_or_else(|e| e.into_inner());
+        reg.remove(&port)
+    };
+    if let Some(handle) = handle {
+        handle.shutdown();
+    }
+}
+
+/// Pauses or resumes the active stat-poll file watcher across all running servers.
 pub fn set_watcher_paused(paused: bool) {
-    let guard = SERVER_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(handle) = guard.as_ref() {
+    let reg = server_registry().lock().unwrap_or_else(|e| e.into_inner());
+    for handle in reg.values() {
         if let Some(watcher) = &handle.watcher {
             watcher.set_paused(paused);
         }
     }
 }
 
-/// Invalidates cached module transforms for the given `paths_json` JSON array.
+/// Invalidates cached module transforms for the given `paths_json` JSON array across all servers.
 pub fn notify_files_changed(paths_json: &str) {
     let Ok(paths) = serde_json::from_str::<Vec<String>>(paths_json) else {
         return;
     };
+    let roots: Vec<Option<PathBuf>> = {
+        let reg = server_registry().lock().unwrap_or_else(|e| e.into_inner());
+        reg.values().map(|h| h.active_root.clone()).collect()
+    };
+    if roots.is_empty() {
+        vite_server::invalidate_paths(&paths, None);
+    } else {
+        for root in roots {
+            vite_server::invalidate_paths(&paths, root.as_deref());
+        }
+    }
+}
+
+/// Invalidates cached module transforms for `paths_json` relative to the server on `port`.
+pub fn notify_files_changed_on_port(port: u16, paths_json: &str) {
+    let Ok(paths) = serde_json::from_str::<Vec<String>>(paths_json) else {
+        return;
+    };
     let active_root = {
-        let guard = SERVER_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().and_then(|h| h.active_root.clone())
+        let reg = server_registry().lock().unwrap_or_else(|e| e.into_inner());
+        reg.get(&port).and_then(|h| h.active_root.clone())
     };
     vite_server::invalidate_paths(&paths, active_root.as_deref());
 }
@@ -184,10 +221,7 @@ pub fn start_server(
     root_dir: Option<PathBuf>,
     allow_lan: bool,
 ) -> Result<u16, StartError> {
-    let mut guard = SERVER_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = guard.take() {
-        existing.shutdown();
-    }
+    stop_server();
 
     let sanitized_root = match root_dir {
         Some(path) if !path.as_os_str().is_empty() => {
@@ -199,6 +233,7 @@ pub fn start_server(
         _ => None,
     };
 
+    let mut reg = server_registry().lock().unwrap_or_else(|e| e.into_inner());
     let (listener, bound_port) = bind_listener(requested_port, allow_lan)?;
     let stop_flag = Arc::new(AtomicBool::new(false));
     let worker_threads: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -225,14 +260,17 @@ pub fn start_server(
         );
     });
 
-    *guard = Some(ServerHandle {
+    reg.insert(
         bound_port,
-        stop_flag,
-        accept_thread: Some(accept_thread),
-        worker_threads,
-        watcher: None,
-        active_root: sanitized_root,
-    });
+        ServerHandle {
+            bound_port,
+            stop_flag,
+            accept_thread: Some(accept_thread),
+            worker_threads,
+            watcher: None,
+            active_root: sanitized_root,
+        },
+    );
 
     Ok(bound_port)
 }
@@ -251,13 +289,42 @@ pub fn start_dev_server(
     let config: DevServerConfig =
         serde_json::from_str(config_json).map_err(|e| format!("invalid config_json: {e}"))?;
 
-    let mut guard = SERVER_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = guard.take() {
-        existing.shutdown();
+    if config.replace_existing {
+        stop_server();
     }
 
-    let (listener, bound_port) = bind_listener(config.port, config.allow_lan)
-        .map_err(|e| format!("failed to bind port {}: {e:?}", config.port))?;
+    let mut reg = server_registry().lock().unwrap_or_else(|e| e.into_inner());
+
+    let (listener, bound_port) = if config.auto_increment_port && config.port > 0 {
+        let mut bound = None;
+        let max_port = config.port.saturating_add(99);
+        for candidate in config.port..=max_port {
+            if reg.contains_key(&candidate) {
+                continue;
+            }
+            match bind_listener_with_kind(candidate, config.allow_lan) {
+                Ok(pair) => {
+                    bound = Some(pair);
+                    break;
+                }
+                Err((StartError::BindFailed, _)) => continue,
+                Err((err, _)) => {
+                    return Err(format!("failed to bind port {candidate}: {err:?}"));
+                }
+            }
+        }
+        match bound {
+            Some(pair) => pair,
+            None => bind_listener(0, config.allow_lan)
+                .map_err(|e| format!("failed to bind fallback ephemeral port: {e:?}"))?,
+        }
+    } else {
+        if config.port > 0 && reg.contains_key(&config.port) {
+            return Err(format!("port {} is already in use", config.port));
+        }
+        bind_listener(config.port, config.allow_lan)
+            .map_err(|e| format!("failed to bind port {}: {e:?}", config.port))?
+    };
 
     let callback = dynamic_cb.map(|cb| Arc::new(DynamicCallbackBridge::new(cb, free_cb, cb_ctx)));
     let vite_state = Arc::new(ViteServerState::from_config(
@@ -315,32 +382,42 @@ pub fn start_dev_server(
         );
     });
 
-    *guard = Some(ServerHandle {
+    reg.insert(
         bound_port,
-        stop_flag,
-        accept_thread: Some(accept_thread),
-        worker_threads,
-        watcher,
-        active_root: Some(canon_root),
-    });
+        ServerHandle {
+            bound_port,
+            stop_flag,
+            accept_thread: Some(accept_thread),
+            worker_threads,
+            watcher,
+            active_root: Some(canon_root),
+        },
+    );
 
     Ok(bound_port)
 }
 
 fn bind_listener(requested_port: u16, allow_lan: bool) -> Result<(TcpListener, u16), StartError> {
+    bind_listener_with_kind(requested_port, allow_lan).map_err(|(err, _)| err)
+}
+
+fn bind_listener_with_kind(
+    requested_port: u16,
+    allow_lan: bool,
+) -> Result<(TcpListener, u16), (StartError, Option<io::ErrorKind>)> {
     let bind_ip = if allow_lan {
         [0, 0, 0, 0]
     } else {
         [127, 0, 0, 1]
     };
     let bind_addr = SocketAddr::from((bind_ip, requested_port));
-    let listener = TcpListener::bind(bind_addr).map_err(|_| StartError::BindFailed)?;
+    let listener = TcpListener::bind(bind_addr).map_err(|e| (StartError::BindFailed, Some(e.kind())))?;
     listener
         .set_nonblocking(false)
-        .map_err(|_| StartError::BindFailed)?;
+        .map_err(|e| (StartError::BindFailed, Some(e.kind())))?;
     let bound_port = listener
         .local_addr()
-        .map_err(|_| StartError::LocalAddrFailed)?
+        .map_err(|e| (StartError::LocalAddrFailed, Some(e.kind())))?
         .port();
     Ok((listener, bound_port))
 }
@@ -791,7 +868,7 @@ fn handle_connection(
             if req.upgrade_websocket {
                 if let Some(key) = req.sec_websocket_key.as_deref() {
                     drop(reader);
-                    ws::handle_vibearbor_hmr_connection(stream, key, stop_flag);
+                    ws::handle_vibearbor_hmr_connection(stream, key, bound_port, stop_flag);
                     return;
                 }
             }

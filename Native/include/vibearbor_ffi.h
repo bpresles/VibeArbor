@@ -182,6 +182,26 @@ void vibearbor_runtime_notify_files_changed(const char *_Nonnull paths_json);
  */
 void vibearbor_runtime_set_watcher_paused(uint8_t paused);
 
+/**
+ * Stops the HTTP/dev server bound on `port` (if any) and joins its threads.
+ */
+void vibearbor_runtime_stop_http_server_on_port(uint16_t port);
+
+/**
+ * Broadcasts a JSON text frame only to `/__vibearbor_hmr` WebSocket clients connected on `port`.
+ */
+void vibearbor_runtime_hmr_broadcast_on_port(uint16_t port, const char *_Nonnull json_payload);
+
+/**
+ * Returns the number of currently connected `/__vibearbor_hmr` WebSocket clients on `port`.
+ */
+uint32_t vibearbor_runtime_hmr_client_count_on_port(uint16_t port);
+
+/**
+ * Notifies the dev server on `port` that the given file paths changed, invalidating cached transforms.
+ */
+void vibearbor_runtime_notify_files_changed_on_port(uint16_t port, const char *_Nonnull paths_json);
+
 #ifdef __cplusplus
 }
 #endif

@@ -375,7 +375,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                         stderr += "\(msg)\n"
                         return JSExecutionResult(exitCode: 1, stdout: stdout, stderr: stderr)
                     }
-                    stdout += Self.formatDevServerReadyOutput(result: result)
+                    stdout += Self.formatDevServerReadyOutput(result: result, requestedPort: request.port)
                 } else {
                     stdout += "Use VibeArbor Dev Server (Preview pane) to run Vite dev/HMR server on iPadOS.\n"
                 }
@@ -432,14 +432,19 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         return box.result
     }
 
-    private static func formatDevServerReadyOutput(result: DevServerLaunchResult) -> String {
+    private static func formatDevServerReadyOutput(
+        result: DevServerLaunchResult,
+        requestedPort: UInt16
+    ) -> String {
         let durationInt = Int(max(0, result.durationMs.rounded()))
         let rawLocal = result.urlString ?? "http://127.0.0.1:\(result.port)/"
         let localURL = rawLocal.hasSuffix("/") ? rawLocal : rawLocal + "/"
-        var lines = [
-            "  VITE (VibeArbor) ready in \(durationInt) ms",
-            "  ➜  Local:   \(localURL)",
-        ]
+        var lines: [String] = []
+        if requestedPort != 0 && result.port != requestedPort {
+            lines.append("Port \(requestedPort) is in use, trying another one...")
+        }
+        lines.append("  VITE (VibeArbor) ready in \(durationInt) ms")
+        lines.append("  ➜  Local:   \(localURL)")
         if let rawLAN = result.lanURLString, !rawLAN.isEmpty {
             let lanURL = rawLAN.hasSuffix("/") ? rawLAN : rawLAN + "/"
             lines.append("  ➜  Network: \(lanURL)")
