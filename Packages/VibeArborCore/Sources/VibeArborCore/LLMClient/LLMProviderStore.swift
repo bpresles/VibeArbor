@@ -206,6 +206,40 @@ public final class LLMProviderStore: @unchecked Sendable {
         }
     }
 
+    /// Reorders persisted providers in `llm-providers.json` according to `orderedIDs`,
+    /// appending any existing providers not listed in `orderedIDs` in their original order,
+    /// while leaving all Keychain API keys untouched.
+    @discardableResult
+    public func reorderProviders(orderedIDs: [UUID]) throws -> [LLMProviderConfig] {
+        try lock.withLock {
+            let providers = try loadMetadataUnlocked()
+            var byID: [UUID: LLMProviderConfig] = [:]
+            byID.reserveCapacity(providers.count)
+            for provider in providers {
+                byID[provider.id] = provider
+            }
+
+            var reordered: [LLMProviderConfig] = []
+            reordered.reserveCapacity(providers.count)
+            var placed = Set<UUID>()
+
+            for id in orderedIDs where !placed.contains(id) {
+                if let match = byID[id] {
+                    reordered.append(match)
+                    placed.insert(id)
+                }
+            }
+
+            for provider in providers where !placed.contains(provider.id) {
+                reordered.append(provider)
+                placed.insert(provider.id)
+            }
+
+            try saveMetadataUnlocked(reordered)
+            return reordered
+        }
+    }
+
     // MARK: - Persistence
 
     private func loadMetadataUnlocked() throws -> [LLMProviderConfig] {

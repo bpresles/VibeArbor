@@ -75,6 +75,7 @@ public actor OmpMCPClient {
     public typealias CloseHandler = @Sendable (_ tunnelId: String, _ reason: String?) async -> Void
     public typealias CanExecuteProvider = @Sendable () async -> Bool
     public typealias PermissionChecker = @Sendable (_ serverID: String, _ toolName: String, _ argumentsJSON: String) async -> Bool
+    public typealias EndpointSpecAugmenter = @Sendable (_ url: URL, _ transport: MCPTransportKind) -> (headerKeychainTags: [String: String], isLANEndpoint: Bool, allowPlaintextLAN: Bool)?
 
     public static let stdioUnavailableMessage =
         "Local stdio MCP servers are unavailable on iPadOS (App Store sandbox). Use an HTTP Streamable or SSE endpoint."
@@ -105,6 +106,7 @@ public actor OmpMCPClient {
     private var permissionChecker: PermissionChecker?
     private var onData: DataHandler?
     private var onClose: CloseHandler?
+    private var endpointSpecAugmenter: EndpointSpecAugmenter?
 
     private var servers: [String: ResolvedServer] = [:]
     private var tunnels: [String: AttachedTunnel] = [:]
@@ -130,7 +132,8 @@ public actor OmpMCPClient {
         canExecute: @escaping CanExecuteProvider = { true },
         permissionChecker: PermissionChecker? = nil,
         onData: DataHandler? = nil,
-        onClose: CloseHandler? = nil
+        onClose: CloseHandler? = nil,
+        endpointSpecAugmenter: EndpointSpecAugmenter? = nil
     ) {
         self.keychain = keychain
         self.transport = transport
@@ -139,13 +142,15 @@ public actor OmpMCPClient {
         self.permissionChecker = permissionChecker
         self.onData = onData
         self.onClose = onClose
+        self.endpointSpecAugmenter = endpointSpecAugmenter
     }
 
     public func setCallbacks(
         canExecute: CanExecuteProvider? = nil,
         permissionChecker: PermissionChecker? = nil,
         onData: DataHandler? = nil,
-        onClose: CloseHandler? = nil
+        onClose: CloseHandler? = nil,
+        endpointSpecAugmenter: EndpointSpecAugmenter? = nil
     ) {
         if let canExecute {
             self.canExecute = canExecute
@@ -158,6 +163,9 @@ public actor OmpMCPClient {
         }
         if let onClose {
             self.onClose = onClose
+        }
+        if let endpointSpecAugmenter {
+            self.endpointSpecAugmenter = endpointSpecAugmenter
         }
     }
 
@@ -188,18 +196,51 @@ public actor OmpMCPClient {
             return MCPResolveOutcome(ok: false, error: "MCP server '\(cleanServerID)' requires a non-empty URL.")
         }
 
+        let augmented = URL(string: rawURL).flatMap { endpointSpecAugmenter?($0, transportKind) }
+        let effectiveIsLANEndpoint = spec.isLANEndpoint || (augmented?.isLANEndpoint ?? false)
+        let effectiveAllowPlaintextLAN = spec.allowPlaintextLAN || (augmented?.allowPlaintextLAN ?? false)
+
+        var mergedHeaderTags = spec.headerKeychainTags ?? [:]
+        if let augmentedTags = augmented?.headerKeychainTags, !augmentedTags.isEmpty {
+            var explicitLowercaseHeaders = Set(
+                mergedHeaderTags.keys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            )
+            if let explicitHeaders = spec.headers {
+                for headerName in explicitHeaders.keys {
+                    explicitLowercaseHeaders.insert(
+                        headerName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    )
+                }
+            }
+            for (headerName, tag) in augmentedTags {
+                let normalizedHeader = headerName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !explicitLowercaseHeaders.contains(normalizedHeader) {
+                    mergedHeaderTags[headerName] = tag
+                }
+            }
+        }
+
+        let effectiveSpec = MCPServerSpec(
+            transport: spec.transport,
+            url: spec.url,
+            headers: spec.headers,
+            headerKeychainTags: mergedHeaderTags.isEmpty ? nil : mergedHeaderTags,
+            isLANEndpoint: effectiveIsLANEndpoint,
+            allowPlaintextLAN: effectiveAllowPlaintextLAN
+        )
+
         let validatedURL: URL
         do {
             validatedURL = try LLMProviderStore.validateEndpointURL(
                 rawURL,
-                isLANEndpoint: spec.isLANEndpoint,
-                allowPlaintextLAN: spec.allowPlaintextLAN
+                isLANEndpoint: effectiveSpec.isLANEndpoint,
+                allowPlaintextLAN: effectiveSpec.allowPlaintextLAN
             )
         } catch {
             return MCPResolveOutcome(ok: false, error: error.localizedDescription)
         }
 
-        if let tagMap = spec.headerKeychainTags {
+        if let tagMap = effectiveSpec.headerKeychainTags {
             for (headerName, tag) in tagMap {
                 let cleanHeader = headerName.trimmingCharacters(in: .whitespacesAndNewlines)
                 let cleanTag = tag.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -227,7 +268,7 @@ public actor OmpMCPClient {
             serverId: cleanServerID,
             transportKind: transportKind,
             endpointURL: validatedURL,
-            spec: spec,
+            spec: effectiveSpec,
             generation: resolveCounter,
             sessionId: existingSessionId
         )
@@ -595,7 +636,11 @@ public actor OmpMCPClient {
 
         let bytesBox: OmpMCPBytesBox
         do {
-            bytesBox = try await bytesTask.value
+            bytesBox = try await withTaskCancellationHandler {
+                try await bytesTask.value
+            } onCancel: {
+                bytesTask.cancel()
+            }
         } catch {
             if pendingAttachCancels[tunnelId]?.token == token {
                 pendingAttachCancels.removeValue(forKey: tunnelId)
@@ -755,7 +800,12 @@ public actor OmpMCPClient {
             }
         )
 
-        let endpointResult = await endpointBox.wait()
+        let endpointResult = await withTaskCancellationHandler {
+            await endpointBox.wait()
+        } onCancel: {
+            endpointBox.resolve(with: .failure(CancellationError()))
+            readerTask.cancel()
+        }
         if pendingAttachCancels[tunnelId]?.token == token {
             pendingAttachCancels.removeValue(forKey: tunnelId)
         }
