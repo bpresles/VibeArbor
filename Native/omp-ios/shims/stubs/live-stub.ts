@@ -56,11 +56,11 @@ export async function generateCodexAttestation(): Promise<undefined> {
 	return undefined;
 }
 
-export async function listHostAudioDevices(): Promise<HostAudioDevices> {
+export function listHostAudioDevices(): HostAudioDevices {
 	return { inputs: [], outputs: [] };
 }
 
-export async function liveDeviceSettingOptions(): Promise<unknown[]> {
+export function liveDeviceSettingOptions(): Array<[string, unknown[]]> {
 	return [];
 }
 

@@ -1187,4 +1187,95 @@ struct M11OmpConfigTests {
             _ = try await cancelService.fetchModels(for: provider, apiKey: nil)
         }
     }
+
+    @Test("OmpComposerShape round-trips config.yml preserving sibling keys, syncs payload, and decodes legacy JSON")
+    func composerShapePersistenceAndLegacyDecoding() throws {
+        let root = try makeM11TempDir(prefix: "m11-composer-shape")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = OmpConfigurationStore(ompConfigRoot: root)
+        let agentDir = try store.ensureAgentDirectory()
+        let initialConfig = """
+        composer:
+          tokenRate: true
+        symbolPreset: nerd
+        """
+        try Data(initialConfig.utf8).write(to: agentDir.appendingPathComponent("config.yml"), options: .atomic)
+
+        var appearance = try store.loadSnapshot().appearance
+        #expect(appearance.composerShape == .band)
+
+        appearance.composerShape = .claude
+        try store.saveAppearance(appearance)
+
+        let rawYAML = try store.loadRawConfigFiles()["config.yml"] ?? ""
+        #expect(rawYAML.contains("shape: claude"))
+        #expect(rawYAML.contains("tokenRate: true"))
+
+        let reloaded = try store.loadSnapshot()
+        #expect(reloaded.appearance.composerShape == .claude)
+
+        let payload = store.buildJSConfigSyncPayload()
+        #expect(payload["composerShape"] as? String == "claude")
+
+        let legacyJSON = Data(
+            """
+            {
+              "statuslinePreset": "minimal",
+              "darkTheme": "titanium",
+              "lightTheme": "light",
+              "symbolPreset": "nerd",
+              "hideThinkingBlock": false
+            }
+            """.utf8
+        )
+        let decodedLegacy = try JSONDecoder().decode(OmpTUIAppearanceConfig.self, from: legacyJSON)
+        #expect(decodedLegacy.composerShape == .band)
+    }
+
+    @Test("OmpVFSBridge notifies onOmpConfigMutated for agent/config.yml without triggering onFilesMutated")
+    func vfsBridgeNotifiesOmpConfigMutationsSeparately() async throws {
+        let root = try makeM11TempDir(prefix: "m11-vfs-omp-cfg")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ompRoot = root.appendingPathComponent("omp", isDirectory: true)
+        let worktreeRoot = root.appendingPathComponent("worktree", isDirectory: true)
+        let dbRoot = root.appendingPathComponent("db", isDirectory: true)
+        try FileManager.default.createDirectory(at: ompRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: worktreeRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dbRoot, withIntermediateDirectories: true)
+
+        final class PathCapture: @unchecked Sendable {
+            private let lock = NSLock()
+            var workspacePaths: [String] = []
+            var ompConfigPaths: [String] = []
+            func appendWorkspace(_ paths: [String]) { lock.withLock { workspacePaths.append(contentsOf: paths) } }
+            func appendOmp(_ paths: [String]) { lock.withLock { ompConfigPaths.append(contentsOf: paths) } }
+            func snapshot() -> ([String], [String]) { lock.withLock { (workspacePaths, ompConfigPaths) } }
+        }
+        let capture = PathCapture()
+        let bridge = OmpVfsBridge(
+            ompConfigRoot: ompRoot,
+            allowedWorktreeRoots: [worktreeRoot],
+            protectedDBURL: dbRoot,
+            onFilesMutated: { paths in capture.appendWorkspace(paths) }
+        )
+        bridge.onOmpConfigMutated = { paths in capture.appendOmp(paths) }
+
+        let targetURL = ompRoot.appendingPathComponent("agent/config.yml", isDirectory: false)
+        let reply = await bridge.handleAsyncOp(
+            [
+                "op": "write",
+                "path": targetURL.path,
+                "contentBase64": Data("composer:\n  shape: claude\n".utf8).base64EncodedString(),
+            ],
+            worktreeRoot: worktreeRoot.path,
+            canMutateWorktree: true
+        )
+        #expect(reply["ok"] as? Bool == true)
+
+        try await Task.sleep(nanoseconds: 350_000_000)
+        let (wsPaths, ompPaths) = capture.snapshot()
+        #expect(wsPaths.isEmpty)
+        #expect(ompPaths.contains { URL(fileURLWithPath: $0).lastPathComponent == "config.yml" })
+    }
 }

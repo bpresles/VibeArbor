@@ -97,7 +97,7 @@ public enum SettingsCategory: String, CaseIterable, Identifiable, Hashable, Send
                 "network", "audit", "roles",
                 "agents", "skills", "prompts", "agents.md", "claude.md",
                 "overrides", "context", "profile", "export", "import",
-                "zip", "preset", "rules",
+                "zip", "preset", "rules", "composer", "claude code", "shape", "input",
             ]
         case .runtimeAndNetwork:
             return [

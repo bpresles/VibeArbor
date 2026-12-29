@@ -389,6 +389,26 @@ public struct OhMyPiSettingsSectionView: View {
                 }
             }
 
+            VStack(alignment: .leading, spacing: 4) {
+                Picker(
+                    "Composer Shape",
+                    selection: Binding(
+                        get: { appearance.composerShape },
+                        set: { newShape in
+                            appearance.composerShape = newShape
+                            persistAppearanceAndNotify()
+                        }
+                    )
+                ) {
+                    ForEach(OmpComposerShape.allCases) { shape in
+                        Text(shape.displayName).tag(shape)
+                    }
+                }
+                Text("\(appearance.composerShape.subtitle). Also configurable in the OMP TUI via /settings → Appearance → Composer.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Picker(
                 "Symbol Preset",
                 selection: Binding(
@@ -414,8 +434,9 @@ public struct OhMyPiSettingsSectionView: View {
                     }
                 )
             ) {
-                Text("Titanium").tag("titanium")
-                Text("Dark").tag("dark")
+                ForEach(darkThemeOptions, id: \.self) { themeID in
+                    Text(Self.themeDisplayName(themeID)).tag(themeID)
+                }
             }
 
             Picker(
@@ -428,7 +449,9 @@ public struct OhMyPiSettingsSectionView: View {
                     }
                 )
             ) {
-                Text("Light").tag("light")
+                ForEach(lightThemeOptions, id: \.self) { themeID in
+                    Text(Self.themeDisplayName(themeID)).tag(themeID)
+                }
             }
 
             Toggle(
@@ -447,13 +470,17 @@ public struct OhMyPiSettingsSectionView: View {
                 value: Binding(
                     get: { preferencesStore.ompSessionWarnCostUSD },
                     set: { newValue in
-                        let clamped = min(newValue, preferencesStore.ompSessionMaxCostUSD)
+                        let clamped = preferencesStore.ompSessionMaxCostUSD > 0
+                            ? min(newValue, preferencesStore.ompSessionMaxCostUSD)
+                            : newValue
                         preferencesStore.ompSessionWarnCostUSD = clamped
                         appearance.sessionWarnCostUSD = clamped > 0 ? clamped : nil
                         persistAppearanceAndNotify()
                     }
                 ),
-                in: 0.0...max(0.0, preferencesStore.ompSessionMaxCostUSD),
+                in: 0.0...(preferencesStore.ompSessionMaxCostUSD > 0
+                    ? preferencesStore.ompSessionMaxCostUSD
+                    : AppSettingsSnapshot.sessionCostRange.upperBound),
                 step: 1.0
             ) {
                 HStack {
@@ -758,6 +785,33 @@ public struct OhMyPiSettingsSectionView: View {
         return weeklyChanged || monthlyChanged
     }
 
+    private var darkThemeOptions: [String] {
+        var options = ["titanium", "dark"]
+        let current = appearance.darkTheme.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !current.isEmpty, !options.contains(current) {
+            options.append(current)
+        }
+        return options
+    }
+
+    private var lightThemeOptions: [String] {
+        var options = ["light"]
+        let current = appearance.lightTheme.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !current.isEmpty, !options.contains(current) {
+            options.append(current)
+        }
+        return options
+    }
+
+    private static func themeDisplayName(_ themeID: String) -> String {
+        switch themeID {
+        case "titanium": return "Titanium"
+        case "dark": return "Dark"
+        case "light": return "Light"
+        default: return themeID
+        }
+    }
+
     private func reloadData() {
         do {
             providers = try llmProviderStore.listProviders()
@@ -768,6 +822,21 @@ public struct OhMyPiSettingsSectionView: View {
             var loadedAppearance = ompSnapshot.appearance
             if !preferencesStore.ompStatuslineEnabled {
                 loadedAppearance.statuslinePreset = .hidden
+            }
+            if (try? ompConfigStore.loadRawConfigFiles()["config.yml"]) != nil {
+                let showThinking = !loadedAppearance.hideThinkingBlock
+                if preferencesStore.ompShowThinkingBlocks != showThinking {
+                    preferencesStore.ompShowThinkingBlocks = showThinking
+                }
+                let maxCost = AppSettingsSnapshot.clampSessionCostUSD(max(0, loadedAppearance.sessionMaxCostUSD ?? 0), fallback: 0)
+                let rawWarn = AppSettingsSnapshot.clampSessionCostUSD(max(0, loadedAppearance.sessionWarnCostUSD ?? 0), fallback: 0)
+                let clampedWarn = maxCost > 0 ? min(rawWarn, maxCost) : rawWarn
+                if preferencesStore.ompSessionMaxCostUSD != maxCost {
+                    preferencesStore.ompSessionMaxCostUSD = maxCost
+                }
+                if preferencesStore.ompSessionWarnCostUSD != clampedWarn {
+                    preferencesStore.ompSessionWarnCostUSD = clampedWarn
+                }
             }
             appearance = loadedAppearance
             weeklyLimitText = loadedAppearance.openRouterWeeklyLimitUSD.map { Self.formatLimit($0) } ?? ""
@@ -788,10 +857,10 @@ public struct OhMyPiSettingsSectionView: View {
         }
         preferencesStore.ompStatuslineEnabled = (importedAppearance.statuslinePreset != .hidden)
         preferencesStore.ompShowThinkingBlocks = !importedAppearance.hideThinkingBlock
-        let maxCost = max(0, importedAppearance.sessionMaxCostUSD ?? 0)
-        let warnCost = max(0, importedAppearance.sessionWarnCostUSD ?? 0)
+        let maxCost = AppSettingsSnapshot.clampSessionCostUSD(max(0, importedAppearance.sessionMaxCostUSD ?? 0), fallback: 0)
+        let rawWarn = AppSettingsSnapshot.clampSessionCostUSD(max(0, importedAppearance.sessionWarnCostUSD ?? 0), fallback: 0)
         preferencesStore.ompSessionMaxCostUSD = maxCost
-        preferencesStore.ompSessionWarnCostUSD = maxCost > 0 ? min(warnCost, maxCost) : warnCost
+        preferencesStore.ompSessionWarnCostUSD = maxCost > 0 ? min(rawWarn, maxCost) : rawWarn
     }
 
     private func persistAppearanceAndNotify() {

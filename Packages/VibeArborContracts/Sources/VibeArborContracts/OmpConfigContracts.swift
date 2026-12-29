@@ -395,11 +395,68 @@ public enum OmpSymbolPreset: String, Codable, Sendable, CaseIterable, Identifiab
     }
 }
 
+/// Composer chrome layout preset for the `oh-my-pi` terminal UI (`composer.shape`).
+public enum OmpComposerShape: String, Codable, Sendable, CaseIterable, Identifiable {
+    case band
+    case box
+    case claude
+    case pi
+    case borderless
+    case rule
+    case field
+    case rail
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .band:
+            return "Status Band (Default)"
+        case .box:
+            return "Rounded Box"
+        case .claude:
+            return "Claude Code"
+        case .pi:
+            return "Pi"
+        case .borderless:
+            return "Borderless"
+        case .rule:
+            return "Top Rule Dock"
+        case .field:
+            return "Compact Field"
+        case .rail:
+            return "Accent Rail"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .band:
+            return "Flush soft-capped status band above a curved prompt, no frame"
+        case .box:
+            return "Status line embedded in top border, compact 2-line prompt"
+        case .claude:
+            return "Full-width horizontal rules above and below, status line at bottom"
+        case .pi:
+            return "Framed horizontal rules with status line at bottom"
+        case .borderless:
+            return "Clean prompt glyph with status line at bottom, no box borders"
+        case .rule:
+            return "Single top rule with status docked onto it and below"
+        case .field:
+            return "Filled one-row field with accent end caps"
+        case .rail:
+            return "Filled one-row field anchored by a single accent rail"
+        }
+    }
+}
+
 /// TUI appearance, theme, symbol, thinking visibility, and budget settings.
 public struct OmpTUIAppearanceConfig: Codable, Sendable, Equatable {
     public var statuslinePreset: OmpStatuslinePreset
     public var darkTheme: String
     public var lightTheme: String
+    public var composerShape: OmpComposerShape
     public var symbolPreset: OmpSymbolPreset
     public var hideThinkingBlock: Bool
     public var sessionWarnCostUSD: Double?
@@ -411,6 +468,7 @@ public struct OmpTUIAppearanceConfig: Codable, Sendable, Equatable {
         statuslinePreset: OmpStatuslinePreset = .pastelOpenRouter,
         darkTheme: String = "titanium",
         lightTheme: String = "light",
+        composerShape: OmpComposerShape = .band,
         symbolPreset: OmpSymbolPreset = .nerd,
         hideThinkingBlock: Bool = false,
         sessionWarnCostUSD: Double? = nil,
@@ -421,12 +479,40 @@ public struct OmpTUIAppearanceConfig: Codable, Sendable, Equatable {
         self.statuslinePreset = statuslinePreset
         self.darkTheme = darkTheme
         self.lightTheme = lightTheme
+        self.composerShape = composerShape
         self.symbolPreset = symbolPreset
         self.hideThinkingBlock = hideThinkingBlock
         self.sessionWarnCostUSD = sessionWarnCostUSD
         self.sessionMaxCostUSD = sessionMaxCostUSD
         self.openRouterWeeklyLimitUSD = openRouterWeeklyLimitUSD
         self.openRouterMonthlyLimitUSD = openRouterMonthlyLimitUSD
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case statuslinePreset
+        case darkTheme
+        case lightTheme
+        case composerShape
+        case symbolPreset
+        case hideThinkingBlock
+        case sessionWarnCostUSD
+        case sessionMaxCostUSD
+        case openRouterWeeklyLimitUSD
+        case openRouterMonthlyLimitUSD
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.statuslinePreset = try container.decode(OmpStatuslinePreset.self, forKey: .statuslinePreset)
+        self.darkTheme = try container.decode(String.self, forKey: .darkTheme)
+        self.lightTheme = try container.decode(String.self, forKey: .lightTheme)
+        self.composerShape = try container.decodeIfPresent(OmpComposerShape.self, forKey: .composerShape) ?? .band
+        self.symbolPreset = try container.decode(OmpSymbolPreset.self, forKey: .symbolPreset)
+        self.hideThinkingBlock = try container.decode(Bool.self, forKey: .hideThinkingBlock)
+        self.sessionWarnCostUSD = try container.decodeIfPresent(Double.self, forKey: .sessionWarnCostUSD)
+        self.sessionMaxCostUSD = try container.decodeIfPresent(Double.self, forKey: .sessionMaxCostUSD)
+        self.openRouterWeeklyLimitUSD = try container.decodeIfPresent(Double.self, forKey: .openRouterWeeklyLimitUSD)
+        self.openRouterMonthlyLimitUSD = try container.decodeIfPresent(Double.self, forKey: .openRouterMonthlyLimitUSD)
     }
 }
 

@@ -92,7 +92,8 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
         self.ompStatuslineEnabled = ompStatuslineEnabled
         self.ompShowThinkingBlocks = ompShowThinkingBlocks
         let clampedMaxCost = Self.clampSessionCostUSD(ompSessionMaxCostUSD, fallback: 25.0)
-        let clampedWarnCost = min(Self.clampSessionCostUSD(ompSessionWarnCostUSD, fallback: 5.0), clampedMaxCost)
+        let rawClampedWarn = Self.clampSessionCostUSD(ompSessionWarnCostUSD, fallback: 5.0)
+        let clampedWarnCost = clampedMaxCost > 0 ? min(rawClampedWarn, clampedMaxCost) : rawClampedWarn
         self.ompSessionWarnCostUSD = clampedWarnCost
         self.ompSessionMaxCostUSD = clampedMaxCost
         self.gitUserName = Self.sanitizeGitIdentityValue(gitUserName)

@@ -76,10 +76,14 @@ struct M10SettingsTests {
         reloaded.editorFontSize = -.infinity
         #expect(reloaded.editorFontSize == 10.0)
 
-        // warnCost <= maxCost invariant in snapshot, backing, and store
+        // warnCost <= maxCost invariant when maxCost > 0, and independent when maxCost == 0 (unlimited)
         let clampedSnapshot = AppSettingsSnapshot(ompSessionWarnCostUSD: 80.0, ompSessionMaxCostUSD: 40.0)
         #expect(clampedSnapshot.ompSessionMaxCostUSD == 40.0)
         #expect(clampedSnapshot.ompSessionWarnCostUSD == 40.0)
+
+        let unlimitedMaxSnapshot = AppSettingsSnapshot(ompSessionWarnCostUSD: 5.0, ompSessionMaxCostUSD: 0.0)
+        #expect(unlimitedMaxSnapshot.ompSessionMaxCostUSD == 0.0)
+        #expect(unlimitedMaxSnapshot.ompSessionWarnCostUSD == 5.0)
 
         reloaded.ompSessionMaxCostUSD = 50.0
         reloaded.ompSessionWarnCostUSD = 75.0
@@ -87,6 +91,10 @@ struct M10SettingsTests {
         reloaded.ompSessionMaxCostUSD = 20.0
         #expect(reloaded.ompSessionMaxCostUSD == 20.0)
         #expect(reloaded.ompSessionWarnCostUSD == 20.0)
+        reloaded.ompSessionMaxCostUSD = 0.0
+        reloaded.ompSessionWarnCostUSD = 5.0
+        #expect(reloaded.ompSessionMaxCostUSD == 0.0)
+        #expect(reloaded.ompSessionWarnCostUSD == 5.0)
 
         reloaded.ompSessionMaxCostUSD = .infinity
         #expect(reloaded.ompSessionMaxCostUSD == 1000.0)

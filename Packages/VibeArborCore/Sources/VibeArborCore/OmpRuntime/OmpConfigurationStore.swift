@@ -1671,6 +1671,11 @@ public final class OmpConfigurationStore: @unchecked Sendable {
             themeNode.setValue(.string(light.isEmpty ? "light" : light), forKey: "light")
             updateSection(in: &doc, key: "theme", node: themeNode)
 
+            // composer.shape (preserving any sibling composer keys)
+            var composerNode = try parseSectionNode(in: doc, key: "composer") ?? .mapping([])
+            composerNode.setValue(.string(appearance.composerShape.rawValue), forKey: "shape")
+            updateSection(in: &doc, key: "composer", node: composerNode)
+
             // symbolPreset / hideThinkingBlock
             updateSection(in: &doc, key: "symbolPreset", node: .string(appearance.symbolPreset.rawValue))
             updateSection(in: &doc, key: "hideThinkingBlock", node: .bool(appearance.hideThinkingBlock))
@@ -1846,6 +1851,7 @@ public final class OmpConfigurationStore: @unchecked Sendable {
             "compactionModelThresholds": compactionThresholdsDict,
             "darkTheme": snapshot.appearance.darkTheme,
             "lightTheme": snapshot.appearance.lightTheme,
+            "composerShape": snapshot.appearance.composerShape.rawValue,
             "symbolPreset": snapshot.appearance.symbolPreset.rawValue,
             "hideThinkingBlock": hideThinkingBlock,
             "sessionWarnCost": warnCost as Any? ?? NSNull(),
@@ -2204,6 +2210,13 @@ public final class OmpConfigurationStore: @unchecked Sendable {
         let darkTheme = themeNode?.value(forKey: "dark")?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
         let lightTheme = themeNode?.value(forKey: "light")?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        let composerRaw = configNode.value(forKey: "composer")?
+            .value(forKey: "shape")?
+            .stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let composerShape = composerRaw.flatMap(OmpComposerShape.init(rawValue:)) ?? .band
+
         let symbolRaw = configNode.value(forKey: "symbolPreset")?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let symbolPreset = symbolRaw.flatMap(OmpSymbolPreset.init(rawValue:)) ?? .nerd
         let hideThinking = configNode.value(forKey: "hideThinkingBlock")?.boolValue ?? false
@@ -2221,6 +2234,7 @@ public final class OmpConfigurationStore: @unchecked Sendable {
             statuslinePreset: profileExtension.statuslinePreset,
             darkTheme: resolvedDark,
             lightTheme: resolvedLight,
+            composerShape: composerShape,
             symbolPreset: symbolPreset,
             hideThinkingBlock: hideThinking,
             sessionWarnCostUSD: warnCost,

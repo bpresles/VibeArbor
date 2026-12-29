@@ -1871,6 +1871,7 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 			},
 			ompConfig: {
 				hideThinkingBlock: true,
+				composerShape: "claude",
 				symbolPreset: "ascii",
 				darkTheme: "dark",
 				lightTheme: "light",
@@ -1893,6 +1894,7 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 		let eff = runtime.getEffectiveConfig();
 		assert.equal(eff.hideThinkingBlock, true);
 		assert.equal(runtime.mode?.hideThinkingBlock, true);
+		assert.equal(eff.composerShape, "claude");
 		assert.equal(eff.symbolPreset, "ascii");
 		assert.equal(eff.darkTheme, "dark");
 		assert.equal(eff.lightTheme, "light");
@@ -1942,6 +1944,7 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 			},
 			darkTheme: "titanium",
 			lightTheme: "light",
+			composerShape: "invalid-shape",
 			symbolPreset: "nerd",
 			hideThinkingBlock: false,
 			sessionWarnCost: 5.5,
@@ -1961,7 +1964,16 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 		eff = runtime.getEffectiveConfig();
 		assert.equal(eff.hideThinkingBlock, false);
 		assert.equal(runtime.mode?.hideThinkingBlock, false);
+		assert.equal(eff.composerShape, "claude", "invalid composerShape must be ignored");
 		assert.equal(eff.symbolPreset, "nerd");
+
+		handleHostMessage({
+			type: "omp.configSync",
+			composerShape: "band",
+		});
+		await new Promise(r => setTimeout(r, 40));
+		eff = runtime.getEffectiveConfig();
+		assert.equal(eff.composerShape, "band");
 		assert.equal(eff.darkTheme, "titanium");
 		assert.equal(eff.warnCost, 5.5);
 		assert.equal(eff.maxCost, 20);
@@ -2028,6 +2040,37 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 		});
 		assert.equal(unblockedRes.error, null, "Clearing sessionMaxCost to null must unblock CostGate");
 
+		// Verify /settings-style .set() writes are NOT masked by runtime overrides and flush to config.yml
+		const {
+			cfgComposerShape,
+			cfgSymbolPreset,
+			cfgThemeDark,
+		} = await import("@oh-my-pi/pi-coding-agent/modes/settings");
+		const {
+			cfgHideThinkingBlock,
+			cfgSessionMaxCost,
+		} = await import("@oh-my-pi/pi-coding-agent/session/settings");
+		assert.ok(runtime.settings, "runtime.settings must exist");
+		cfgComposerShape.set(runtime.settings!, "rail");
+		cfgSymbolPreset.set(runtime.settings!, "unicode");
+		cfgThemeDark.set(runtime.settings!, "nord");
+		cfgHideThinkingBlock.set(runtime.settings!, true);
+		cfgSessionMaxCost.set(runtime.settings!, 42);
+		await runtime.settings!.flush();
+		await new Promise(r => setTimeout(r, 40));
+		eff = runtime.getEffectiveConfig();
+		assert.equal(eff.composerShape, "rail");
+		assert.equal(eff.symbolPreset, "unicode");
+		assert.equal(eff.darkTheme, "nord");
+		assert.equal(eff.hideThinkingBlock, true);
+		assert.equal(eff.maxCost, 42);
+		const flushedConfig = vfsStore.readFileSync("/workspace/.omp/agent/config.yml", "utf8");
+		assert.ok(flushedConfig.includes("shape: rail"), `Expected shape: rail in config.yml, got:\n${flushedConfig}`);
+		assert.ok(flushedConfig.includes("symbolPreset: unicode"), `Expected symbolPreset: unicode in config.yml, got:\n${flushedConfig}`);
+		assert.ok(flushedConfig.includes("dark: nord"), `Expected dark: nord in config.yml, got:\n${flushedConfig}`);
+		assert.ok(flushedConfig.includes("hideThinkingBlock: true"), `Expected hideThinkingBlock: true in config.yml, got:\n${flushedConfig}`);
+		assert.ok(flushedConfig.includes("maxCost: 42"), `Expected maxCost: 42 in config.yml, got:\n${flushedConfig}`);
+
 		// Trim whitespace in getEffectiveConfig() fallback when settings is absent
 		const preInitRuntime = new OmpAgentRuntime({ transport: () => {} });
 		await preInitRuntime.applyOmpConfig({ darkTheme: "  custom-dark  ", lightTheme: "  custom-light  " });
@@ -2041,7 +2084,58 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 		modelRegistryShim.resetForTest();
 	}
 
-	console.log("[6/6] M11 omp.configSync + modelOverrides + PastelStatusline presets + CostGate + getEffectiveConfig OK");
+	// 6d. /settings fullscreen overlay renders cleanly without unhandled rejections and closes on Escape
+	{
+		resetVfsForTest();
+		resetVcsForTest();
+		modelRegistryShim.resetForTest();
+
+		const tuiChunks: string[] = [];
+		const unhandled: unknown[] = [];
+		const onUnhandled = (err: unknown) => unhandled.push(err);
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			const runtime = new OmpAgentRuntime({
+				dark: true,
+				columns: 110,
+				rows: 32,
+				transport: (msg: Record<string, unknown>) => {
+					if (msg.type === "tui.output" && typeof msg.data === "string") {
+						tuiChunks.push(msg.data);
+					}
+				},
+			});
+			setDefaultHostBridge(runtime.bridge);
+			await runtime.init(wasmBytes);
+			await runtime.startTUI({ columns: 110, rows: 32, dark: true, worktreeRoot: "/workspace/settings-proj" });
+			await new Promise(r => setTimeout(r, 40));
+
+			const beforeCount = tuiChunks.length;
+			assert.ok(runtime.mode?.composer?.onSubmit, "composer.onSubmit must be initialized");
+			await runtime.mode!.composer.onSubmit("/settings");
+			await new Promise(r => setTimeout(r, 150));
+
+			const settingsOutput = tuiChunks.slice(beforeCount).join("");
+			assert.equal(unhandled.length, 0, `/settings must not trigger unhandled rejections: ${String(unhandled[0])}`);
+			assert.ok(
+				/Appearance|Composer|Settings/.test(settingsOutput),
+				`Expected /settings overlay output to include Appearance/Composer/Settings, got snippet: ${JSON.stringify(settingsOutput.slice(0, 400))}`,
+			);
+
+			// Close fullscreen /settings overlay via Escape
+			runtime.sendTUIInput("\x1b");
+			await new Promise(r => setTimeout(r, 80));
+			assert.equal(unhandled.length, 0, `Closing /settings with Escape must not reject: ${String(unhandled[0])}`);
+
+			await runtime.stopTUI();
+			runtime.dispose();
+			modelRegistryShim.resetForTest();
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
+	}
+
+	console.log("[6/6] M11 omp.configSync + modelOverrides + PastelStatusline presets + CostGate + getEffectiveConfig + /settings OK");
 }
 
 console.log(`OMP_BUNDLE_SIZE_BYTES=${bundleFile.size}`);

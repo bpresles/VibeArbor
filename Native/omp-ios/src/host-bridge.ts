@@ -150,6 +150,16 @@ export interface OmpModelOverrideEntry {
 
 export type OmpStatuslinePreset = "pastelOpenRouter" | "compactIPadSplit" | "minimal" | "hidden";
 
+export type OmpComposerShape =
+	| "band"
+	| "box"
+	| "claude"
+	| "pi"
+	| "borderless"
+	| "rule"
+	| "field"
+	| "rail";
+
 export interface OmpStatuslineConfigPayload {
 	enabled?: boolean;
 	preset?: OmpStatuslinePreset;
@@ -165,6 +175,7 @@ export interface OmpConfigSyncPayload {
 	compactionModelThresholds?: Record<string, string | number | null>;
 	darkTheme?: string;
 	lightTheme?: string;
+	composerShape?: OmpComposerShape | string;
 	symbolPreset?: string;
 	hideThinkingBlock?: boolean;
 	sessionWarnCost?: number | null;

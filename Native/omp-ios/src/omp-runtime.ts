@@ -47,6 +47,7 @@ import {
 	type AgentsResult,
 	type HostProviderEntry,
 	type HostTransport,
+	type OmpComposerShape,
 	type OmpConfigSyncPayload,
 	type OmpModelOverrideCost,
 	type OmpModelOverrideEntry,
@@ -490,6 +491,19 @@ function isValidSymbolPreset(value: unknown): value is "unicode" | "nerd" | "asc
 	return value === "unicode" || value === "nerd" || value === "ascii";
 }
 
+function isValidComposerShape(value: unknown): value is OmpComposerShape {
+	return (
+		value === "band" ||
+		value === "box" ||
+		value === "claude" ||
+		value === "pi" ||
+		value === "borderless" ||
+		value === "rule" ||
+		value === "field" ||
+		value === "rail"
+	);
+}
+
 function isValidStatuslinePreset(value: unknown): value is StatuslinePreset {
 	return (
 		value === "pastelOpenRouter" ||
@@ -497,6 +511,43 @@ function isValidStatuslinePreset(value: unknown): value is StatuslinePreset {
 		value === "minimal" ||
 		value === "hidden"
 	);
+}
+
+function canonicalizeJSON(value: unknown): unknown {
+	if (Array.isArray(value)) {
+		return value.map(canonicalizeJSON);
+	}
+	if (value && typeof value === "object") {
+		const out: Record<string, unknown> = {};
+		for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+			out[key] = canonicalizeJSON((value as Record<string, unknown>)[key]);
+		}
+		return out;
+	}
+	return value;
+}
+
+function settingValuesEqual(a: unknown, b: unknown): boolean {
+	if (Object.is(a, b)) return true;
+	if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) {
+		return false;
+	}
+	return JSON.stringify(canonicalizeJSON(a)) === JSON.stringify(canonicalizeJSON(b));
+}
+
+function applyGlobalSetting<T>(
+	s: Settings,
+	setting: {
+		get(scope: Settings): T;
+		set(scope: Settings, value: T): void;
+		clearOverride(scope: Settings): void;
+	},
+	value: T,
+): void {
+	setting.clearOverride(s);
+	if (!settingValuesEqual(setting.get(s), value)) {
+		setting.set(s, value);
+	}
 }
 
 function sanitizeStringArray(raw: unknown): string[] {
@@ -1106,18 +1157,19 @@ export class OmpAgentRuntime {
 
 		if (s) {
 			if ("modelRoles" in config && config.modelRoles !== undefined) {
-				cfgModelRoles.override(s, sanitizeStringRecord(config.modelRoles));
+				applyGlobalSetting(s, cfgModelRoles, sanitizeStringRecord(config.modelRoles));
 			}
 			if ("enabledModels" in config && config.enabledModels !== undefined) {
-				cfgEnabledModels.override(s, sanitizeStringArray(config.enabledModels));
+				applyGlobalSetting(s, cfgEnabledModels, sanitizeStringArray(config.enabledModels));
 			}
 			if ("modelProviderOrder" in config && config.modelProviderOrder !== undefined) {
-				cfgModelProviderOrder.override(s, sanitizeStringArray(config.modelProviderOrder));
+				applyGlobalSetting(s, cfgModelProviderOrder, sanitizeStringArray(config.modelProviderOrder));
 			}
 			if ("compactionModelThresholds" in config && config.compactionModelThresholds !== undefined) {
 				try {
-					cfgCompactionModelThresholds.override(
+					applyGlobalSetting(
 						s,
+						cfgCompactionModelThresholds,
 						sanitizeCompactionModelThresholds(config.compactionModelThresholds) as any,
 					);
 				} catch {
@@ -1126,45 +1178,57 @@ export class OmpAgentRuntime {
 			}
 			if (typeof config.darkTheme === "string" && config.darkTheme.trim()) {
 				darkThemeToApply = config.darkTheme.trim();
-				cfgThemeDark.override(s, darkThemeToApply);
+				applyGlobalSetting(s, cfgThemeDark, darkThemeToApply);
 			}
 			if (typeof config.lightTheme === "string" && config.lightTheme.trim()) {
 				lightThemeToApply = config.lightTheme.trim();
-				cfgThemeLight.override(s, lightThemeToApply);
+				applyGlobalSetting(s, cfgThemeLight, lightThemeToApply);
 			}
 			if (isValidSymbolPreset(config.symbolPreset)) {
 				symbolPresetToApply = config.symbolPreset;
-				cfgSymbolPreset.override(s, symbolPresetToApply);
+				applyGlobalSetting(s, cfgSymbolPreset, symbolPresetToApply);
+			}
+			if (isValidComposerShape(config.composerShape)) {
+				applyGlobalSetting(s, cfgComposerShape, config.composerShape);
+				this.frame?.setShape(config.composerShape);
+				this.mode?.syncComposerShape();
+				if (this.#tuiRunning) {
+					this.mode?.shell.host?.presentNow?.();
+				}
 			}
 			if (typeof config.hideThinkingBlock === "boolean") {
-				cfgHideThinkingBlock.override(s, config.hideThinkingBlock);
+				applyGlobalSetting(s, cfgHideThinkingBlock, config.hideThinkingBlock);
 				if (this.mode) {
 					this.mode.hideThinkingBlock = config.hideThinkingBlock;
 				}
 			}
 			if ("sessionWarnCost" in config) {
 				const warnCost = normalizeOptionalPositiveCost(config.sessionWarnCost);
+				cfgSessionWarnCost.clearOverride(s);
 				if (warnCost !== undefined) {
-					cfgSessionWarnCost.override(s, warnCost);
-				} else {
-					cfgSessionWarnCost.clearOverride(s);
+					if (cfgSessionWarnCost.get(s) !== warnCost) {
+						cfgSessionWarnCost.set(s, warnCost);
+					}
+				} else if (cfgSessionWarnCost.get(s) !== undefined) {
 					cfgSessionWarnCost.unset(s);
 				}
 			}
 			if ("sessionMaxCost" in config) {
 				const maxCost = normalizeOptionalPositiveCost(config.sessionMaxCost);
+				cfgSessionMaxCost.clearOverride(s);
 				if (maxCost !== undefined) {
-					cfgSessionMaxCost.override(s, maxCost);
-				} else {
-					cfgSessionMaxCost.clearOverride(s);
+					if (cfgSessionMaxCost.get(s) !== maxCost) {
+						cfgSessionMaxCost.set(s, maxCost);
+					}
+				} else if (cfgSessionMaxCost.get(s) !== undefined) {
 					cfgSessionMaxCost.unset(s);
 				}
 			}
 			if ("agentSoftRequestBudget" in config && config.agentSoftRequestBudget !== undefined) {
-				cfgTaskAgentSoftRequestBudget.override(s, sanitizeSoftBudgetRecord(config.agentSoftRequestBudget));
+				applyGlobalSetting(s, cfgTaskAgentSoftRequestBudget, sanitizeSoftBudgetRecord(config.agentSoftRequestBudget));
 			}
 			if ("disabledAgents" in config && config.disabledAgents !== undefined) {
-				cfgTaskDisabledAgents.override(s, sanitizeStringArray(config.disabledAgents));
+				applyGlobalSetting(s, cfgTaskDisabledAgents, sanitizeStringArray(config.disabledAgents));
 			}
 		}
 
@@ -1282,6 +1346,9 @@ export class OmpAgentRuntime {
 			hideThinkingBlock: s
 				? cfgHideThinkingBlock.get(s)
 				: Boolean(this.#lastOmpConfig?.hideThinkingBlock ?? false),
+			composerShape: s
+				? cfgComposerShape.get(s)
+				: (isValidComposerShape(this.#lastOmpConfig?.composerShape) ? this.#lastOmpConfig.composerShape : "band"),
 			symbolPreset: s
 				? cfgSymbolPreset.get(s)
 				: (isValidSymbolPreset(this.#lastOmpConfig?.symbolPreset) ? this.#lastOmpConfig.symbolPreset : "nerd"),
@@ -1560,7 +1627,7 @@ export class OmpAgentRuntime {
 
 		const frame = new AppFrame({
 			version: OMP_VERSION,
-			shape: this.settings ? cfgComposerShape.get(this.settings) : "rounded",
+			shape: this.settings ? cfgComposerShape.get(this.settings) : "band",
 			quiet: false,
 			intro: false,
 			terminal: {

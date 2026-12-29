@@ -156,7 +156,8 @@ public final class AppPreferencesBacking: @unchecked Sendable {
                 readDouble(forKey: Keys.ompSessionMaxCostUSD, default: 25.0),
                 fallback: 25.0
             )
-            let clamped = min(AppSettingsSnapshot.clampSessionCostUSD(cost, fallback: 5.0), maxCost)
+            let rawWarn = AppSettingsSnapshot.clampSessionCostUSD(cost, fallback: 5.0)
+            let clamped = maxCost > 0 ? min(rawWarn, maxCost) : rawWarn
             defaults.set(clamped, forKey: Keys.ompSessionWarnCostUSD)
             return clamped
         }
@@ -176,7 +177,7 @@ public final class AppPreferencesBacking: @unchecked Sendable {
                 readDouble(forKey: Keys.ompSessionWarnCostUSD, default: 5.0),
                 fallback: 5.0
             )
-            let syncedWarn = min(currentWarn, clampedMax)
+            let syncedWarn = clampedMax > 0 ? min(currentWarn, clampedMax) : currentWarn
             if syncedWarn != currentWarn || defaults.object(forKey: Keys.ompSessionWarnCostUSD) != nil {
                 defaults.set(syncedWarn, forKey: Keys.ompSessionWarnCostUSD)
             }
