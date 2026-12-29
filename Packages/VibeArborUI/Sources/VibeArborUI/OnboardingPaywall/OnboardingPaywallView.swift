@@ -365,25 +365,26 @@ public struct OnboardingPaywallView: View {
             Text("Have a promo or offer code? Redeem it below.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity, alignment: .center)
             #endif
 
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 12) {
                     restorePurchasesButton
                     redeemOfferCodeButton
-                    Spacer(minLength: 8)
                     continueReadOnlyButton
                 }
+                .frame(maxWidth: .infinity, alignment: .center)
 
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .center, spacing: 10) {
                     HStack(spacing: 12) {
                         restorePurchasesButton
                         redeemOfferCodeButton
-                        Spacer(minLength: 0)
                     }
                     continueReadOnlyButton
                 }
+                .frame(maxWidth: .infinity, alignment: .center)
             }
         }
     }
@@ -439,9 +440,8 @@ public struct OnboardingPaywallView: View {
                 activeLegalSheet = .privacyPolicy
             }
             .font(.caption)
-
-            Spacer()
         }
+        .frame(maxWidth: .infinity, alignment: .center)
         .foregroundStyle(.secondary)
     }
 
