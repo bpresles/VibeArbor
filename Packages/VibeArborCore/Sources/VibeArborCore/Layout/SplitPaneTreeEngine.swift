@@ -431,6 +431,71 @@ public struct SplitPaneTreeEngine: Sendable {
         return (updated, pane.id)
     }
 
+    /// Opens or focuses a `.browser` pane in the right sidebar, reusing an existing sidebar `.browser`
+    /// pane when present (updating its `urlString`) or creating a new browser tab otherwise.
+    public static func openOrFocusBrowserInSidebar(
+        in state: WorkspaceLayoutState,
+        urlString: String,
+        title: String = "Browser",
+        defaultPaneID: UUID = UUID(),
+        allowLAN: Bool = false
+    ) -> (state: WorkspaceLayoutState, paneID: UUID, reusedExisting: Bool) {
+        let candidateTabs: [WorkspaceTabState] = {
+            if let activeID = state.sidebar.activeTabID,
+               let activeTab = state.sidebar.tabs.first(where: { $0.id == activeID })
+            {
+                return [activeTab] + state.sidebar.tabs.filter { $0.id != activeID }
+            }
+            return state.sidebar.tabs
+        }()
+
+        for matchedTab in candidateTabs {
+            if let matchedPane = matchedTab.panes.first(where: { $0.kind == .browser }) {
+                let updatedPane = PaneDescriptor(
+                    id: matchedPane.id,
+                    kind: matchedPane.kind,
+                    title: matchedPane.title,
+                    filePath: matchedPane.filePath,
+                    urlString: urlString,
+                    pageSlug: matchedPane.pageSlug,
+                    allowLAN: matchedPane.allowLAN
+                )
+                let updatedTabs = state.sidebar.tabs.map { tab -> WorkspaceTabState in
+                    guard tab.id == matchedTab.id else { return tab }
+                    return WorkspaceTabState(
+                        id: tab.id,
+                        title: tab.title,
+                        layout: tab.layout,
+                        panes: tab.panes.map { $0.id == matchedPane.id ? updatedPane : $0 }
+                    )
+                }
+                let updatedSidebar = SidebarLayoutState(
+                    open: true,
+                    fullScreen: state.sidebar.fullScreen,
+                    activeTabID: matchedTab.id,
+                    tabs: updatedTabs
+                )
+                let updatedState = WorkspaceLayoutState(
+                    workspaceID: state.workspaceID,
+                    activeTabID: state.activeTabID,
+                    tabs: state.tabs,
+                    sidebar: updatedSidebar
+                )
+                return (updatedState, matchedPane.id, true)
+            }
+        }
+
+        let created = openSidebarPane(
+            in: state,
+            kind: .browser,
+            title: title,
+            urlString: urlString,
+            paneID: defaultPaneID,
+            allowLAN: allowLAN
+        )
+        return (created.state, created.paneID, false)
+    }
+
     /// Activates the tab containing `paneID` (opening the sidebar if `paneID` resides there).
     public static func focus(
         in state: WorkspaceLayoutState,

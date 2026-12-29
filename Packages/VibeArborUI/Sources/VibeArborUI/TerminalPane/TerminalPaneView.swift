@@ -42,6 +42,7 @@ public struct TerminalPaneView: View {
     private let fontChoice: TerminalFontChoice
     private let fontSize: CGFloat
     private let onCwdChanged: @MainActor (String) -> Void
+    private let onOpenURL: @MainActor (URL) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var currentCwd: String
@@ -57,7 +58,8 @@ public struct TerminalPaneView: View {
         tuiBridge: TerminalTUIBridge? = nil,
         fontChoice: TerminalFontChoice = .hackNerdFont,
         fontSize: CGFloat = 13.5,
-        onCwdChanged: @escaping @MainActor (String) -> Void = { _ in }
+        onCwdChanged: @escaping @MainActor (String) -> Void = { _ in },
+        onOpenURL: @escaping @MainActor (URL) -> Void = { _ in }
     ) {
         self.title = title
         self.initialCwd = initialCwd
@@ -66,6 +68,7 @@ public struct TerminalPaneView: View {
         self.fontChoice = fontChoice
         self.fontSize = fontSize
         self.onCwdChanged = onCwdChanged
+        self.onOpenURL = onOpenURL
         self._currentCwd = State(initialValue: initialCwd)
     }
 
@@ -99,7 +102,8 @@ public struct TerminalPaneView: View {
                     if dedicatedTUIExited != exited {
                         dedicatedTUIExited = exited
                     }
-                }
+                },
+                onOpenURL: onOpenURL
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(colorScheme == .dark ? SwiftUI.Color(red: 0.04, green: 0.05, blue: 0.07) : SwiftUI.Color.white)
@@ -295,6 +299,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
     let onControlStateChanged: @MainActor (Bool) -> Void
     let onTUIPassthroughChanged: @MainActor (Bool) -> Void
     let onDedicatedTUIExitedChanged: @MainActor (Bool) -> Void
+    let onOpenURL: @MainActor (URL) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -304,7 +309,8 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             onCwdChanged: onCwdChanged,
             onControlStateChanged: onControlStateChanged,
             onTUIPassthroughChanged: onTUIPassthroughChanged,
-            onDedicatedTUIExitedChanged: onDedicatedTUIExitedChanged
+            onDedicatedTUIExitedChanged: onDedicatedTUIExitedChanged,
+            onOpenURL: onOpenURL
         )
     }
 
@@ -317,6 +323,9 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         let view = TerminalHostView(frame: .zero)
         view.terminalDelegate = context.coordinator
         view.inputAccessoryView = nil
+        view.linkReporting = .implicit
+        view.linkHighlightMode = .hover
+        view.touchLinkActivation = .tap
         context.coordinator.applyFontIfNeeded(choice: fontChoice, size: fontSize, to: view)
         context.coordinator.applyTheme(colorScheme: colorScheme, to: view)
 
@@ -331,6 +340,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         context.coordinator.onControlStateChanged = onControlStateChanged
         context.coordinator.onTUIPassthroughChanged = onTUIPassthroughChanged
         context.coordinator.onDedicatedTUIExitedChanged = onDedicatedTUIExitedChanged
+        context.coordinator.onOpenURL = onOpenURL
         context.coordinator.applyFontIfNeeded(choice: fontChoice, size: fontSize, to: uiView)
         context.coordinator.applyTheme(colorScheme: colorScheme, to: uiView)
         context.coordinator.updateCwdIfNeeded(initialCwd, on: uiView)
@@ -358,6 +368,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         var onControlStateChanged: @MainActor (Bool) -> Void
         var onTUIPassthroughChanged: @MainActor (Bool) -> Void
         var onDedicatedTUIExitedChanged: @MainActor (Bool) -> Void
+        var onOpenURL: @MainActor (URL) -> Void
 
         private weak var terminalView: TerminalHostView?
         private var currentCwd: String
@@ -400,7 +411,8 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             onCwdChanged: @escaping @MainActor (String) -> Void,
             onControlStateChanged: @escaping @MainActor (Bool) -> Void,
             onTUIPassthroughChanged: @escaping @MainActor (Bool) -> Void,
-            onDedicatedTUIExitedChanged: @escaping @MainActor (Bool) -> Void
+            onDedicatedTUIExitedChanged: @escaping @MainActor (Bool) -> Void,
+            onOpenURL: @escaping @MainActor (URL) -> Void
         ) {
             self.currentCwd = initialCwd
             self.lastExternalCwd = initialCwd
@@ -410,6 +422,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             self.onControlStateChanged = onControlStateChanged
             self.onTUIPassthroughChanged = onTUIPassthroughChanged
             self.onDedicatedTUIExitedChanged = onDedicatedTUIExitedChanged
+            self.onOpenURL = onOpenURL
         }
 
         func applyFontIfNeeded(choice: TerminalFontChoice, size: CGFloat, to view: TerminalHostView) {
@@ -442,6 +455,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                 view.nativeBackgroundColor = bg
                 view.nativeForegroundColor = fg
                 view.caretColor = UIColor(red: 0.35, green: 0.85, blue: 1.0, alpha: 1.0)
+                view.linkColor = UIColor(red: 0.45, green: 0.80, blue: 1.0, alpha: 1.0)
                 view.installColors(Self.darkANSIPalette)
             } else {
                 let fg = UIColor(red: 0.10, green: 0.12, blue: 0.16, alpha: 1.0)
@@ -451,6 +465,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                 view.nativeBackgroundColor = UIColor.white
                 view.nativeForegroundColor = fg
                 view.caretColor = UIColor.systemBlue
+                view.linkColor = UIColor.systemBlue
                 view.installColors(Self.lightANSIPalette)
             }
             view.setNeedsDisplay()
@@ -1180,7 +1195,10 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         func setTerminalTitle(source: TerminalView, title: String) {}
         func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
         func scrolled(source: TerminalView, position: Double) {}
-        func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) {}
+        func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) {
+            guard let url = BrowserURLPolicy.normalizeTerminalLinkURL(request.link) else { return }
+            onOpenURL(url)
+        }
         func bell(source: TerminalView) {}
         func clipboardCopy(source: TerminalView, content: Data) {
             if let text = String(data: content, encoding: .utf8) {

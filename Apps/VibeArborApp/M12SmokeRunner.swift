@@ -33,6 +33,7 @@ struct M12SmokeContext {
     let captureWorkspaceSnapshot: @MainActor () -> M12WorkspaceSnapshot
     let restoreWorkspaceSnapshot: @MainActor (M12WorkspaceSnapshot) -> Void
     let executeExternalCommand: @MainActor (_ argv: [String], _ cwd: String) async -> (exitCode: Int32, stdout: String, stderr: String)
+    let evalTerminalPwd: @MainActor (UUID, String) async -> ShellExecutionResult
     let setActiveSmokeStatus: @MainActor (String) -> Void
 }
 
@@ -80,7 +81,11 @@ enum M12SmokeRunner {
             try runCheck1DefaultLayoutAndOrchestrator(context: context)
 
             // Check 2: Worktree switching saves/restores isolated layouts & auto-opens Oh My Pi tab
-            try runCheck2WorktreeLayoutIsolation(context: context, internalRoot: layout.internalRoot)
+            try await runCheck2WorktreeLayoutIsolation(
+                context: context,
+                internalRoot: layout.internalRoot,
+                worktreesRoot: layout.worktrees
+            )
 
             // Check 3: Strict Right Sidebar placement, tab reuse vs Browser new tab, main tab untouched
             try runCheck3RightSidebarPlacement(context: context, internalRoot: layout.internalRoot)
@@ -139,14 +144,20 @@ enum M12SmokeRunner {
     @MainActor
     private static func runCheck2WorktreeLayoutIsolation(
         context: M12SmokeContext,
-        internalRoot: URL
-    ) throws {
+        internalRoot: URL,
+        worktreesRoot: URL
+    ) async throws {
         let tempRoot = internalRoot.appendingPathComponent("m12-smoke-wt-\(UUID().uuidString)", isDirectory: true)
         let wtA = tempRoot.appendingPathComponent("wt-alpha", isDirectory: true)
         let wtB = tempRoot.appendingPathComponent("wt-beta", isDirectory: true)
+        let wtWorktreeDir = worktreesRoot.appendingPathComponent("m12-smoke-wt-shell-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: wtA, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: wtB, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        try FileManager.default.createDirectory(at: wtWorktreeDir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: tempRoot)
+            try? FileManager.default.removeItem(at: wtWorktreeDir)
+        }
 
         context.activateWorkspacePath(wtA.path)
         let initialLayoutA = context.getWorkspaceLayout()
@@ -194,7 +205,30 @@ enum M12SmokeRunner {
             throw SmokeError.failed("Check 2 failed: switching back to wtA did not restore saved layout")
         }
 
-        logger.notice("Check 2/6 OK: Per-worktree layout isolation & auto-open Oh My Pi verified")
+        // Verify per-pane terminal bridges start inside each worktree directory (not repos root)
+        let pwdWorktreeResult = await context.evalTerminalPwd(UUID(), wtWorktreeDir.path)
+        let actualWorktreePwd = URL(
+            fileURLWithPath: pwdWorktreeResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        ).resolvingSymlinksInPath().path
+        let expectedWorktreePwd = wtWorktreeDir.resolvingSymlinksInPath().path
+        guard pwdWorktreeResult.exitCode == 0, actualWorktreePwd == expectedWorktreePwd else {
+            throw SmokeError.failed(
+                "Check 2 failed: terminal pwd in worktreesRoot expected '\(expectedWorktreePwd)', got '\(actualWorktreePwd)' (exit=\(pwdWorktreeResult.exitCode), stderr=\(pwdWorktreeResult.stderr))"
+            )
+        }
+
+        let pwdWtAResult = await context.evalTerminalPwd(UUID(), wtA.path)
+        let actualWtAPwd = URL(
+            fileURLWithPath: pwdWtAResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        ).resolvingSymlinksInPath().path
+        let expectedWtAPwd = wtA.resolvingSymlinksInPath().path
+        guard pwdWtAResult.exitCode == 0, actualWtAPwd == expectedWtAPwd else {
+            throw SmokeError.failed(
+                "Check 2 failed: terminal pwd in wtA expected '\(expectedWtAPwd)', got '\(actualWtAPwd)' (exit=\(pwdWtAResult.exitCode), stderr=\(pwdWtAResult.stderr))"
+            )
+        }
+
+        logger.notice("Check 2/6 OK: Per-worktree layout isolation, auto-open Oh My Pi, and per-worktree terminal cwd verified")
     }
 
     // MARK: - Check 3: Strict Right Sidebar Placement

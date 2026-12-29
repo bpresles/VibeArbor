@@ -150,4 +150,88 @@ struct M12WorkspaceLayoutTests {
         #expect(closedComputed.dividers.count == 1)
         #expect(closedComputed.paneRects[rightPane.id]?.height == bounds.height)
     }
+
+    @Test("openOrFocusBrowserInSidebar creates a new Right Sidebar Browser tab when none exists")
+    func openOrFocusBrowserInSidebarCreatesNewTab() {
+        let workspaceID = UUID()
+        let initial = SplitPaneTreeEngine.defaultOmpWorkspaceLayout(workspaceID: workspaceID)
+        let originalMainTab = initial.tabs[0]
+        let defaultPaneID = UUID()
+
+        let result = SplitPaneTreeEngine.openOrFocusBrowserInSidebar(
+            in: initial,
+            urlString: "http://127.0.0.1:5173",
+            defaultPaneID: defaultPaneID
+        )
+
+        #expect(result.reusedExisting == false)
+        #expect(result.paneID == defaultPaneID)
+        #expect(result.state.sidebar.open == true)
+        #expect(result.state.sidebar.tabs.count == 1)
+        #expect(result.state.sidebar.activeTabID == result.state.sidebar.tabs[0].id)
+        #expect(result.state.sidebar.tabs[0].panes[0].kind == .browser)
+        #expect(result.state.sidebar.tabs[0].panes[0].urlString == "http://127.0.0.1:5173")
+        #expect(result.state.tabs == [originalMainTab])
+    }
+
+    @Test("openOrFocusBrowserInSidebar reuses and focuses existing Browser tab across closed sidebar and other active tabs")
+    func openOrFocusBrowserInSidebarReusesExistingTab() {
+        let workspaceID = UUID()
+        let initial = SplitPaneTreeEngine.defaultOmpWorkspaceLayout(workspaceID: workspaceID)
+
+        // Create initial browser tab, then open an editor tab (making editor active), then close sidebar.
+        let first = SplitPaneTreeEngine.openOrFocusBrowserInSidebar(
+            in: initial,
+            urlString: "http://127.0.0.1:3000"
+        )
+        let browserTabID = first.state.sidebar.tabs[0].id
+        let withEditor = SplitPaneTreeEngine.openSidebarPane(
+            in: first.state,
+            kind: .editor,
+            title: "Code Editor",
+            filePath: "/tmp/app.ts"
+        )
+        let closedSidebar = SplitPaneTreeEngine.setSidebar(in: withEditor.state, open: false)
+        #expect(closedSidebar.sidebar.open == false)
+        #expect(closedSidebar.sidebar.activeTabID != browserTabID)
+
+        let reused = SplitPaneTreeEngine.openOrFocusBrowserInSidebar(
+            in: closedSidebar,
+            urlString: "https://example.com/docs"
+        )
+
+        #expect(reused.reusedExisting == true)
+        #expect(reused.paneID == first.paneID)
+        #expect(reused.state.sidebar.open == true)
+        #expect(reused.state.sidebar.tabs.count == 2)
+        #expect(reused.state.sidebar.activeTabID == browserTabID)
+        #expect(reused.state.sidebar.tabs[0].panes[0].urlString == "https://example.com/docs")
+    }
+
+    @Test("BrowserURLPolicy.normalizeTerminalLinkURL normalizes valid HTTP/HTTPS links and rejects unsafe or bare inputs")
+    func normalizeTerminalLinkURL() {
+        #expect(
+            BrowserURLPolicy.normalizeTerminalLinkURL("  http://127.0.0.1:5173  ")?.absoluteString
+                == "http://127.0.0.1:5173"
+        )
+        #expect(
+            BrowserURLPolicy.normalizeTerminalLinkURL("http://127.0.0.1:5173).")?.absoluteString
+                == "http://127.0.0.1:5173"
+        )
+        #expect(
+            BrowserURLPolicy.normalizeTerminalLinkURL("https://example.com/docs.,;!?")?.absoluteString
+                == "https://example.com/docs"
+        )
+        #expect(
+            BrowserURLPolicy.normalizeTerminalLinkURL("https://en.wikipedia.org/wiki/Swift_(programming_language)")?.absoluteString
+                == "https://en.wikipedia.org/wiki/Swift_(programming_language)"
+        )
+        #expect(
+            BrowserURLPolicy.normalizeTerminalLinkURL("https://example.com/a(b))")?.absoluteString
+                == "https://example.com/a(b)"
+        )
+        #expect(BrowserURLPolicy.normalizeTerminalLinkURL("file:///etc/passwd") == nil)
+        #expect(BrowserURLPolicy.normalizeTerminalLinkURL("javascript:alert(1)") == nil)
+        #expect(BrowserURLPolicy.normalizeTerminalLinkURL("index.ts") == nil)
+    }
 }

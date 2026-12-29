@@ -128,6 +128,7 @@ struct RootIDEView: View {
     @State private var externalCommandRouter: (any ExternalCommandRouting)?
 
     @State private var shellBridge: (any ShellRuntimeBridge)?
+    @State private var terminalBridgeRegistry = TerminalPaneBridgeRegistry()
     @State private var entitlementExpiryTask: Task<Void, Never>?
     @State private var llmProviders: [LLMProviderConfig] = []
     @State private var webSearchStore: WebSearchConfigStore
@@ -466,6 +467,9 @@ struct RootIDEView: View {
         }
         .onChange(of: selectedWorkspacePath) { _, newPath in
             activateWorkspace(path: newPath)
+        }
+        .onChange(of: workspaceLayout) { _, _ in
+            pruneClosedTerminalBridges()
         }
         .onChange(of: bunWorkerHost.boundServerPort) { _, newPort in
             Task {
@@ -966,7 +970,12 @@ struct RootIDEView: View {
     private func splitPaneContent(for descriptor: PaneDescriptor) -> some View {
         switch descriptor.kind {
         case .terminal:
-            gatedTerminalPaneView(title: descriptor.title, tuiBridge: makeShellOmpTUIBridge())
+            gatedTerminalPaneView(
+                title: descriptor.title,
+                paneID: descriptor.id,
+                tuiBridge: makeShellOmpTUIBridge()
+            )
+            .id("terminal-\(descriptor.id.uuidString)-\(selectedWorkspacePath)")
 
         case .chatACP:
             gatedOmpTUIPaneView(paneID: descriptor.id)
@@ -1026,20 +1035,33 @@ struct RootIDEView: View {
     @ViewBuilder
     private func gatedTerminalPaneView(
         title: String,
+        paneID: UUID? = nil,
         tuiBridge: TerminalTUIBridge? = nil
     ) -> some View {
+        let isDedicatedTUI = tuiBridge?.isDedicatedTUI == true
+        let resolvedBridge: (any ShellRuntimeBridge)? = if isDedicatedTUI {
+            shellBridge
+        } else if let paneID {
+            makeTerminalPaneBridge(paneID: paneID, worktreePath: selectedWorkspacePath)
+        } else {
+            shellBridge
+        }
+
         ZStack {
             Group {
-                if let shellBridge, !(tuiBridge?.isDedicatedTUI == true && entitlementGate.isReadOnly) {
+                if let resolvedBridge, !(isDedicatedTUI && entitlementGate.isReadOnly) {
                     TerminalPaneView(
                         title: title,
-                        initialCwd: (tuiBridge?.isDedicatedTUI == true) ? selectedWorkspacePath : activeShellCwd,
-                        shellBridge: shellBridge,
+                        initialCwd: selectedWorkspacePath,
+                        shellBridge: resolvedBridge,
                         tuiBridge: tuiBridge,
                         fontChoice: preferencesStore.terminalFont,
                         fontSize: CGFloat(preferencesStore.terminalFontSize),
                         onCwdChanged: { updatedCwd in
                             activeShellCwd = updatedCwd
+                        },
+                        onOpenURL: { url in
+                            openURLInRightSidebarBrowser(url)
                         }
                     )
                 } else {
@@ -1051,7 +1073,6 @@ struct RootIDEView: View {
             .accessibilityHidden(entitlementGate.isReadOnly)
 
             if entitlementGate.isReadOnly {
-                let isDedicatedTUI = tuiBridge?.isDedicatedTUI == true
                 readOnlyExecutionLockOverlay(
                     title: isDedicatedTUI
                         ? "Oh My Pi Locked in Read & Export Only Mode"
@@ -1061,6 +1082,43 @@ struct RootIDEView: View {
                 )
             }
         }
+    }
+
+    @MainActor
+    private func makeTerminalPaneBridge(paneID: UUID, worktreePath: String) -> GatedShellRuntimeBridge? {
+        guard let router = externalCommandRouter else { return nil }
+        let layout = try? appGroupContainer.prepareDirectoryLayout()
+        let defaultRoot = layout?.repos.path ?? appGroupContainer.rootURL.path
+        let effectiveCwd = worktreePath.isEmpty ? defaultRoot : worktreePath
+        let sandboxRoot = isContainerRootWorkspacePath(effectiveCwd) ? defaultRoot : effectiveCwd
+        let activeGate = entitlementGate
+        let activeRTKFilter = rtkFilter
+
+        return terminalBridgeRegistry.bridge(for: paneID, worktreePath: effectiveCwd) {
+            let native = NativeShellRuntimeBridge(
+                initialCwd: effectiveCwd,
+                sandboxRoot: sandboxRoot,
+                environment: ["HOME": effectiveCwd],
+                router: router
+            )
+            return GatedShellRuntimeBridge(
+                underlying: native,
+                initialCwd: effectiveCwd,
+                canExecute: { [activeGate] in
+                    await MainActor.run { activeGate.canExecute }
+                },
+                rtkFilter: activeRTKFilter
+            )
+        }
+    }
+
+    @MainActor
+    private func pruneClosedTerminalBridges() {
+        var activeIDs = Set(SplitPaneTreeEngine.allPanes(in: workspaceLayout).map(\.id))
+        for savedLayout in layoutsByWorkspacePath.values {
+            activeIDs.formUnion(SplitPaneTreeEngine.allPanes(in: savedLayout).map(\.id))
+        }
+        terminalBridgeRegistry.prune(keeping: activeIDs)
     }
 
     @ViewBuilder
@@ -1996,18 +2054,35 @@ struct RootIDEView: View {
             activeRTKFilter.setStatsPath(rtkStatsPath)
         }
 
+        let resolvedShellCwd = selectedWorkspacePath.isEmpty ? initialCwd : selectedWorkspacePath
+        let globalSandboxRoot: String = {
+            if let layout {
+                let reposPath = layout.repos.standardizedFileURL.path
+                let worktreesPath = layout.worktrees.standardizedFileURL.path
+                let stdCwd = URL(fileURLWithPath: resolvedShellCwd).standardizedFileURL.path
+                if stdCwd == reposPath || stdCwd.hasPrefix(reposPath + "/") {
+                    return reposPath
+                }
+                if stdCwd == worktreesPath || stdCwd.hasPrefix(worktreesPath + "/") {
+                    return worktreesPath
+                }
+            }
+            return resolvedShellCwd
+        }()
+
         let nativeBridge = NativeShellRuntimeBridge(
-            initialCwd: initialCwd,
-            sandboxRoot: fallbackSandboxRoot,
+            initialCwd: resolvedShellCwd,
+            sandboxRoot: globalSandboxRoot,
+            environment: ["HOME": resolvedShellCwd],
             router: rootRouter
         )
         let gatedBridge = GatedShellRuntimeBridge(
             underlying: nativeBridge,
-            initialCwd: initialCwd,
+            initialCwd: resolvedShellCwd,
             canExecute: canExecute,
             rtkFilter: activeRTKFilter
         )
-        _ = await shellSessionManager.createSession(title: "Main", initialCwd: initialCwd, bridge: gatedBridge)
+        _ = await shellSessionManager.createSession(title: "Main", initialCwd: resolvedShellCwd, bridge: gatedBridge)
         shellBridge = gatedBridge
 
         #if os(iOS)
@@ -6241,6 +6316,18 @@ struct RootIDEView: View {
                 }
                 return await router.executeExternalCommand(argv: argv, cwd: cwd, stdin: nil)
             },
+            evalTerminalPwd: { paneID, worktreePath in
+                defer { pruneClosedTerminalBridges() }
+                guard let bridge = makeTerminalPaneBridge(paneID: paneID, worktreePath: worktreePath) else {
+                    return ShellExecutionResult(
+                        exitCode: 1,
+                        stdout: "",
+                        stderr: "Terminal bridge could not be created.\n",
+                        updatedCwd: worktreePath
+                    )
+                }
+                return await bridge.eval("pwd")
+            },
             setActiveSmokeStatus: { status in
                 activeSmokeStatus = status
             }
@@ -6466,6 +6553,31 @@ struct RootIDEView: View {
         )
         workspaceLayout = result.state
         focusedPaneID = result.paneID
+    }
+
+    @MainActor
+    private func openURLInRightSidebarBrowser(_ url: URL) {
+        let defaultPaneID = !SplitPaneTreeEngine.allPanes(in: workspaceLayout)
+            .contains(where: { $0.id == primaryBrowserPaneID })
+            ? primaryBrowserPaneID
+            : UUID()
+        let result = SplitPaneTreeEngine.openOrFocusBrowserInSidebar(
+            in: workspaceLayout,
+            urlString: url.absoluteString,
+            title: "Browser",
+            defaultPaneID: defaultPaneID,
+            allowLAN: preferencesStore.defaultDevServerAllowLAN
+        )
+        let previousURL = SplitPaneTreeEngine.findPane(in: workspaceLayout, paneID: result.paneID)?.urlString
+        workspaceLayout = result.state
+        focusedPaneID = result.paneID
+        if result.reusedExisting && previousURL == url.absoluteString {
+            try? browserBridge.navigate(
+                workspaceID: activeWorkspaceID,
+                paneID: result.paneID,
+                urlString: url.absoluteString
+            )
+        }
     }
 
     private func splitFocusedWorkspacePane(direction: SplitInsertionDirection) {
@@ -6818,6 +6930,30 @@ private final class GatedShellRuntimeBridge: ShellRuntimeBridge, @unchecked Send
         if RTKToolLimits.invokesRTKBuiltin(commandLine) || currentEnabled != RTKPreferences.isEnabled() {
             RTKPreferences.setEnabled(currentEnabled)
         }
+    }
+}
+
+@MainActor
+private final class TerminalPaneBridgeRegistry {
+    private var entries: [UUID: (worktreePath: String, bridge: GatedShellRuntimeBridge)] = [:]
+
+    func bridge(
+        for paneID: UUID,
+        worktreePath: String,
+        factory: () -> GatedShellRuntimeBridge?
+    ) -> GatedShellRuntimeBridge? {
+        if let cached = entries[paneID], cached.worktreePath == worktreePath {
+            return cached.bridge
+        }
+        guard let created = factory() else {
+            return nil
+        }
+        entries[paneID] = (worktreePath: worktreePath, bridge: created)
+        return created
+    }
+
+    func prune(keeping activePaneIDs: Set<UUID>) {
+        entries = entries.filter { activePaneIDs.contains($0.key) }
     }
 }
 

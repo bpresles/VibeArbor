@@ -128,6 +128,38 @@ public enum BrowserURLPolicy: Sendable {
         return url
     }
 
+    /// Normalizes a raw link captured from terminal output (explicit `http://` or `https://` only),
+    /// stripping trailing sentence punctuation and unbalanced closing delimiters before policy validation.
+    public static func normalizeTerminalLinkURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else {
+            return nil
+        }
+
+        var cleaned = trimmed
+        let trailingPunctuation: Set<Character> = [".", ",", ";", ":", "!", "?"]
+        let delimiterPairs: [Character: Character] = [")": "(", "]": "[", ">": "<"]
+
+        while let last = cleaned.last {
+            if trailingPunctuation.contains(last) {
+                cleaned.removeLast()
+            } else if let opening = delimiterPairs[last] {
+                let openCount = cleaned.filter { $0 == opening }.count
+                let closeCount = cleaned.filter { $0 == last }.count
+                if closeCount > openCount {
+                    cleaned.removeLast()
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+
+        return try? BrowserURLPolicy.validateAndNormalize(cleaned)
+    }
+
     private static let allowedReadOnlyProperties: Set<String> = [
         "document.title",
         "window.document.title",

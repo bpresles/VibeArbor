@@ -46,6 +46,7 @@ public struct EnhancedBrowserPaneView: View {
     private let paneID: UUID
     private let workspaceID: UUID
     private let title: String
+    private let requestedURLString: String
     private let detectedPorts: [PortConfig]
     private let browserBridge: BrowserBridge
     private let onAllowLANChanged: @MainActor (Bool) -> Void
@@ -92,6 +93,7 @@ public struct EnhancedBrowserPaneView: View {
         self.paneID = paneID
         self.workspaceID = workspaceID
         self.title = title
+        self.requestedURLString = initialURLString
         self.detectedPorts = detectedPorts
         self.browserBridge = browserBridge
         self.onAllowLANChanged = onAllowLANChanged
@@ -130,6 +132,13 @@ public struct EnhancedBrowserPaneView: View {
             }
         }
         .background(Self.primaryBackground)
+        .onChange(of: requestedURLString) { _, newValue in
+            guard let validated = try? BrowserURLPolicy.validateAndNormalize(newValue) else { return }
+            urlInput = validated.absoluteString
+            activeURL = validated
+            statusErrorMessage = nil
+            navigationRequestID += 1
+        }
         .onChange(of: devServerStatus?.allowLAN) { _, newAllowLAN in
             guard let newAllowLAN, newAllowLAN != allowLAN else { return }
             allowLAN = newAllowLAN
