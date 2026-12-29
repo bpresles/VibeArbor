@@ -109,8 +109,8 @@ VibeArbor is a local-first software development IDE built specifically for M-ser
 
 3. Guideline 3.1.1 & 3.1.2 Compliance (StoreKit 2 Subscriptions & Promo-Code Lifetime)
 - Subscriptions and entitlements are handled exclusively via Apple StoreKit 2:
-  * VibeArbor Pro Monthly (app.vibearbor.pro.monthly) — 9 €/month (localized per App Store storefront currency), includes a 14-day free introductory trial.
-  * VibeArbor Pro Yearly (app.vibearbor.pro.yearly) — 90 €/year (localized per App Store storefront currency; paywall dynamically displays the savings percentage vs. 12 monthly payments, e.g., 17%), includes a 14-day free introductory trial.
+  * VibeArbor Pro Monthly (app.vibearbor.pro.monthly) — 9.99 €/month (localized per App Store storefront currency), includes a 14-day free introductory trial.
+  * VibeArbor Pro Yearly (app.vibearbor.pro.yearly) — 99.99 €/year (localized per App Store storefront currency; paywall dynamically displays the savings percentage vs. 12 monthly payments, e.g., 17%), includes a 14-day free introductory trial.
   * VibeArbor Pro Lifetime (app.vibearbor.pro.lifetime) — not sold publicly on the paywall; redeemable exclusively via App Store offer / promo codes (.offerCodeRedemption).
 - Cancelling early during the 14-day free trial or an active billing period preserves full Pro access until the expiration date.
 - When a trial or subscription expires without renewal, VibeArbor transitions cleanly to "Read & Export Only" mode: users keep full access to browse files, view diffs/transcripts, search, and export their local repositories as ZIP archives, while code mutation and runtime execution remain locked until an active entitlement is restored.
@@ -132,7 +132,7 @@ VibeArbor is a local-first software development IDE built specifically for M-ser
 - 90-Second Demo Walkthrough Video: [INSERT_90S_DEMO_VIDEO_URL]
 
 Suggested Review Walkthrough (using `vibearbor-demo-app`):
-1. Launch VibeArbor on an M-series iPad and inspect the StoreKit 2 paywall (Monthly 9 €/month or Yearly 90 €/year with dynamic savings badge, both with a 14-day free trial, Restore Purchases, Redeem Offer / Promo Code, or "Continue in Read & Export Only Mode").
+1. Launch VibeArbor on an M-series iPad and inspect the StoreKit 2 paywall (Monthly 9.99 €/month or Yearly 99.99 €/year with dynamic savings badge, both with a 14-day free trial, Restore Purchases, Redeem Offer / Promo Code, or "Continue in Read & Export Only Mode").
 2. Clone the `vibearbor-demo-app` Git repository using the HTTPS URL above (tap `+` in the left Projects & Worktrees sidebar) and verify its files appear in the hierarchical Code Editor (`⌘1`).
 3. Run `bun install` and `bun test` in the integrated terminal (`src/metrics.test.ts` — 3 unit tests), or tap the Play (`▶`) button in the toolbar to launch `bun run dev` and inspect the live "VibeArbor Task & Benchmark Board" local web preview in the Right Sidebar Browser pane (`⌘3`) with Mini-DevTools.
 4. Edit a source file (e.g., `src/App.tsx` or `src/metrics.ts`), inspect the live left-sidebar `Changes +N -M` counter and the Right Sidebar Changes diff pane (`⌘2`), and create a parallel worktree via the repository's `+` button.

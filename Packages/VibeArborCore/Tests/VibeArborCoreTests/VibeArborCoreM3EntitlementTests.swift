@@ -14,8 +14,8 @@ struct VibeArborCoreM3EntitlementTests {
                 id: VibeArborProductID.yearly.rawValue,
                 displayName: "VibeArbor Pro Yearly",
                 description: "Annual subscription with a 14-day free introductory trial.",
-                displayPrice: "90,00 €",
-                price: Decimal(90),
+                displayPrice: "99,99 €",
+                price: Decimal(string: "99.99")!,
                 introTrialLabel: "14-day free trial",
                 isLifetime: false
             ),
@@ -23,8 +23,8 @@ struct VibeArborCoreM3EntitlementTests {
                 id: VibeArborProductID.monthly.rawValue,
                 displayName: "VibeArbor Pro Monthly",
                 description: "Monthly subscription with a 14-day free introductory trial.",
-                displayPrice: "9,00 €",
-                price: Decimal(9),
+                displayPrice: "9,99 €",
+                price: Decimal(string: "9.99")!,
                 introTrialLabel: "14-day free trial",
                 isLifetime: false
             ),
@@ -32,8 +32,8 @@ struct VibeArborCoreM3EntitlementTests {
                 id: VibeArborProductID.lifetime.rawValue,
                 displayName: "VibeArbor Pro Lifetime",
                 description: "Promo-code-only perpetual unlock.",
-                displayPrice: "90,00 €",
-                price: Decimal(90),
+                displayPrice: "99,99 €",
+                price: Decimal(string: "99.99")!,
                 introTrialLabel: nil,
                 isLifetime: true
             ),
@@ -464,8 +464,13 @@ struct VibeArborCoreM3EntitlementTests {
     @Test("Annual savings percentage computes accurately across valid and edge-case pricing")
     @MainActor
     func annualSavingsPercentageCalculation() async {
-        // 9 €/mo * 12 = 108 €; (108 - 90) / 108 = 16.666...% -> 17%
-        #expect(EntitlementProductSummary.annualSavingsPercent(monthlyPrice: Decimal(9), yearlyPrice: Decimal(90)) == 17)
+        // 9.99 €/mo * 12 = 119.88 €; (119.88 - 99.99) / 119.88 = 16.591...% -> 17%
+        #expect(
+            EntitlementProductSummary.annualSavingsPercent(
+                monthlyPrice: Decimal(string: "9.99")!,
+                yearlyPrice: Decimal(string: "99.99")!
+            ) == 17
+        )
         // 9.99 * 12 = 119.88; (119.88 - 89.99) / 119.88 = 24.933...% -> 25%
         #expect(
             EntitlementProductSummary.annualSavingsPercent(

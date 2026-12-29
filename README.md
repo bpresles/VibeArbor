@@ -40,7 +40,7 @@
 
 ### iPadOS Integration & Monetization
 - **Files App & Live Activities** — `VibeArborFileProvider` exposes local workspaces (excluding `*.noindex` internal storage) in the iPadOS Files app; `VibeArborWidgets` displays live agent status via ActivityKit.
-- **StoreKit 2 & Graceful Read-Only Mode** — `VibeArbor Pro` Monthly (`9 €/mo`) and Yearly (`90 €/yr`, dynamic savings badge) subscriptions with 14-day free introductory trials, localized per storefront currency, plus promo-code-only Lifetime access (`.offerCodeRedemption`). When expired, the app degrades cleanly to **Read & Export Only** mode so local code remains browsable, searchable, and exportable as ZIP.
+- **StoreKit 2 & Graceful Read-Only Mode** — `VibeArbor Pro` Monthly (`9.99 €/mo`) and Yearly (`99.99 €/yr`, dynamic savings badge) subscriptions with 14-day free introductory trials, localized per storefront currency, plus promo-code-only Lifetime access (`.offerCodeRedemption`). When expired, the app degrades cleanly to **Read & Export Only** mode so local code remains browsable, searchable, and exportable as ZIP.
 
 ---
 

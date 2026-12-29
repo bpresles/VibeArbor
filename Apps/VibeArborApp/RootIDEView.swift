@@ -498,6 +498,28 @@ struct RootIDEView: View {
                 newWorktreeRequestTrigger &+= 1
             }
             if launchArgs.contains("--debug-open-paywall") {
+                if launchArgs.contains("--debug-screenshot-mode") {
+                    entitlementGate.setDebugOverrideProducts([
+                        EntitlementProductSummary(
+                            id: VibeArborProductID.yearly.rawValue,
+                            displayName: "VibeArbor Pro Yearly",
+                            description: "Annual subscription with a 14-day free introductory trial.",
+                            displayPrice: "99.99 €",
+                            price: Decimal(string: "99.99")!,
+                            introTrialLabel: "14-day free trial",
+                            isLifetime: false
+                        ),
+                        EntitlementProductSummary(
+                            id: VibeArborProductID.monthly.rawValue,
+                            displayName: "VibeArbor Pro Monthly",
+                            description: "Monthly subscription with a 14-day free introductory trial.",
+                            displayPrice: "9.99 €",
+                            price: Decimal(string: "9.99")!,
+                            introTrialLabel: "14-day free trial",
+                            isLifetime: false
+                        ),
+                    ])
+                }
                 isShowingPaywallSheet = true
             }
             #endif

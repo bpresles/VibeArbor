@@ -38,12 +38,13 @@ Dans **Certificates, Identifiers & Profiles → Identifiers** :
 
 - [ ] Signer le **Paid Applications Agreement** et compléter tes **coordonnées bancaires et fiscales** dans *App Store Connect → Business* *(indispensable pour que StoreKit 2 renvoie les produits en Sandbox/Production)*.
 - [ ] Déclarer ton **statut Trader UE (Digital Services Act — DSA)** *(obligatoire pour distribuer sur l’App Store en France / UE)*.
-- [ ] Créer le groupe d’abonnements **`VibeArbor Pro`** et configurer les produits (identifiants identiques à [VibeArbor.storekit](../Config/VibeArbor.storekit)) :
-  - `app.vibearbor.pro.monthly` — **9,00 €/mois** (prix de référence EUR, conversion automatique multi-devises Apple selon le storefront) + **essai gratuit 14 jours (`P2W`)**.
-  - `app.vibearbor.pro.yearly` — **90,00 €/an** (prix de référence EUR, conversion automatique multi-devises Apple ; le paywall affiche dynamiquement **-17 %** par rapport à 12 mois mensuels) + **essai gratuit 14 jours (`P2W`)**.
-  - `app.vibearbor.pro.lifetime` — **non-consommable réservé aux Promo Codes** (**absent du paywall public**, déblocable via *Redeem Offer / Promo Code*).
+- [ ] Créer le groupe d’abonnements **`VibeArbor Pro`** et configurer les abonnements (identifiants identiques à [VibeArbor.storekit](../Config/VibeArbor.storekit)) :
+  - `app.vibearbor.pro.monthly` — **9,99 €/mois** (prix de référence EUR, conversion automatique multi-devises Apple selon le storefront) + **essai gratuit 14 jours (`P2W`)**.
+  - `app.vibearbor.pro.yearly` — **99,99 €/an** (prix de référence EUR, conversion automatique multi-devises Apple ; le paywall affiche dynamiquement **-17 %** par rapport à 12 mois mensuels) + **essai gratuit 14 jours (`P2W`)**.
+- [ ] Créer séparément dans *Monétisation → Achats intégrés → `+` → Non-consommable* (et **non** dans *Abonnements*) :
+  - `app.vibearbor.pro.lifetime` — **non-consommable réservé aux Promo Codes** (**absent du paywall public**, prix de référence ex. `99,99 €`, déblocable via *Redeem Offer / Promo Code*).
 - [ ] **Rattacher les produits IAP/Abonnements à la soumission v1.0** dans la fiche de version, avec description et capture d’écran de review.
-- [ ] **Débloquer VibeArbor Pro à vie sur ton propre iPad** : dans *`app.vibearbor.pro.lifetime` → Promo Codes*, générer **1 Promo Code officiel** puis l’activer dans l’app via **« Redeem Offer / Promo Code »** (`.offerCodeRedemption`).
+- [ ] **Débloquer VibeArbor Pro à vie sur ton propre iPad** : une fois l’IAP approuvé, aller dans *Services → Codes promotionnels* (*Promo Codes*), générer **1 code officiel** pour `app.vibearbor.pro.lifetime`, puis l’activer dans l’app via **« Redeem Offer / Promo Code »** (`.offerCodeRedemption`).
 
 > [!WARNING]
 > **Point d’attention App Review sur un produit Lifetime caché** : Apple exige qu’un IAP non-consommable soit approuvé pour générer des Promo Codes, et un reviewer peut refuser (Guideline 2.1 / 3.1.1) un IAP rattaché à la soumission qui n’apparaît pas comme achetable dans l’interface. Si App Review bloque `app.vibearbor.pro.lifetime` pour cette raison, l’alternative immédiate sans friction consiste à utiliser des **Subscription Offer Codes** gratuits (1 an renouvelable) rattachés à `app.vibearbor.pro.yearly` — ou à exposer temporairement/officiellement un bouton d’achat Lifetime sur le paywall.

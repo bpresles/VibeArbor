@@ -170,8 +170,13 @@ struct M14ReleaseReadinessTests {
         #expect(Set(VibeArborProductID.allCases) == Set([.monthly, .yearly, .lifetime]))
         #expect(VibeArborProductID.allCases.count == 3)
 
-        // Annual savings calculation matches fallback 17% (9 €/mo vs 90 €/yr)
-        #expect(EntitlementProductSummary.annualSavingsPercent(monthlyPrice: Decimal(9), yearlyPrice: Decimal(90)) == 17)
+        // Annual savings calculation matches fallback 17% (9.99 €/mo vs 99.99 €/yr)
+        #expect(
+            EntitlementProductSummary.annualSavingsPercent(
+                monthlyPrice: Decimal(string: "9.99")!,
+                yearlyPrice: Decimal(string: "99.99")!
+            ) == 17
+        )
 
         let now = Date(timeIntervalSince1970: 1_760_000_000)
         let past = now.addingTimeInterval(-3600)

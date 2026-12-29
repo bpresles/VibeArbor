@@ -415,6 +415,7 @@ public final class EntitlementGate {
 
     #if DEBUG
     private var debugOverrideStatus: EntitlementStatus?
+    private var debugOverrideProducts: [EntitlementProductSummary]?
     #endif
 
     public init(
@@ -450,6 +451,14 @@ public final class EntitlementGate {
         isLoading = true
         lastError = nil
         defer { isLoading = false }
+
+        #if DEBUG
+        if let debugOverrideProducts {
+            products = debugOverrideProducts
+            await refreshEntitlements()
+            return
+        }
+        #endif
 
         do {
             products = try await backing.loadProducts()
@@ -517,6 +526,17 @@ public final class EntitlementGate {
             status = lastResolvedStatus
             Task { [weak self] in
                 await self?.refreshEntitlements()
+            }
+        }
+    }
+
+    public func setDebugOverrideProducts(_ override: [EntitlementProductSummary]?) {
+        debugOverrideProducts = override
+        if let override {
+            products = override
+        } else {
+            Task { [weak self] in
+                await self?.refreshAll()
             }
         }
     }

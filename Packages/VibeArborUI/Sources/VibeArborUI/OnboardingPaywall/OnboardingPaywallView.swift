@@ -51,8 +51,8 @@ public struct OnboardingPaywallView: View {
             title: "VibeArbor Pro Yearly",
             subtitle: "14-day free trial",
             badge: nil,
-            fallbackPrice: "90 €/yr",
-            fallbackBasePrice: "90 €",
+            fallbackPrice: "99.99 €/yr",
+            fallbackBasePrice: "99.99 €",
             periodSuffix: "/yr",
             periodWord: "year"
         ),
@@ -61,8 +61,8 @@ public struct OnboardingPaywallView: View {
             title: "VibeArbor Pro Monthly",
             subtitle: "14-day free trial",
             badge: nil,
-            fallbackPrice: "9 €/mo",
-            fallbackBasePrice: "9 €",
+            fallbackPrice: "9.99 €/mo",
+            fallbackBasePrice: "9.99 €",
             periodSuffix: "/mo",
             periodWord: "month"
         ),
