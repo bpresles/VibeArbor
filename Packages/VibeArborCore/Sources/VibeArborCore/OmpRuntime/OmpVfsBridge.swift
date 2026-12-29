@@ -230,6 +230,9 @@ public final class OmpVfsBridge: @unchecked Sendable {
     private var pendingOmpConfigPathSet: Set<String> = []
     private var ompConfigDebounceWorkItem: DispatchWorkItem?
     private var ompConfigDebounceGeneration: UInt64 = 0
+    private var _onOmpSessionsMutated: (@Sendable () -> Void)?
+    private var ompSessionsDebounceWorkItem: DispatchWorkItem?
+    private var ompSessionsDebounceGeneration: UInt64 = 0
     private let mutationDebounceQueue = DispatchQueue(label: "app.vibearbor.omp.vfs.mutation-debounce")
 
     /// Optional callback invoked with 150 ms debounced, batched absolute paths whenever OMP mutates
@@ -267,6 +270,24 @@ public final class OmpVfsBridge: @unchecked Sendable {
                     ompConfigDebounceWorkItem = nil
                     pendingOmpConfigPaths.removeAll()
                     pendingOmpConfigPathSet.removeAll()
+                }
+            }
+        }
+    }
+
+    /// Optional callback invoked with 300 ms debounced notification whenever session transcripts
+    /// under `<ompConfigRoot>/agent/sessions/` are written or mutated (strictly isolated from `onOmpConfigMutated`).
+    public var onOmpSessionsMutated: (@Sendable () -> Void)? {
+        get {
+            mutationLock.withLock { _onOmpSessionsMutated }
+        }
+        set {
+            mutationLock.withLock {
+                _onOmpSessionsMutated = newValue
+                if newValue == nil {
+                    ompSessionsDebounceGeneration &+= 1
+                    ompSessionsDebounceWorkItem?.cancel()
+                    ompSessionsDebounceWorkItem = nil
                 }
             }
         }
@@ -314,6 +335,9 @@ public final class OmpVfsBridge: @unchecked Sendable {
             ompConfigDebounceWorkItem = nil
             pendingOmpConfigPaths.removeAll()
             pendingOmpConfigPathSet.removeAll()
+            ompSessionsDebounceGeneration &+= 1
+            ompSessionsDebounceWorkItem?.cancel()
+            ompSessionsDebounceWorkItem = nil
         }
     }
 
@@ -1010,6 +1034,8 @@ public final class OmpVfsBridge: @unchecked Sendable {
             }
             if resolved.rootKind == .worktree {
                 recordWorkspaceMutation([resolved.url.path])
+            } else if resolved.rootKind == .ompConfig {
+                recordOmpConfigMutation([resolved.url.path])
             }
             return ["ok": true]
         }
@@ -1025,6 +1051,8 @@ public final class OmpVfsBridge: @unchecked Sendable {
             try FileManager.default.removeItem(at: resolved.url)
             if resolved.rootKind == .worktree {
                 recordWorkspaceMutation([resolved.url.path])
+            } else if resolved.rootKind == .ompConfig {
+                recordOmpConfigMutation([resolved.url.path])
             }
             return ["ok": true]
         } catch {
@@ -1071,9 +1099,26 @@ public final class OmpVfsBridge: @unchecked Sendable {
         let cleaned = paths.filter { !$0.isEmpty }
         guard !cleaned.isEmpty else { return }
 
+        let sessionsRoot = ompConfigRoot.appendingPathComponent("agent/sessions", isDirectory: true)
+        var configPaths: [String] = []
+        var hasSessionMutation = false
+        for path in cleaned {
+            if OmpPathContainment.isPath(URL(fileURLWithPath: path), insideDirectory: sessionsRoot) {
+                hasSessionMutation = true
+            } else {
+                configPaths.append(path)
+            }
+        }
+
+        if hasSessionMutation {
+            recordOmpSessionsMutation()
+        }
+
+        guard !configPaths.isEmpty else { return }
+
         mutationLock.withLock {
             guard _onOmpConfigMutated != nil else { return }
-            for path in cleaned where !pendingOmpConfigPathSet.contains(path) {
+            for path in configPaths where !pendingOmpConfigPathSet.contains(path) {
                 pendingOmpConfigPathSet.insert(path)
                 pendingOmpConfigPaths.append(path)
             }
@@ -1099,6 +1144,28 @@ public final class OmpVfsBridge: @unchecked Sendable {
             }
             ompConfigDebounceWorkItem = workItem
             mutationDebounceQueue.asyncAfter(deadline: .now() + .milliseconds(150), execute: workItem)
+        }
+    }
+
+    private func recordOmpSessionsMutation() {
+        mutationLock.withLock {
+            guard _onOmpSessionsMutated != nil else { return }
+            ompSessionsDebounceWorkItem?.cancel()
+            ompSessionsDebounceGeneration &+= 1
+            let gen = ompSessionsDebounceGeneration
+            let workItem = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                let callback: (@Sendable () -> Void)? = self.mutationLock.withLock {
+                    guard gen == self.ompSessionsDebounceGeneration else {
+                        return nil
+                    }
+                    self.ompSessionsDebounceWorkItem = nil
+                    return self._onOmpSessionsMutated
+                }
+                callback?()
+            }
+            ompSessionsDebounceWorkItem = workItem
+            mutationDebounceQueue.asyncAfter(deadline: .now() + .milliseconds(300), execute: workItem)
         }
     }
 

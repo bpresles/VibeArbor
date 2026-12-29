@@ -23,6 +23,9 @@ let package = Package(
             dependencies: [
                 .product(name: "VibeArborContracts", package: "VibeArborContracts"),
             ],
+            resources: [
+                .copy("OmpStats/Resources"),
+            ],
             swiftSettings: [
                 .swiftLanguageMode(.v6),
             ]

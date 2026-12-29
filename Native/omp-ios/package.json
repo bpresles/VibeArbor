@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "bun build-omp-ios.ts",
+    "build:stats": "bun run build-omp-stats-client.ts",
     "test": "bun test-bundle.ts"
   }
 }

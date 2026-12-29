@@ -233,7 +233,7 @@ enum M6SmokeRunner {
         ompHost.llmClient = UnifiedLLMClient(transport: MockOmpSmokeHTTPTransport())
         ompHost.providerResolver = { _ in (mockProvider, "sk-m6-smoke") }
 
-        orchestrator.mode = .chatACP
+        orchestrator.mode = .terminalTUI
         orchestrator.clearConversation()
         await ompHost.clear()
 

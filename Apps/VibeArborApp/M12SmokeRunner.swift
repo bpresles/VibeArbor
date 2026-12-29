@@ -117,18 +117,18 @@ enum M12SmokeRunner {
               let firstTab = layout.tabs.first,
               firstTab.title == "Oh My Pi",
               firstTab.panes.count == 1,
-              firstTab.panes[0].kind == .chatACP,
+              firstTab.panes[0].kind == .omp,
               firstTab.panes[0].title == "Oh My Pi",
               layout.sidebar.open == false
         else {
-            throw SmokeError.failed("Check 1 failed: defaultOmpWorkspaceLayout did not produce 1 'Oh My Pi' (.chatACP) main tab")
+            throw SmokeError.failed("Check 1 failed: defaultOmpWorkspaceLayout did not produce 1 'Oh My Pi' (.omp) main tab")
         }
 
         guard context.acpOrchestrator.mode == .terminalTUI else {
             throw SmokeError.failed("Check 1 failed: expected acpOrchestrator.mode == .terminalTUI, got \(context.acpOrchestrator.mode.rawValue)")
         }
 
-        guard SplitPaneTreeEngine.mainAreaPaneKinds == [.chatACP, .terminal, .browser, .editor, .changes] else {
+        guard SplitPaneTreeEngine.mainAreaPaneKinds == [.omp, .terminal, .browser, .editor, .changes] else {
             throw SmokeError.failed("Check 1 failed: unexpected mainAreaPaneKinds \(SplitPaneTreeEngine.mainAreaPaneKinds)")
         }
 
@@ -164,7 +164,7 @@ enum M12SmokeRunner {
         guard context.getSelectedWorkspacePath() == wtA.path,
               initialLayoutA.tabs.count == 1,
               initialLayoutA.tabs[0].title == "Oh My Pi",
-              initialLayoutA.tabs[0].panes.first?.kind == .chatACP,
+              initialLayoutA.tabs[0].panes.first?.kind == .omp,
               initialLayoutA.sidebar.open == false
         else {
             throw SmokeError.failed("Check 2 failed: activating wtA did not auto-open fresh 'Oh My Pi' tab")
@@ -186,7 +186,7 @@ enum M12SmokeRunner {
         guard context.getSelectedWorkspacePath() == wtB.path,
               layoutB.tabs.count == 1,
               layoutB.tabs[0].title == "Oh My Pi",
-              layoutB.tabs[0].panes.first?.kind == .chatACP,
+              layoutB.tabs[0].panes.first?.kind == .omp,
               layoutB.sidebar.open == false,
               layoutB.sidebar.tabs.isEmpty,
               layoutB.workspaceID != mutatedLayoutA.workspaceID

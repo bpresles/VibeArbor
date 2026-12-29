@@ -25,7 +25,7 @@ public struct ACPToolExecutionOutput: Sendable, Equatable {
     }
 }
 
-/// Coordinates Oh My Pi (`omp acp`) streaming chat turns, tool-call permission gates,
+/// Coordinates Oh My Pi (`omp`) agent turns, tool-call permission gates,
 /// mid-turn steering queues, and cancellation on `@MainActor`.
 @MainActor
 @Observable

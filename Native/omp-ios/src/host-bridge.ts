@@ -364,6 +364,14 @@ export class HostBridge {
 		return true;
 	}
 
+	#rejectRpc(requestId: string, error: Error): boolean {
+		const pending = requestId ? this.#rpcs.get(requestId) : undefined;
+		if (!pending) return false;
+		this.#rpcs.delete(requestId);
+		pending.reject(error);
+		return true;
+	}
+
 	/** Handle an inbound structured message pushed from Swift via `callAsyncJavaScript`. */
 	receive(payload: Record<string, unknown>): void {
 		if (!payload || typeof payload !== "object") return;
@@ -470,6 +478,8 @@ export class HostBridge {
 				...(ttftMs !== undefined ? { ttftMs } : {}),
 			};
 			pending.partial.usage = nextUsage;
+			if (durationMs !== undefined) (pending.partial as any).duration = durationMs;
+			if (ttftMs !== undefined) (pending.partial as any).ttft = ttftMs;
 			const event: StreamUsageEvent = {
 				streamId,
 				provider: pending.model.provider,
@@ -656,6 +666,19 @@ export class HostBridge {
 
 		if (type === "runtime.hydrate") {
 			for (const listener of this.#hydrateListeners) listener(payload);
+			return;
+		}
+
+		if (type === "stats.launchResult") {
+			const requestId = String(payload.requestId ?? "");
+			if (!payload.ok) {
+				const errMsg = typeof payload.error === "string" && payload.error ? payload.error : "Failed to launch stats dashboard";
+				this.#rejectRpc(requestId, new Error(errMsg));
+				return;
+			}
+			const url = typeof payload.url === "string" ? payload.url : "";
+			const port = typeof payload.port === "number" && Number.isFinite(payload.port) ? payload.port : undefined;
+			this.#resolveRpc(requestId, port !== undefined ? { url, port } : { url });
 		}
 	}
 
@@ -901,6 +924,14 @@ export class HostBridge {
 		});
 	}
 
+	// ── Stats Dashboard RPC ─────────────────────────────────────────────────
+
+	requestLaunchStatsDashboard(options?: { port?: number }): Promise<{ url: string; port?: number }> {
+		const payload: Record<string, unknown> = {};
+		if (options?.port !== undefined) payload.port = options.port;
+		return this.#callRpc<{ url: string; port?: number }>("stats.launch", "stat", payload);
+	}
+
 	// ── Permissions & Lifecycle ─────────────────────────────────────────────
 
 	resolvePermission(permissionId: string, decision: PermissionDecision): void {
@@ -941,4 +972,8 @@ export function setDefaultHostBridge(bridge: HostBridge): void {
 export function onDefaultHostBridgeChange(listener: (bridge: HostBridge) => void): () => void {
 	defaultBridgeChangeListeners.add(listener);
 	return () => { defaultBridgeChangeListeners.delete(listener); };
+}
+
+export function requestLaunchStatsDashboard(options?: { port?: number }): Promise<{ url: string; port?: number }> {
+	return getDefaultHostBridge().requestLaunchStatsDashboard(options);
 }

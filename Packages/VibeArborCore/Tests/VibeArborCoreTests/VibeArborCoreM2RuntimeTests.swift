@@ -58,7 +58,7 @@ struct VibeArborCoreM2RuntimeTests {
         #expect(mvp.contains(where: { $0.id == "bun-1.5-jsc-ios" && $0.backend == .extensionWorker(.bun) }))
         #expect(mvp.contains(where: { $0.id == "vibearbor-shell" && $0.backend == .inProcessBuiltin }))
         #expect(mvp.contains(where: { $0.id == "vibearbor-git" && $0.backend == .extensionWorker(.git) }))
-        #expect(mvp.contains(where: { $0.id == "omp-acp" && $0.backend == .extensionWorker(.agent) }))
+        #expect(mvp.contains(where: { $0.id == "omp" && $0.backend == .extensionWorker(.agent) }))
         #expect(mvp.contains(where: { $0.id == "wasi-host" && $0.backend == .wasiWebKitWorker }))
 
         let rust = ToolchainRegistry.rustWASIPlaceholder

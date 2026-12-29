@@ -17,7 +17,7 @@ public enum SplitInsertionDirection: String, Codable, Sendable, Equatable, CaseI
 /// Kind of tool or content hosted inside a workspace pane.
 public enum PaneKind: String, Codable, Sendable, Equatable, CaseIterable {
     case terminal
-    case chatACP
+    case omp
     case editor
     case changes
     case browser

@@ -258,7 +258,7 @@ struct VibeArborContractsTests {
     func acpContractsAndXPCInterface() throws {
         let now = Date(timeIntervalSince1970: 1_766_930_000)
 
-        #expect(AgentInteractionMode.allCases == [.chatACP, .terminalTUI])
+        #expect(AgentInteractionMode.allCases == [.terminalTUI])
         #expect(AgentSessionState.allCases == [.queued, .idle, .running, .waitingPermission, .failed, .cancelled])
         #expect(ACPPermissionResponse.allCases == [.approveOnce, .approveForWorktree, .deny])
         #expect(ACPMessageRole.allCases == [.user, .assistant, .tool, .system])
@@ -383,7 +383,7 @@ struct VibeArborContractsTests {
         #expect(SplitInsertionDirection.right.rawValue == "right")
         #expect(SplitInsertionDirection.up.rawValue == "up")
         #expect(SplitInsertionDirection.down.rawValue == "down")
-        #expect(PaneKind.allCases == [.terminal, .chatACP, .editor, .changes, .browser])
+        #expect(PaneKind.allCases == [.terminal, .omp, .editor, .changes, .browser])
 
         let p1 = PaneDescriptor(id: pane1ID, kind: .terminal, title: "Shell", terminalID: terminalID)
         let p2 = PaneDescriptor(id: pane2ID, kind: .editor, title: "App.swift", filePath: "Apps/App.swift")
@@ -589,7 +589,7 @@ struct VibeArborContractsTests {
         let session = AgentSessionRecord(
             id: UUID(),
             workspaceID: workspaceID,
-            mode: "chatACP",
+            mode: "terminalTUI",
             providerID: UUID(),
             modelID: "claude-sonnet-4",
             state: "idle",

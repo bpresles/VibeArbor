@@ -4,7 +4,7 @@ import Foundation
 import Observation
 import VibeArborContracts
 
-/// Manages discovery, lifecycle, XPC communication, and crash isolation for `AgentRuntimeWorker` (`omp acp`).
+/// Manages discovery, lifecycle, XPC communication, and crash isolation for `AgentRuntimeWorker` (`omp`).
 @MainActor
 @Observable
 public final class AgentWorkerHost {

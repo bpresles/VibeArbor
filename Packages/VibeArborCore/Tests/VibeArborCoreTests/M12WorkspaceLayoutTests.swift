@@ -16,7 +16,7 @@ struct M12WorkspaceLayoutTests {
         #expect(layout.activeTabID == layout.tabs[0].id)
         #expect(layout.tabs[0].title == "Oh My Pi")
         #expect(layout.tabs[0].panes.count == 1)
-        #expect(layout.tabs[0].panes[0].kind == .chatACP)
+        #expect(layout.tabs[0].panes[0].kind == .omp)
         #expect(layout.tabs[0].panes[0].title == "Oh My Pi")
         #expect(layout.tabs[0].layout == .pane(paneID: layout.tabs[0].panes[0].id))
         #expect(layout.sidebar.open == false)
@@ -27,11 +27,11 @@ struct M12WorkspaceLayoutTests {
 
     @Test("SplitPaneTreeEngine zone pane kinds match Paradev Desktop main vs right sidebar rules")
     func zonePaneKindsMatchDesktopRules() {
-        #expect(SplitPaneTreeEngine.mainAreaPaneKinds == [.chatACP, .terminal, .browser, .editor, .changes])
+        #expect(SplitPaneTreeEngine.mainAreaPaneKinds == [.omp, .terminal, .browser, .editor, .changes])
         #expect(SplitPaneTreeEngine.rightSidebarPaneKinds == [.editor, .changes, .browser, .terminal])
     }
 
-    @Test("Splitting default Oh My Pi main pane with .browser produces a main tab containing both .chatACP and .browser")
+    @Test("Splitting default Oh My Pi main pane with .browser produces a main tab containing both .omp and .browser")
     func splitDefaultMainPaneWithBrowser() {
         let workspaceID = UUID()
         let initial = SplitPaneTreeEngine.defaultOmpWorkspaceLayout(workspaceID: workspaceID)
@@ -46,7 +46,7 @@ struct M12WorkspaceLayoutTests {
         )
 
         #expect(updated.tabs.count == 1)
-        #expect(updated.tabs[0].panes.map(\.kind) == [.chatACP, .browser])
+        #expect(updated.tabs[0].panes.map(\.kind) == [.omp, .browser])
     }
 
     @Test("ACPOrchestrator defaults to .terminalTUI interaction mode")

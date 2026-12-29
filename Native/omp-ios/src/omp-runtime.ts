@@ -848,6 +848,8 @@ export class OmpAgentRuntime {
 
 	constructor(options: RuntimeInitOptions = {}) {
 		this.bridge = new HostBridge(options.transport);
+		(g as Record<string, unknown>).__vibearborLaunchStatsDashboard = (opts?: { port?: number }) =>
+			this.bridge.requestLaunchStatsDashboard(opts);
 		this.#dark = options.dark ?? true;
 		this.#columns = options.columns ?? 100;
 		this.#rows = options.rows ?? 30;
@@ -1778,13 +1780,55 @@ export class OmpAgentRuntime {
 				}
 				if (cmd === "stats") {
 					mode.composer.setText("");
-					const entries = this.sessionManager?.getEntries() ?? [];
-					const msgCount = this.session?.messages.length ?? 0;
-					const model = this.session?.model;
-					const sid = this.sessionManager?.getSessionId() ?? "none";
-					mode.showStatus(
-						`Session stats: session=${sid} · messages=${msgCount} · entries=${entries.length} · model=${model ? `${model.provider}/${model.id}` : this.#modelId} · root=${this.#worktreeRoot}`,
-					);
+					const tokens = argsStr ? argsStr.split(/\s+/).filter(Boolean) : [];
+					let parsedPort: number | undefined;
+					let parseError: string | null = null;
+					for (let i = 0; i < tokens.length; i++) {
+						const tok = tokens[i]!;
+						if (tok === "--port" || tok === "-p") {
+							const next = tokens[++i];
+							if (!next || !/^\d+$/.test(next)) {
+								parseError = "Invalid --port value. Usage: /stats [--port <1-65535>]";
+								break;
+							}
+							const n = Number(next);
+							if (!Number.isInteger(n) || n < 1 || n > 65535) {
+								parseError = `Invalid port ${next}. Must be between 1 and 65535.`;
+								break;
+							}
+							parsedPort = n;
+						} else if (tok.startsWith("--port=")) {
+							const raw = tok.slice("--port=".length);
+							if (!raw || !/^\d+$/.test(raw)) {
+								parseError = "Invalid --port value. Usage: /stats [--port <1-65535>]";
+								break;
+							}
+							const n = Number(raw);
+							if (!Number.isInteger(n) || n < 1 || n > 65535) {
+								parseError = `Invalid port ${raw}. Must be between 1 and 65535.`;
+								break;
+							}
+							parsedPort = n;
+						} else {
+							parseError = `Unknown argument '${tok}'. Usage: /stats [--port <1-65535>]`;
+							break;
+						}
+					}
+					if (parseError) {
+						mode.showStatus(parseError);
+						return;
+					}
+					try {
+						await (this.sessionManager as { flush?: () => Promise<void> | void } | null)?.flush?.();
+						await this.flushVfsWrites();
+						const result = await this.bridge.requestLaunchStatsDashboard(
+							parsedPort !== undefined ? { port: parsedPort } : undefined,
+						);
+						mode.showStatus(`Dashboard available at: ${result.url} (sessions sync in the background)`);
+					} catch (err) {
+						const msg = err instanceof Error ? err.message : String(err);
+						mode.showStatus(`Failed to open stats dashboard: ${msg}`);
+					}
 					return;
 				}
 				if (cmd === "exit" || cmd === "quit") {
@@ -2329,6 +2373,14 @@ export class OmpAgentRuntime {
 				this.#status = this.#permissionOrder.length > 0 ? "waitingPermission" : "idle";
 				this.bridge.post({ type: "agent.event", eventType: "agent_end" });
 				this.#pastelStatusline?.notifyTurnEnded();
+				void (async () => {
+					try {
+						await (this.sessionManager as { flush?: () => Promise<void> | void } | null)?.flush?.();
+						await this.flushVfsWrites();
+					} catch {
+						// Non-fatal: keep turn completion clean even if a flush fails.
+					}
+				})();
 				break;
 		}
 	}
@@ -2338,6 +2390,8 @@ function attachGlobalRuntime(): void {
 	if (typeof g.window === "undefined") return;
 	const runtime = new OmpAgentRuntime();
 	setDefaultHostBridge(runtime.bridge);
+	(g as Record<string, unknown>).__vibearborLaunchStatsDashboard = (opts?: { port?: number }) =>
+		runtime.bridge.requestLaunchStatsDashboard(opts);
 	g.__vaOmpReceive = handleHostMessage;
 	g.__vaOmp = {
 		status: () => runtime.status(),

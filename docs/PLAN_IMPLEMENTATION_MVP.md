@@ -47,11 +47,10 @@
   - Option activée par défaut (débrayable dans les réglages) : **« Empêcher la mise en veille de l'écran pendant l'exécution d'un agent »** (`UIApplication.shared.isIdleTimerDisabled = hasActiveAgentTurn`).
   - Lors d'un passage en arrière-plan : `beginBackgroundTask` (~30 s) pour terminer proprement le tour réseau en cours + **Live Activity (ActivityKit)** affichant l'avancement des agents actifs + notification locale lorsqu'un agent termine ou attend une permission (`session/request_permission`).
 
-### 1.4 Agent IA `Oh My Pi` (`omp`) : Hybride TUI/ACP, Permissions, Orchestration & Modèles
-- **Harnais exclusif :** `Oh My Pi` (`can1357/oh-my-pi`) embarqué et signé (compilation AOT `bun compile` + `@oh-my-pi/pi-natives` cross-compilé pour `aarch64-apple-ios`). Aucun support de Claude Code ni d'Antigravity.
-- **Double mode d'interaction au choix par session :**
-  1. **Mode Terminal TUI (`kind: terminal`) :** Exécute `omp` interactif dans un panneau `SwiftTerm` 120 Hz.
-  2. **Mode Chat Natif SwiftUI (`kind: chat`) :** Exécute `omp acp` (Agent Client Protocol JSON-RPC 2.0 sur socket UNIX `acp-<sessionId>.sock`) et restitue une interface tactile fluide : streaming Markdown/code, diffs pliables, file d'attente de prompts / *steering* en cours de tour, et cartes natives d'approbation d'outils.
+### 1.4 Agent IA `Oh My Pi` (`omp`) : Terminal TUI Exclusif, Permissions, Orchestration & Modèles
+- **Harnais exclusif :** `Oh My Pi` (`can1357/oh-my-pi`) embarqué et signé (`WKWebView` + `pi_natives.wasm32-wasip1.wasm` + `SwiftTermDriver`). Aucun support de Claude Code ni d'Antigravity.
+- **Mode d'interaction unique par session :**
+  - **Mode Terminal TUI (`PaneKind.omp` / `terminalTUI`) :** Exécute `omp` interactif dans l'onglet principal **Oh My Pi** via `SwiftTerm` 120 Hz.
 - **Politique de permissions semi-autonome par worktree (médiée par ACP `session/request_permission` et le `ProcessBroker`) :**
   - *Auto-approuvé dans le worktree actif :* Lecture/édition/création de fichiers sources (hors `.env*`), `bun install`, `bun test`, `bun run`, `bun check/lint/fmt`, recherches `rg`/`fd`, commandes `git` locales (`status`, `diff`, `log`, `add`, `commit`, `branch`, `checkout`), pilotage UI local `varbor panes/browser/tasks`.
   - *Confirmation tactile explicite requise :* `git push` (avec alerte renforcée sur `--force`), modification/lecture de fichiers `.env*` ou secrets, requêtes réseau sortantes vers des hôtes arbitraires hors endpoints LLM/npm/Git configurés, création massive de sous-agents au-delà d'un seuil, et tout accès hors du répertoire du worktree actif.
@@ -110,7 +109,7 @@ VibeArbor/
 │   │   ├── EntitlementGate/              # StoreKit 2 (offres 14j, Lifetime, mode Lecture & Export seul)
 │   │   ├── ProcessBroker/                # Routage commandes, Virtual PTY, sockets UNIX, pool ExtensionKit
 │   │   ├── MemoryGovernor/               # Quotas 8Go vs 12/16Go+, file d'attente d'agents, MetricKit
-│   │   ├── ACPClient/                    # Client JSON-RPC 2.0 `omp acp` + moteur de permissions semi-autonome
+│   │   ├── ACPClient/                    # Orchestration agent & moteur de permissions semi-autonome
 │   │   ├── WorkspaceEngine/              # libgit2 rapide, worktrees, parseur .vibearbor/.paradev/.superset TOML
 │   │   ├── ForgeClient/                  # GitHub Device Flow + PAT, GitLab PAT (cloud/self-hosted), PRs/MRs
 │   │   ├── SecretsVault/                 # Keychain ThisDeviceOnly + Secure Enclave Face ID + serveur SSH_AUTH_SOCK
@@ -123,7 +122,6 @@ VibeArbor/
 │       ├── OnboardingPaywall/            # Écran StoreKit 2 (Mensuel/Annuel 14j + Lifetime + bannière Lecture seule)
 │       ├── SceneShell/                   # Multi-fenêtres UIScene, sidebar Projets/Worktrees, jauge RAM, anti-veille
 │       ├── SplitPaneTree/                # Arbre récursif de Split Panes (Main Area + Right Sidebar)
-│       ├── ChatPane/                     # Interface Chat SwiftUI tactile connectée à ACPClient (diffs, approvals, steer)
 │       ├── TerminalPane/                 # Wrapper SwiftTerm 120Hz + barre clavier tactile iPad & Magic Keyboard
 │       ├── EditorPane/                   # Runestone + Tree-sitter + multi-onglets + recherche rg + autocomplétion LSP
 │       ├── ChangesPane/                  # Visualiseur de Diff Git natif + commit/push + création/statut de PR
@@ -178,12 +176,12 @@ VibeArbor/
    - *Workers `ExtensionKit` out-of-process :*
      - `git` → `GitCommandWorker` (connecté à `ssh-agent.sock` ou au credential helper HTTPS lisant le PAT/OAuth Keychain) ;
      - `bun`, `node`, `bunx`, `npx` → `BunRuntimeWorker` (avec transmission du flag `allowLANBinding: Bool` contrôlant si `Bun.serve()` est autorisé sur `0.0.0.0` ou contraint à `127.0.0.1`) ;
-     - `omp` → `AgentRuntimeWorker` (lancé en TUI sur `pty-<id>.sock` ou en serveur JSON-RPC 2.0 `omp acp` sur `acp-<id>.sock`).
+     - `omp` → `AgentRuntimeWorker` / hôte `OmpWebKitHost` (lancé en Terminal TUI).
    - *Worker WebKit WASI (`WASIHost`) :* exécute les modules `.wasm` lourds avec le JIT WebAssembly d'Apple (et, en V2, les binaires `rustc.wasm` / `cargo.wasm` / `lld.wasm`).
 
 2. **Matrice d'évaluation du moteur de permissions (`ACPPermissionPolicy`) :**
    - **Auto-Approve :** Écriture/lecture dans `<worktree_path>/**` *sauf* `.env*`, `*.pem`, `*.key` ; exécution de `bun install/test/run/check/lint/fmt`, `tsc`, `rg`, `fd`, `jq`, `varbor` ; opérations `git` locales sans accès distant.
-   - **Prompt User (Carte SwiftUI interactive dans `ChatPane` + notification/Live Activity si arrière-plan) :** `git push` (badge rouge critique si `--force` / `--force-with-lease`), accès/modification de `.env*`, `curl`/requêtes vers domaines externes non listés, `varbor workspaces create` au-delà de 3 sous-agents, ou tout chemin résolu par `realpath()` hors de `<worktree_path>`.
+   - **Prompt User (Dialogue d'approbation TUI + notification/Live Activity si arrière-plan) :** `git push` (badge rouge critique si `--force` / `--force-with-lease`), accès/modification de `.env*`, `curl`/requêtes vers domaines externes non listés, `varbor workspaces create` au-delà de 3 sous-agents, ou tout chemin résolu par `realpath()` hors de `<worktree_path>`.
    - **Hard Deny :** Tout essai d'accès hors du conteneur `VibeArborInternal.noindex/worktrees/` ou aux sockets d'administration Keychain.
 
 ### 3.3 Intercepteur `bun install` iPadOS & Support `PGlite`
@@ -202,7 +200,7 @@ Dans `Native/vendor/bun-ios` :
 - `projects` (`id`, `name`, `root_path`, `forge_kind` [`github`|`gitlab`|`generic`], `forge_base_url`, `remote_url`, `default_branch`, `created_at`)
 - `workspaces` (`id`, `project_id`, `parent_workspace_id`, `name`, `branch`, `pr_number`, `worktree_path`, `tags_json`, `allow_lan_server`, `setup_status`, `created_at`)
 - `scene_layouts` (`scene_id`, `active_workspace_id`, `main_tabs_json`, `sidebar_open`, `sidebar_fullscreen`, `sidebar_tabs_json`)
-- `agent_sessions` (`id`, `workspace_id`, `mode` [`chat_acp`|`terminal_tui`], `provider_id`, `model_id`, `state` [`queued`|`running`|`waiting_permission`|`idle`|`failed`], `transcript_jsonl_path`, `updated_at`)
+- `agent_sessions` (`id`, `workspace_id`, `mode` [`terminal_tui`], `provider_id`, `model_id`, `state` [`queued`|`running`|`waiting_permission`|`idle`|`failed`], `transcript_jsonl_path`, `updated_at`)
 - `terminals` (`id`, `workspace_id`, `title`, `cwd`, `worker_uuid`, `listening_ports_json`, `scrollback_path`)
 - `tasks` (`id`, `project_id`, `workspace_id`, `title`, `description`, `status`, `dependencies_json`, `updated_at`)
 - `forge_accounts` (`id`, `kind` [`github_oauth`|`github_pat`|`gitlab_pat`], `host_url`, `username`, `keychain_ref`)
@@ -230,12 +228,12 @@ Chaque jalon est structuré pour permettre à un agent **Orchestrateur** de rép
   - *Lot M1-TermUI (`ProcessBroker` Virtual PTY + `TerminalPane`) :* Multiplexage sockets UNIX `pty-*.sock`, intégration `SwiftTerm` 120 Hz, barre clavier tactile iPad et raccourcis Magic Keyboard.
 - **Critères d'acceptation M1 :** Génération de clé SSH protégée par Face ID, connexion GitHub par Device Flow, `git clone` SSH et HTTPS, création de worktrees parallèles (y compris depuis une PR GitHub), exécution de pipes complexes dans le shell Rust et interruption propre par `Ctrl+C`.
 
-### Jalon M2 — Intégration d'Oh My Pi (`omp` AOT : TUI + Chat ACP), Shims WASM & `PGlite` (Semaines 7 à 9)
+### Jalon M2 — Intégration d'Oh My Pi (`omp` : Terminal TUI), Shims WASM & `PGlite` (Semaines 7 à 9)
 - **Lots parallélisables en 3 worktrees :**
-  - *Lot M2-OMP (`Native/crates/omp-natives-ios` + `build-omp-aot-ios.sh` + `AgentRuntimeWorker`) :* Portage iOS de `@oh-my-pi/pi-natives` (`UIPasteboard`, Tree-sitter, sans `lldb`), compilation AOT d'`Oh My Pi` via `bun compile`, support du lancement dual (TUI ou serveur `omp acp`).
-  - *Lot M2-ChatACP (`ACPClient` + `ChatPane` + `Settings/LLM`) :* Client JSON-RPC 2.0 ACP, moteur de permissions semi-autonome par worktree, interface Chat SwiftUI native tactile (streaming, diffs, cartes d'approbation, *steering*), configuration Keychain `ThisDeviceOnly` des providers Cloud BYOK et endpoints LAN/Tailscale.
+  - *Lot M2-OMP (`Native/crates/omp-natives-ios` + `AgentRuntimeWorker`) :* Portage iOS de `@oh-my-pi/pi-natives` (`UIPasteboard`, Tree-sitter, sans `lldb`) et exécution Terminal TUI d'`Oh My Pi`.
+  - *Lot M2-Agent (`ACPClient` + `Settings/LLM`) :* Moteur de permissions semi-autonome par worktree, orchestration et configuration Keychain `ThisDeviceOnly` des providers Cloud BYOK et endpoints LAN/Tailscale.
   - *Lot M2-RuntimeShims (`WASIHost` + Shims `bun install` + `PGlite`) :* `WKWebView` headless WASI + protocole `ToolchainProvider` (prêt pour Rust V2), table d'auto-redirection WASM dans `libbun-ios` et validation d'un projet Drizzle/Prisma sur **`PGlite`** et `bun:sqlite`.
-- **Critères d'acceptation M2 :** L'utilisateur lance `omp` aussi bien dans `ChatPane` (ACP tactile avec approbation sur `git push`) que dans `TerminalPane` (TUI), connecte un provider Cloud ou un serveur Ollama LAN, et fait développer/tester une application full-stack locale utilisant `PGlite` ou `bun:sqlite`.
+- **Critères d'acceptation M2 :** L'utilisateur lance `omp` en Terminal TUI avec approbation sur `git push`, connecte un provider Cloud ou un serveur Ollama LAN, et fait développer/tester une application full-stack locale utilisant `PGlite` ou `bun:sqlite`.
 
 ### Jalon M3 — Expérience VibeArbor Complète (Éditeur LSP, Mini-DevTools, StoreKit 2, FileProvider) & Revue Apple Anticipée (Semaines 10 à 11)
 - **Lots parallélisables en 4 worktrees :**
@@ -376,19 +374,19 @@ Source de vérité unique sans aucun secret dans `ompConfigRoot` (`<internalRoot
   - 6 vues dédiées dans `VibeArborUI/Settings/` : `OmpModelRolesView` (rôles intégrés/personnalisés, `enabledModels`, `modelProviderOrder`, surcharges `models.yml` avec puces `128K`/`200K`/`1M` et `compactionThreshold`), `OmpAgentsEditorView` (4 exemples clonables en 1 tap : `software-architect`, `senior-dev`, `code-reviewer`, `scout`, validation inline bloquant `main`/`sub`, chaîne de modèles, outils, `spawns`, mémoire, budget, prompt Markdown), `OmpSkillsPromptsView` (`skills/<slug>/SKILL.md` & slash-commands `prompts/<slug>.md`), `WorkspaceAgentsDocView` (`AGENTS.md` / `CLAUDE.md` avec garde `isReadOnly`), `OmpApprovalRulesView` (règles allow/ask/deny + préréglages rapides + bannière des garde-fous inviolables), et `OmpProfileTransferView` (export `.omp-profile.zip` toujours actif même en mode Lecture & Export seul via `ShareLink`, import via `.fileImporter` avec accès security-scoped et aperçu avant remplacement).
   - Mise à jour de `OhMyPiSettingsSectionView` & `SettingsView` (section *Customization*, presets Statusline/TUI live, plafonds OpenRouter hebdo/mensuels optionnels, liens *Fine-Grained Approval Rules* et mots-clés de recherche) et câblage complet dans `RootIDEView` (`ompConfigStore`, `ompHost.ompConfigProvider`, `syncOmpConfigurationToRuntime`, `M11SmokeRunner` `--auto-m11-smoke` **6/6 checks**, `footprint` = **86 Mo**). Vérifié : `VibeArborContracts` **19/19**, `VibeArborCore --no-parallel` **247/247**, `OMP_IOS_BUNDLE_TEST_PASS` `[1/5]`–`[6/6]` (`omp-ios.bundle.js` = `11 036 203 octets` / `10,52 Mio`), `M10_SMOKE_ALL_PASS` **6/6**, `M11_SMOKE_ALL_PASS` **6/6**, et audit Release 6 binaires (`build/DerivedData-M11Release`) **CLEAN** (`6/6 PrivacyInfo.xcprivacy OK`, `NSAllowsLocalNetworking = true` seul, `NSFaceIDUsageDescription` présent, `OmpRuntime/` 3 fichiers, `BunRuntime/` 3 fichiers, `6/6 STRINGS_CLEAN`).
 
-### 6.6 Jalon M12 — Simplification UI façon Paradev Desktop & Suppression du Chat ACP *(Livré & vérifié — M12.1 `818bb8f`, M12.2)*
+### 6.6 Jalon M12 — Simplification UI façon Paradev Desktop *(Livré & vérifié — M12.1 `818bb8f`, M12.2)*
 
 Objectif : aligner l'ergonomie d'iPadOS sur **Paradev Desktop** tout en restant pensé pour le tactile. Découpé en **2 sous-jalons** :
 
-- **M12.1 *(Livré — `818bb8f`)* — Suppression du Chat ACP & session Agent Terminal unique par worktree :**
-  - Retrait de l'interface **Chat ACP** (`ChatPane` et bascule Chat/Terminal), afin de ne conserver que le mode **Terminal TUI Oh My Pi** (avec les paramètres/modèles/rôles configurés dans les Réglages).
-  - À la sélection ou création d'un worktree, ouverture automatique de l'onglet principal **Oh My Pi** (`.chatACP` en mode `.terminalTUI`) dans l'arbre `SplitPaneTree` (étendu en M12.2 : `mainAreaPaneKinds = [.chatACP, .terminal, .browser, .editor, .changes, .pages]`, `rightSidebarPaneKinds = [.editor, .changes, .browser, .pages, .terminal]`).
-  - Conservation des capacités métier indispensables (`ACPPermissionPolicy`, `ApprovalDialog` TUI, `OmpWebKitHost`, orchestration/sessions) sans UI de chat dupliquée (`PaneKind.chatACP` et `AgentInteractionMode.chatACP` préservés dans `VibeArborContracts`).
+- **M12.1 *(Livré — `818bb8f`)* — Session Agent Terminal TUI unique par worktree :**
+  - Conservation exclusive du mode **Terminal TUI Oh My Pi** (avec les paramètres/modèles/rôles configurés dans les Réglages).
+  - À la sélection ou création d'un worktree, ouverture automatique de l'onglet principal **Oh My Pi** (`PaneKind.omp` en mode `AgentInteractionMode.terminalTUI`) dans l'arbre `SplitPaneTree` (`mainAreaPaneKinds = [.omp, .terminal, .browser, .editor, .changes]`, `rightSidebarPaneKinds = [.editor, .changes, .browser, .terminal]`).
+  - Conservation des capacités métier indispensables (`ACPPermissionPolicy`, `ApprovalDialog` TUI, `OmpWebKitHost`, orchestration/sessions) sans interface dupliquée.
 - **M12.2 *(Livré)* — Barre latérale « Projets & Worktrees » worktree-first, menus de division & Right Sidebar exclusif :**
   - Simplification de la barre latérale gauche (`WorkspacesSidebarView` + pied de barre *Settings* `⌘,` et pilule *Orchestration* `≥ 44×44 pt` modale) : **uniquement les Projets et leurs Worktrees**, avec `shouldIncludeRepositoryDirectory` excluant dossiers cachés et `*.noindex` (`VibeArborInternal.noindex`), recherche inline par projet/branche (sans ligne `"Main"` fantôme), tri déterministe (`Name (A–Z)`, `Most Worktrees`, `Name (Z–A)`), actualisation, clonage, indicateurs d'état `7×7 pt`, bouton `+` tactile (`≥ 44×44 pt`) pré-sélectionnant le dépôt dans `NewWorktreeSheet`, affichage worktree-first (`wt.name` + sous-titre branche) et menus contextuels tactiles au appui long.
   - Création **worktree-first** (`NewWorktreeSheet` + `WorktreeBranchHelpers` + `vibearbor-git` `worktree_add`) : section **Worktree** en premier (`Repository`, `Worktree Name` focalisé), puis section **Branch** avec `Create New Branch` activé par défaut (sélecteur `Branch Type` : `feat`, `fix`, `hotfix`, `chore`, `refactor`, `docs`, `test`, `release`, `Branch Name` auto-rempli en minuscules conventionnelles avec bouton de réinitialisation si modifié à la main) ; désactivé, remplacement par un sélecteur filtrable **`Branch`** (`BranchPickerView`) listant branches locales et distantes (badge `In use`), création/suivi automatique d'une branche locale pour les branches distantes, garde contre les branches déjà checkout et rollback propre en cas d'échec.
   - Zone principale unifiée (`SplitPaneTreeView` + état d'accueil `ContentUnavailableView` avec sélection automatique du premier dépôt cloné au lancement), drag des séparateurs stabilisé via `coordinateSpace: .global`, **menus de division horizontal/vertical** permettant de choisir le composant à ouvrir (`Oh My Pi`, `Terminal`, `Browser`, `Code Editor`, `Changes`, `Pages`) et **masquage contextuel d'« Equalize Splits »** (`equal.square`) tant qu'un seul panneau est ouvert.
-  - **Code Editor, Changes, Browser, Pages et Terminals secondaires** accessibles en 1 tap depuis le **Right Sidebar** (raccourcis `⌘1`–`⌘4`, `⌘T` nouvel onglet Oh My Pi, `⌘D`/`⌘⇧D` split, `⌘B` toggle Right Sidebar, palette `⌘K` sans mention *Agent Chat* / *Chat ACP*, et suite automatisée `M12SmokeRunner` `--auto-m12-smoke` **6/6 checks** incluant Check 3 live).
+  - **Code Editor, Changes, Browser et Terminals secondaires** accessibles en 1 tap depuis le **Right Sidebar** (raccourcis `⌘1`–`⌘4`, `⌘T` nouvel onglet Oh My Pi, `⌘D`/`⌘⇧D` split, `⌘B` toggle Right Sidebar, palette `⌘K` incluant Right Sidebar + Orchestration + Oh My Pi, et suite automatisée `M12SmokeRunner` `--auto-m12-smoke` **6/6 checks** incluant Check 3 live).
   - **Vérifié** : `vibearbor-git` (`cargo test`) **12/12**, `VibeArborGit.xcframework` reconstruit (`ios-arm64` + `ios-arm64-simulator`), `VibeArborContracts` **19/19**, `VibeArborCore --no-parallel` **261/261** (26 suites), `M12_SMOKE_ALL_PASS` **6/6** (`footprint` = **56 Mo** en headless), `M11_SMOKE_ALL_PASS` **6/6**, `M10_SMOKE_ALL_PASS` **6/6**, et audit Release 6 binaires (`build/DerivedData-M12Release`) **`FINAL_M12_RELEASE_AUDIT_PASS`** (`6/6 PrivacyInfo.xcprivacy OK`, `NSAllowsLocalNetworking = true` seul, `NSFaceIDUsageDescription` présent, `OmpRuntime/` 3 fichiers, `BunRuntime/` 3 fichiers, `nm -u -m` CLEAN, `6/6 STRINGS_CLEAN`).
 - **M12.3 *(Livré)* — Explorateur de Fichiers Arborescent (Éditeur de Code) & Retrait du panneau « Pages » :**
   - Remplacement de la liste plate du tiroir *Files* de `Code Editor` (`CodeEditorPaneView` + `WorktreeFileTreeSidebarView` + `WorktreeFileTreeEngine`) par une **arborescence hiérarchique style Paradev** : dossiers dépliables/repliables (chevrons + traits verticaux d'indentation), dossiers triés avant les fichiers, compactage des chaînes de dossiers à enfant unique (ex. `Packages / VibeArborCore`), icônes distinctes par type de fichier, badges Git discrets (`M`, `A`, `U`, `D`, `•`) alimentés par `nativeGit.status`, et atténuation visuelle des fichiers ignorés/cachés.

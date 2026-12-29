@@ -402,7 +402,7 @@ enum M7SmokeRunner {
             selectedProviderID: mockProvider.id.uuidString
         )
 
-        orchestrator.mode = .chatACP
+        orchestrator.mode = .terminalTUI
         orchestrator.clearConversation()
         await ompHost.clear()
 
@@ -438,21 +438,21 @@ enum M7SmokeRunner {
             )
         }
 
-        // Also verify Chat ACP state preserved across sidebar switch while populated.
+        // Also verify orchestrator state is preserved across sidebar switch while populated.
         let countBeforeSwitch = orchestrator.messages.count
         context.setSelectedSection(.changes)
         try? await Task.sleep(for: .milliseconds(120))
         context.setSelectedSection(.agent)
         try? await Task.sleep(for: .milliseconds(120))
         guard orchestrator.messages.count == countBeforeSwitch, countBeforeSwitch > 0 else {
-            throw SmokeError.failed("Chat ACP messages lost across sidebar switch (before=\(countBeforeSwitch), after=\(orchestrator.messages.count))")
+            throw SmokeError.failed("Agent messages lost across sidebar switch (before=\(countBeforeSwitch), after=\(orchestrator.messages.count))")
         }
 
         orchestrator.clearConversation()
         await ompHost.clear()
         await context.restoreProviders()
 
-        logger.notice("Check 4/8 OK: Mocked LLM turn emitted LLMUsageSnapshot (in=\(usage.inputTokens), out=\(usage.outputTokens), totalCostUsd=\(orchestrator.sessionTotalCostUsd)) & Chat ACP state preserved")
+        logger.notice("Check 4/8 OK: Mocked LLM turn emitted LLMUsageSnapshot (in=\(usage.inputTokens), out=\(usage.outputTokens), totalCostUsd=\(orchestrator.sessionTotalCostUsd)) & agent state preserved")
     }
 
     // MARK: - 5. MCP Bridge Check (stdio rejected, Streamable HTTP + gated tools/call, zero Keychain leaks)

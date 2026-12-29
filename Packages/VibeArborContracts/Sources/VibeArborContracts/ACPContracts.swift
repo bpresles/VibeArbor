@@ -1,8 +1,7 @@
 import Foundation
 
-/// User interaction mode for an Oh My Pi (`omp`) agent session.
+/// User interaction mode for an Oh My Pi (`omp`) agent session (exclusively Terminal TUI).
 public enum AgentInteractionMode: String, Codable, Sendable, CaseIterable {
-    case chatACP
     case terminalTUI
 }
 

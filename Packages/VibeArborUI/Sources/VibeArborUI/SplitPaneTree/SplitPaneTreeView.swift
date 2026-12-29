@@ -18,6 +18,8 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
     private let packageScripts: [PackageScriptItem]
     private let isRunScriptDisabled: Bool
     private let onRunPackageScript: ((PackageScriptItem) -> Void)?
+    private let isOmpStatsActive: Bool
+    private let onOpenOmpStats: (() -> Void)?
     private let onQuickOpenSidebarPane: ((PaneKind) -> Void)?
     private let onSidebarWidthFractionChanged: ((Double) -> Void)?
     private let onCreatePane: (PaneKind) -> PaneDescriptor
@@ -33,6 +35,8 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         packageScripts: [PackageScriptItem] = [],
         isRunScriptDisabled: Bool = false,
         onRunPackageScript: ((PackageScriptItem) -> Void)? = nil,
+        isOmpStatsActive: Bool = false,
+        onOpenOmpStats: (() -> Void)? = nil,
         onQuickOpenSidebarPane: ((PaneKind) -> Void)? = nil,
         onSidebarWidthFractionChanged: ((Double) -> Void)? = nil,
         onCreatePane: @escaping (PaneKind) -> PaneDescriptor,
@@ -47,6 +51,8 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         self.packageScripts = packageScripts
         self.isRunScriptDisabled = isRunScriptDisabled
         self.onRunPackageScript = onRunPackageScript
+        self.isOmpStatsActive = isOmpStatsActive
+        self.onOpenOmpStats = onOpenOmpStats
         self.onQuickOpenSidebarPane = onQuickOpenSidebarPane
         self.onSidebarWidthFractionChanged = onSidebarWidthFractionChanged
         self.onCreatePane = onCreatePane
@@ -267,6 +273,14 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                         if !quickOpenKinds.isEmpty {
                             Divider()
                             ForEach(quickOpenKinds, id: \.self) { kind in
+                                if kind == .browser {
+                                    Button {
+                                        onOpenOmpStats?()
+                                    } label: {
+                                        Label("OMP Stats", systemImage: "chart.bar.fill")
+                                    }
+                                    .disabled(onOpenOmpStats == nil)
+                                }
                                 Button {
                                     quickOpenSidebarPane(kind)
                                 } label: {
@@ -378,6 +392,17 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                             .padding(.horizontal, 2)
 
                         ForEach(quickOpenKinds, id: \.self) { kind in
+                            if kind == .browser {
+                                PaneIconButton(
+                                    systemImage: "chart.bar.fill",
+                                    variant: isOmpStatsActive ? .active : .standard,
+                                    isDisabled: onOpenOmpStats == nil,
+                                    accessibilityLabel: "OMP Stats",
+                                    help: "Open Oh My Pi Stats Dashboard"
+                                ) {
+                                    onOpenOmpStats?()
+                                }
+                            }
                             let isActive = isSidebarKindActive(kind)
                             PaneIconButton(
                                 systemImage: kind.symbolName,
@@ -985,7 +1010,7 @@ private extension PaneKind {
     var displayName: String {
         switch self {
         case .terminal: "Terminal"
-        case .chatACP: "Oh My Pi"
+        case .omp: "Oh My Pi"
         case .editor: "Code Editor"
         case .changes: "Changes"
         case .browser: "Browser"
@@ -995,7 +1020,7 @@ private extension PaneKind {
     var symbolName: String {
         switch self {
         case .terminal: "terminal"
-        case .chatACP: "sparkles"
+        case .omp: "sparkles"
         case .editor: "chevron.left.forwardslash.chevron.right"
         case .changes: "arrow.triangle.branch"
         case .browser: "globe"

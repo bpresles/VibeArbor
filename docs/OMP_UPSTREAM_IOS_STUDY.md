@@ -114,7 +114,7 @@ Cela permet d'écrire un **adaptateur `SwiftTermDriver` (~150 lignes TS + bridge
 2. **M6.2 — SDK `coding-agent` élagué & Outils `vibearbor-*` (1–2 semaines) :**
    - Exclure `puppeteer-core`, `onnxruntime-node`, `fastembed`, `desktop`, `voice`, `worker_threads`, `bun:ffi`.
    - Relier les outils `read`, `edit` (hashline), `grep`, `bash` et `git` à `omp-natives-ios`, `vibearbor-shell` et `vibearbor-git` (avec SSH Keychain actif !).
-   - Brancher la commande Terminal `omp` et le mode `Terminal TUI` de l'onglet Agent sur ce moteur réel (en gardant l'UI native SwiftUI `ChatPaneView` comme façade tactile au-dessus du même moteur).
+   - Brancher l'onglet principal **Oh My Pi** (`PaneKind.omp` / `terminalTUI`) et la commande Terminal `omp` sur ce moteur réel en Terminal TUI pur.
 3. **M6.3 — Audit Mémoire Jetsam & App Store Release (2–3 jours) :**
    - Mesurer la consommation RAM (cible `< 250 Mo` pour le WebContent process sur iPad M1 8 Go).
    - Vérifier la conformité `WKWebView` / Release Mach-O / `PrivacyInfo.xcprivacy`.

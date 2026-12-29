@@ -96,7 +96,7 @@ public struct SplitPaneTreeEngine: Sendable {
     /// Pane kinds allowed in the primary split area. Defaults to Oh My Pi on new worktrees while
     /// allowing users to split/open any workspace component, with the Right Sidebar serving as the
     /// 1-tap host for secondary panes.
-    public static let mainAreaPaneKinds: [PaneKind] = [.chatACP, .terminal, .browser, .editor, .changes]
+    public static let mainAreaPaneKinds: [PaneKind] = [.omp, .terminal, .browser, .editor, .changes]
 
     /// Pane kinds allowed in the right sidebar area.
     public static let rightSidebarPaneKinds: [PaneKind] = [.editor, .changes, .browser, .terminal]
@@ -128,7 +128,7 @@ public struct SplitPaneTreeEngine: Sendable {
     public static func defaultOmpWorkspaceLayout(workspaceID: UUID) -> WorkspaceLayoutState {
         initialLayout(
             workspaceID: workspaceID,
-            initialPane: PaneDescriptor(kind: .chatACP, title: "Oh My Pi")
+            initialPane: PaneDescriptor(kind: .omp, title: "Oh My Pi")
         )
     }
 
@@ -1186,7 +1186,7 @@ public struct SplitPaneTreeEngine: Sendable {
                 return pane.filePath == filePath
             }
             return true
-        case .terminal, .chatACP:
+        case .terminal, .omp:
             if let filePath {
                 return pane.filePath == filePath
             }

@@ -29,7 +29,7 @@ public enum ToolchainRegistry {
     )
 
     public static let ompAgent = ToolchainDescriptor(
-        id: "omp-acp",
+        id: "omp",
         version: "0.1.0",
         exposedCommands: ["omp"],
         backend: .extensionWorker(.agent)

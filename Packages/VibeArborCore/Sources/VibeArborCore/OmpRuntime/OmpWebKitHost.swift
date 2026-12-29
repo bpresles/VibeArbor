@@ -34,6 +34,7 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
     @ObservationIgnored public var vcsGitExecHandler: (@Sendable (_ worktreeRoot: String, _ argv: [String]) async -> (exitCode: Int32, stdout: String, stderr: String))?
     @ObservationIgnored public var agentsHandler: (@Sendable (_ action: String, _ payload: [String: Any]) async -> (ok: Bool, error: String?, data: Any?))?
     @ObservationIgnored public var openRouterKeyInfoFetcher: (@Sendable () async -> OpenRouterKeyInfoResult)?
+    @ObservationIgnored public var statsDashboardLauncher: (@MainActor (_ requestedPort: Int?) async throws -> URL)?
     @ObservationIgnored public var onModelChanged: (@MainActor (_ providerID: String, _ modelID: String) -> Void)?
     @ObservationIgnored public var onPermissionResolved: (@MainActor (_ permissionID: String, _ decision: String) -> Void)?
     @ObservationIgnored public var providerResolver: (@MainActor (_ providerID: String) -> (LLMProviderConfig, String?)?)?
@@ -681,6 +682,9 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
         case "openrouter.keyInfo":
             handleOpenRouterKeyInfo(body)
 
+        case "stats.launch":
+            handleStatsLaunch(body)
+
         case "tui.prompt":
             // `omp-runtime.ts` already invokes `sendPrompt` directly on TUI submit.
             break
@@ -1244,6 +1248,76 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
                 "json": res.sanitizedJSON ?? NSNull(),
                 "error": res.error ?? NSNull(),
             ])
+        }
+    }
+
+    private func handleStatsLaunch(_ body: [String: Any]) {
+        guard let requestId = body["requestId"] as? String, !requestId.isEmpty else {
+            return
+        }
+
+        var requestedPort: Int?
+        if let rawPort = body["port"], !(rawPort is NSNull) {
+            if let num = rawPort as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
+                let value = num.intValue
+                guard num.doubleValue == Double(value), (1...65535).contains(value) else {
+                    scheduleBridgeTask { host in
+                        await host.sendToJS([
+                            "type": "stats.launchResult",
+                            "requestId": requestId,
+                            "ok": false,
+                            "error": "Invalid port \(rawPort). Must be between 1 and 65535.",
+                        ])
+                    }
+                    return
+                }
+                requestedPort = value
+            } else {
+                scheduleBridgeTask { host in
+                    await host.sendToJS([
+                        "type": "stats.launchResult",
+                        "requestId": requestId,
+                        "ok": false,
+                        "error": "Invalid port value.",
+                    ])
+                }
+                return
+            }
+        }
+
+        let launcher = statsDashboardLauncher
+        scheduleBridgeTask { host in
+            guard let launcher else {
+                await host.sendToJS([
+                    "type": "stats.launchResult",
+                    "requestId": requestId,
+                    "ok": false,
+                    "error": "OMP Stats dashboard launcher is unavailable.",
+                ])
+                return
+            }
+            do {
+                let url = try await launcher(requestedPort)
+                if Task.isCancelled { return }
+                var reply: [String: Any] = [
+                    "type": "stats.launchResult",
+                    "requestId": requestId,
+                    "ok": true,
+                    "url": url.absoluteString,
+                ]
+                if let port = url.port {
+                    reply["port"] = port
+                }
+                await host.sendToJS(reply)
+            } catch {
+                if Task.isCancelled { return }
+                await host.sendToJS([
+                    "type": "stats.launchResult",
+                    "requestId": requestId,
+                    "ok": false,
+                    "error": error.localizedDescription,
+                ])
+            }
         }
     }
 

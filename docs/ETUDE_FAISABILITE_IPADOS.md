@@ -3,7 +3,7 @@
 **Date :** 28 décembre 2026  
 **Statut :** Étude de faisabilité validée et consolidée après revue `/grill-me` — voir le plan d'exécution complet dans [PLAN_IMPLEMENTATION_MVP.md](./PLAN_IMPLEMENTATION_MVP.md)  
 **Identité retenue :** **VibeArbor** (projet indépendant libre de droits inspiré de l'architecture MIT de Paradev) | CLI interne : `varbor` | Configuration : `.vibearbor/config.toml` (avec rétrocompatibilité transparente `.paradev/` et `.superset/`).  
-**Périmètre MVP verrouillé :** Application **100 % SwiftUI native** réservée aux **iPad Apple Silicon M-series (`≥ 8 Go RAM`)**, embarquant nativement **Bun 1.5**, **Git CLI (worktrees) + OpenSSH**, le harnais IA **Oh My Pi (`omp`)** en mode hybride (**Terminal TUI + Chat SwiftUI ACP**), éditeur **Runestone + Tree-sitter + LSP TypeScript**, `bun:sqlite` + **PGlite (WASM)**, WebView locale + Mini-DevTools, `FileProvider` filtré, intégration PRs GitHub/GitLab et monétisation **StoreKit 2** (essai d'introduction 14j sur Mensuel/Annuel + Lifetime). Architecture prête pour **Rust via WebAssembly (WASI)** en post-MVP.
+**Périmètre MVP verrouillé :** Application **100 % SwiftUI native** réservée aux **iPad Apple Silicon M-series (`≥ 8 Go RAM`)**, embarquant nativement **Bun 1.5**, **Git CLI (worktrees) + OpenSSH**, le harnais IA **Oh My Pi (`omp`)** en **Terminal TUI**, éditeur **Runestone + Tree-sitter + LSP TypeScript**, `bun:sqlite` + **PGlite (WASM)**, WebView locale + Mini-DevTools, `FileProvider` filtré, intégration PRs GitHub/GitLab et monétisation **StoreKit 2** (essai d'introduction 14j sur Mensuel/Annuel + Lifetime). Architecture prête pour **Rust via WebAssembly (WASI)** en post-MVP.
 
 ---
 
@@ -25,7 +25,7 @@ Les arbitrages arrêtés lors de l'étude éliminent les risques majeurs de reje
 | **Mises à jour des runtimes (Bun, Git, SSH, `omp`)** | **PAS D'OTA NATIF** (XNU/AMFI + Guideline 2.5.2) | **Aucun téléchargement OTA de binaires natifs.** Tous les runtimes et binaires système sont embarqués dans l'app et mis à jour exclusivement via les mises à jour App Store de VibeArbor. |
 | **`bun install` (installation de dépendances npm)** | **FAISABLE AVEC SHIMS WASM** | Fonctionne nativement pour **100 % des paquets JS/TS purs et `.wasm`**. Pour les paquets reposant sur des binaires natifs précompilés (`esbuild`, `@swc/core`, Rollup natif), `libbun-ios` intègre une **redirection automatique transparente** vers leurs équivalents officiels WebAssembly (`esbuild-wasm`, `@swc/wasm`, `@rollup/wasm-node`) ou modules pré-signés (`bun:sqlite`). |
 | **Bases de données locales sans Docker** | **FAISABLE** | Combinaison de **`bun:sqlite`** natif, de **`PGlite`** (`@electric-sql/pglite`, PostgreSQL complet compilé en WASM et pré-caché) et des bases Cloud distantes. Les commandes `docker compose` des fichiers `config.toml` sont ignorées proprement avec un message d'orientation clair. |
-| **Harnais IA (MVP & Post-MVP)** | **OH MY PI RETENU / TIERS FERMÉS ÉCARTÉS** | **Oh My Pi (`omp`)** (100 % open-source TS/Bun + Rust `pi-natives`, doté du protocole `omp acp` JSON-RPC 2.0) est retenu comme harnais exclusif. Claude Code et Antigravity (binaires propriétaires fermés non portables en conteneur iOS) sont abandonnés. Aucun LLM local ne tourne sur l'iPad (100 % Cloud BYOK + endpoints LAN/Tailscale). |
+| **Harnais IA (MVP & Post-MVP)** | **OH MY PI RETENU / TIERS FERMÉS ÉCARTÉS** | **Oh My Pi (`omp`)** (100 % open-source TS/Bun + Rust `pi-natives`, piloté en mode Terminal TUI via JSON-RPC interne) est retenu comme harnais exclusif. Claude Code et Antigravity (binaires propriétaires fermés non portables en conteneur iOS) sont abandonnés. Aucun LLM local ne tourne sur l'iPad (100 % Cloud BYOK + endpoints LAN/Tailscale). |
 | **Rust (`rustup`) en Post-MVP (V2)** | **FAISABLE EN WASI** | Embarquement en V2 de `rustc` + `cargo` + `lld` + `rust-analyzer` compilés en **WASI (`wasm32-wasip1/p2`)** et exécutés avec le JIT WebAssembly officiel de `WKWebView` (`WASIHost` posé dès le MVP). |
 
 ---
@@ -73,9 +73,9 @@ Les arbitrages arrêtés lors de l'étude éliminent les risques majeurs de reje
 - **JSC JITless (`BUN_JSC_useJIT=0`) :** Le code JS/TS dynamique des projets utilisateur s'exécute dans l'interpréteur LLInt/C-Loop de JavaScriptCore.
 - **Shims WASM & Bases de données :** Redirection automatique des paquets npm à binaires natifs vers leurs versions WebAssembly (`esbuild-wasm`, `@swc/wasm`, `@rollup/wasm-node`, `lightningcss-wasm`), et pré-cache de **`PGlite`** (`@electric-sql/pglite`) aux côtés de `bun:sqlite`.
 
-### 3.2 Oh My Pi (`omp`) en Mode Hybride (TUI + Chat SwiftUI ACP)
+### 3.2 Oh My Pi (`omp`) en Terminal TUI
 - **Performance native sans JIT :** Compilé Ahead-of-Time au build Xcode via `bun compile` (Bun 1.5 : démarrage instantané et -40 % d'empreinte RAM), avec `@oh-my-pi/pi-natives` compilé en `aarch64-apple-ios` (Tree-sitter, AST/hashline, recherche rapide, pont `UIPasteboard`).
-- **Double interface :** Utilisable en mode TUI complet dans **SwiftTerm** (120 Hz) *et* dans une **vue Chat SwiftUI native tactile** pilotant `omp acp` (JSON-RPC 2.0), avec politique de permissions semi-autonome par worktree et capacité d'**auto-orchestration** de sous-worktrees/agents via la CLI interne `varbor`.
+- **Interface unique :** Utilisable exclusivement en mode **Terminal TUI** complet dans **SwiftTerm** (120 Hz) via le moteur `omp` intégré, avec politique de permissions semi-autonome par worktree et capacité d'**auto-orchestration** de sous-worktrees/agents via la CLI interne `varbor`.
 - **Modèles IA :** 100 % BYOK Cloud (Anthropic, Gemini, OpenAI, OpenRouter, Mistral...) + endpoints compatibles OpenAI sur LAN/Tailscale (Ollama/LM Studio distants). Zéro LLM local sur l'iPad pour dédier toute la mémoire vive au code.
 
 ### 3.3 Git Worktrees, `FileProvider` Filtré, SSH Secure Enclave & Forges
@@ -89,7 +89,7 @@ Les arbitrages arrêtés lors de l'étude éliminent les risques majeurs de reje
 ```mermaid
 flowchart TD
     subgraph Host["Processus Principal : VibeArbor App (100 % SwiftUI — Multi-Scènes UIScene)"]
-        Panes["Split Panes & Right Sidebar\n(Terminaux, Chat ACP, Files/Runestone, Changes, Browser, Pages)"]
+        Panes["Split Panes & Right Sidebar\n(Oh My Pi TUI, Terminaux, Files/Runestone, Changes, Browser)"]
         Broker["VibeArborProcessBroker & MemoryGovernor\n(Virtual PTY, Routage IPC/XPC, File d'orchestration 8Go/16Go+)"]
         Store["EntitlementGate (StoreKit 2)\nEssai 14j Mensuel/Annuel + Lifetime\nFallback Lecture & Export seul"]
         SSHAgent["SSH & Secrets Vault\n(Keychain ThisDeviceOnly + Secure Enclave Face ID)"]

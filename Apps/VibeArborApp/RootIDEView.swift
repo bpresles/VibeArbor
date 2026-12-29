@@ -8,7 +8,7 @@ import VibeArborContracts
 import VibeArborCore
 import VibeArborUI
 
-/// Primary iPadOS IDE workspace shell uniting Workspaces, Split-Pane Workspace, Agent (`omp acp`),
+/// Primary iPadOS IDE workspace shell uniting Workspaces, Split-Pane Workspace, Agent (Oh My Pi TUI),
 /// SwiftTerm + Rust Shell, Code Editor, Changes, Enhanced Browser, Local Pages, Settings, and Diagnostics.
 struct RootIDEView: View {
     /// Compatibility routing enum preserved for M3–M11 automated smoke runner contexts.
@@ -128,6 +128,8 @@ struct RootIDEView: View {
     @State private var externalCommandRouter: (any ExternalCommandRouting)?
 
     @State private var shellBridge: (any ShellRuntimeBridge)?
+    @State private var ompStatsServer: OmpStatsServer?
+    @State private var ompStatsURL: URL?
     @State private var terminalBridgeRegistry = TerminalPaneBridgeRegistry()
     @State private var entitlementExpiryTask: Task<Void, Never>?
     @State private var llmProviders: [LLMProviderConfig] = []
@@ -589,6 +591,9 @@ struct RootIDEView: View {
             diffSummaryRefreshTask?.cancel()
             diffSummaryRefreshTask = nil
             multiSceneSyncCoordinator.stopObserving()
+            ompStatsServer?.stop()
+            ompStatsServer = nil
+            ompStatsURL = nil
         }
         .onChange(of: selectedWorkspacePath) { _, newPath in
             activateWorkspace(path: newPath)
@@ -1213,6 +1218,16 @@ struct RootIDEView: View {
                         onRunPackageScript: { script in
                             runPackageScript(script)
                         },
+                        isOmpStatsActive: isOmpStatsVisibleInRightSidebar,
+                        onOpenOmpStats: {
+                            Task { @MainActor in
+                                do {
+                                    _ = try await openOmpStatsDashboard()
+                                } catch {
+                                    alertMessage = "Failed to open Oh My Pi Stats Dashboard: \(error.localizedDescription)"
+                                }
+                            }
+                        },
                         onQuickOpenSidebarPane: { kind in
                             openRightSidebarPane(kind: kind)
                         },
@@ -1310,7 +1325,7 @@ struct RootIDEView: View {
             )
             .id("terminal-\(descriptor.id.uuidString)-\(selectedWorkspacePath)")
 
-        case .chatACP:
+        case .omp:
             gatedOmpTUIPaneView(paneID: descriptor.id)
 
         case .editor:
@@ -1912,8 +1927,8 @@ struct RootIDEView: View {
         switch kind {
         case .terminal:
             return PaneDescriptor(kind: .terminal, title: "Terminal")
-        case .chatACP:
-            return PaneDescriptor(kind: .chatACP, title: "Oh My Pi")
+        case .omp:
+            return PaneDescriptor(kind: .omp, title: "Oh My Pi")
         case .editor:
             return PaneDescriptor(kind: .editor, title: "Code Editor")
         case .changes:
@@ -2893,6 +2908,14 @@ struct RootIDEView: View {
             Task { @MainActor in
                 self.syncPreferencesFromOmpConfigStore()
             }
+        }
+        ompHost.vfsBridge.onOmpSessionsMutated = {
+            Task { @MainActor in
+                self.ompStatsServer?.requestSync()
+            }
+        }
+        ompHost.statsDashboardLauncher = { requestedPort in
+            try await self.openOmpStatsDashboard(requestedPort: requestedPort)
         }
         ompHost.workspaceFileListProvider = { worktreeRoot in
             let validatedRoot = await MainActor.run {
@@ -5323,8 +5346,8 @@ struct RootIDEView: View {
         switch raw.lowercased() {
         case "terminal", "term":
             return .terminal
-        case "agent", "chat", "chatacp", "acp":
-            return .chatACP
+        case "agent", "omp", "oh-my-pi":
+            return .omp
         case "editor", "code":
             return .editor
         case "changes", "diff", "git":
@@ -6900,7 +6923,7 @@ struct RootIDEView: View {
             .disabled(isShowingPaywallSheet || isShowingSettingsSheet || isShowingOrchestrationSheet)
 
             Button("New Oh My Pi Tab") {
-                openNewWorkspaceMainTab(kind: .chatACP)
+                openNewWorkspaceMainTab(kind: .omp)
             }
             .keyboardShortcut("t", modifiers: .command)
             .disabled(modalActive)
@@ -7038,7 +7061,7 @@ struct RootIDEView: View {
     }
 
     private func openNewWorkspaceMainTab(kind: PaneKind) {
-        let resolvedKind: PaneKind = SplitPaneTreeEngine.mainAreaPaneKinds.contains(kind) ? kind : .chatACP
+        let resolvedKind: PaneKind = SplitPaneTreeEngine.mainAreaPaneKinds.contains(kind) ? kind : .omp
         let newPane = makePaneDescriptor(for: resolvedKind)
         let result = SplitPaneTreeEngine.newTab(
             in: workspaceLayout,
@@ -7077,6 +7100,62 @@ struct RootIDEView: View {
         )
         workspaceLayout = result.state
         focusedPaneID = result.paneID
+    }
+
+    private var isOmpStatsVisibleInRightSidebar: Bool {
+        guard workspaceLayout.sidebar.open,
+              let statsURL = ompStatsURL,
+              ompStatsServer?.currentURL != nil
+        else {
+            return false
+        }
+        let activeSidebarTab = workspaceLayout.sidebar.tabs.first(where: { $0.id == workspaceLayout.sidebar.activeTabID })
+            ?? workspaceLayout.sidebar.tabs.first
+        return activeSidebarTab?.panes.contains(where: { pane in
+            pane.kind == .browser && pane.urlString == statsURL.absoluteString
+        }) == true
+    }
+
+    @MainActor
+    private func openOmpStatsDashboard(requestedPort: Int? = nil) async throws -> URL {
+        #if os(iOS)
+        await ompHost.flushVfsWrites()
+        let sessionsDir = ompHost.vfsBridge.ompConfigRoot.appendingPathComponent("agent/sessions", isDirectory: true)
+        #else
+        let baseRoot = appGroupContainer.layout()?.internalRoot ?? FileManager.default.temporaryDirectory
+        let sessionsDir = baseRoot.appendingPathComponent("omp/agent/sessions", isDirectory: true)
+        #endif
+
+        try FileManager.default.createDirectory(at: sessionsDir, withIntermediateDirectories: true)
+
+        let preferredPort: UInt16
+        if let requestedPort, (1...65535).contains(requestedPort) {
+            preferredPort = UInt16(requestedPort)
+        } else {
+            preferredPort = 3847
+        }
+
+        let server: OmpStatsServer
+        if let existing = ompStatsServer, let existingURL = existing.currentURL {
+            if requestedPort == nil || existingURL.port == Int(preferredPort) {
+                server = existing
+            } else {
+                existing.stop()
+                let replacement = OmpStatsServer(sessionsDirectory: sessionsDir)
+                ompStatsServer = replacement
+                server = replacement
+            }
+        } else {
+            let created = OmpStatsServer(sessionsDirectory: sessionsDir)
+            ompStatsServer = created
+            server = created
+        }
+
+        let url = try await server.start(preferredPort: preferredPort)
+        _ = await server.syncNow()
+        ompStatsURL = url
+        openURLInRightSidebarBrowser(url)
+        return url
     }
 
     @MainActor
@@ -7270,7 +7349,7 @@ struct RootIDEView: View {
 
         switch item.id {
         case "workspace.newOmpTab":
-            openNewWorkspaceMainTab(kind: .chatACP)
+            openNewWorkspaceMainTab(kind: .omp)
         case "workspace.newTerminalTab":
             openNewWorkspaceMainTab(kind: .terminal)
         case "section.editor":

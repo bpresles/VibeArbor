@@ -950,6 +950,19 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 			events.push(msg);
 			if (msg.type === "tui.output") tuiANSI += String(msg.data ?? "");
 			if (msg.type === "tui.exit") tuiExited = true;
+			if (msg.type === "stats.launch" && typeof msg.requestId === "string") {
+				const requestId = msg.requestId;
+				const requestedPort = typeof msg.port === "number" ? msg.port : 3847;
+				queueMicrotask(() => {
+					handleHostMessage({
+						type: "stats.launchResult",
+						requestId,
+						ok: true,
+						url: `http://127.0.0.1:${requestedPort}/#/overview?range=24h`,
+						port: requestedPort,
+					});
+				});
+			}
 			if (msg.type === "llm.streamStart") {
 				const streamId = String(msg.streamId);
 				const msgs = (msg.messages as Array<{ role: string }>) ?? [];
@@ -1258,7 +1271,10 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 	await runSlash("/usage");
 	await runSlash("/context");
 	const statsOut = await runSlash("/stats");
-	assert.ok(statsOut.includes("Session stats:"), `Expected /stats output, got: ${statsOut}`);
+	assert.ok(
+		statsOut.includes("Dashboard available at: http://127.0.0.1:3847/#/overview?range=24h"),
+		`Expected /stats output, got: ${statsOut}`,
+	);
 	await runSlash("/model");
 	await runSlash("/effort");
 	await runSlash("/mcp");
@@ -2145,7 +2161,85 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 		}
 	}
 
-	console.log("[6/6] M11 omp.configSync + modelOverrides + PastelStatusline presets + CostGate + getEffectiveConfig + /settings OK");
+	// 6e. /stats slash command & stats.launch RPC + invalid port handling + stub delegation
+	{
+		resetVfsForTest();
+		resetVcsForTest();
+		modelRegistryShim.resetForTest();
+
+		const statsLaunchCalls: Array<Record<string, unknown>> = [];
+		const tuiChunks: string[] = [];
+		const runtime = new OmpAgentRuntime({
+			dark: true,
+			columns: 110,
+			rows: 32,
+			transport: (msg: Record<string, unknown>) => {
+				if (msg.type === "tui.output" && typeof msg.data === "string") {
+					tuiChunks.push(msg.data);
+				}
+				if (msg.type === "stats.launch" && typeof msg.requestId === "string") {
+					statsLaunchCalls.push(msg);
+					const requestedPort = typeof msg.port === "number" ? msg.port : 3847;
+					queueMicrotask(() => {
+						runtime.bridge.receive({
+							type: "stats.launchResult",
+							requestId: msg.requestId,
+							ok: true,
+							url: `http://127.0.0.1:${requestedPort}/#/overview?range=24h`,
+							port: requestedPort,
+						});
+					});
+				}
+			},
+		});
+		setDefaultHostBridge(runtime.bridge);
+		await runtime.init(wasmBytes);
+		await runtime.startTUI({ columns: 110, rows: 32, dark: true, worktreeRoot: "/workspace/stats-proj" });
+		await new Promise(r => setTimeout(r, 40));
+
+		assert.ok(runtime.mode?.composer?.onSubmit, "composer.onSubmit must be initialized");
+		const idx0 = tuiChunks.length;
+		await runtime.mode!.composer.onSubmit("/stats");
+		await new Promise(r => setTimeout(r, 40));
+		const out0 = tuiChunks.slice(idx0).join("");
+		assert.ok(
+			out0.includes("Dashboard available at: http://127.0.0.1:3847/#/overview?range=24h"),
+			`Expected /stats status URL in TUI output, got snippet: ${JSON.stringify(out0.slice(0, 400))}`,
+		);
+
+		const idx1 = tuiChunks.length;
+		await runtime.mode!.composer.onSubmit("/stats --port 4123");
+		await new Promise(r => setTimeout(r, 40));
+		const out1 = tuiChunks.slice(idx1).join("");
+		assert.ok(
+			out1.includes("Dashboard available at: http://127.0.0.1:4123/#/overview?range=24h"),
+			`Expected /stats --port 4123 status URL in TUI output, got snippet: ${JSON.stringify(out1.slice(0, 400))}`,
+		);
+
+		const idx2 = tuiChunks.length;
+		await runtime.mode!.composer.onSubmit("/stats --port 99999");
+		await new Promise(r => setTimeout(r, 40));
+		const out2 = tuiChunks.slice(idx2).join("");
+		assert.ok(
+			out2.includes("Invalid port 99999"),
+			`Expected invalid port error message in TUI output, got snippet: ${JSON.stringify(out2.slice(0, 400))}`,
+		);
+
+		assert.equal(statsLaunchCalls.length, 2, "Only valid /stats calls should emit stats.launch RPC");
+		assert.equal(statsLaunchCalls[0]?.port, undefined);
+		assert.equal(statsLaunchCalls[1]?.port, 4123);
+
+		const ompStatsStub = await import("./shims/stubs/omp-stats-stub.ts");
+		const stubHandle = await ompStatsStub.startServer(4011);
+		assert.equal(stubHandle.port, 4011);
+		assert.equal(statsLaunchCalls.length, 3);
+
+		await runtime.stopTUI();
+		runtime.dispose();
+		modelRegistryShim.resetForTest();
+	}
+
+	console.log("[6/6] M11 omp.configSync + modelOverrides + PastelStatusline presets + CostGate + getEffectiveConfig + /settings + /stats OK");
 }
 
 console.log(`OMP_BUNDLE_SIZE_BYTES=${bundleFile.size}`);

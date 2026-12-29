@@ -35,7 +35,7 @@ struct VibeArborCoreM3LayoutAndEditorTests {
             )
         )
 
-        let topPane = PaneDescriptor(kind: .chatACP, title: "Chat")
+        let topPane = PaneDescriptor(kind: .omp, title: "Oh My Pi")
         let afterUp = SplitPaneTreeEngine.split(
             in: afterRight,
             paneID: rightPane.id,
