@@ -47,6 +47,7 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
         }
     }
     @ObservationIgnored public var canMutateWorktreeProvider: (@MainActor () -> Bool)?
+    @ObservationIgnored public var ompConfigProvider: (@MainActor () -> [String: Any]?)?
     @ObservationIgnored public var ompKVLoader: (@Sendable () async -> [String: [String: String]])?
     @ObservationIgnored public var onOmpKVSet: (@Sendable (_ namespace: String, _ key: String, _ valueJSON: String) async -> Void)?
     @ObservationIgnored public var onOmpKVDelete: (@Sendable (_ namespace: String, _ key: String) async -> Void)?
@@ -62,6 +63,7 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
     @ObservationIgnored private let worktreeRootBox = OmpWorktreeRootBox()
     @ObservationIgnored private let contentControllerBox: OmpUncheckedSendableBox<WKUserContentController>
     @ObservationIgnored private let lifecycleBox = OmpHostLifecycleBox()
+    @ObservationIgnored private var cachedOmpConfig: [String: Any]?
 
     private static let entryURL = URL(string: "vibearbor-omp://local/index.html")!
     private static let messageHandlerName = "vaOmp"
@@ -445,6 +447,39 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
         ])
     }
 
+    /// Pushes sanitized `oh-my-pi` configuration (`OmpConfigurationStore.buildJSConfigSyncPayload`) to the JS runtime.
+    public func syncOmpConfiguration(_ config: [String: Any], reloadDiscovery: Bool = false) async {
+        var payload = config
+        let payloadReload = (payload["reloadDiscovery"] as? Bool) ?? false
+        payload["reloadDiscovery"] = payloadReload || reloadDiscovery
+
+        var cached = payload
+        cached.removeValue(forKey: "type")
+        if isReady {
+            cached["reloadDiscovery"] = false
+        }
+        cachedOmpConfig = cached
+
+        payload["type"] = "omp.configSync"
+        await sendToJS(payload)
+    }
+
+    /// Queries `window.__vaOmp?.getEffectiveConfig?.() ?? null` for live inspection and tests.
+    public func effectiveOmpConfig() async -> [String: Any]? {
+        do {
+            let result = try await webView.callAsyncJavaScript(
+                "return window.__vaOmp?.getEffectiveConfig?.() ?? null",
+                arguments: [:],
+                in: nil,
+                contentWorld: .page
+            )
+            return result as? [String: Any]
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
     /// Flushes any microtask-coalesced JS VFS and `ompStore` writes, then suspends until all in-flight native write tasks complete (or are reset on termination).
     public func flushVfsWrites() async {
         if isReady {
@@ -694,11 +729,16 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
             return
         }
 
-        await sendToJS([
+        var hydratePayload: [String: Any] = [
             "type": "runtime.hydrate",
             "vfs": vfsPayloadBox.value,
             "ompKV": ompKV,
-        ])
+        ]
+        if let ompConfig = ompConfigProvider?() ?? cachedOmpConfig {
+            hydratePayload["ompConfig"] = ompConfig
+        }
+
+        await sendToJS(hydratePayload)
     }
 
     private func handleVfsMessage(_ body: [String: Any], explicitOp: String?) {

@@ -39,8 +39,10 @@ const {
 	HostBridge,
 	InteractiveMode,
 	MCPManager,
+	ModelRegistryShim,
 	NATIVE_KEYCHAIN_SENTINEL,
 	OmpAgentRuntime,
+	PastelStatuslineController,
 	STDIO_UNAVAILABLE_ERROR,
 	SessionIndex,
 	SessionManager,
@@ -1373,6 +1375,673 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 	console.log(
 		`[5/5] InteractiveMode + AppFrame + statusline + slash commands + @file<Tab> + dual-surface permissions + Ctrl+D/exit OK (ansiBytes=${tuiANSI.length})`,
 	);
+}
+
+// 6. M11 Runtime Sync: modelOverrides, enabledModels, modelProviderOrder,
+//    PastelStatuslineController presets + editable OpenRouter guardrails,
+//    omp.configSync / runtime.hydrate ompConfig, CostGate 0/null guard, getEffectiveConfig(), resetForTest().
+{
+	resetVfsForTest();
+	resetVcsForTest();
+	modelRegistryShim.resetForTest();
+
+	// 6a. ModelRegistryShim: modelOverrides (exact, wildcard, provider.kind fallback), enabledModels, modelProviderOrder, resetForTest
+	{
+		const shim = new ModelRegistryShim(new HostBridge(() => {}));
+		shim.syncProviders({
+			providers: [
+				{
+					id: "anthropic-main",
+					kind: "anthropic",
+					displayName: "Anthropic",
+					baseURL: "https://api.anthropic.com",
+					defaultModel: "claude-sonnet-4-5",
+					models: ["claude-sonnet-4-5", "claude-opus-4-5"],
+					isLANEndpoint: false,
+					hasKey: true,
+				},
+				{
+					id: "openai-main",
+					kind: "openai",
+					displayName: "OpenAI",
+					baseURL: "https://api.openai.com/v1",
+					defaultModel: "gpt-4o",
+					models: ["gpt-4o", "o3-mini"],
+					isLANEndpoint: false,
+					hasKey: true,
+				},
+				{
+					id: "openrouter-main",
+					kind: "openRouter",
+					displayName: "OpenRouter",
+					baseURL: "https://openrouter.ai/api/v1",
+					defaultModel: "anthropic/claude-sonnet-4.5",
+					models: ["anthropic/claude-sonnet-4.5", "deepseek/deepseek-chat"],
+					isLANEndpoint: false,
+					hasKey: true,
+				},
+			],
+			selectedProviderId: "anthropic-main",
+			selectedModelId: "claude-sonnet-4-5",
+		});
+
+		shim.applyModelConfig({
+			modelOverrides: {
+				// provider.kind fallback + wildcard pattern
+				openrouter: {
+					"*": {
+						contextWindow: 512_000,
+						reasoning: true,
+						cost: { input: 1.5, output: 6.0 },
+					},
+					"anthropic/*": {
+						maxTokens: 16_384,
+						cacheReadCostPerMillion: 0.15,
+					},
+				},
+				// exact provider.id + exact modelId
+				"anthropic-main": {
+					"claude-sonnet-4-5": {
+						contextWindow: 1_048_576,
+						maxTokens: 32_768,
+						reasoning: true,
+						cost: { input: 3.0, output: 15.0, cacheRead: 0.3, cacheWrite: 3.75 },
+					},
+				},
+				// invalid values must be ignored safely
+				"openai-main": {
+					"gpt-4o": {
+						contextWindow: -100,
+						maxTokens: 0,
+						cost: { input: -5 },
+					},
+				},
+			},
+			enabledModels: ["  openai-main/gpt-4o  ", "ANTHROPIC/claude-sonnet-4.5"],
+			modelProviderOrder: ["openrouter", "openai-main"],
+			modelRoles: { default: "anthropic-main/claude-sonnet-4-5", smol: "openai-main/gpt-4o" },
+		});
+
+		// Immediate re-application to getSelectedModel()
+		const selected = shim.getSelectedModel()!;
+		assert.equal(selected.id, "claude-sonnet-4-5");
+		assert.equal(selected.contextWindow, 1_048_576);
+		assert.equal(selected.maxTokens, 32_768);
+		assert.equal(selected.reasoning, true);
+		assert.deepEqual(selected.cost, { input: 3.0, output: 15.0, cacheRead: 0.3, cacheWrite: 3.75 });
+
+		// provider.kind + wildcard fallback on openrouter-main
+		const orClaude = shim.findModel("openrouter-main", "anthropic/claude-sonnet-4.5")!;
+		assert.equal(orClaude.contextWindow, 512_000);
+		assert.equal(orClaude.maxTokens, 16_384);
+		assert.equal(orClaude.reasoning, true);
+		assert.equal(orClaude.cost.input, 1.5);
+		assert.equal(orClaude.cost.output, 6.0);
+		assert.equal(orClaude.cost.cacheRead, 0.15);
+
+		// Invalid negative/zero overrides ignored
+		const gpt4o = shim.findModel("openai-main", "gpt-4o")!;
+		assert.ok(gpt4o.contextWindow > 0, "Invalid negative contextWindow must be ignored");
+		assert.ok(gpt4o.maxTokens > 0, "Invalid zero maxTokens must be ignored");
+		assert.ok(gpt4o.cost.input >= 0, "Invalid negative cost must be ignored");
+
+		// modelProviderOrder sorting (openrouter first, openai-main second, unlisted anthropic-main preserved after)
+		assert.deepEqual(
+			shim.getProviders().map(p => p.id),
+			["openrouter-main", "openai-main", "anthropic-main"],
+		);
+
+		// enabledModels filter (case-insensitive trim safe; always keeps currently selected model!)
+		const availableIds = shim.getAvailableModels().map(m => `${m.provider}/${m.id}`);
+		assert.ok(availableIds.includes("anthropic-main/claude-sonnet-4-5"), "Currently selected model must always remain available");
+		assert.ok(availableIds.includes("openai-main/gpt-4o"), "Matched enabledModel must remain available");
+		assert.ok(availableIds.includes("openrouter-main/anthropic/claude-sonnet-4.5"), "Kind-prefixed enabledModel must remain available");
+		assert.equal(availableIds.includes("anthropic-main/claude-opus-4-5"), false, "Unlisted model must be filtered out");
+		assert.equal(availableIds.includes("openai-main/o3-mini"), false, "Unlisted model must be filtered out");
+
+		assert.deepEqual(shim.getModelRoles(), { default: "anthropic-main/claude-sonnet-4-5", smol: "openai-main/gpt-4o" });
+		assert.deepEqual(shim.getEnabledModels(), ["openai-main/gpt-4o", "ANTHROPIC/claude-sonnet-4.5"]);
+		assert.deepEqual(shim.getModelProviderOrder(), ["openrouter", "openai-main"]);
+		assert.equal(shim.getAppliedOverrides()["anthropic-main"]?.["claude-sonnet-4-5"]?.contextWindow, 1_048_576);
+
+		// provider.id overrides provider.kind on the same provider
+		shim.applyModelConfig({
+			modelOverrides: {
+				openrouter: {
+					"anthropic/claude-sonnet-4.5": { contextWindow: 512_000, maxTokens: 8_192, reasoning: false },
+				},
+				"openrouter-main": {
+					"anthropic/claude-sonnet-4.5": { contextWindow: 900_000, reasoning: true },
+				},
+			},
+		});
+		const overriddenById = shim.findModel("openrouter-main", "anthropic/claude-sonnet-4.5")!;
+		assert.equal(overriddenById.contextWindow, 900_000, "provider.id override must take precedence over provider.kind");
+		assert.equal(overriddenById.maxTokens, 8_192, "Unset field on provider.id override must inherit provider.kind value");
+		assert.equal(overriddenById.reasoning, true, "provider.id reasoning must override provider.kind");
+
+		// Pathological multi-* wildcard pattern must finish instantaneously without ReDoS backtracking
+		const pathologicalPattern = "*a*a*a*a*a*a*a*a*a*a*a*a*b";
+		const pathologicalModel = "a".repeat(80) + "c";
+		const t0 = performance.now();
+		shim.applyModelConfig({
+			modelOverrides: {
+				"anthropic-main": {
+					[pathologicalPattern]: { contextWindow: 777_000 },
+				},
+			},
+			enabledModels: [pathologicalPattern, "anthropic-main/claude-sonnet-4-5"],
+		});
+		const pathologicalRes = shim.findModel("anthropic-main", pathologicalModel);
+		const elapsedMs = performance.now() - t0;
+		assert.ok(elapsedMs < 50, `Pathological multi-* wildcard took too long (${elapsedMs.toFixed(2)}ms)`);
+		assert.notEqual(pathologicalRes?.contextWindow, 777_000);
+
+		// resetForTest clears M11 state cleanly
+		shim.resetForTest();
+		assert.deepEqual(shim.getAppliedOverrides(), {});
+		assert.deepEqual(shim.getModelRoles(), {});
+		assert.deepEqual(shim.getEnabledModels(), []);
+		assert.deepEqual(shim.getModelProviderOrder(), []);
+		assert.deepEqual(shim.getProviders(), []);
+	}
+
+	// 6b. PastelStatuslineController presets & editable OpenRouter guardrails
+	{
+		modelRegistryShim.resetForTest();
+		resetVcsForTest();
+		const widgetUpdates: Array<{ key: string; content: string[] | undefined }> = [];
+		let onChangedCount = 0;
+
+		const bridge = new HostBridge(msg => {
+			if (msg.type === "openrouter.keyInfo") {
+				const requestId = String(msg.requestId);
+				queueMicrotask(() => {
+					bridge.receive({
+						type: "openrouter.keyInfoResult",
+						requestId,
+						ok: true,
+						status: 200,
+						json: JSON.stringify({
+							data: {
+								budgets: [
+									{
+										scope: "guardrail",
+										guardrail_id: "gr-weekly",
+										limit_usd: 25,
+										spend_usd: 4.5,
+										reset_interval: "weekly",
+										resets_at: "2027-01-04T00:00:00.000Z",
+									},
+								],
+							},
+						}),
+						error: null,
+					});
+				});
+			}
+		});
+		modelRegistryShim.setBridge(bridge);
+		bridge.receive({
+			type: "providers.sync",
+			providers: [
+				{
+					id: "openrouter-main",
+					kind: "openRouter",
+					displayName: "OpenRouter",
+					baseURL: "https://openrouter.ai/api/v1",
+					defaultModel: "anthropic/claude-sonnet-4.5",
+					models: ["anthropic/claude-sonnet-4.5"],
+					isLANEndpoint: false,
+					hasKey: true,
+				},
+			],
+			selectedProviderId: "openrouter-main",
+			selectedModelId: "anthropic/claude-sonnet-4.5",
+		});
+		handleHostMessage({
+			type: "vcs.snapshot",
+			snapshot: {
+				repoRoot: "/workspace/m11",
+				branch: "feat/m11-sync",
+				headShortSha: "abc1234",
+				dirtyCount: 1,
+				stagedCount: 0,
+				ahead: 0,
+				behind: 0,
+				worktrees: [],
+				updatedAtMs: Date.now(),
+			},
+		});
+
+		const statusline = new PastelStatuslineController({
+			bridge,
+			getSession: () => null,
+			getSessionManager: () =>
+				({
+					getUsageStatistics: () => ({ input: 1000, output: 200, cacheRead: 0, cacheWrite: 0, cost: 1.25 }),
+				}) as any,
+			getSettings: () => null,
+			getSessionModes: () => undefined,
+			getModel: () => modelRegistryShim.getSelectedModel() as any,
+			getWorktreeRoot: () => "/workspace/m11",
+			setWidget: (key, content) => {
+				widgetUpdates.push({ key, content });
+			},
+			onChanged: () => {
+				onChangedCount += 1;
+			},
+			columns: 100,
+		});
+
+		statusline.start();
+		await new Promise(r => setTimeout(r, 40));
+
+		// pastelOpenRouter with weekly override (keeps live OpenRouter spend 4.5$) & monthly override (falls back to session cost 1.25$)
+		statusline.configure({
+			enabled: true,
+			preset: "pastelOpenRouter",
+			openRouterWeeklyLimitUSD: 50,
+			openRouterMonthlyLimitUSD: 120,
+		});
+		const pastelLines = statusline.getLastRenderedLines();
+		assert.ok(pastelLines.length >= 5, `Expected >=5 pastel lines with weekly+monthly limits, got ${pastelLines.length}`);
+		const pastelJoined = pastelLines.join("\n");
+		assert.ok(pastelJoined.includes("4.5$ / 50"), `Expected overridden weekly limit preserving 4.5$ live spend, got:\n${pastelJoined}`);
+		assert.ok(pastelJoined.includes("1.25$ / 120"), `Expected monthly limit with 1.25$ session cost fallback, got:\n${pastelJoined}`);
+
+		// compactIPadSplit: 2 lines
+		statusline.configure({ preset: "compactIPadSplit" });
+		const compactLines = statusline.getLastRenderedLines();
+		assert.equal(compactLines.length, 2, `Expected 2 lines for compactIPadSplit, got ${compactLines.length}`);
+		assert.ok(compactLines[0].includes("⎇") && compactLines[0].includes("feat/m11-sync") && compactLines[0].includes("●"));
+		assert.ok(compactLines[1].includes("ctx") && compactLines[1].includes("%") && compactLines[1].includes("$1.25"));
+
+		// minimal: 1 line
+		statusline.configure({ preset: "minimal" });
+		const minimalLines = statusline.getLastRenderedLines();
+		assert.equal(minimalLines.length, 1, `Expected 1 line for minimal, got ${minimalLines.length}`);
+		assert.ok(minimalLines[0].includes("⎇") && minimalLines[0].includes("●") && minimalLines[0].includes("ctx") && minimalLines[0].includes("$1.25"));
+
+		// hidden: 0 lines & cleared widget
+		const changedBeforeHide = onChangedCount;
+		statusline.configure({ preset: "hidden" });
+		assert.deepEqual(statusline.getLastRenderedLines(), []);
+		assert.equal(widgetUpdates.at(-1)?.content, undefined, "hidden preset must clear widget with undefined");
+		assert.ok(onChangedCount > changedBeforeHide, "hidden transition must invoke onChanged()");
+
+		// enabled: false also keeps widget cleared
+		statusline.configure({ enabled: false, preset: "minimal" });
+		assert.deepEqual(statusline.getLastRenderedLines(), []);
+		assert.equal(widgetUpdates.at(-1)?.content, undefined);
+
+		statusline.dispose();
+
+		// NaN / negative inputs in stream usage, session stats, contextUsage, and OpenRouter keyInfo must never produce "NaN%" or negative amounts
+		let returnRejectedKeyInfo = false;
+		let holdLoading = true;
+		const nanBridge = new HostBridge(msg => {
+			if (msg.type === "openrouter.keyInfo" && !holdLoading) {
+				const requestId = String(msg.requestId);
+				queueMicrotask(() => {
+					nanBridge.receive({
+						type: "openrouter.keyInfoResult",
+						requestId,
+						ok: !returnRejectedKeyInfo,
+						status: returnRejectedKeyInfo ? 401 : 200,
+						json: returnRejectedKeyInfo
+							? ""
+							: JSON.stringify({
+									data: {
+										limit: -10,
+										usage: Number.NaN,
+										budgets: [
+											{ scope: "guardrail", guardrail_id: "bad", limit_usd: -5, spend_usd: -2, reset_interval: "weekly" },
+										],
+									},
+								}),
+						error: returnRejectedKeyInfo ? "Unauthorized" : null,
+					});
+				});
+			}
+		});
+		modelRegistryShim.setBridge(nanBridge);
+		nanBridge.receive({
+			type: "providers.sync",
+			providers: [
+				{
+					id: "openrouter-main",
+					kind: "openRouter",
+					displayName: "OpenRouter",
+					baseURL: "https://openrouter.ai/api/v1",
+					defaultModel: "anthropic/claude-sonnet-4.5",
+					models: ["anthropic/claude-sonnet-4.5"],
+					isLANEndpoint: false,
+					hasKey: true,
+				},
+			],
+			selectedProviderId: "openrouter-main",
+			selectedModelId: "anthropic/claude-sonnet-4.5",
+		});
+
+		const nanStatusline = new PastelStatuslineController({
+			bridge: nanBridge,
+			getSession: () =>
+				({
+					getContextUsage: () => ({ tokens: -50, contextWindow: Number.NaN, percent: Number.NaN }),
+				}) as any,
+			getSessionManager: () =>
+				({
+					getUsageStatistics: () => ({ input: Number.NaN, output: -10, cacheRead: Number.NaN, cacheWrite: 0, cost: -5 }),
+				}) as any,
+			getSettings: () => null,
+			getSessionModes: () => undefined,
+			getModel: () => modelRegistryShim.getSelectedModel() as any,
+			getWorktreeRoot: () => "/workspace/m11",
+			setWidget: () => {},
+			onChanged: () => {},
+			columns: 100,
+		});
+
+		// While keyInfo stays "loading", configured weekly/monthly overrides still render cleanly with 0 fallback spend
+		nanStatusline.configure({
+			enabled: true,
+			preset: "pastelOpenRouter",
+			openRouterWeeklyLimitUSD: 30,
+			openRouterMonthlyLimitUSD: 90,
+		});
+		nanStatusline.start();
+		nanStatusline.recordStreamUsage({
+			streamId: "s-nan",
+			provider: "openrouter-main",
+			modelId: "anthropic/claude-sonnet-4.5",
+			usage: {
+				input: Number.NaN,
+				output: -5,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: Number.NaN,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: Number.NaN },
+			},
+		});
+		// Valid positive cost after NaN must NOT be poisoned by NaN
+		nanStatusline.recordStreamUsage({
+			streamId: "s-ok",
+			provider: "openrouter-main",
+			modelId: "anthropic/claude-sonnet-4.5",
+			usage: {
+				input: 100,
+				output: 50,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 150,
+				cost: { input: 0.5, output: 1.0, cacheRead: 0, cacheWrite: 0, total: 1.5 },
+			},
+		});
+		const loadingJoined = nanStatusline.getLastRenderedLines().join("\n");
+		assert.equal(loadingJoined.includes("NaN"), false, `Statusline must not emit NaN:\n${loadingJoined}`);
+		assert.equal(loadingJoined.includes("$-"), false, `Statusline must not emit negative USD:\n${loadingJoined}`);
+		assert.equal(loadingJoined.includes("-5$"), false, `Statusline must not emit negative amount:\n${loadingJoined}`);
+		assert.ok(loadingJoined.includes("0.0%"), `Expected sanitized 0.0% context, got:\n${loadingJoined}`);
+		assert.ok(loadingJoined.includes("$1.50"), `Expected unpoisoned $1.50 stream cost, got:\n${loadingJoined}`);
+		assert.ok(loadingJoined.includes("1.5$ / 30"), `Expected weekly limit during loading state, got:\n${loadingJoined}`);
+		assert.ok(loadingJoined.includes("1.5$ / 90"), `Expected monthly limit during loading state, got:\n${loadingJoined}`);
+
+		// When openRouter.keyInfo returns ok: false (401), editable weekly/monthly limits still merge cleanly
+		holdLoading = false;
+		returnRejectedKeyInfo = true;
+		await nanBridge.fetchOpenRouterKeyInfo();
+		nanStatusline.notifyTurnEnded();
+		await new Promise(r => setTimeout(r, 40));
+		const errJoined = nanStatusline.getLastRenderedLines().join("\n");
+		assert.ok(errJoined.includes("1.5$ / 30"), `Expected weekly limit even on 401 keyInfo error, got:\n${errJoined}`);
+		assert.ok(errJoined.includes("1.5$ / 90"), `Expected monthly limit even on 401 keyInfo error, got:\n${errJoined}`);
+
+		nanStatusline.dispose();
+		modelRegistryShim.resetForTest();
+	}
+
+	// 6c. Full runtime omp.configSync + runtime.hydrate ompConfig + CostGate 0/null safety + reloadDiscovery + getEffectiveConfig
+	{
+		resetVfsForTest();
+		resetVcsForTest();
+		modelRegistryShim.resetForTest();
+
+		const events: Array<Record<string, unknown>> = [];
+		let emitStreamUsage = false;
+		const runtime = new OmpAgentRuntime({
+			dark: true,
+			columns: 110,
+			rows: 32,
+			transport: (msg: Record<string, unknown>) => {
+				events.push(msg);
+				if (msg.type === "llm.streamStart") {
+					const streamId = String(msg.streamId);
+					queueMicrotask(() => {
+						if (emitStreamUsage) {
+							handleHostMessage({
+								type: "llm.streamUsage",
+								streamId,
+								usage: { inputTokens: 100_000, outputTokens: 10_000, cacheReadTokens: 0, cacheWriteTokens: 0 },
+							});
+						}
+						handleHostMessage({ type: "llm.streamDelta", streamId, delta: "CostGate safe!" });
+						handleHostMessage({ type: "llm.streamDone", streamId });
+					});
+				}
+			},
+		});
+		setDefaultHostBridge(runtime.bridge);
+
+		// Hydrate workspace + pre-session ompConfig via runtime.hydrate
+		hydrateVfs({
+			dirs: ["/workspace/m11-proj/.omp/skills", "/workspace/.omp/agent"],
+			files: {
+				"/workspace/m11-proj/README.md": "# M11\n",
+			},
+		});
+		setVfsRootAliases({ worktreeRoot: "/workspace/m11-proj", ompConfigRoot: "/workspace/.omp" });
+		handleHostMessage({
+			type: "runtime.hydrate",
+			providers: {
+				providers: [
+					{
+						id: "anthropic-main",
+						kind: "anthropic",
+						displayName: "Anthropic",
+						baseURL: "https://api.anthropic.com",
+						defaultModel: "claude-sonnet-4-5",
+						models: ["claude-sonnet-4-5", "claude-opus-4-5"],
+						isLANEndpoint: false,
+						hasKey: true,
+					},
+					{
+						id: "openrouter-main",
+						kind: "openRouter",
+						displayName: "OpenRouter",
+						baseURL: "https://openrouter.ai/api/v1",
+						defaultModel: "anthropic/claude-sonnet-4.5",
+						models: ["anthropic/claude-sonnet-4.5"],
+						isLANEndpoint: false,
+						hasKey: true,
+					},
+				],
+				selectedProviderId: "anthropic-main",
+				selectedModelId: "claude-sonnet-4-5",
+			},
+			ompConfig: {
+				hideThinkingBlock: true,
+				symbolPreset: "ascii",
+				darkTheme: "dark",
+				lightTheme: "light",
+				sessionWarnCost: 0,
+				sessionMaxCost: 0,
+				statusline: {
+					enabled: true,
+					preset: "compactIPadSplit",
+					openRouterWeeklyLimitUSD: 40,
+					openRouterMonthlyLimitUSD: 150,
+				},
+			},
+		});
+
+		await runtime.init(wasmBytes);
+		await runtime.startTUI({ columns: 110, rows: 32, dark: true, worktreeRoot: "/workspace/m11-proj" });
+		await new Promise(r => setTimeout(r, 40));
+
+		// Pre-session hydrated ompConfig must be active immediately on session + TUI
+		let eff = runtime.getEffectiveConfig();
+		assert.equal(eff.hideThinkingBlock, true);
+		assert.equal(runtime.mode?.hideThinkingBlock, true);
+		assert.equal(eff.symbolPreset, "ascii");
+		assert.equal(eff.darkTheme, "dark");
+		assert.equal(eff.lightTheme, "light");
+		assert.equal(eff.warnCost, null, "sessionWarnCost=0 must normalize to null");
+		assert.equal(eff.maxCost, null, "sessionMaxCost=0 must normalize to null");
+		assert.equal(eff.statuslinePreset, "compactIPadSplit");
+		assert.equal(eff.statuslineLines.length, 2);
+
+		// Verify CostGate is NOT blocking at cap=0 (sendPrompt succeeds)
+		const promptRes = await runtime.sendPrompt({
+			prompt: "ping",
+			providerId: "anthropic-main",
+			modelId: "claude-sonnet-4-5",
+			worktreeRoot: "/workspace/m11-proj",
+		});
+		assert.equal(promptRes.error, null, "CostGate must not reject prompt when sessionMaxCost was 0/null");
+		assert.equal(promptRes.text, "CostGate safe!");
+
+		// Add a skill under agent/skills and dispatch live omp.configSync with reloadDiscovery=true + positive cost caps + overrides
+		hydrateVfs({
+			dirs: ["/workspace/.omp/agent/skills/m11-check"],
+			files: {
+				"/workspace/.omp/agent/skills/m11-check/SKILL.md":
+					"---\nname: m11-check\ndescription: Verify M11 discovery reload\n---\nCheck M11.\n",
+			},
+		});
+		const skillsBefore = runtime.getEffectiveConfig().skillCount;
+
+		handleHostMessage({
+			type: "omp.configSync",
+			modelRoles: { default: "anthropic-main/claude-sonnet-4-5", smol: "openrouter-main/anthropic/claude-sonnet-4.5" },
+			enabledModels: ["anthropic-main/claude-sonnet-4-5"],
+			modelProviderOrder: ["openrouter-main", "anthropic-main"],
+			modelOverrides: {
+				"anthropic-main": {
+					"claude-sonnet-4-5": {
+						contextWindow: 1_048_576,
+						maxTokens: 32_768,
+						reasoning: true,
+						cost: { input: 2.5, output: 10 },
+					},
+				},
+			},
+			compactionModelThresholds: {
+				"anthropic-main/claude-sonnet-4-5": "200000",
+				"openrouter-main/*": "80%",
+			},
+			darkTheme: "titanium",
+			lightTheme: "light",
+			symbolPreset: "nerd",
+			hideThinkingBlock: false,
+			sessionWarnCost: 5.5,
+			sessionMaxCost: 20,
+			agentSoftRequestBudget: { "software-architect": 120 },
+			disabledAgents: ["scout"],
+			statusline: {
+				enabled: true,
+				preset: "minimal",
+				openRouterWeeklyLimitUSD: 60,
+				openRouterMonthlyLimitUSD: null,
+			},
+			reloadDiscovery: true,
+		});
+		await new Promise(r => setTimeout(r, 80));
+
+		eff = runtime.getEffectiveConfig();
+		assert.equal(eff.hideThinkingBlock, false);
+		assert.equal(runtime.mode?.hideThinkingBlock, false);
+		assert.equal(eff.symbolPreset, "nerd");
+		assert.equal(eff.darkTheme, "titanium");
+		assert.equal(eff.warnCost, 5.5);
+		assert.equal(eff.maxCost, 20);
+		assert.deepEqual(eff.modelRoles, {
+			default: "anthropic-main/claude-sonnet-4-5",
+			smol: "openrouter-main/anthropic/claude-sonnet-4.5",
+		});
+		assert.deepEqual(eff.enabledModels, ["anthropic-main/claude-sonnet-4-5"]);
+		assert.deepEqual(eff.modelProviderOrder, ["openrouter-main", "anthropic-main"]);
+		assert.deepEqual(eff.compactionModelThresholds, {
+			"anthropic-main/claude-sonnet-4-5": 200_000,
+			"openrouter-main/*": "80%",
+		});
+		assert.deepEqual(eff.agentSoftRequestBudget, { "software-architect": 120 });
+		assert.deepEqual(eff.disabledAgents, ["scout"]);
+		assert.equal(eff.selectedModelContextWindow, 1_048_576);
+		assert.equal(runtime.session?.model?.contextWindow, 1_048_576);
+		assert.equal(runtime.agent?.state.model?.contextWindow, 1_048_576);
+		assert.equal(eff.statuslinePreset, "minimal");
+		assert.equal(eff.openRouterWeeklyLimitUSD, 60);
+		assert.equal(eff.openRouterMonthlyLimitUSD, null);
+		assert.equal(eff.statuslineLines.length, 1);
+		assert.ok(eff.skillCount > skillsBefore, `Expected skillCount (${eff.skillCount}) > ${skillsBefore} after reloadDiscovery=true`);
+		assert.equal(runtime.session?.skills.length, eff.skillCount, "AgentSession.skills must match runtime.skills after reloadDiscovery");
+
+		// Positive sessionMaxCost: record real usage > cap and verify CostGate ACTUALLY blocks the next prompt!
+		emitStreamUsage = true;
+		const pricedPromptRes = await runtime.sendPrompt({
+			prompt: "spend budget",
+			providerId: "anthropic-main",
+			modelId: "claude-sonnet-4-5",
+			worktreeRoot: "/workspace/m11-proj",
+		});
+		assert.equal(pricedPromptRes.error, null);
+		emitStreamUsage = false;
+
+		await runtime.applyOmpConfig({ sessionMaxCost: 0.05 });
+		const blockedRes = await runtime.sendPrompt({
+			prompt: "should be blocked by CostGate",
+			providerId: "anthropic-main",
+			modelId: "claude-sonnet-4-5",
+			worktreeRoot: "/workspace/m11-proj",
+		});
+		assert.ok(
+			typeof blockedRes.error === "string" && /cost cap/i.test(blockedRes.error),
+			`Expected CostGate refusal when spend exceeds sessionMaxCost=0.05, got ${JSON.stringify(blockedRes)}`,
+		);
+
+		// Clearing warnCost/maxCost via null / 0 resets to null (never 0) and unblocks CostGate
+		handleHostMessage({
+			type: "omp.configSync",
+			sessionWarnCost: null,
+			sessionMaxCost: null,
+		});
+		await new Promise(r => setTimeout(r, 20));
+		eff = runtime.getEffectiveConfig();
+		assert.equal(eff.warnCost, null);
+		assert.equal(eff.maxCost, null);
+		const unblockedRes = await runtime.sendPrompt({
+			prompt: "unblocked after null cap",
+			providerId: "anthropic-main",
+			modelId: "claude-sonnet-4-5",
+			worktreeRoot: "/workspace/m11-proj",
+		});
+		assert.equal(unblockedRes.error, null, "Clearing sessionMaxCost to null must unblock CostGate");
+
+		// Trim whitespace in getEffectiveConfig() fallback when settings is absent
+		const preInitRuntime = new OmpAgentRuntime({ transport: () => {} });
+		await preInitRuntime.applyOmpConfig({ darkTheme: "  custom-dark  ", lightTheme: "  custom-light  " });
+		const preInitEff = preInitRuntime.getEffectiveConfig();
+		assert.equal(preInitEff.darkTheme, "custom-dark");
+		assert.equal(preInitEff.lightTheme, "custom-light");
+		preInitRuntime.dispose();
+
+		await runtime.stopTUI();
+		runtime.dispose();
+		modelRegistryShim.resetForTest();
+	}
+
+	console.log("[6/6] M11 omp.configSync + modelOverrides + PastelStatusline presets + CostGate + getEffectiveConfig OK");
 }
 
 console.log(`OMP_BUNDLE_SIZE_BYTES=${bundleFile.size}`);

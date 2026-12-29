@@ -14,6 +14,8 @@ import {
 	ModelRegistryShim,
 	NATIVE_KEYCHAIN_SENTINEL,
 	modelRegistryShim,
+	type ModelConfigInput,
+	type NormalizedModelOverride,
 	type SanitizedHostProvider,
 } from "../shims/model-registry-shim";
 import { flushOmpStores, hydrateOmpKV, setOmpStoreTransport, type OmpKVHydratePayload } from "../shims/omp-kv-hydration";
@@ -45,6 +47,11 @@ import {
 	type AgentsResult,
 	type HostProviderEntry,
 	type HostTransport,
+	type OmpConfigSyncPayload,
+	type OmpModelOverrideCost,
+	type OmpModelOverrideEntry,
+	type OmpStatuslineConfigPayload,
+	type OmpStatuslinePreset,
 	type OmpVcsSnapshot,
 	type OpenRouterKeyInfoReply,
 	type PermissionDecision,
@@ -53,7 +60,11 @@ import {
 	type VcsGitResult,
 } from "./host-bridge";
 import { createInteractiveDriver, type InteractiveDriver } from "./interactive-driver";
-import { PastelStatuslineController } from "./pastel-statusline";
+import {
+	PastelStatuslineController,
+	type StatuslinePreset,
+	type StatuslineRuntimeConfig,
+} from "./pastel-statusline";
 import {
 	applyExternalChange,
 	flushVfsWrites,
@@ -91,7 +102,13 @@ import {
 import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
 import { setProjectDir } from "@oh-my-pi/pi-utils";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { reset as resetCapabilities } from "@oh-my-pi/pi-coding-agent/capability";
 import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import {
+	cfgEnabledModels,
+	cfgModelProviderOrder,
+	cfgModelRoles,
+} from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { LoadedCustomCommand } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
 import type {
@@ -110,14 +127,27 @@ import {
 	cfgStatusLinePreset,
 	cfgStatusLineRightSegments,
 	cfgSymbolPreset,
+	cfgThemeDark,
+	cfgThemeLight,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { statusLineHost } from "@oh-my-pi/pi-coding-agent/modes/status-line-host";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { cfgCompactionModelThresholds } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { guardStreamFn } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	cfgHideThinkingBlock,
+	cfgSessionMaxCost,
+	cfgSessionWarnCost,
+} from "@oh-my-pi/pi-coding-agent/session/settings";
 import { BUILTIN_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import {
+	cfgTaskAgentSoftRequestBudget,
+	cfgTaskDisabledAgents,
+} from "@oh-my-pi/pi-coding-agent/task/settings";
 import { ApprovalDialog } from "@oh-my-pi/pi-coding-agent/ui/overlays/panels/approval-dialog";
 import { singleNode } from "@oh-my-pi/pi-coding-agent/ui/extensions/render-output";
-import { setSymbolPreset, setTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
+import { setSymbolPreset, setTheme, setThemeSlot } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 
 const OMP_VERSION = "19.8.15";
 const DEFAULT_WASM_URL = "vibearbor-omp://local/pi_natives.wasm32-wasip1.wasm";
@@ -448,6 +478,94 @@ function extractAssistantThinking(message: any): string {
 		.join("");
 }
 
+function normalizeOptionalPositiveCost(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function normalizeOptionalPositiveLimit(value: unknown): number | null {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function isValidSymbolPreset(value: unknown): value is "unicode" | "nerd" | "ascii" {
+	return value === "unicode" || value === "nerd" || value === "ascii";
+}
+
+function isValidStatuslinePreset(value: unknown): value is StatuslinePreset {
+	return (
+		value === "pastelOpenRouter" ||
+		value === "compactIPadSplit" ||
+		value === "minimal" ||
+		value === "hidden"
+	);
+}
+
+function sanitizeStringArray(raw: unknown): string[] {
+	if (!Array.isArray(raw)) return [];
+	return raw.map(v => (typeof v === "string" ? v.trim() : "")).filter(Boolean);
+}
+
+function sanitizeStringRecord(raw: unknown): Record<string, string> {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+	const out: Record<string, string> = {};
+	for (const [k, v] of Object.entries(raw)) {
+		const key = k.trim();
+		const val = typeof v === "string" ? v.trim() : "";
+		if (key && val) out[key] = val;
+	}
+	return out;
+}
+
+function sanitizeSoftBudgetRecord(raw: unknown): Record<string, number> {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+	const out: Record<string, number> = {};
+	for (const [k, v] of Object.entries(raw)) {
+		const key = k.trim();
+		if (key && typeof v === "number" && Number.isSafeInteger(v) && v >= 0) {
+			out[key] = v;
+		}
+	}
+	return out;
+}
+
+function sanitizeCompactionModelThresholds(raw: unknown): Record<string, string | number> {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+	const out: Record<string, string | number> = {};
+	for (const [rawKey, rawVal] of Object.entries(raw)) {
+		const key = rawKey.trim();
+		if (!key || rawVal === null || rawVal === undefined) continue;
+		const star = key.indexOf("*");
+		if (star !== -1 && star !== key.length - 1) continue;
+		const slash = key.indexOf("/");
+		if (slash <= 0 || slash === key.length - 1) continue;
+
+		if (typeof rawVal === "number") {
+			if (Number.isSafeInteger(rawVal) && rawVal > 0) {
+				out[key] = rawVal;
+			}
+		} else if (typeof rawVal === "string") {
+			const trimmed = rawVal.trim();
+			if (!trimmed) continue;
+			if (/^\d+$/.test(trimmed)) {
+				const num = Number(trimmed);
+				if (Number.isSafeInteger(num) && num > 0) {
+					out[key] = num;
+				}
+			} else if (/^f\d+$/i.test(trimmed)) {
+				const num = Number(trimmed.slice(1));
+				if (Number.isSafeInteger(num) && num > 0) {
+					out[key] = trimmed;
+				}
+			} else if (/^\d+(?:\.\d+)?%$/.test(trimmed)) {
+				const pct = Number(trimmed.slice(0, -1));
+				if (Number.isFinite(pct) && pct > 0 && pct <= 100) {
+					out[key] = trimmed;
+				}
+			}
+		}
+	}
+	return out;
+}
+
 function setVfsProjectDir(dir: string): void {
 	const proc = (globalThis as any).process;
 	const origChdir = typeof proc?.chdir === "function" ? proc.chdir.bind(proc) : null;
@@ -655,6 +773,16 @@ export class OmpAgentRuntime {
 	#workspaceFiles: string[] = [];
 	#toolUiContext: ExtensionUIContext | null = null;
 	#pastelStatusline: PastelStatuslineController | null = null;
+	#statuslineConfig: StatuslineRuntimeConfig = {
+		enabled: true,
+		preset: "pastelOpenRouter",
+		openRouterWeeklyLimitUSD: null,
+		openRouterMonthlyLimitUSD: null,
+	};
+	#lastOmpConfig: OmpConfigSyncPayload | null = null;
+	#configSyncQueue: Promise<void> = Promise.resolve();
+	#discoveryGeneration = 0;
+	#disposed = false;
 	#inPermissionPrompt = false;
 	#tuiTransition: Promise<void> = Promise.resolve();
 
@@ -676,6 +804,16 @@ export class OmpAgentRuntime {
 			modelRegistryShim,
 			this.#adHocProviders,
 			() => this.#currentModel(),
+		);
+		this.#unsubs.push(
+			this.bridge.onRuntimeHydrate(payload => {
+				if (payload.ompConfig && typeof payload.ompConfig === "object") {
+					void this.applyOmpConfig(payload.ompConfig as OmpConfigSyncPayload);
+				}
+			}),
+			this.bridge.onOmpConfigSync(payload => {
+				void this.applyOmpConfig(payload);
+			}),
 		);
 	}
 
@@ -782,12 +920,13 @@ export class OmpAgentRuntime {
 			},
 		}));
 
-		const hostStreamFn = this.bridge.createHostStreamFn(() => this.#providerId);
-		setHostDefaultStreamFn(hostStreamFn as unknown as HostDefaultStreamFn);
+		const rawHostStreamFn = this.bridge.createHostStreamFn(() => this.#providerId);
+		const guardedHostStreamFn = guardStreamFn(rawHostStreamFn as any, () => this.session?.costGate);
+		setHostDefaultStreamFn(guardedHostStreamFn as unknown as HostDefaultStreamFn);
 
 		const initialModel = this.#currentModel();
 		this.agent = new Agent({
-			streamFn: hostStreamFn,
+			streamFn: guardedHostStreamFn as any,
 			initialState: {
 				model: initialModel,
 				tools,
@@ -810,7 +949,7 @@ export class OmpAgentRuntime {
 			interactivePrompts: true,
 			allowSessionModelFallback: true,
 			disableModelFallback: true,
-			sideStreamFn: hostStreamFn,
+			sideStreamFn: guardedHostStreamFn as any,
 		});
 
 		this.#unsubs.push(
@@ -885,7 +1024,287 @@ export class OmpAgentRuntime {
 
 		this.#statusLineReady = typeof statusLineHost?.getSettings === "function";
 		this.session = session;
+		if (this.#lastOmpConfig) {
+			await this.applyOmpConfig({ ...this.#lastOmpConfig, reloadDiscovery: false });
+		}
 		return session;
+	}
+
+	dispose(): void {
+		if (this.#disposed) return;
+		this.#disposed = true;
+		for (const unsub of this.#unsubs) {
+			try {
+				unsub();
+			} catch {
+				// Ignore teardown listener errors.
+			}
+		}
+		this.#unsubs.length = 0;
+		this.#pastelStatusline?.dispose();
+		this.#pastelStatusline = null;
+	}
+
+	async applyOmpConfig(config: OmpConfigSyncPayload): Promise<void> {
+		if (this.#disposed || !config || typeof config !== "object") return;
+
+		const merged: OmpConfigSyncPayload = { ...(this.#lastOmpConfig ?? {}) };
+		for (const [k, v] of Object.entries(config)) {
+			if (v !== undefined) {
+				(merged as Record<string, unknown>)[k] = v;
+			}
+		}
+		if (config.statusline && typeof config.statusline === "object") {
+			merged.statusline = {
+				...(this.#lastOmpConfig?.statusline ?? {}),
+				...config.statusline,
+			};
+		}
+		this.#lastOmpConfig = merged;
+
+		const modelConfig: ModelConfigInput = {};
+		if ("modelOverrides" in config && config.modelOverrides !== undefined) {
+			modelConfig.modelOverrides = config.modelOverrides;
+		}
+		if ("enabledModels" in config && config.enabledModels !== undefined) {
+			modelConfig.enabledModels = config.enabledModels;
+		}
+		if ("modelProviderOrder" in config && config.modelProviderOrder !== undefined) {
+			modelConfig.modelProviderOrder = config.modelProviderOrder;
+		}
+		if ("modelRoles" in config && config.modelRoles !== undefined) {
+			modelConfig.modelRoles = config.modelRoles;
+		}
+		if (Object.keys(modelConfig).length > 0) {
+			modelRegistryShim.applyModelConfig(modelConfig);
+		}
+
+		if (config.statusline && typeof config.statusline === "object") {
+			if (typeof config.statusline.enabled === "boolean") {
+				this.#statuslineConfig.enabled = config.statusline.enabled;
+			}
+			if (isValidStatuslinePreset(config.statusline.preset)) {
+				this.#statuslineConfig.preset = config.statusline.preset;
+			}
+			if ("openRouterWeeklyLimitUSD" in config.statusline) {
+				this.#statuslineConfig.openRouterWeeklyLimitUSD = normalizeOptionalPositiveLimit(
+					config.statusline.openRouterWeeklyLimitUSD,
+				);
+			}
+			if ("openRouterMonthlyLimitUSD" in config.statusline) {
+				this.#statuslineConfig.openRouterMonthlyLimitUSD = normalizeOptionalPositiveLimit(
+					config.statusline.openRouterMonthlyLimitUSD,
+				);
+			}
+			this.#pastelStatusline?.configure(this.#statuslineConfig);
+		}
+
+		const s = this.settings;
+		let darkThemeToApply: string | null = null;
+		let lightThemeToApply: string | null = null;
+		let symbolPresetToApply: "unicode" | "nerd" | "ascii" | null = null;
+
+		if (s) {
+			if ("modelRoles" in config && config.modelRoles !== undefined) {
+				cfgModelRoles.override(s, sanitizeStringRecord(config.modelRoles));
+			}
+			if ("enabledModels" in config && config.enabledModels !== undefined) {
+				cfgEnabledModels.override(s, sanitizeStringArray(config.enabledModels));
+			}
+			if ("modelProviderOrder" in config && config.modelProviderOrder !== undefined) {
+				cfgModelProviderOrder.override(s, sanitizeStringArray(config.modelProviderOrder));
+			}
+			if ("compactionModelThresholds" in config && config.compactionModelThresholds !== undefined) {
+				try {
+					cfgCompactionModelThresholds.override(
+						s,
+						sanitizeCompactionModelThresholds(config.compactionModelThresholds) as any,
+					);
+				} catch {
+					// Ignore invalid threshold formats gracefully.
+				}
+			}
+			if (typeof config.darkTheme === "string" && config.darkTheme.trim()) {
+				darkThemeToApply = config.darkTheme.trim();
+				cfgThemeDark.override(s, darkThemeToApply);
+			}
+			if (typeof config.lightTheme === "string" && config.lightTheme.trim()) {
+				lightThemeToApply = config.lightTheme.trim();
+				cfgThemeLight.override(s, lightThemeToApply);
+			}
+			if (isValidSymbolPreset(config.symbolPreset)) {
+				symbolPresetToApply = config.symbolPreset;
+				cfgSymbolPreset.override(s, symbolPresetToApply);
+			}
+			if (typeof config.hideThinkingBlock === "boolean") {
+				cfgHideThinkingBlock.override(s, config.hideThinkingBlock);
+				if (this.mode) {
+					this.mode.hideThinkingBlock = config.hideThinkingBlock;
+				}
+			}
+			if ("sessionWarnCost" in config) {
+				const warnCost = normalizeOptionalPositiveCost(config.sessionWarnCost);
+				if (warnCost !== undefined) {
+					cfgSessionWarnCost.override(s, warnCost);
+				} else {
+					cfgSessionWarnCost.clearOverride(s);
+					cfgSessionWarnCost.unset(s);
+				}
+			}
+			if ("sessionMaxCost" in config) {
+				const maxCost = normalizeOptionalPositiveCost(config.sessionMaxCost);
+				if (maxCost !== undefined) {
+					cfgSessionMaxCost.override(s, maxCost);
+				} else {
+					cfgSessionMaxCost.clearOverride(s);
+					cfgSessionMaxCost.unset(s);
+				}
+			}
+			if ("agentSoftRequestBudget" in config && config.agentSoftRequestBudget !== undefined) {
+				cfgTaskAgentSoftRequestBudget.override(s, sanitizeSoftBudgetRecord(config.agentSoftRequestBudget));
+			}
+			if ("disabledAgents" in config && config.disabledAgents !== undefined) {
+				cfgTaskDisabledAgents.override(s, sanitizeStringArray(config.disabledAgents));
+			}
+		}
+
+		// Re-sync the currently selected model onto session/agent so overridden fields (e.g. contextWindow) take effect immediately.
+		const selected =
+			modelRegistryShim.getSelectedModel() ??
+			(this.#providerId ? modelRegistryShim.findModel(this.#providerId, this.#modelId) : undefined);
+		if (selected) {
+			this.#providerId = selected.provider;
+			this.#modelId = selected.id;
+			this.agent?.setModel(selected as unknown as Model);
+		}
+
+		this.mode?.statusLine.refresh();
+		this.#pastelStatusline?.refresh(true);
+
+		const shouldReloadDiscovery = config.reloadDiscovery === true;
+		const discoveryGeneration = shouldReloadDiscovery ? ++this.#discoveryGeneration : 0;
+
+		if (!darkThemeToApply && !lightThemeToApply && !symbolPresetToApply && !(selected && this.session) && !shouldReloadDiscovery) {
+			return;
+		}
+
+		const runAsync = async () => {
+			if (this.#disposed) return;
+			if (darkThemeToApply) {
+				await setThemeSlot("dark", darkThemeToApply).catch(() => {});
+				if (this.#dark) {
+					await setTheme(darkThemeToApply).catch(() => {});
+				}
+			}
+			if (lightThemeToApply) {
+				await setThemeSlot("light", lightThemeToApply).catch(() => {});
+				if (!this.#dark) {
+					await setTheme(lightThemeToApply).catch(() => {});
+				}
+			}
+			if (symbolPresetToApply) {
+				await setSymbolPreset(symbolPresetToApply).catch(() => {});
+			}
+			if (selected && this.session) {
+				await this.session.setModel(selected as unknown as Model).catch(() => {});
+			}
+			if (shouldReloadDiscovery) {
+				await this.#reloadDiscovery(discoveryGeneration);
+			}
+		};
+
+		const queued = this.#configSyncQueue.then(runAsync, runAsync);
+		this.#configSyncQueue = queued.then(
+			() => undefined,
+			() => undefined,
+		);
+		await queued;
+	}
+
+	async #reloadDiscovery(generation: number): Promise<void> {
+		if (this.#disposed) return;
+		if (this.session) {
+			try {
+				await this.session.refreshSkillsAndCommands();
+				if (generation === this.#discoveryGeneration && !this.#disposed) {
+					this.skills = [...this.session.skills];
+				}
+			} catch {
+				// Preserve existing skills if refresh fails.
+			}
+			await this.mode
+				?.refreshSlashCommandState(this.#worktreeRoot, this.session.slashCommands)
+				.catch(() => {});
+			return;
+		}
+		try {
+			resetCapabilities();
+			const skillsRes = await loadSkills({
+				cwd: this.#worktreeRoot,
+				enableClaudeProject: true,
+				enablePiUser: true,
+				enablePiProject: true,
+				enableAgentsUser: true,
+				enableAgentsProject: true,
+			});
+			if (generation === this.#discoveryGeneration && !this.#disposed) {
+				this.skills = skillsRes.skills;
+			}
+		} catch {
+			// Preserve existing skills if discovery fails.
+		}
+	}
+
+	getEffectiveConfig() {
+		const s = this.settings;
+		const statuslineCfg = this.#pastelStatusline?.getConfig() ?? this.#statuslineConfig;
+		const selectedModel =
+			modelRegistryShim.getSelectedModel() ??
+			this.session?.model ??
+			this.agent?.state.model;
+
+		const rawWarnCost = s ? cfgSessionWarnCost.get(s) : this.#lastOmpConfig?.sessionWarnCost;
+		const rawMaxCost = s ? cfgSessionMaxCost.get(s) : this.#lastOmpConfig?.sessionMaxCost;
+		const fallbackDark =
+			typeof this.#lastOmpConfig?.darkTheme === "string" && this.#lastOmpConfig.darkTheme.trim()
+				? this.#lastOmpConfig.darkTheme.trim()
+				: "titanium";
+		const fallbackLight =
+			typeof this.#lastOmpConfig?.lightTheme === "string" && this.#lastOmpConfig.lightTheme.trim()
+				? this.#lastOmpConfig.lightTheme.trim()
+				: "light";
+
+		return {
+			statuslinePreset: statuslineCfg.preset,
+			statuslineEnabled: statuslineCfg.enabled,
+			openRouterWeeklyLimitUSD: statuslineCfg.openRouterWeeklyLimitUSD ?? null,
+			openRouterMonthlyLimitUSD: statuslineCfg.openRouterMonthlyLimitUSD ?? null,
+			hideThinkingBlock: s
+				? cfgHideThinkingBlock.get(s)
+				: Boolean(this.#lastOmpConfig?.hideThinkingBlock ?? false),
+			symbolPreset: s
+				? cfgSymbolPreset.get(s)
+				: (isValidSymbolPreset(this.#lastOmpConfig?.symbolPreset) ? this.#lastOmpConfig.symbolPreset : "nerd"),
+			darkTheme: s ? cfgThemeDark.get(s) : fallbackDark,
+			lightTheme: s ? cfgThemeLight.get(s) : fallbackLight,
+			warnCost: normalizeOptionalPositiveCost(rawWarnCost) ?? null,
+			maxCost: normalizeOptionalPositiveCost(rawMaxCost) ?? null,
+			modelRoles: s ? { ...cfgModelRoles.get(s) } : modelRegistryShim.getModelRoles(),
+			enabledModels: s ? [...cfgEnabledModels.get(s)] : modelRegistryShim.getEnabledModels(),
+			modelProviderOrder: s ? [...cfgModelProviderOrder.get(s)] : modelRegistryShim.getModelProviderOrder(),
+			compactionModelThresholds: s
+				? { ...cfgCompactionModelThresholds.get(s) }
+				: sanitizeCompactionModelThresholds(this.#lastOmpConfig?.compactionModelThresholds),
+			agentSoftRequestBudget: s
+				? { ...cfgTaskAgentSoftRequestBudget.get(s) }
+				: sanitizeSoftBudgetRecord(this.#lastOmpConfig?.agentSoftRequestBudget),
+			disabledAgents: s
+				? [...cfgTaskDisabledAgents.get(s)]
+				: sanitizeStringArray(this.#lastOmpConfig?.disabledAgents),
+			selectedModelContextWindow: selectedModel?.contextWindow ?? null,
+			skillCount: this.skills.length,
+			statuslineLines: this.#pastelStatusline?.getLastRenderedLines() ?? [],
+		};
 	}
 
 	#buildCustomCommands(): LoadedCustomCommand[] {
@@ -998,6 +1417,12 @@ export class OmpAgentRuntime {
 			await session.prompt(text);
 			if (!turnError && this.agent?.state.error) {
 				turnError = this.agent.state.error;
+			}
+			if (!turnError && !turnText) {
+				const refusal = session.costGate.check();
+				if (refusal) {
+					turnError = refusal.message;
+				}
 			}
 		} catch (err) {
 			turnError = err instanceof Error ? err.message : String(err);
@@ -1198,6 +1623,7 @@ export class OmpAgentRuntime {
 				columns: this.#columns,
 			});
 			this.#pastelStatusline = statusline;
+			statusline.configure(this.#statuslineConfig);
 			this.#tuiRunning = true;
 			statusline.start();
 			this.bridge.post({ type: "workspace.listFiles", worktreeRoot: this.#worktreeRoot });
@@ -1884,6 +2310,8 @@ function attachGlobalRuntime(): void {
 		modelRegistryShim,
 		getProviders: () => modelRegistryShim.getProviders(),
 		selectModel: (providerId: string, modelId: string) => modelRegistryShim.selectModel(providerId, modelId),
+		getEffectiveConfig: () => runtime.getEffectiveConfig(),
+		applyOmpConfig: (config: OmpConfigSyncPayload) => runtime.applyOmpConfig(config),
 		getVcsSnapshot,
 		refreshVcsSnapshot,
 		agentsList: (params?: Record<string, unknown>) => runtime.bridge.agentsList(params),
@@ -1977,11 +2405,20 @@ export {
 	type HostDefaultStreamFn,
 	type HostProviderEntry,
 	type HostTransport,
+	type ModelConfigInput,
+	type NormalizedModelOverride,
+	type OmpConfigSyncPayload,
+	type OmpModelOverrideCost,
+	type OmpModelOverrideEntry,
+	type OmpStatuslineConfigPayload,
+	type OmpStatuslinePreset,
 	type OmpVcsSnapshot,
 	type OpenRouterKeyInfoReply,
 	type PermissionDecision,
 	type ProvidersSyncPayload,
 	type SanitizedHostProvider,
+	type StatuslinePreset,
+	type StatuslineRuntimeConfig,
 	type StreamUsageEvent,
 	type VcsGitResult,
 	type VfsErrorEvent,

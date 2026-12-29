@@ -129,6 +129,52 @@ export interface ProvidersSyncPayload {
 	selectedModelId?: string | null;
 }
 
+export interface OmpModelOverrideCost {
+	input?: number;
+	output?: number;
+	cacheRead?: number;
+	cacheWrite?: number;
+}
+
+export interface OmpModelOverrideEntry {
+	contextWindow?: number;
+	maxTokens?: number;
+	reasoning?: boolean;
+	cost?: OmpModelOverrideCost;
+	inputCostPerMillion?: number;
+	outputCostPerMillion?: number;
+	cacheReadCostPerMillion?: number;
+	cacheWriteCostPerMillion?: number;
+	compactionThreshold?: string | number | null;
+}
+
+export type OmpStatuslinePreset = "pastelOpenRouter" | "compactIPadSplit" | "minimal" | "hidden";
+
+export interface OmpStatuslineConfigPayload {
+	enabled?: boolean;
+	preset?: OmpStatuslinePreset;
+	openRouterWeeklyLimitUSD?: number | null;
+	openRouterMonthlyLimitUSD?: number | null;
+}
+
+export interface OmpConfigSyncPayload {
+	modelRoles?: Record<string, string>;
+	enabledModels?: string[];
+	modelProviderOrder?: string[];
+	modelOverrides?: Record<string, Record<string, OmpModelOverrideEntry>>;
+	compactionModelThresholds?: Record<string, string | number | null>;
+	darkTheme?: string;
+	lightTheme?: string;
+	symbolPreset?: string;
+	hideThinkingBlock?: boolean;
+	sessionWarnCost?: number | null;
+	sessionMaxCost?: number | null;
+	agentSoftRequestBudget?: Record<string, number>;
+	disabledAgents?: string[];
+	statusline?: OmpStatuslineConfigPayload;
+	reloadDiscovery?: boolean;
+}
+
 export interface AgentsResult {
 	requestId: string;
 	ok: boolean;
@@ -246,6 +292,7 @@ export class HostBridge {
 	#providersSyncListeners = new Set<(payload: ProvidersSyncPayload) => void>();
 	#agentsChangedListeners = new Set<(snapshot: unknown) => void>();
 	#hydrateListeners = new Set<(payload: Record<string, unknown>) => void>();
+	#ompConfigSyncListeners = new Set<(payload: OmpConfigSyncPayload) => void>();
 	#seq = 0;
 
 	constructor(transport?: HostTransport) {
@@ -589,6 +636,13 @@ export class HostBridge {
 			return;
 		}
 
+		if (type === "omp.configSync") {
+			const { type: _type, ...rest } = payload;
+			const configPayload = rest as unknown as OmpConfigSyncPayload;
+			for (const listener of this.#ompConfigSyncListeners) listener(configPayload);
+			return;
+		}
+
 		if (type === "runtime.hydrate") {
 			for (const listener of this.#hydrateListeners) listener(payload);
 		}
@@ -850,6 +904,11 @@ export class HostBridge {
 	onRuntimeHydrate(listener: (payload: Record<string, unknown>) => void): () => void {
 		this.#hydrateListeners.add(listener);
 		return () => { this.#hydrateListeners.delete(listener); };
+	}
+
+	onOmpConfigSync(listener: (payload: OmpConfigSyncPayload) => void): () => void {
+		this.#ompConfigSyncListeners.add(listener);
+		return () => { this.#ompConfigSyncListeners.delete(listener); };
 	}
 }
 

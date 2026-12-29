@@ -53,6 +53,15 @@ type LimitState =
 	  }
 	| { status: "error"; message: string };
 
+export type StatuslinePreset = "pastelOpenRouter" | "compactIPadSplit" | "minimal" | "hidden";
+
+export interface StatuslineRuntimeConfig {
+	enabled: boolean;
+	preset: StatuslinePreset;
+	openRouterWeeklyLimitUSD?: number | null;
+	openRouterMonthlyLimitUSD?: number | null;
+}
+
 type StreamUsageAccumulator = {
 	input: number;
 	output: number;
@@ -160,10 +169,14 @@ export function fmtTokens(value: number): string {
 	return String(Math.round(value));
 }
 
+function finiteNonNegative(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
 /** `0`, `0.18`, `2.14`, `100` — two decimals, no trailing zeroes. */
 export function fmtAmount(value: number): string {
 	if (!Number.isFinite(value)) return "0";
-	return value.toFixed(2).replace(/\.?0+$/, "") || "0";
+	return Math.max(0, value).toFixed(2).replace(/\.?0+$/, "") || "0";
 }
 
 export function fmtUsd(value: number): string {
@@ -283,18 +296,25 @@ function parseIsoTimestamp(value: unknown): string | null {
 
 function parseGuardrailEntry(budget: Record<string, unknown>): GuardrailBudget | undefined {
 	const isKeyLimitOnly = budget.scope === "key_limit" && !budget.guardrail_id && !budget.budget_id;
-	if (isKeyLimitOnly || typeof budget.limit_usd !== "number") return undefined;
+	if (
+		isKeyLimitOnly ||
+		typeof budget.limit_usd !== "number" ||
+		!Number.isFinite(budget.limit_usd) ||
+		budget.limit_usd <= 0
+	) {
+		return undefined;
+	}
 
 	const limit = budget.limit_usd;
-	const spent =
-		typeof budget.spend_usd === "number"
-			? budget.spend_usd
-			: typeof budget.remaining_usd === "number"
-				? Math.max(0, limit - budget.remaining_usd)
-				: 0;
+	let spent = 0;
+	if (typeof budget.spend_usd === "number" && Number.isFinite(budget.spend_usd)) {
+		spent = Math.max(0, budget.spend_usd);
+	} else if (typeof budget.remaining_usd === "number" && Number.isFinite(budget.remaining_usd)) {
+		spent = Math.max(0, limit - budget.remaining_usd);
+	}
 	const period = normalizeResetInterval(budget.reset_interval) ?? "total";
 	const resetsAt = parseIsoTimestamp(budget.resets_at);
-	return { period, limit, spent: Math.max(0, spent), resetsAt };
+	return { period, limit, spent, resetsAt };
 }
 
 function parseGuardrails(budgets: Record<string, unknown>[]): GuardrailBudget[] {
@@ -313,12 +333,22 @@ function resolveKeySpend(
 	limit: number | null,
 	period: string | null,
 ): number {
-	if (typeof keyBudget?.spend_usd === "number") return Math.max(0, keyBudget.spend_usd);
-	if (period === "daily" && typeof data.usage_daily === "number") return Math.max(0, data.usage_daily);
-	if (period === "weekly" && typeof data.usage_weekly === "number") return Math.max(0, data.usage_weekly);
-	if (period === "monthly" && typeof data.usage_monthly === "number") return Math.max(0, data.usage_monthly);
-	if (typeof data.usage === "number") return Math.max(0, data.usage);
-	if (limit !== null && typeof data.limit_remaining === "number") {
+	if (typeof keyBudget?.spend_usd === "number" && Number.isFinite(keyBudget.spend_usd)) {
+		return Math.max(0, keyBudget.spend_usd);
+	}
+	if (period === "daily" && typeof data.usage_daily === "number" && Number.isFinite(data.usage_daily)) {
+		return Math.max(0, data.usage_daily);
+	}
+	if (period === "weekly" && typeof data.usage_weekly === "number" && Number.isFinite(data.usage_weekly)) {
+		return Math.max(0, data.usage_weekly);
+	}
+	if (period === "monthly" && typeof data.usage_monthly === "number" && Number.isFinite(data.usage_monthly)) {
+		return Math.max(0, data.usage_monthly);
+	}
+	if (typeof data.usage === "number" && Number.isFinite(data.usage)) {
+		return Math.max(0, data.usage);
+	}
+	if (limit !== null && typeof data.limit_remaining === "number" && Number.isFinite(data.limit_remaining)) {
 		return Math.max(0, limit - data.limit_remaining);
 	}
 	return 0;
@@ -329,13 +359,19 @@ function parseKeyResponse(payload: unknown): LimitState {
 	const data = asRecord(root.data) ?? root;
 	const budgets = extractBudgets(data);
 	const keyBudget = budgets.find(
-		budget => budget.scope === "key_limit" && typeof budget.limit_usd === "number",
+		budget =>
+			budget.scope === "key_limit" &&
+			typeof budget.limit_usd === "number" &&
+			Number.isFinite(budget.limit_usd) &&
+			budget.limit_usd > 0,
 	);
 
 	const limit =
-		typeof data.limit === "number"
+		typeof data.limit === "number" && Number.isFinite(data.limit) && data.limit > 0
 			? data.limit
-			: typeof keyBudget?.limit_usd === "number"
+			: typeof keyBudget?.limit_usd === "number" &&
+					Number.isFinite(keyBudget.limit_usd) &&
+					keyBudget.limit_usd > 0
 				? keyBudget.limit_usd
 				: null;
 	const period =
@@ -344,15 +380,15 @@ function parseKeyResponse(payload: unknown): LimitState {
 		parseIsoTimestamp(keyBudget?.resets_at) ??
 		parseIsoTimestamp(data.limit_resets_at) ??
 		parseIsoTimestamp(data.resets_at);
-	const spent = resolveKeySpend(data, keyBudget, limit, period);
+	const spent = finiteNonNegative(resolveKeySpend(data, keyBudget, limit, period));
 	const guardrails = parseGuardrails(budgets);
 
 	return { status: "ready", limit, spent, period, resetsAt, guardrails };
 }
 
 function budgetPercent(spent: number, limit: number | null): number {
-	if (limit === null || limit <= 0) return 0;
-	return Math.max(0, Math.min(100, (spent / limit) * 100));
+	if (limit === null || !Number.isFinite(limit) || limit <= 0) return 0;
+	return Math.max(0, Math.min(100, (finiteNonNegative(spent) / limit) * 100));
 }
 
 function resetSpans(resetsAt: string | null): Span[] {
@@ -460,6 +496,76 @@ function buildLimitLines(limitState: LimitState, width: number): string[] {
 	return [keyLimitLine, ...buildStackedGuardrailLines(guardrails, width)];
 }
 
+function sanitizeStatuslineLine(line: string): string {
+	return line
+		.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "")
+		.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
+}
+
+function positiveFiniteLimit(value: unknown): number | null {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function isValidStatuslinePreset(value: unknown): value is StatuslinePreset {
+	return (
+		value === "pastelOpenRouter" ||
+		value === "compactIPadSplit" ||
+		value === "minimal" ||
+		value === "hidden"
+	);
+}
+
+function mergeOpenRouterLimitOverrides(
+	limitState: LimitState,
+	config: StatuslineRuntimeConfig,
+	sessionCostFallback: number,
+): LimitState {
+	const weeklyOverride = positiveFiniteLimit(config.openRouterWeeklyLimitUSD);
+	const monthlyOverride = positiveFiniteLimit(config.openRouterMonthlyLimitUSD);
+	if (weeklyOverride === null && monthlyOverride === null) {
+		return limitState;
+	}
+
+	const fallbackSpent = Math.max(0, Number.isFinite(sessionCostFallback) ? sessionCostFallback : 0);
+	const guardrails: GuardrailBudget[] =
+		limitState.status === "ready" ? limitState.guardrails.map(g => ({ ...g })) : [];
+
+	const applyPeriodOverride = (period: "weekly" | "monthly", limit: number | null) => {
+		if (limit === null) return;
+		const existing = guardrails.find(g => g.period === period);
+		if (existing) {
+			existing.limit = limit;
+		} else {
+			guardrails.push({
+				period,
+				limit,
+				spent: fallbackSpent,
+				resetsAt: null,
+			});
+		}
+	};
+
+	applyPeriodOverride("weekly", weeklyOverride);
+	applyPeriodOverride("monthly", monthlyOverride);
+	guardrails.sort((a, b) => periodRank(a.period) - periodRank(b.period) || a.limit - b.limit);
+
+	if (limitState.status === "ready") {
+		return {
+			...limitState,
+			guardrails,
+		};
+	}
+
+	return {
+		status: "ready",
+		limit: null,
+		spent: fallbackSpent,
+		period: null,
+		resetsAt: null,
+		guardrails,
+	};
+}
+
 function hasOpenRouterKey(): boolean {
 	return modelRegistryShim
 		.getProviders()
@@ -490,6 +596,13 @@ export class PastelStatuslineController {
 	#timer: ReturnType<typeof setInterval> | undefined;
 	#disposed = false;
 	#lastOutput = "";
+	#lastRenderedLines: string[] = [];
+	#config: StatuslineRuntimeConfig = {
+		enabled: true,
+		preset: "pastelOpenRouter",
+		openRouterWeeklyLimitUSD: null,
+		openRouterMonthlyLimitUSD: null,
+	};
 	#lastLimitFetch = 0;
 	#limitState: LimitState = { status: "loading" };
 	#limitInFlight: Promise<void> | undefined;
@@ -509,6 +622,31 @@ export class PastelStatuslineController {
 	constructor(options: PastelStatuslineOptions) {
 		this.#opts = options;
 		this.#columns = Math.max(24, Math.floor(options.columns || 100));
+	}
+
+	configure(config: Partial<StatuslineRuntimeConfig>): void {
+		if (!config || typeof config !== "object") return;
+		if (typeof config.enabled === "boolean") {
+			this.#config.enabled = config.enabled;
+		}
+		if (isValidStatuslinePreset(config.preset)) {
+			this.#config.preset = config.preset;
+		}
+		if ("openRouterWeeklyLimitUSD" in config) {
+			this.#config.openRouterWeeklyLimitUSD = positiveFiniteLimit(config.openRouterWeeklyLimitUSD);
+		}
+		if ("openRouterMonthlyLimitUSD" in config) {
+			this.#config.openRouterMonthlyLimitUSD = positiveFiniteLimit(config.openRouterMonthlyLimitUSD);
+		}
+		this.refresh(true);
+	}
+
+	getConfig(): StatuslineRuntimeConfig {
+		return { ...this.#config };
+	}
+
+	getLastRenderedLines(): string[] {
+		return [...this.#lastRenderedLines];
 	}
 
 	start(): void {
@@ -564,11 +702,11 @@ export class PastelStatuslineController {
 	recordStreamUsage(ev: StreamUsageEvent): void {
 		if (this.#disposed) return;
 		const u = ev.usage;
-		this.#streamUsage.input += Math.max(0, u.input ?? 0);
-		this.#streamUsage.output += Math.max(0, u.output ?? 0);
-		this.#streamUsage.cacheRead += Math.max(0, u.cacheRead ?? 0);
-		this.#streamUsage.cacheWrite += Math.max(0, u.cacheWrite ?? 0);
-		this.#streamUsage.cost += Math.max(0, u.cost?.total ?? 0);
+		this.#streamUsage.input += finiteNonNegative(u?.input);
+		this.#streamUsage.output += finiteNonNegative(u?.output);
+		this.#streamUsage.cacheRead += finiteNonNegative(u?.cacheRead);
+		this.#streamUsage.cacheWrite += finiteNonNegative(u?.cacheWrite);
+		this.#streamUsage.cost += finiteNonNegative(u?.cost?.total);
 		this.refresh();
 	}
 
@@ -600,6 +738,7 @@ export class PastelStatuslineController {
 		this.#agentsInFlight = undefined;
 		this.#limitInFlight = undefined;
 		this.#lastOutput = "";
+		this.#lastRenderedLines = [];
 		try {
 			this.#opts.setWidget(WIDGET_KEY, undefined, { placement: "belowEditor" });
 		} catch {
@@ -654,22 +793,136 @@ export class PastelStatuslineController {
 		return localRunning + this.#remoteSubagentCount;
 	}
 
+	#branchBadge(snap: OmpVcsSnapshot | null, maxLen: number): { text: string; color: number } | null {
+		if (!snap) return null;
+		const detached = !snap.branch || snap.branch === "(detached)" || snap.branch === "HEAD";
+		const color = detached ? P.rose : P.blue;
+		const raw = detached ? `@${snap.headShortSha || "HEAD"}` : snap.branch!;
+		return { text: truncateText(raw, Math.max(8, maxLen)), color };
+	}
+
+	#collectMetrics() {
+		const model = this.#opts.getModel();
+		const vcsSnapshot = readVcsSnapshotForRoot(this.#opts.getWorktreeRoot());
+		const modelNameRaw = model?.name || model?.id || "no model";
+		const thinking = this.#thinkingLevel(model);
+
+		const usage = this.#opts.getSessionManager()?.getUsageStatistics?.() ?? {};
+		const smInput = finiteNonNegative(usage.input) + finiteNonNegative(usage.orchestrationInput);
+		const smOutput = finiteNonNegative(usage.output) + finiteNonNegative(usage.orchestrationOutput);
+		const smCache =
+			finiteNonNegative(usage.cacheRead) +
+			finiteNonNegative(usage.cacheWrite) +
+			finiteNonNegative(usage.orchestrationCacheRead);
+		const smCost = finiteNonNegative(usage.cost) + finiteNonNegative(usage.subagentCost);
+
+		const input = Math.max(smInput, finiteNonNegative(this.#streamUsage.input));
+		const output = Math.max(smOutput, finiteNonNegative(this.#streamUsage.output));
+		const cache = Math.max(
+			smCache,
+			finiteNonNegative(this.#streamUsage.cacheRead) + finiteNonNegative(this.#streamUsage.cacheWrite),
+		);
+		const totalTokens = input + output + cache;
+		const cost = Math.max(smCost, finiteNonNegative(this.#streamUsage.cost));
+
+		const contextUsage = this.#opts.getSession()?.getContextUsage?.();
+		const contextTokens = finiteNonNegative(contextUsage?.tokens);
+		const contextWindow = finiteNonNegative(contextUsage?.contextWindow ?? model?.contextWindow);
+		const rawPercent = contextUsage?.percent;
+		const contextPercent =
+			typeof rawPercent === "number" && Number.isFinite(rawPercent)
+				? Math.max(0, Math.min(100, rawPercent))
+				: contextWindow > 0
+					? Math.max(0, Math.min(100, (contextTokens / contextWindow) * 100))
+					: 0;
+
+		return {
+			model,
+			modelNameRaw,
+			thinking,
+			vcsSnapshot,
+			input,
+			output,
+			cache,
+			totalTokens,
+			cost,
+			contextTokens,
+			contextWindow,
+			contextPercent,
+		};
+	}
+
+	#buildMinimalLines(width: number): string[] {
+		const sep: Span = [" │ ", P.gray];
+		const m = this.#collectMetrics();
+		const branch = this.#branchBadge(m.vcsSnapshot, Math.max(10, Math.floor(width / 4)));
+		const modelName = truncateText(m.modelNameRaw, Math.max(8, Math.min(28, width - 36)));
+		const spans: Span[] = [];
+		if (branch) {
+			spans.push(["⎇ ", branch.color], [branch.text, branch.color], sep);
+		}
+		spans.push(
+			["● ", P.pink],
+			[modelName, P.lavender],
+			sep,
+			["ctx ", P.gray],
+			[`${m.contextPercent.toFixed(1)}%`, P.yellow],
+			sep,
+			[fmtUsd(m.cost), P.pink],
+		);
+		return [paint(clipSpans(spans, width))];
+	}
+
+	#buildCompactIPadSplitLines(width: number): string[] {
+		const sep: Span = [" │ ", P.gray];
+		const m = this.#collectMetrics();
+		const branch = this.#branchBadge(m.vcsSnapshot, Math.max(10, Math.floor(width / 3)));
+		const modelName = truncateText(m.modelNameRaw, Math.max(8, Math.min(28, width - 28)));
+
+		const line1: Span[] = [];
+		if (branch) {
+			line1.push(["⎇ ", branch.color], [branch.text, branch.color], sep);
+		}
+		line1.push(["● ", P.pink], [modelName, P.lavender]);
+		if (m.thinking) {
+			line1.push([" ", undefined], [`[${m.thinking}]`, P.peach]);
+		}
+
+		const line2: Span[] = [
+			["ctx ", P.gray],
+			...barSpans(m.contextPercent, BAR_WIDTH, contextBarColor(m.contextPercent)),
+			[" ", undefined],
+			[`${m.contextPercent.toFixed(1)}%`, P.yellow],
+			sep,
+			[fmtUsd(m.cost), P.pink],
+		];
+
+		return [paint(clipSpans(line1, width)), paint(clipSpans(line2, width))];
+	}
+
 	#buildLines(width: number): string[] {
+		if (!this.#config.enabled || this.#config.preset === "hidden") {
+			return [];
+		}
+		if (this.#config.preset === "minimal") {
+			return this.#buildMinimalLines(width);
+		}
+		if (this.#config.preset === "compactIPadSplit") {
+			return this.#buildCompactIPadSplitLines(width);
+		}
+
 		const lines: string[] = [];
 		const sep: Span = [" │ ", P.gray];
-		const model = this.#opts.getModel();
+		const m = this.#collectMetrics();
 
 		// Line 1: dedicated Git status line (when inside a git repository).
-		const vcsSnapshot = readVcsSnapshotForRoot(this.#opts.getWorktreeRoot());
-		const gitLine = buildGitLine(vcsSnapshot, width);
+		const gitLine = buildGitLine(m.vcsSnapshot, width);
 		if (gitLine) lines.push(gitLine);
 
 		// Line 2: model, thinking level, mode, sub-agents.
-		const modelNameRaw = model?.name || model?.id || "no model";
-		const modelName = truncateText(modelNameRaw, Math.max(8, Math.min(34, width - 38)));
+		const modelName = truncateText(m.modelNameRaw, Math.max(8, Math.min(34, width - 38)));
 		const modelLine: Span[] = [["● ", P.pink], [modelName, P.lavender]];
-		const thinking = this.#thinkingLevel(model);
-		if (thinking) modelLine.push([" ", undefined], [`[${thinking}]`, P.peach]);
+		if (m.thinking) modelLine.push([" ", undefined], [`[${m.thinking}]`, P.peach]);
 		modelLine.push(
 			sep,
 			["mode ", P.gray],
@@ -681,50 +934,28 @@ export class PastelStatuslineController {
 		lines.push(paint(clipSpans(modelLine, width)));
 
 		// Line 3: context, tokens, session cost.
-		const usage = this.#opts.getSessionManager()?.getUsageStatistics?.() ?? {};
-		const smInput = (usage.input ?? 0) + (usage.orchestrationInput ?? 0);
-		const smOutput = (usage.output ?? 0) + (usage.orchestrationOutput ?? 0);
-		const smCache = (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0) + (usage.orchestrationCacheRead ?? 0);
-		const smCost = (usage.cost ?? 0) + (usage.subagentCost ?? 0);
-
-		const input = Math.max(smInput, this.#streamUsage.input);
-		const output = Math.max(smOutput, this.#streamUsage.output);
-		const cache = Math.max(smCache, this.#streamUsage.cacheRead + this.#streamUsage.cacheWrite);
-		const totalTokens = input + output + cache;
-		const cost = Math.max(0, Math.max(smCost, this.#streamUsage.cost));
-
-		const contextUsage = this.#opts.getSession()?.getContextUsage?.();
-		const contextTokens = contextUsage?.tokens ?? 0;
-		const contextWindow = contextUsage?.contextWindow ?? model?.contextWindow ?? 0;
-		const contextPercent =
-			typeof contextUsage?.percent === "number"
-				? contextUsage.percent
-				: contextWindow > 0
-					? (contextTokens / contextWindow) * 100
-					: 0;
-
 		const contextHead: Span[] = [
 			["context ", P.gray],
-			...barSpans(contextPercent, BAR_WIDTH, contextBarColor(contextPercent)),
+			...barSpans(m.contextPercent, BAR_WIDTH, contextBarColor(m.contextPercent)),
 			[" ", undefined],
-			[`${contextPercent.toFixed(1)}%`, P.yellow],
+			[`${m.contextPercent.toFixed(1)}%`, P.yellow],
 			[" ", undefined],
-			[`(${fmtTokens(contextTokens)}/${fmtTokens(contextWindow)})`, P.powder],
+			[`(${fmtTokens(m.contextTokens)}/${fmtTokens(m.contextWindow)})`, P.powder],
 		];
 		const tokensFull: Span[] = [
 			[" · tokens ", P.gray],
-			[fmtTokens(totalTokens), P.peach],
+			[fmtTokens(m.totalTokens), P.peach],
 			[" (", P.gray],
 			["in ", P.gray],
-			[fmtTokens(input), P.powder],
+			[fmtTokens(m.input), P.powder],
 			[" out ", P.gray],
-			[fmtTokens(output), P.mint],
+			[fmtTokens(m.output), P.mint],
 			[" cache ", P.gray],
-			[fmtTokens(cache), P.lavender],
+			[fmtTokens(m.cache), P.lavender],
 			[")", P.gray],
 		];
-		const tokensMedium: Span[] = [[" · tokens ", P.gray], [fmtTokens(totalTokens), P.peach]];
-		const costSpan: Span[] = [sep, [fmtUsd(cost), P.pink]];
+		const tokensMedium: Span[] = [[" · tokens ", P.gray], [fmtTokens(m.totalTokens), P.peach]];
+		const costSpan: Span[] = [sep, [fmtUsd(m.cost), P.pink]];
 
 		let line3: Span[] = [...contextHead, ...tokensFull, ...costSpan];
 		if (spanWidth(line3) > width) line3 = [...contextHead, ...tokensMedium, ...costSpan];
@@ -732,9 +963,9 @@ export class PastelStatuslineController {
 		if (spanWidth(line3) > width) {
 			line3 = [
 				["ctx ", P.gray],
-				...barSpans(contextPercent, BAR_WIDTH, contextBarColor(contextPercent)),
+				...barSpans(m.contextPercent, BAR_WIDTH, contextBarColor(m.contextPercent)),
 				[" ", undefined],
-				[`${contextPercent.toFixed(1)}%`, P.yellow],
+				[`${m.contextPercent.toFixed(1)}%`, P.yellow],
 				...costSpan,
 			];
 		}
@@ -742,7 +973,8 @@ export class PastelStatuslineController {
 
 		// Line 4+: OpenRouter key limit & global guardrails (only when OpenRouter has a key).
 		if (hasOpenRouterKey()) {
-			lines.push(...buildLimitLines(this.#limitState, width));
+			const effectiveLimitState = mergeOpenRouterLimitOverrides(this.#limitState, this.#config, m.cost);
+			lines.push(...buildLimitLines(effectiveLimitState, width));
 		}
 
 		return lines;
@@ -750,14 +982,16 @@ export class PastelStatuslineController {
 
 	#render(force = false): void {
 		if (this.#disposed) return;
+		const isHidden = !this.#config.enabled || this.#config.preset === "hidden";
 		const width = Math.max(24, this.#columns - 4);
-		const lines = this.#buildLines(width);
+		const lines = isHidden ? [] : this.#buildLines(width);
 		const output = lines.join("\n");
 		const changed = output !== this.#lastOutput;
 		if (!force && !changed) return;
 		this.#lastOutput = output;
+		this.#lastRenderedLines = lines.map(sanitizeStatuslineLine);
 		try {
-			this.#opts.setWidget(WIDGET_KEY, lines, { placement: "belowEditor" });
+			this.#opts.setWidget(WIDGET_KEY, isHidden ? undefined : lines, { placement: "belowEditor" });
 			if (changed) {
 				this.#opts.onChanged();
 			}

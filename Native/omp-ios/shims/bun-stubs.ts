@@ -188,12 +188,14 @@ const noopMeter = {
 };
 export const trace = {
 	getTracer: () => noopTracer,
+	getTracerProvider: () => ({ getTracer: () => noopTracer }),
 	getActiveSpan: () => undefined,
 	setSpan: (_ctx: unknown) => ({}),
 	setGlobalTracerProvider: () => {},
 };
 export const metrics = {
 	getMeter: () => noopMeter,
+	getMeterProvider: () => ({ getMeter: () => noopMeter }),
 	setGlobalMeterProvider: () => {},
 };
 export const context = { active: () => ({}), with: (_ctx: unknown, fn: () => unknown) => fn() };

@@ -6,6 +6,7 @@ import {
 	type HostBridge,
 	type HostDiscoveredModel,
 	type HostProviderEntry,
+	type OmpModelOverrideEntry,
 	type ProvidersSyncPayload,
 } from "../src/host-bridge";
 
@@ -28,6 +29,25 @@ export interface SanitizedHostProvider {
 	apiKeySentinel: typeof NATIVE_KEYCHAIN_SENTINEL | null;
 }
 
+export interface NormalizedModelOverride {
+	contextWindow?: number;
+	maxTokens?: number;
+	reasoning?: boolean;
+	cost?: {
+		input?: number;
+		output?: number;
+		cacheRead?: number;
+		cacheWrite?: number;
+	};
+}
+
+export interface ModelConfigInput {
+	modelOverrides?: Record<string, Record<string, OmpModelOverrideEntry>>;
+	enabledModels?: string[];
+	modelProviderOrder?: string[];
+	modelRoles?: Record<string, string>;
+}
+
 function positiveFiniteInt(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) && Number.isInteger(value) && value > 0
 		? value
@@ -36,6 +56,182 @@ function positiveFiniteInt(value: unknown): number | undefined {
 
 function nonNegativeFiniteNumber(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function matchGlob(pattern: string, target: string, caseInsensitive = false): boolean {
+	const p = caseInsensitive ? pattern.toLowerCase() : pattern;
+	const t = caseInsensitive ? target.toLowerCase() : target;
+	let pi = 0;
+	let ti = 0;
+	let starIdx = -1;
+	let matchIdx = 0;
+
+	while (ti < t.length) {
+		if (pi < p.length && p[pi] === t[ti]) {
+			pi += 1;
+			ti += 1;
+		} else if (pi < p.length && p[pi] === "*") {
+			starIdx = pi;
+			matchIdx = ti;
+			pi += 1;
+		} else if (starIdx !== -1) {
+			pi = starIdx + 1;
+			matchIdx += 1;
+			ti = matchIdx;
+		} else {
+			return false;
+		}
+	}
+
+	while (pi < p.length && p[pi] === "*") {
+		pi += 1;
+	}
+	return pi === p.length;
+}
+
+function normalizeModelOverrideEntry(raw: unknown): NormalizedModelOverride | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const obj = raw as Record<string, unknown>;
+	const contextWindow = positiveFiniteInt(obj.contextWindow);
+	const maxTokens = positiveFiniteInt(obj.maxTokens);
+	const reasoning = typeof obj.reasoning === "boolean" ? obj.reasoning : undefined;
+
+	const rawCost =
+		obj.cost && typeof obj.cost === "object" && !Array.isArray(obj.cost)
+			? (obj.cost as Record<string, unknown>)
+			: undefined;
+	const input = nonNegativeFiniteNumber(rawCost?.input ?? obj.inputCostPerMillion);
+	const output = nonNegativeFiniteNumber(rawCost?.output ?? obj.outputCostPerMillion);
+	const cacheRead = nonNegativeFiniteNumber(rawCost?.cacheRead ?? obj.cacheReadCostPerMillion);
+	const cacheWrite = nonNegativeFiniteNumber(rawCost?.cacheWrite ?? obj.cacheWriteCostPerMillion);
+
+	const cost: NormalizedModelOverride["cost"] = {};
+	if (input !== undefined) cost.input = input;
+	if (output !== undefined) cost.output = output;
+	if (cacheRead !== undefined) cost.cacheRead = cacheRead;
+	if (cacheWrite !== undefined) cost.cacheWrite = cacheWrite;
+	const hasCost = Object.keys(cost).length > 0;
+
+	if (
+		contextWindow === undefined &&
+		maxTokens === undefined &&
+		reasoning === undefined &&
+		!hasCost
+	) {
+		return undefined;
+	}
+
+	const normalized: NormalizedModelOverride = {};
+	if (contextWindow !== undefined) normalized.contextWindow = contextWindow;
+	if (maxTokens !== undefined) normalized.maxTokens = maxTokens;
+	if (reasoning !== undefined) normalized.reasoning = reasoning;
+	if (hasCost) normalized.cost = cost;
+	return normalized;
+}
+
+function normalizeModelOverrides(
+	rawOverrides: Record<string, Record<string, OmpModelOverrideEntry>> | undefined,
+): Record<string, Record<string, NormalizedModelOverride>> {
+	if (!rawOverrides || typeof rawOverrides !== "object" || Array.isArray(rawOverrides)) {
+		return {};
+	}
+	const result: Record<string, Record<string, NormalizedModelOverride>> = {};
+	for (const [rawProviderKey, rawModelMap] of Object.entries(rawOverrides)) {
+		const providerKey = rawProviderKey.trim();
+		if (!providerKey || !rawModelMap || typeof rawModelMap !== "object" || Array.isArray(rawModelMap)) continue;
+		const modelMap: Record<string, NormalizedModelOverride> = {};
+		for (const [rawModelId, rawEntry] of Object.entries(rawModelMap)) {
+			const modelId = rawModelId.trim();
+			if (!modelId) continue;
+			const entry = normalizeModelOverrideEntry(rawEntry);
+			if (entry) {
+				modelMap[modelId] = entry;
+			}
+		}
+		if (Object.keys(modelMap).length > 0) {
+			result[providerKey] = modelMap;
+		}
+	}
+	return result;
+}
+
+function mergeNormalizedOverride(
+	base: NormalizedModelOverride | undefined,
+	next: NormalizedModelOverride,
+): NormalizedModelOverride {
+	if (!base) {
+		return {
+			...next,
+			...(next.cost ? { cost: { ...next.cost } } : {}),
+		};
+	}
+	const mergedCost =
+		base.cost || next.cost
+			? {
+					...(base.cost ?? {}),
+					...(next.cost ?? {}),
+				}
+			: undefined;
+	return {
+		...base,
+		...next,
+		...(mergedCost ? { cost: mergedCost } : {}),
+	};
+}
+
+function applyProviderBucketOverrides(
+	current: NormalizedModelOverride | undefined,
+	bucket: Record<string, NormalizedModelOverride> | undefined,
+	modelId: string,
+): NormalizedModelOverride | undefined {
+	if (!bucket) return current;
+	let result = current;
+	const wildcards: Array<[string, NormalizedModelOverride]> = [];
+	for (const [pattern, entry] of Object.entries(bucket)) {
+		if (pattern === modelId) continue;
+		if (pattern.includes("*") && matchGlob(pattern, modelId)) {
+			wildcards.push([pattern, entry]);
+		}
+	}
+	// Apply less-specific wildcard patterns (e.g. "*") before more-specific prefixes (e.g. "claude-*").
+	wildcards.sort((a, b) => a[0].replace(/\*/g, "").length - b[0].replace(/\*/g, "").length);
+	for (const [, entry] of wildcards) {
+		result = mergeNormalizedOverride(result, entry);
+	}
+	if (Object.hasOwn(bucket, modelId)) {
+		result = mergeNormalizedOverride(result, bucket[modelId]!);
+	}
+	return result;
+}
+
+function resolveOverrideForModel(
+	overrides: Record<string, Record<string, NormalizedModelOverride>>,
+	provider: SanitizedHostProvider,
+	modelId: string,
+): NormalizedModelOverride | undefined {
+	let resolved: NormalizedModelOverride | undefined;
+	const kindLower = provider.kind.trim().toLowerCase();
+	const idLower = provider.id.trim().toLowerCase();
+
+	if (Object.hasOwn(overrides, "*")) {
+		resolved = applyProviderBucketOverrides(resolved, overrides["*"], modelId);
+	}
+	for (const [providerKey, bucket] of Object.entries(overrides)) {
+		if (providerKey === "*" || providerKey === provider.id) continue;
+		if (providerKey.toLowerCase() === kindLower) {
+			resolved = applyProviderBucketOverrides(resolved, bucket, modelId);
+		}
+	}
+	for (const [providerKey, bucket] of Object.entries(overrides)) {
+		if (providerKey === "*" || providerKey === provider.id) continue;
+		if (providerKey.toLowerCase() === idLower && providerKey.toLowerCase() !== kindLower) {
+			resolved = applyProviderBucketOverrides(resolved, bucket, modelId);
+		}
+	}
+	if (Object.hasOwn(overrides, provider.id)) {
+		resolved = applyProviderBucketOverrides(resolved, overrides[provider.id], modelId);
+	}
+	return resolved;
 }
 
 function sanitizeModelCatalog(rawCatalog: unknown): HostDiscoveredModel[] {
@@ -115,6 +311,7 @@ function buildModelEntry(
 	provider: SanitizedHostProvider,
 	modelId: string,
 	discovered?: HostDiscoveredModel,
+	override?: NormalizedModelOverride,
 ): Model {
 	const catalogProvider = catalogProviderForKind(provider.kind, provider.id);
 	const bundled =
@@ -142,38 +339,63 @@ function buildModelEntry(
 				identity: { class: "unknown", family: modelId },
 			} as unknown as Model);
 
-	if (!discovered) {
-		return baseModel;
+	let result = baseModel;
+
+	if (discovered) {
+		const discoveredName = typeof discovered.name === "string" ? discovered.name.trim() : "";
+		const contextWindow = positiveFiniteInt(discovered.contextWindow) ?? result.contextWindow;
+		const maxTokens = positiveFiniteInt(discovered.maxTokens) ?? result.maxTokens;
+		const reasoning = typeof discovered.reasoning === "boolean" ? discovered.reasoning : result.reasoning;
+		const input: Model["input"] =
+			discovered.vision === true
+				? ["text", "image"]
+				: discovered.vision === false
+					? ["text"]
+					: [...result.input];
+
+		const baseCost = result.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+		const cost = {
+			input: nonNegativeFiniteNumber(discovered.inputCostPerMillion) ?? baseCost.input,
+			output: nonNegativeFiniteNumber(discovered.outputCostPerMillion) ?? baseCost.output,
+			cacheRead: nonNegativeFiniteNumber(discovered.cacheReadCostPerMillion) ?? baseCost.cacheRead,
+			cacheWrite: nonNegativeFiniteNumber(discovered.cacheWriteCostPerMillion) ?? baseCost.cacheWrite,
+		};
+
+		result = {
+			...result,
+			name: discoveredName || result.name,
+			contextWindow,
+			maxTokens,
+			reasoning,
+			input,
+			cost,
+		} as Model;
 	}
 
-	const discoveredName = typeof discovered.name === "string" ? discovered.name.trim() : "";
-	const contextWindow = positiveFiniteInt(discovered.contextWindow) ?? baseModel.contextWindow;
-	const maxTokens = positiveFiniteInt(discovered.maxTokens) ?? baseModel.maxTokens;
-	const reasoning = typeof discovered.reasoning === "boolean" ? discovered.reasoning : baseModel.reasoning;
-	const input: Model["input"] =
-		discovered.vision === true
-			? ["text", "image"]
-			: discovered.vision === false
-				? ["text"]
-				: [...baseModel.input];
+	if (override) {
+		const contextWindow = positiveFiniteInt(override.contextWindow) ?? result.contextWindow;
+		const maxTokens = positiveFiniteInt(override.maxTokens) ?? result.maxTokens;
+		const reasoning = typeof override.reasoning === "boolean" ? override.reasoning : result.reasoning;
+		const baseCost = result.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+		const cost = override.cost
+			? {
+					input: nonNegativeFiniteNumber(override.cost.input) ?? baseCost.input,
+					output: nonNegativeFiniteNumber(override.cost.output) ?? baseCost.output,
+					cacheRead: nonNegativeFiniteNumber(override.cost.cacheRead) ?? baseCost.cacheRead,
+					cacheWrite: nonNegativeFiniteNumber(override.cost.cacheWrite) ?? baseCost.cacheWrite,
+				}
+			: baseCost;
 
-	const baseCost = baseModel.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-	const cost = {
-		input: nonNegativeFiniteNumber(discovered.inputCostPerMillion) ?? baseCost.input,
-		output: nonNegativeFiniteNumber(discovered.outputCostPerMillion) ?? baseCost.output,
-		cacheRead: nonNegativeFiniteNumber(discovered.cacheReadCostPerMillion) ?? baseCost.cacheRead,
-		cacheWrite: nonNegativeFiniteNumber(discovered.cacheWriteCostPerMillion) ?? baseCost.cacheWrite,
-	};
+		result = {
+			...result,
+			contextWindow,
+			maxTokens,
+			reasoning,
+			cost,
+		} as Model;
+	}
 
-	return {
-		...baseModel,
-		name: discoveredName || baseModel.name,
-		contextWindow,
-		maxTokens,
-		reasoning,
-		input,
-		cost,
-	} as Model;
+	return result;
 }
 
 function sanitizeProviderEntry(raw: HostProviderEntry): SanitizedHostProvider {
@@ -215,6 +437,10 @@ export class ModelRegistryShim {
 	#listeners = new Set<() => void>();
 	#explicitBridge: HostBridge | null = null;
 	#unsubSync: (() => void) | null = null;
+	#modelOverrides: Record<string, Record<string, NormalizedModelOverride>> = {};
+	#enabledModels: string[] = [];
+	#modelProviderOrder: string[] = [];
+	#modelRoles: Record<string, string> = {};
 
 	constructor(bridge?: HostBridge) {
 		this.#explicitBridge = bridge ?? null;
@@ -257,13 +483,34 @@ export class ModelRegistryShim {
 				const discoveredIds = new Set(provider.modelCatalog.map(m => m.id));
 				built = [];
 				if (provider.defaultModel && !discoveredIds.has(provider.defaultModel)) {
-					built.push(buildModelEntry(provider, provider.defaultModel));
+					built.push(
+						buildModelEntry(
+							provider,
+							provider.defaultModel,
+							undefined,
+							resolveOverrideForModel(this.#modelOverrides, provider, provider.defaultModel),
+						),
+					);
 				}
 				for (const discovered of provider.modelCatalog) {
-					built.push(buildModelEntry(provider, discovered.id, discovered));
+					built.push(
+						buildModelEntry(
+							provider,
+							discovered.id,
+							discovered,
+							resolveOverrideForModel(this.#modelOverrides, provider, discovered.id),
+						),
+					);
 				}
 			} else if (provider.models.length > 0) {
-				built = provider.models.map(id => buildModelEntry(provider, id));
+				built = provider.models.map(id =>
+					buildModelEntry(
+						provider,
+						id,
+						undefined,
+						resolveOverrideForModel(this.#modelOverrides, provider, id),
+					),
+				);
 			} else {
 				const catalogProvider = catalogProviderForKind(provider.kind, provider.id);
 				const curated = getBundledModels(catalogProvider);
@@ -271,7 +518,14 @@ export class ModelRegistryShim {
 				if (modelIds.length > 0 && !provider.defaultModel) {
 					provider.defaultModel = modelIds[0]!;
 				}
-				built = modelIds.map(id => buildModelEntry(provider, id));
+				built = modelIds.map(id =>
+					buildModelEntry(
+						provider,
+						id,
+						undefined,
+						resolveOverrideForModel(this.#modelOverrides, provider, id),
+					),
+				);
 			}
 			this.#modelsByProvider.set(provider.id, built);
 		}
@@ -306,8 +560,105 @@ export class ModelRegistryShim {
 		this.#emitChange();
 	}
 
+	applyModelConfig(config: ModelConfigInput): void {
+		if (!config || typeof config !== "object") return;
+
+		if ("modelOverrides" in config && config.modelOverrides !== undefined) {
+			this.#modelOverrides = normalizeModelOverrides(config.modelOverrides);
+		}
+		if ("enabledModels" in config && config.enabledModels !== undefined) {
+			this.#enabledModels = Array.isArray(config.enabledModels)
+				? config.enabledModels
+						.map(v => (typeof v === "string" ? v.trim() : ""))
+						.filter(Boolean)
+				: [];
+		}
+		if ("modelProviderOrder" in config && config.modelProviderOrder !== undefined) {
+			this.#modelProviderOrder = Array.isArray(config.modelProviderOrder)
+				? config.modelProviderOrder
+						.map(v => (typeof v === "string" ? v.trim() : ""))
+						.filter(Boolean)
+				: [];
+		}
+		if ("modelRoles" in config && config.modelRoles !== undefined) {
+			const roles: Record<string, string> = {};
+			if (config.modelRoles && typeof config.modelRoles === "object" && !Array.isArray(config.modelRoles)) {
+				for (const [role, spec] of Object.entries(config.modelRoles)) {
+					const cleanRole = role.trim();
+					const cleanSpec = typeof spec === "string" ? spec.trim() : "";
+					if (cleanRole && cleanSpec) {
+						roles[cleanRole] = cleanSpec;
+					}
+				}
+			}
+			this.#modelRoles = roles;
+		}
+
+		// Re-apply overrides immediately to already-synced models in memory.
+		for (const [providerId, existingModels] of this.#modelsByProvider) {
+			const provider = this.#providers.get(providerId);
+			if (!provider) continue;
+			const rebuilt = existingModels.map(m => {
+				const discovered = provider.modelCatalog.find(d => d.id === m.id);
+				const override = resolveOverrideForModel(this.#modelOverrides, provider, m.id);
+				return buildModelEntry(provider, m.id, discovered, override);
+			});
+			this.#modelsByProvider.set(providerId, rebuilt);
+		}
+
+		this.#emitChange();
+	}
+
+	getAppliedOverrides(): Record<string, Record<string, NormalizedModelOverride>> {
+		const copy: Record<string, Record<string, NormalizedModelOverride>> = {};
+		for (const [providerKey, models] of Object.entries(this.#modelOverrides)) {
+			copy[providerKey] = {};
+			for (const [modelId, entry] of Object.entries(models)) {
+				copy[providerKey][modelId] = {
+					...entry,
+					...(entry.cost ? { cost: { ...entry.cost } } : {}),
+				};
+			}
+		}
+		return copy;
+	}
+
+	getModelRoles(): Record<string, string> {
+		return { ...this.#modelRoles };
+	}
+
+	getEnabledModels(): string[] {
+		return [...this.#enabledModels];
+	}
+
+	getModelProviderOrder(): string[] {
+		return [...this.#modelProviderOrder];
+	}
+
 	getProviders(): SanitizedHostProvider[] {
-		return Array.from(this.#providers.values());
+		const list = Array.from(this.#providers.values());
+		if (this.#modelProviderOrder.length === 0) return list;
+		const orderLower = this.#modelProviderOrder.map(item => item.toLowerCase());
+		const rankOf = (provider: SanitizedHostProvider): number => {
+			const idLower = provider.id.trim().toLowerCase();
+			const kindLower = provider.kind.trim().toLowerCase();
+			let best = Number.POSITIVE_INFINITY;
+			for (let i = 0; i < orderLower.length; i++) {
+				const entry = orderLower[i]!;
+				if (entry === idLower || entry === kindLower) {
+					best = i;
+					break;
+				}
+			}
+			return best;
+		};
+		return list
+			.map((provider, index) => ({ provider, index, rank: rankOf(provider) }))
+			.sort((a, b) => {
+				if (a.rank !== b.rank) return a.rank < b.rank ? -1 : 1;
+				return a.index - b.index;
+			})
+			.map(item => item.provider);
 	}
 
 	getProvider(providerId: string): SanitizedHostProvider | undefined {
@@ -327,14 +678,38 @@ export class ModelRegistryShim {
 		return this.findModel(this.#selectedProviderId, this.#selectedModelId);
 	}
 
+	#matchesEnabledModels(model: Model): boolean {
+		if (this.#enabledModels.length === 0) return true;
+		if (this.#selectedProviderId === model.provider && this.#selectedModelId === model.id) {
+			return true;
+		}
+		const fullSpec = `${model.provider}/${model.id}`;
+		const provider = this.#providers.get(model.provider);
+		const kindSpec = provider ? `${provider.kind}/${model.id}` : null;
+		for (const pattern of this.#enabledModels) {
+			if (matchGlob(pattern, model.id, true)) return true;
+			if (pattern.includes("/")) {
+				if (matchGlob(pattern, fullSpec, true)) return true;
+				if (kindSpec && matchGlob(pattern, kindSpec, true)) return true;
+			}
+		}
+		return false;
+	}
+
 	getAvailableModels(providerId?: string): Model[] {
 		if (providerId) {
-			return [...(this.#modelsByProvider.get(providerId) ?? [])];
+			const list = this.#modelsByProvider.get(providerId) ?? [];
+			return list.filter(m => this.#matchesEnabledModels(m));
 		}
 		const all: Model[] = [];
-		for (const [id, provider] of this.#providers) {
+		for (const provider of this.getProviders()) {
 			if (provider.hasKey || provider.isLANEndpoint) {
-				all.push(...(this.#modelsByProvider.get(id) ?? []));
+				const list = this.#modelsByProvider.get(provider.id) ?? [];
+				for (const m of list) {
+					if (this.#matchesEnabledModels(m)) {
+						all.push(m);
+					}
+				}
 			}
 		}
 		return all;
@@ -357,7 +732,12 @@ export class ModelRegistryShim {
 		const provider = this.#providers.get(providerId);
 		if (provider) {
 			const discovered = provider.modelCatalog.find(m => m.id === modelId);
-			return buildModelEntry(provider, modelId, discovered);
+			return buildModelEntry(
+				provider,
+				modelId,
+				discovered,
+				resolveOverrideForModel(this.#modelOverrides, provider, modelId),
+			);
 		}
 		return undefined;
 	}
@@ -445,6 +825,10 @@ export class ModelRegistryShim {
 		this.#modelsByProvider.clear();
 		this.#selectedProviderId = null;
 		this.#selectedModelId = null;
+		this.#modelOverrides = {};
+		this.#enabledModels = [];
+		this.#modelProviderOrder = [];
+		this.#modelRoles = {};
 		this.#explicitBridge = null;
 		this.#bindBridge(getDefaultHostBridge());
 		this.#emitChange();
