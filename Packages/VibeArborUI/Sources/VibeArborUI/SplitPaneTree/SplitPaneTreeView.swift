@@ -16,7 +16,9 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
     private let isLeftSidebarOpen: Bool
     private let onToggleLeftSidebar: (() -> Void)?
     private let packageScripts: [PackageScriptItem]
+    private let hasPackageManifest: Bool
     private let isRunScriptDisabled: Bool
+    private let onRunBunInstall: (() -> Void)?
     private let onRunPackageScript: ((PackageScriptItem) -> Void)?
     private let isOmpStatsActive: Bool
     private let onOpenOmpStats: (() -> Void)?
@@ -33,7 +35,9 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         isLeftSidebarOpen: Bool = true,
         onToggleLeftSidebar: (() -> Void)? = nil,
         packageScripts: [PackageScriptItem] = [],
+        hasPackageManifest: Bool = false,
         isRunScriptDisabled: Bool = false,
+        onRunBunInstall: (() -> Void)? = nil,
         onRunPackageScript: ((PackageScriptItem) -> Void)? = nil,
         isOmpStatsActive: Bool = false,
         onOpenOmpStats: (() -> Void)? = nil,
@@ -49,7 +53,9 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         self.isLeftSidebarOpen = isLeftSidebarOpen
         self.onToggleLeftSidebar = onToggleLeftSidebar
         self.packageScripts = packageScripts
+        self.hasPackageManifest = hasPackageManifest
         self.isRunScriptDisabled = isRunScriptDisabled
+        self.onRunBunInstall = onRunBunInstall
         self.onRunPackageScript = onRunPackageScript
         self.isOmpStatsActive = isOmpStatsActive
         self.onOpenOmpStats = onOpenOmpStats
@@ -174,7 +180,9 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         let isCompactToolbar = availableWidth < 520
         let hasMultipleMainPanes = (activeMainTab?.panes.count ?? 0) > 1
         let quickOpenKinds = Self.quickOpenSidebarKinds.filter { sidebarAllowedPaneKinds.contains($0) }
-        let isPlayDisabled = isRunScriptDisabled || packageScripts.isEmpty || mainTargetPaneID == nil
+        let canRunBunInstall = onRunBunInstall != nil && (hasPackageManifest || !packageScripts.isEmpty)
+        let hasPlayMenuActions = canRunBunInstall || !packageScripts.isEmpty
+        let isPlayDisabled = isRunScriptDisabled || !hasPlayMenuActions || mainTargetPaneID == nil
 
         return HStack(spacing: 8) {
             if !isLeftSidebarOpen, let onToggleLeftSidebar {
@@ -289,16 +297,9 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                             }
                         }
 
-                        if let onRunPackageScript {
+                        if onRunPackageScript != nil || onRunBunInstall != nil {
                             Menu {
-                                ForEach(packageScripts) { script in
-                                    Button {
-                                        onRunPackageScript(script)
-                                    } label: {
-                                        Text(script.name)
-                                        Text(script.command)
-                                    }
-                                }
+                                playScriptsMenuItems(canRunBunInstall: canRunBunInstall)
                             } label: {
                                 Label("Run Script", systemImage: "play.fill")
                             }
@@ -415,16 +416,9 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                         }
                     }
 
-                    if let onRunPackageScript {
+                    if onRunPackageScript != nil || onRunBunInstall != nil {
                         Menu {
-                            ForEach(packageScripts) { script in
-                                Button {
-                                    onRunPackageScript(script)
-                                } label: {
-                                    Text(script.name)
-                                    Text(script.command)
-                                }
-                            }
+                            playScriptsMenuItems(canRunBunInstall: canRunBunInstall)
                         } label: {
                             PaneIconMenuLabel(
                                 systemImage: "play.fill",
@@ -473,12 +467,37 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         .background(Color(.secondarySystemBackground))
     }
 
+    @ViewBuilder
+    private func playScriptsMenuItems(canRunBunInstall: Bool) -> some View {
+        if canRunBunInstall, let onRunBunInstall {
+            Button {
+                onRunBunInstall()
+            } label: {
+                Text("Install Dependencies")
+                Text("bun install")
+            }
+            if !packageScripts.isEmpty {
+                Divider()
+            }
+        }
+        if let onRunPackageScript {
+            ForEach(packageScripts) { script in
+                Button {
+                    onRunPackageScript(script)
+                } label: {
+                    Text(script.name)
+                    Text(script.command)
+                }
+            }
+        }
+    }
+
     private var playButtonHelp: String {
         if isRunScriptDisabled {
             return "Run Scripts (Pro Required)"
         }
-        if packageScripts.isEmpty {
-            return "No package.json scripts found"
+        if !hasPackageManifest && packageScripts.isEmpty {
+            return "No package.json found"
         }
         if mainTargetPaneID == nil {
             return "Open a main pane to run scripts"

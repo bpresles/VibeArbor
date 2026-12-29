@@ -167,6 +167,7 @@ struct RootIDEView: View {
     @State private var diffSummaryRefreshTask: Task<Void, Never>?
     @State private var diffSummaryGeneration: UInt64 = 0
     @State private var workspacePackageScripts: [PackageScriptItem] = []
+    @State private var hasWorkspacePackageJSON: Bool = false
     @State private var pendingInitialCommandByPaneID: [UUID: String] = [:]
     @State private var activeSmokeStatus: String?
 
@@ -1240,7 +1241,11 @@ struct RootIDEView: View {
                             }
                         },
                         packageScripts: workspacePackageScripts,
+                        hasPackageManifest: hasWorkspacePackageJSON,
                         isRunScriptDisabled: entitlementGate.isReadOnly,
+                        onRunBunInstall: {
+                            runBunInstall()
+                        },
                         onRunPackageScript: { script in
                             runPackageScript(script)
                         },
@@ -1526,10 +1531,26 @@ struct RootIDEView: View {
     @MainActor
     private func reloadWorkspacePackageScripts(for path: String) {
         guard !path.isEmpty, !isContainerRootWorkspacePath(path) else {
+            hasWorkspacePackageJSON = false
             workspacePackageScripts = []
             return
         }
+        let manifestURL = URL(fileURLWithPath: path).appendingPathComponent("package.json")
+        var isDirectory: ObjCBool = false
+        hasWorkspacePackageJSON = FileManager.default.fileExists(atPath: manifestURL.path, isDirectory: &isDirectory)
+            && !isDirectory.boolValue
         workspacePackageScripts = PackageScriptParser.orderedPackageScripts(at: path)
+    }
+
+    @MainActor
+    private func runBunInstall() {
+        guard !entitlementGate.isReadOnly,
+              !isContainerRootWorkspacePath(selectedWorkspacePath),
+              hasWorkspacePackageJSON
+        else {
+            return
+        }
+        runWorkspaceTerminalCommand(title: "bun install", command: "bun install")
     }
 
     @MainActor
@@ -1540,8 +1561,12 @@ struct RootIDEView: View {
         else {
             return
         }
+        runWorkspaceTerminalCommand(title: "bun run \(script.name)", command: command)
+    }
 
-        let newPane = PaneDescriptor(kind: .terminal, title: "bun run \(script.name)")
+    @MainActor
+    private func runWorkspaceTerminalCommand(title: String, command: String) {
+        let newPane = PaneDescriptor(kind: .terminal, title: title)
         pendingInitialCommandByPaneID[newPane.id] = command
 
         let activeMainTab = workspaceLayout.tabs.first(where: { $0.id == workspaceLayout.activeTabID })
