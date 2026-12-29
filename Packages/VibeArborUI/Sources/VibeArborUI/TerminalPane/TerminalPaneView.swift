@@ -1098,7 +1098,23 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             evalTask?.cancel()
             evalTask = Task { @MainActor [weak self, weak source] in
                 guard let self, let source, !Task.isCancelled else { return }
-                let result = await self.shellBridge.eval(command)
+                let (stream, continuation) = AsyncStream<String>.makeStream()
+                let streamTask = Task { @MainActor [weak source] in
+                    for await chunk in stream {
+                        guard !Task.isCancelled else { break }
+                        source?.feed(text: Self.normalizeLineEndings(chunk))
+                    }
+                }
+                let result = await withTaskCancellationHandler {
+                    await self.shellBridge.eval(command) { chunk in
+                        continuation.yield(chunk)
+                    }
+                } onCancel: {
+                    continuation.finish()
+                    streamTask.cancel()
+                }
+                continuation.finish()
+                await streamTask.value
                 guard !Task.isCancelled else { return }
                 if !result.stdout.isEmpty {
                     source.feed(text: Self.normalizeLineEndings(result.stdout))

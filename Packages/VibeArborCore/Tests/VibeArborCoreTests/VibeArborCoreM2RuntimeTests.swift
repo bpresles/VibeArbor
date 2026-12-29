@@ -237,8 +237,12 @@ struct VibeArborCoreM2RuntimeTests {
         #expect(installRes.stdout.contains("esbuild -> esbuild-wasm"))
         #expect(installRes.stdout.contains("better-sqlite3 -> bun:sqlite"))
 
-        let lockURL = tempDir.appendingPathComponent("vibearbor.lock.json")
+        let lockURL = tempDir.appendingPathComponent("bun.lock")
         #expect(FileManager.default.fileExists(atPath: lockURL.path))
+        #expect(!FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("vibearbor.lock.json").path))
+        let parsedLock = try BunLockfileCodec.parse(data: Data(contentsOf: lockURL))
+        #expect(parsedLock.lockfileVersion == 1)
+        #expect(parsedLock.workspaces[""]?.dependencies["esbuild"] == "^0.24.0")
         let clonedTarball = tempDir.appendingPathComponent("node_modules/.vibearbor-shims/esbuild-wasm/shim.tgz")
         #expect(FileManager.default.fileExists(atPath: clonedTarball.path))
 

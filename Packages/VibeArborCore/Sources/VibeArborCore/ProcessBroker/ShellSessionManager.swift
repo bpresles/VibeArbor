@@ -4,8 +4,15 @@ import VibeArborContracts
 /// Bridge implemented by `NativeShellRuntimeBridge` (using `VibeArborShellFFI`) or mocked in unit tests.
 public protocol ShellRuntimeBridge: Sendable {
     func eval(_ commandLine: String) async -> ShellExecutionResult
+    func eval(_ commandLine: String, onStreamOutput: (@Sendable (String) -> Void)?) async -> ShellExecutionResult
     func interrupt() async
     func version() async -> String
+}
+
+public extension ShellRuntimeBridge {
+    func eval(_ commandLine: String, onStreamOutput: (@Sendable (String) -> Void)?) async -> ShellExecutionResult {
+        await eval(commandLine)
+    }
 }
 
 /// Routes external shell invocations (`git`, `bun`, `varbor`/`paradev`/`superset`, `ssh-keygen`, `ssh`)
@@ -16,6 +23,24 @@ public protocol ExternalCommandRouting: Sendable {
         cwd: String,
         stdin: String?
     ) async -> (exitCode: Int32, stdout: String, stderr: String)
+
+    func executeExternalCommand(
+        argv: [String],
+        cwd: String,
+        stdin: String?,
+        onStreamOutput: (@Sendable (String) -> Void)?
+    ) async -> (exitCode: Int32, stdout: String, stderr: String)
+}
+
+public extension ExternalCommandRouting {
+    func executeExternalCommand(
+        argv: [String],
+        cwd: String,
+        stdin: String?,
+        onStreamOutput: (@Sendable (String) -> Void)?
+    ) async -> (exitCode: Int32, stdout: String, stderr: String) {
+        await executeExternalCommand(argv: argv, cwd: cwd, stdin: stdin)
+    }
 }
 
 /// Per-tab shell session state tracked by `ShellSessionManager`.
@@ -133,10 +158,17 @@ public actor ShellSessionManager {
 /// to their iPadOS native/worker implementations.
 public struct CompositeExternalCommandRouter: ExternalCommandRouting {
     public typealias CommandHandler = @Sendable (_ argv: [String], _ cwd: String, _ stdin: String?) async -> (exitCode: Int32, stdout: String, stderr: String)
+    public typealias StreamingCommandHandler = @Sendable (
+        _ argv: [String],
+        _ cwd: String,
+        _ stdin: String?,
+        _ onStreamOutput: (@Sendable (String) -> Void)?
+    ) async -> (exitCode: Int32, stdout: String, stderr: String)
 
     private let internalCLIRouter: InternalCLIRouter
     private let gitHandler: CommandHandler
     private let bunHandler: CommandHandler
+    private let streamingBunHandler: StreamingCommandHandler?
     private let curlHandler: CommandHandler
     private let sshKeygenHandler: CommandHandler
 
@@ -148,6 +180,7 @@ public struct CompositeExternalCommandRouter: ExternalCommandRouting {
         bunHandler: @escaping CommandHandler = { argv, _, _ in
             (127, "", "bun worker unavailable for command: bun \(argv.joined(separator: " "))\n")
         },
+        streamingBunHandler: StreamingCommandHandler? = nil,
         curlHandler: @escaping CommandHandler = { argv, _, _ in
             (127, "", "curl handler unavailable for command: curl \(argv.joined(separator: " "))\n")
         },
@@ -158,6 +191,7 @@ public struct CompositeExternalCommandRouter: ExternalCommandRouting {
         self.internalCLIRouter = internalCLIRouter
         self.gitHandler = gitHandler
         self.bunHandler = bunHandler
+        self.streamingBunHandler = streamingBunHandler
         self.curlHandler = curlHandler
         self.sshKeygenHandler = sshKeygenHandler
     }
@@ -166,6 +200,15 @@ public struct CompositeExternalCommandRouter: ExternalCommandRouting {
         argv: [String],
         cwd: String,
         stdin: String?
+    ) async -> (exitCode: Int32, stdout: String, stderr: String) {
+        await executeExternalCommand(argv: argv, cwd: cwd, stdin: stdin, onStreamOutput: nil)
+    }
+
+    public func executeExternalCommand(
+        argv: [String],
+        cwd: String,
+        stdin: String?,
+        onStreamOutput: (@Sendable (String) -> Void)?
     ) async -> (exitCode: Int32, stdout: String, stderr: String) {
         guard let command = argv.first?.lowercased(), !command.isEmpty else {
             return (127, "", "Empty external command.\n")
@@ -180,8 +223,14 @@ public struct CompositeExternalCommandRouter: ExternalCommandRouting {
         case "git":
             return await gitHandler(Array(argv.dropFirst()), cwd, stdin)
         case "bun", "bunx":
+            if let streamingBunHandler {
+                return await streamingBunHandler(Array(argv.dropFirst()), cwd, stdin, onStreamOutput)
+            }
             return await bunHandler(Array(argv.dropFirst()), cwd, stdin)
         case "node", "npx", "vite", "vitest", "tsc":
+            if let streamingBunHandler {
+                return await streamingBunHandler(argv, cwd, stdin, onStreamOutput)
+            }
             return await bunHandler(argv, cwd, stdin)
         case "curl":
             return await curlHandler(Array(argv.dropFirst()), cwd, stdin)

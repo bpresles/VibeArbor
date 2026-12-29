@@ -880,7 +880,7 @@ struct VibeArborContractsTests {
             skippedOptionalPackages: ["fsevents"],
             skippedLifecycleScriptCount: 2,
             warnings: ["Skipped 2 lifecycle script(s)"],
-            lockfilePath: "/repo/vibearbor.lock.json"
+            lockfilePath: "/repo/bun.lock"
         )
         #expect(try JSONDecoder().decode(InstallSummary.self, from: JSONEncoder().encode(installSummary)) == installSummary)
 

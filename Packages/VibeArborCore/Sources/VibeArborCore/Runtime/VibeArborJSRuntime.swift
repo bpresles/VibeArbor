@@ -65,7 +65,12 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         }
     }
 
-    public func executeAsync(argv: [String], cwd: String, env: [String: String]) async -> JSExecutionResult {
+    public func executeAsync(
+        argv: [String],
+        cwd: String,
+        env: [String: String],
+        onStreamOutput: (@Sendable (String) -> Void)? = nil
+    ) async -> JSExecutionResult {
         if Task.isCancelled {
             return JSExecutionResult(exitCode: 130, stdout: "", stderr: "Command cancelled.\n")
         }
@@ -96,7 +101,13 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                 let targetDir = args.first(where: { !$0.hasPrefix("-") }) ?? effectiveCwd
                 return runInstall(targetDir: targetDir, cwd: effectiveCwd, env: env, sandbox: sandbox)
             }
-            return await runPackageCommandAsync(subcommand: subcommand, args: args, cwd: effectiveCwd, env: env)
+            return await runPackageCommandAsync(
+                subcommand: subcommand,
+                args: args,
+                cwd: effectiveCwd,
+                env: env,
+                onStreamOutput: onStreamOutput
+            )
         }
     }
 
@@ -532,10 +543,17 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         subcommand: String,
         args: [String],
         cwd: String,
-        env: [String: String]
+        env: [String: String],
+        onStreamOutput: (@Sendable (String) -> Void)? = nil
     ) async -> JSExecutionResult {
         let installer = NpmInstaller(urlSession: urlSession, archiveExtractor: archiveExtractor)
-        return await installer.executeCLI(subcommand: subcommand, args: args, cwd: cwd, env: env)
+        return await installer.executeCLI(
+            subcommand: subcommand,
+            args: args,
+            cwd: cwd,
+            env: env,
+            onStreamOutput: onStreamOutput
+        )
     }
 
     private func runPackageCommandSync(
@@ -942,31 +960,38 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             )
         }
 
-        let lockPayload = LockfilePayload(
-            lockfileVersion: 1,
-            runtime: Self.runtimeVersion,
-            resolvedPackages: resolution.resolvedPackages,
-            rewrites: resolution.rewrites.map {
-                LockfileRewrite(
-                    from: $0.originalPackage,
-                    to: $0.replacementPackage,
-                    usesWASIHost: $0.usesWASIHost,
-                    reason: $0.reason
-                )
-            },
-            warnings: resolution.warnings
-        )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let lockPath = (projectDir as NSString).appendingPathComponent("vibearbor.lock.json")
-        if let lockData = try? encoder.encode(lockPayload) {
+        let lockPath = (projectDir as NSString).appendingPathComponent("bun.lock")
+        let lockStatusLine: String
+        if fm.fileExists(atPath: lockPath),
+           let existingData = fm.contents(atPath: lockPath),
+           BunLockfileCodec.parseIfValid(data: existingData) != nil
+        {
+            lockStatusLine = "Using existing \(lockPath) (up to date)\n"
+        } else {
+            let rootWorkspace = BunLockfileWorkspace(
+                name: json["name"] as? String,
+                version: json["version"] as? String,
+                dependencies: (json["dependencies"] as? [String: String]) ?? [:],
+                devDependencies: (json["devDependencies"] as? [String: String]) ?? [:],
+                optionalDependencies: (json["optionalDependencies"] as? [String: String]) ?? [:],
+                peerDependencies: (json["peerDependencies"] as? [String: String]) ?? [:]
+            )
+            let doc = BunLockfileDocument(
+                lockfileVersion: 1,
+                configVersion: nil,
+                workspaces: ["": rootWorkspace],
+                packages: [:],
+                hasWorkspacesSection: true
+            )
             do {
-                try lockData.write(to: URL(fileURLWithPath: lockPath))
+                let lockData = try BunLockfileCodec.serialize(doc)
+                try lockData.write(to: URL(fileURLWithPath: lockPath), options: .atomic)
+                lockStatusLine = "Saved \(lockPath)\n"
             } catch {
                 return JSExecutionResult(
                     exitCode: 1,
                     stdout: "",
-                    stderr: "error: failed to write vibearbor.lock.json: \(error.localizedDescription)\n"
+                    stderr: "error: failed to write bun.lock: \(error.localizedDescription)\n"
                 )
             }
         }
@@ -977,7 +1002,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             let targetLabel = rw.usesWASIHost ? "\(rw.replacementPackage) [WASIHost]" : rw.replacementPackage
             out += "  rewrite: \(rw.originalPackage) -> \(targetLabel)\n"
         }
-        out += "Wrote \(lockPath)\n"
+        out += lockStatusLine
         return JSExecutionResult(exitCode: 0, stdout: out, stderr: "")
     }
 
@@ -1025,21 +1050,4 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         }
         return String(arrayStr.dropFirst().dropLast())
     }
-}
-
-// MARK: - Lockfile Serialization
-
-private struct LockfilePayload: Codable {
-    let lockfileVersion: Int
-    let runtime: String
-    let resolvedPackages: [String: String]
-    let rewrites: [LockfileRewrite]
-    let warnings: [String]
-}
-
-private struct LockfileRewrite: Codable {
-    let from: String
-    let to: String
-    let usesWASIHost: Bool
-    let reason: String
 }

@@ -78,64 +78,30 @@ public enum NpmInstallerError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
-/// Schema v2 lockfile written to `vibearbor.lock.json`.
-public struct VibeArborLockfileV2: Codable, Sendable, Equatable {
-    public let lockfileVersion: Int
-    public let packages: [String: VibeArborLockedPackage]
-    public let shimmed: [String]
-    public let skippedOptional: [String]
-    public let bins: [String: String]
-    public let workspaceMap: [String: String]
-    public let skippedScripts: Int
-    public let warnings: [String]
-
-    public init(
-        lockfileVersion: Int = 2,
-        packages: [String: VibeArborLockedPackage],
-        shimmed: [String],
-        skippedOptional: [String],
-        bins: [String: String],
-        workspaceMap: [String: String],
-        skippedScripts: Int,
-        warnings: [String]
-    ) {
-        self.lockfileVersion = lockfileVersion
-        self.packages = packages
-        self.shimmed = shimmed
-        self.skippedOptional = skippedOptional
-        self.bins = bins
-        self.workspaceMap = workspaceMap
-        self.skippedScripts = skippedScripts
-        self.warnings = warnings
+/// Progress phases reported during `bun install` / `bun add` / `bun remove`.
+public struct NpmInstallProgress: Sendable, Equatable {
+    public enum Phase: String, Sendable, Equatable {
+        case resolving
+        case downloading
+        case linking
+        case savingLockfile
     }
-}
 
-/// Single package entry stored in `VibeArborLockfileV2`.
-public struct VibeArborLockedPackage: Codable, Sendable, Equatable {
-    public let name: String
-    public let version: String
-    public let resolved: String?
-    public let integrity: String?
-    public let dependencies: [String: String]
-    public let installPath: String
-    public let shimmed: Bool
+    public let phase: Phase
+    public let packageName: String?
+    public let completed: Int
+    public let total: Int
 
     public init(
-        name: String,
-        version: String,
-        resolved: String? = nil,
-        integrity: String? = nil,
-        dependencies: [String: String] = [:],
-        installPath: String,
-        shimmed: Bool = false
+        phase: Phase,
+        packageName: String? = nil,
+        completed: Int = 0,
+        total: Int = 0
     ) {
-        self.name = name
-        self.version = version
-        self.resolved = resolved
-        self.integrity = integrity
-        self.dependencies = dependencies
-        self.installPath = installPath
-        self.shimmed = shimmed
+        self.phase = phase
+        self.packageName = packageName
+        self.completed = completed
+        self.total = total
     }
 }
 
@@ -198,8 +164,17 @@ public final class NpmInstaller: Sendable {
     /// Installs dependencies declared in `<projectDir>/package.json` (plus any configured monorepo `workspaces`).
     public func install(
         projectDir: String,
-        options: NpmInstallOptions = NpmInstallOptions()
+        options: NpmInstallOptions = NpmInstallOptions(),
+        onProgress: (@Sendable (NpmInstallProgress) -> Void)? = nil
     ) async throws -> InstallSummary {
+        try await installWithDetails(projectDir: projectDir, options: options, onProgress: onProgress).summary
+    }
+
+    func installWithDetails(
+        projectDir: String,
+        options: NpmInstallOptions = NpmInstallOptions(),
+        onProgress: (@Sendable (NpmInstallProgress) -> Void)? = nil
+    ) async throws -> InstallDetails {
         let rootURL = URL(fileURLWithPath: projectDir, isDirectory: true).standardizedFileURL
         let fm = FileManager.default
         var isDir: ObjCBool = false
@@ -217,7 +192,7 @@ public final class NpmInstaller: Sendable {
         let npmrc = try Self.loadNpmrcConfig(projectDir: rootURL.path, env: options.env)
 
         var warnings: [String] = []
-        let lockPins = try Self.loadExistingLockPins(
+        let (existingLockfile, lockPins) = try Self.loadExistingLockfile(
             projectDir: rootURL.path,
             frozenLockfile: options.frozenLockfile,
             warnings: &warnings
@@ -229,11 +204,43 @@ public final class NpmInstaller: Sendable {
             warnings: &warnings
         )
         var workspaceMap: [String: String] = [:]
+        var workspaceNameByPath: [String: String] = [:]
         var workspacesByName: [String: WorkspaceManifest] = [:]
         for ws in workspaces {
             if let name = ws.manifest.name, !name.isEmpty {
                 workspaceMap[name] = ws.relativePath
+                workspaceNameByPath[ws.relativePath] = name
                 workspacesByName[name] = ws
+            }
+        }
+
+        func makeLockWorkspace(from manifest: PackageManifest) -> BunLockfileWorkspace {
+            BunLockfileWorkspace(
+                name: manifest.name,
+                version: manifest.version,
+                dependencies: manifest.dependencies ?? [:],
+                devDependencies: manifest.devDependencies ?? [:],
+                optionalDependencies: manifest.optionalDependencies ?? [:],
+                peerDependencies: manifest.peerDependencies ?? [:]
+            )
+        }
+
+        var currentWorkspaces: [String: BunLockfileWorkspace] = [
+            "": makeLockWorkspace(from: rootManifest),
+        ]
+        for ws in workspaces {
+            currentWorkspaces[ws.relativePath] = makeLockWorkspace(from: ws.manifest)
+        }
+
+        if options.frozenLockfile, let existingLockfile, existingLockfile.hasWorkspacesSection {
+            let keysMatch = Set(existingLockfile.workspaces.keys) == Set(currentWorkspaces.keys)
+            let depsMatch = keysMatch && currentWorkspaces.allSatisfy { wsKey, ws in
+                existingLockfile.workspaces[wsKey]?.matchesDeclaredDependencies(of: ws) == true
+            }
+            if !depsMatch {
+                throw NpmInstallerError.frozenLockfileViolation(
+                    "bun.lock is out of date with package.json under --frozen-lockfile."
+                )
             }
         }
 
@@ -244,20 +251,24 @@ public final class NpmInstaller: Sendable {
             urlSession: urlSession,
             archiveExtractor: archiveExtractor,
             lockPins: lockPins,
+            existingLockfile: existingLockfile,
             workspacesByName: workspacesByName,
             frozenLockfile: options.frozenLockfile,
-            production: options.production
+            production: options.production,
+            onProgress: onProgress
         )
 
         try await sessionState.resolveProject(rootManifest: rootManifest, workspaces: workspaces)
         await sessionState.clearMetadataMemoryCache()
         try await sessionState.materializeAll()
 
-        let summary = try await sessionState.writeOutputs(
+        return try await sessionState.writeOutputs(
+            rootManifest: rootManifest,
             workspaceMap: workspaceMap,
+            workspaceNameByPath: workspaceNameByPath,
+            currentWorkspaces: currentWorkspaces,
             initialWarnings: warnings
         )
-        return summary
     }
 
     /// Adds one or more package specs (e.g. `zod`, `zod@^3.23.0`) to `package.json` and runs `install`.
@@ -266,10 +277,29 @@ public final class NpmInstaller: Sendable {
         projectDir: String,
         dev: Bool = false,
         exact: Bool = false,
-        options: NpmInstallOptions = NpmInstallOptions()
+        options: NpmInstallOptions = NpmInstallOptions(),
+        onProgress: (@Sendable (NpmInstallProgress) -> Void)? = nil
     ) async throws -> InstallSummary {
+        try await addWithDetails(
+            packages: packages,
+            projectDir: projectDir,
+            dev: dev,
+            exact: exact,
+            options: options,
+            onProgress: onProgress
+        ).summary
+    }
+
+    func addWithDetails(
+        packages: [String],
+        projectDir: String,
+        dev: Bool = false,
+        exact: Bool = false,
+        options: NpmInstallOptions = NpmInstallOptions(),
+        onProgress: (@Sendable (NpmInstallProgress) -> Void)? = nil
+    ) async throws -> InstallDetails {
         guard !packages.isEmpty else {
-            return try await install(projectDir: projectDir, options: options)
+            return try await installWithDetails(projectDir: projectDir, options: options, onProgress: onProgress)
         }
 
         let rootURL = URL(fileURLWithPath: projectDir, isDirectory: true).standardizedFileURL
@@ -289,16 +319,26 @@ public final class NpmInstaller: Sendable {
 
         let depKey = dev ? "devDependencies" : "dependencies"
         var targetDeps = (jsonDict[depKey] as? [String: String]) ?? [:]
+        var requestedNames: [String] = []
+        var fallbackVersions: [String: String] = [:]
 
-        for rawSpec in packages {
+        for (index, rawSpec) in packages.enumerated() {
             let (pkgName, requestedRange) = try Self.parseAddArgument(rawSpec)
             guard Self.isSafePackageName(pkgName) else {
                 throw NpmInstallerError.invalidPackageName(pkgName)
             }
+            requestedNames.append(pkgName)
+            onProgress?(NpmInstallProgress(
+                phase: .resolving,
+                packageName: pkgName,
+                completed: index + 1,
+                total: packages.count
+            ))
 
             if let shimInfo = BunShimResolver.isBuildTimeShimmedOrSkippedPackage(pkgName) {
                 if let rewrite = BunShimResolver.rewriteTable[pkgName], rewrite.replacementPackage == "bun:sqlite" {
                     targetDeps[pkgName] = requestedRange ?? "*"
+                    fallbackVersions[pkgName] = "0.0.0-builtin"
                     continue
                 }
                 if shimInfo.skipped {
@@ -333,19 +373,40 @@ public final class NpmInstaller: Sendable {
             } else {
                 throw NpmInstallerError.versionNotFound(package: pkgName, spec: "latest")
             }
+            fallbackVersions[pkgName] = chosenVersion
         }
 
         jsonDict[depKey] = targetDeps
         try Self.writeJSONObject(jsonDict, to: packageJSONURL)
-        return try await install(projectDir: projectDir, options: options)
+        var details = try await installWithDetails(projectDir: projectDir, options: options, onProgress: onProgress)
+        let installedByName = Dictionary(details.directDependencies, uniquingKeysWith: { first, _ in first })
+        details.addedPackages = requestedNames.map { name in
+            (name: name, version: installedByName[name] ?? fallbackVersions[name] ?? "0.0.0-shim")
+        }
+        return details
     }
 
-    /// Removes one or more packages from `package.json`, prunes `node_modules`, and updates the lockfile.
+    /// Removes one or more packages from `package.json`, prunes `node_modules`, and updates `bun.lock`.
     public func remove(
         packages: [String],
         projectDir: String,
-        options: NpmInstallOptions = NpmInstallOptions()
+        options: NpmInstallOptions = NpmInstallOptions(),
+        onProgress: (@Sendable (NpmInstallProgress) -> Void)? = nil
     ) async throws -> InstallSummary {
+        try await removeWithDetails(
+            packages: packages,
+            projectDir: projectDir,
+            options: options,
+            onProgress: onProgress
+        ).summary
+    }
+
+    func removeWithDetails(
+        packages: [String],
+        projectDir: String,
+        options: NpmInstallOptions = NpmInstallOptions(),
+        onProgress: (@Sendable (NpmInstallProgress) -> Void)? = nil
+    ) async throws -> InstallDetails {
         let rootURL = URL(fileURLWithPath: projectDir, isDirectory: true).standardizedFileURL
         let packageJSONURL = rootURL.appendingPathComponent("package.json")
         guard FileManager.default.fileExists(atPath: packageJSONURL.path) else {
@@ -353,16 +414,19 @@ public final class NpmInstaller: Sendable {
         }
 
         let fm = FileManager.default
-        let lockfileURL = rootURL.appendingPathComponent("vibearbor.lock.json")
-        let previousLock: VibeArborLockfileV2? = fm.contents(atPath: lockfileURL.path)
-            .flatMap { try? JSONDecoder().decode(VibeArborLockfileV2.self, from: $0) }
+        let lockfileURL = rootURL.appendingPathComponent("bun.lock")
+        let previousInstallPaths: Set<String> = fm.contents(atPath: lockfileURL.path)
+            .flatMap { BunLockfileCodec.parseIfValid(data: $0)?.installRelativePaths() } ?? []
 
         var jsonDict = try Self.loadRawJSONObject(at: packageJSONURL)
         let removalSet = Set(packages)
+        var removedDirect = Set<String>()
         for section in ["dependencies", "devDependencies", "optionalDependencies"] {
             if var dict = jsonDict[section] as? [String: String] {
                 for pkg in removalSet {
-                    dict.removeValue(forKey: pkg)
+                    if dict.removeValue(forKey: pkg) != nil {
+                        removedDirect.insert(pkg)
+                    }
                 }
                 jsonDict[section] = dict
             }
@@ -376,25 +440,21 @@ public final class NpmInstaller: Sendable {
             if fm.fileExists(atPath: pkgURL.path) {
                 try? fm.removeItem(at: pkgURL)
             }
+            Self.removeEmptyScopeDirectoryIfNeeded(forPackageURL: pkgURL, nodeModulesURL: nodeModulesURL)
         }
 
-        let summary = try await install(projectDir: projectDir, options: options)
+        var details = try await installWithDetails(projectDir: projectDir, options: options, onProgress: onProgress)
 
-        if let previousLock,
-           let newLockData = fm.contents(atPath: lockfileURL.path),
-           let newLock = try? JSONDecoder().decode(VibeArborLockfileV2.self, from: newLockData)
-        {
-            for oldInstallPath in previousLock.packages.keys where newLock.packages[oldInstallPath] == nil {
-                let staleURL = rootURL.appendingPathComponent(oldInstallPath, isDirectory: true)
-                let resolvedStale = staleURL.standardizedFileURL.path
-                let resolvedRoot = rootURL.standardizedFileURL.path
-                if resolvedStale.hasPrefix(resolvedRoot + "/"), fm.fileExists(atPath: resolvedStale) {
-                    try? fm.removeItem(atPath: resolvedStale)
-                }
-            }
+        let newInstallPaths: Set<String> = fm.contents(atPath: lockfileURL.path)
+            .flatMap { BunLockfileCodec.parseIfValid(data: $0)?.installRelativePaths() } ?? []
+        let prunedPaths = previousInstallPaths.subtracting(newInstallPaths)
+        for oldInstallPath in prunedPaths {
+            Self.removeNodeModulesEntryIfSafe(relativePath: oldInstallPath, insideRoot: rootURL)
         }
 
-        return summary
+        details.removedPackages = removedDirect.sorted()
+        details.totalRemovedCount = max(details.removedPackages.count, prunedPaths.count)
+        return details
     }
 
     /// Executes `install`, `add`, or `remove` from CLI arguments.
@@ -402,7 +462,8 @@ public final class NpmInstaller: Sendable {
         subcommand: String,
         args: [String],
         cwd: String,
-        env: [String: String]
+        env: [String: String],
+        onStreamOutput: (@Sendable (String) -> Void)? = nil
     ) async -> JSExecutionResult {
         var targetCwd = cwd
         var frozen = false
@@ -439,50 +500,201 @@ public final class NpmInstaller: Sendable {
             i += 1
         }
 
+        let displayCmd: String
+        switch subcommand {
+        case "install", "i":
+            displayCmd = "install"
+        case "add":
+            guard !positionals.isEmpty else {
+                return JSExecutionResult(exitCode: 1, stdout: "", stderr: "usage: bun add [-d] [-E] <pkg...>\n")
+            }
+            displayCmd = "add"
+        case "remove", "rm":
+            guard !positionals.isEmpty else {
+                return JSExecutionResult(exitCode: 1, stdout: "", stderr: "usage: bun remove <pkg...>\n")
+            }
+            displayCmd = "remove"
+        default:
+            return JSExecutionResult(exitCode: 1, stdout: "", stderr: "unsupported package command '\(subcommand)'\n")
+        }
+
         let options = NpmInstallOptions(frozenLockfile: frozen, production: production, env: env)
+        let isInteractive = (onStreamOutput != nil)
+        let printer = onStreamOutput.map { BunProgressPrinter(sink: $0) }
+        printer?.emitHeader(command: displayCmd)
+        let startTime = CFAbsoluteTimeGetCurrent()
+
+        let progressCallback: (@Sendable (NpmInstallProgress) -> Void)?
+        if let printer {
+            progressCallback = { @Sendable event in
+                printer.emitProgress(event)
+            }
+        } else {
+            progressCallback = nil
+        }
 
         do {
-            let summary: InstallSummary
-            switch subcommand {
-            case "install", "i":
+            defer {
+                printer?.clearProgressLine()
+            }
+
+            let details: InstallDetails
+            switch displayCmd {
+            case "install":
                 let dir = positionals.first.map { Self.resolveDirectory($0, relativeTo: targetCwd) } ?? targetCwd
-                summary = try await install(projectDir: dir, options: options)
+                details = try await installWithDetails(
+                    projectDir: dir,
+                    options: options,
+                    onProgress: progressCallback
+                )
             case "add":
-                guard !positionals.isEmpty else {
-                    return JSExecutionResult(exitCode: 1, stdout: "", stderr: "usage: bun add [-d] [-E] <pkg...>\n")
-                }
-                summary = try await add(packages: positionals, projectDir: targetCwd, dev: dev, exact: exact, options: options)
-            case "remove", "rm":
-                guard !positionals.isEmpty else {
-                    return JSExecutionResult(exitCode: 1, stdout: "", stderr: "usage: bun remove <pkg...>\n")
-                }
-                summary = try await remove(packages: positionals, projectDir: targetCwd, options: options)
+                details = try await addWithDetails(
+                    packages: positionals,
+                    projectDir: targetCwd,
+                    dev: dev,
+                    exact: exact,
+                    options: options,
+                    onProgress: progressCallback
+                )
+            case "remove":
+                details = try await removeWithDetails(
+                    packages: positionals,
+                    projectDir: targetCwd,
+                    options: options,
+                    onProgress: progressCallback
+                )
             default:
                 return JSExecutionResult(exitCode: 1, stdout: "", stderr: "unsupported package command '\(subcommand)'\n")
             }
 
-            var out = "vibearbor \(subcommand): installed \(summary.installedCount) package(s)"
-            if summary.reusedFromCacheCount > 0 {
-                out += " (\(summary.reusedFromCacheCount) cached)"
-            }
-            out += "\n"
-            if !summary.shimmedPackages.isEmpty {
-                out += "  shimmed: \(summary.shimmedPackages.joined(separator: ", "))\n"
-            }
-            if !summary.skippedOptionalPackages.isEmpty {
-                out += "  skipped optional: \(summary.skippedOptionalPackages.joined(separator: ", "))\n"
-            }
-            if summary.skippedLifecycleScriptCount > 0 {
-                out += "  skipped \(summary.skippedLifecycleScriptCount) lifecycle script(s) (App Store Guideline 2.5.2)\n"
-            }
-            for warning in summary.warnings {
-                out += "  warning: \(warning)\n"
-            }
-            out += "Wrote \(summary.lockfilePath)\n"
+            let elapsedText = Self.formatElapsed(CFAbsoluteTimeGetCurrent() - startTime)
+            let out = Self.formatCLIOutput(
+                displayCommand: displayCmd,
+                details: details,
+                elapsedText: elapsedText,
+                isInteractive: isInteractive
+            )
             return JSExecutionResult(exitCode: 0, stdout: out, stderr: "")
         } catch {
             return JSExecutionResult(exitCode: 1, stdout: "", stderr: "error: \(error.localizedDescription)\n")
         }
+    }
+
+    private static func formatElapsed(_ seconds: TimeInterval) -> String {
+        let clamped = max(0, seconds)
+        let ms = clamped * 1000.0
+        if ms < 1000.0 {
+            return String(format: "%.2fms", ms)
+        }
+        return String(format: "%.2fs", clamped)
+    }
+
+    private static func formatCLIOutput(
+        displayCommand: String,
+        details: InstallDetails,
+        elapsedText: String,
+        isInteractive: Bool
+    ) -> String {
+        var out = ""
+        if !isInteractive {
+            out += "bun \(displayCommand) v1.5.0 (vibearbor)\n"
+        }
+
+        switch displayCommand {
+        case "install":
+            let directCount = details.directDependencies.count
+            let totalCount = details.summary.installedCount + 1
+            if !details.didWriteLockfile && details.newlyMaterializedCount == 0 && details.summary.installedCount > 0 {
+                if isInteractive {
+                    out += "\nChecked \u{1B}[32m\(directCount) install\(directCount == 1 ? "" : "s")\u{1B}[0m across \(totalCount) package\(totalCount == 1 ? "" : "s") \u{1B}[2m(no changes)\u{1B}[0m \u{1B}[2m[\u{1B}[1m\(elapsedText)\u{1B}[0m\u{1B}[2m]\u{1B}[0m\n"
+                } else {
+                    out += "\nChecked \(directCount) install\(directCount == 1 ? "" : "s") across \(totalCount) package\(totalCount == 1 ? "" : "s") (no changes) [\(elapsedText)]\n"
+                }
+            } else {
+                for (name, version) in details.directDependencies {
+                    if isInteractive {
+                        out += "\u{1B}[32m+\u{1B}[0m \u{1B}[1m\(name)\u{1B}[0m\u{1B}[2m@\(version)\u{1B}[0m\n"
+                    } else {
+                        out += "+ \(name)@\(version)\n"
+                    }
+                }
+                let count = details.summary.installedCount
+                if isInteractive {
+                    out += "\n\u{1B}[32m\(count)\u{1B}[0m package\(count == 1 ? "" : "s") installed \u{1B}[2m[\u{1B}[1m\(elapsedText)\u{1B}[0m\u{1B}[2m]\u{1B}[0m\n"
+                } else {
+                    out += "\n\(count) package\(count == 1 ? "" : "s") installed [\(elapsedText)]\n"
+                }
+            }
+
+        case "add":
+            for (name, version) in details.addedPackages {
+                if isInteractive {
+                    out += "\u{1B}[32minstalled\u{1B}[0m \u{1B}[1m\(name)\u{1B}[0m\u{1B}[2m@\(version)\u{1B}[0m\n"
+                } else {
+                    out += "installed \(name)@\(version)\n"
+                }
+            }
+            let addedCount = max(details.addedPackages.count, details.newlyMaterializedCount)
+            if isInteractive {
+                out += "\n\u{1B}[32m\(addedCount)\u{1B}[0m package\(addedCount == 1 ? "" : "s") installed \u{1B}[2m[\u{1B}[1m\(elapsedText)\u{1B}[0m\u{1B}[2m]\u{1B}[0m\n"
+            } else {
+                out += "\n\(addedCount) package\(addedCount == 1 ? "" : "s") installed [\(elapsedText)]\n"
+            }
+
+        case "remove":
+            for name in details.removedPackages {
+                if isInteractive {
+                    out += "\u{1B}[31m-\u{1B}[0m \(name)\n"
+                } else {
+                    out += "- \(name)\n"
+                }
+            }
+            let removedCount = max(details.removedPackages.count, details.totalRemovedCount)
+            if isInteractive {
+                out += "\n\u{1B}[1m\(removedCount)\u{1B}[0m package\(removedCount == 1 ? "" : "s") removed \u{1B}[2m[\u{1B}[1m\(elapsedText)\u{1B}[0m\u{1B}[2m]\u{1B}[0m\n"
+            } else {
+                out += "\n\(removedCount) package\(removedCount == 1 ? "" : "s") removed [\(elapsedText)]\n"
+            }
+
+        default:
+            break
+        }
+
+        if !details.summary.shimmedPackages.isEmpty {
+            let list = details.summary.shimmedPackages.joined(separator: ", ")
+            if isInteractive {
+                out += "\u{1B}[2m  note: shimmed for iPadOS -> \(list)\u{1B}[0m\n"
+            } else {
+                out += "  note: shimmed for iPadOS -> \(list)\n"
+            }
+        }
+        if !details.summary.skippedOptionalPackages.isEmpty {
+            let list = details.summary.skippedOptionalPackages.joined(separator: ", ")
+            if isInteractive {
+                out += "\u{1B}[2m  note: skipped incompatible optional package(s) -> \(list)\u{1B}[0m\n"
+            } else {
+                out += "  note: skipped incompatible optional package(s) -> \(list)\n"
+            }
+        }
+        if details.summary.skippedLifecycleScriptCount > 0 {
+            let count = details.summary.skippedLifecycleScriptCount
+            if isInteractive {
+                out += "\u{1B}[2m  note: skipped \(count) lifecycle script(s) (App Store Guideline 2.5.2)\u{1B}[0m\n"
+            } else {
+                out += "  note: skipped \(count) lifecycle script(s) (App Store Guideline 2.5.2)\n"
+            }
+        }
+        for warning in details.summary.warnings {
+            if warning.hasPrefix("Skipped "), warning.contains("lifecycle script(s)") {
+                continue
+            }
+            if isInteractive {
+                out += "\u{1B}[33mwarn\u{1B}[0m: \(warning)\n"
+            } else {
+                out += "warn: \(warning)\n"
+            }
+        }
+        return out
     }
 
     // MARK: - Package Name & URL Validation
@@ -705,30 +917,7 @@ public final class NpmInstaller: Sendable {
     }
 
     static func parseBunLockPins(data: Data) -> [String: [SemverVersion]] {
-        guard let text = String(data: data, encoding: .utf8) else { return [:] }
-        let clean = stripJSONC(text)
-        guard let cleanData = clean.data(using: .utf8),
-              let root = try? JSONSerialization.jsonObject(with: cleanData) as? [String: Any],
-              let packages = root["packages"] as? [String: Any]
-        else {
-            return [:]
-        }
-
-        var pins: [String: [SemverVersion]] = [:]
-        for (_, value) in packages {
-            if let tuple = value as? [Any], let identifier = tuple.first as? String {
-                if let (pkgName, version) = splitPackageAtVersion(identifier) {
-                    pins[pkgName, default: []].append(version)
-                }
-            } else if let dict = value as? [String: Any],
-                      let name = dict["name"] as? String,
-                      let verStr = dict["version"] as? String,
-                      let version = SemverVersion.parse(verStr)
-            {
-                pins[name, default: []].append(version)
-            }
-        }
-        return pins
+        BunLockfileCodec.parseIfValid(data: data)?.pinsByPackage ?? [:]
     }
 
     static func splitPackageAtVersion(_ spec: String) -> (String, SemverVersion)? {
@@ -767,51 +956,100 @@ public final class NpmInstaller: Sendable {
         return defaultRoot
     }
 
-    private static func loadExistingLockPins(
+    private static func loadExistingLockfile(
         projectDir: String,
         frozenLockfile: Bool,
         warnings: inout [String]
-    ) throws -> LockPins {
+    ) throws -> (document: BunLockfileDocument?, pins: LockPins) {
         let fm = FileManager.default
-        let vibeLockPath = (projectDir as NSString).appendingPathComponent("vibearbor.lock.json")
         let bunLockPath = (projectDir as NSString).appendingPathComponent("bun.lock")
         let bunLockbPath = (projectDir as NSString).appendingPathComponent("bun.lockb")
 
+        var existingDocument: BunLockfileDocument?
         var pinsByPkg: [String: [SemverVersion]] = [:]
-        var hasLockfile = false
 
-        if fm.fileExists(atPath: vibeLockPath),
-           let data = fm.contents(atPath: vibeLockPath),
-           let lockV2 = try? JSONDecoder().decode(VibeArborLockfileV2.self, from: data),
-           lockV2.lockfileVersion == 2
-        {
-            hasLockfile = true
-            for (_, entry) in lockV2.packages {
-                if let parsed = SemverVersion.parse(entry.version) {
-                    pinsByPkg[entry.name, default: []].append(parsed)
+        if fm.fileExists(atPath: bunLockPath) {
+            do {
+                let data = try Data(contentsOf: URL(fileURLWithPath: bunLockPath))
+                let parsed = try BunLockfileCodec.parse(data: data)
+                existingDocument = parsed
+                pinsByPkg = parsed.pinsByPackage
+            } catch {
+                if frozenLockfile {
+                    throw NpmInstallerError.frozenLockfileViolation(
+                        "Existing bun.lock could not be parsed under --frozen-lockfile."
+                    )
                 }
-            }
-        }
-
-        if fm.fileExists(atPath: bunLockPath), let data = fm.contents(atPath: bunLockPath) {
-            hasLockfile = true
-            let bunPins = parseBunLockPins(data: data)
-            for (pkg, vers) in bunPins {
-                pinsByPkg[pkg, default: []].append(contentsOf: vers)
+                warnings.append(
+                    "Existing bun.lock could not be parsed; regenerating bun.lock from package.json."
+                )
             }
         } else if fm.fileExists(atPath: bunLockbPath) {
+            if frozenLockfile {
+                throw NpmInstallerError.frozenLockfileViolation(
+                    "Binary bun.lockb is not supported under --frozen-lockfile; run `bun install` with Bun 1.2+ to migrate to text bun.lock."
+                )
+            }
             warnings.append(
-                "Binary bun.lockb detected; Bun binary lockfiles are not parsed directly. Resolving from package.json and writing vibearbor.lock.json."
+                "Binary bun.lockb detected; Bun binary lockfiles are not parsed directly. Resolving from package.json and writing bun.lock."
             )
         }
 
-        if frozenLockfile && !hasLockfile {
+        if frozenLockfile && existingDocument == nil {
             throw NpmInstallerError.frozenLockfileViolation(
-                "No vibearbor.lock.json or bun.lock found while --frozen-lockfile was requested."
+                "No bun.lock found while --frozen-lockfile was requested."
             )
         }
 
-        return LockPins(hasLockfile: hasLockfile, versionsByPackage: pinsByPkg)
+        return (existingDocument, LockPins(hasLockfile: existingDocument != nil, versionsByPackage: pinsByPkg))
+    }
+
+    private static func removeNodeModulesEntryIfSafe(relativePath: String, insideRoot rootURL: URL) {
+        guard relativePath.contains("node_modules/") else { return }
+        let fm = FileManager.default
+        let staleURL = rootURL.appendingPathComponent(relativePath, isDirectory: true)
+        let resolvedStale = staleURL.standardizedFileURL.path
+        let resolvedRoot = rootURL.standardizedFileURL.path
+        guard resolvedStale.hasPrefix(resolvedRoot + "/"),
+              staleURL.lastPathComponent != "node_modules"
+        else {
+            return
+        }
+
+        // Reject if any intermediate directory between rootURL and staleURL's parent is a symlink.
+        let relParts = relativePath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        var probe = rootURL
+        for part in relParts.dropLast() {
+            probe = probe.appendingPathComponent(part, isDirectory: true)
+            var st = stat()
+            if lstat(probe.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
+                return
+            }
+        }
+
+        var targetStat = stat()
+        if lstat(resolvedStale, &targetStat) == 0 || fm.fileExists(atPath: resolvedStale) {
+            try? fm.removeItem(atPath: resolvedStale)
+        }
+
+        let parentURL = staleURL.deletingLastPathComponent()
+        let nodeModulesURL = parentURL.deletingLastPathComponent()
+        if nodeModulesURL.lastPathComponent == "node_modules" {
+            removeEmptyScopeDirectoryIfNeeded(forPackageURL: staleURL, nodeModulesURL: nodeModulesURL)
+        }
+    }
+
+    private static func removeEmptyScopeDirectoryIfNeeded(forPackageURL pkgURL: URL, nodeModulesURL: URL) {
+        let scopeDir = pkgURL.deletingLastPathComponent()
+        guard scopeDir.lastPathComponent.hasPrefix("@"),
+              scopeDir.deletingLastPathComponent().standardizedFileURL.path == nodeModulesURL.standardizedFileURL.path
+        else {
+            return
+        }
+        let fm = FileManager.default
+        if let contents = try? fm.contentsOfDirectory(atPath: scopeDir.path), contents.isEmpty {
+            try? fm.removeItem(atPath: scopeDir.path)
+        }
     }
 
     private static func loadPackageManifest(at url: URL) throws -> PackageManifest {
@@ -1027,7 +1265,7 @@ public final class NpmInstaller: Sendable {
             return nil
         }
 
-        // Fast-path: check pinned versions from bun.lock / vibearbor.lock.json first.
+        // Fast-path: check pinned versions from bun.lock first.
         let matchingPins = pinnedVersions.filter { pin in
             range.satisfies(pin) && metadata.versions[pin.description] != nil
         }
@@ -1097,6 +1335,68 @@ private struct LockPins: Sendable {
     let versionsByPackage: [String: [SemverVersion]]
 }
 
+struct InstallDetails: Sendable {
+    let summary: InstallSummary
+    let didWriteLockfile: Bool
+    let directDependencies: [(name: String, version: String)]
+    let newlyMaterializedCount: Int
+    var addedPackages: [(name: String, version: String)] = []
+    var removedPackages: [String] = []
+    var totalRemovedCount: Int = 0
+}
+
+private final class BunProgressPrinter: @unchecked Sendable {
+    private let lock = NSLock()
+    private let minInterval: TimeInterval
+    private let sink: @Sendable (String) -> Void
+    private var lastEmitTime: CFAbsoluteTime = 0
+    private var lastPhase: NpmInstallProgress.Phase?
+
+    init(minInterval: TimeInterval = 0.04, sink: @escaping @Sendable (String) -> Void) {
+        self.minInterval = minInterval
+        self.sink = sink
+    }
+
+    func emitHeader(command: String) {
+        sink("\u{1B}[1mbun \(command) \u{1B}[0m\u{1B}[2mv1.5.0 (vibearbor)\u{1B}[0m\n")
+    }
+
+    func emitProgress(_ event: NpmInstallProgress) {
+        let line: String? = lock.withLock {
+            let now = CFAbsoluteTimeGetCurrent()
+            let isPhaseChange = (lastPhase != event.phase)
+            let isImmediate = isPhaseChange
+                || event.phase == .savingLockfile
+                || (event.total > 0 && event.completed >= event.total)
+            if !isImmediate && (now - lastEmitTime) < minInterval {
+                return nil
+            }
+            lastPhase = event.phase
+            lastEmitTime = now
+
+            switch event.phase {
+            case .resolving:
+                let label = event.packageName ?? "Resolving"
+                return "\r\u{1B}[2K  🔍 \(label) [\(event.completed)/\(event.total)]"
+            case .downloading:
+                let label = event.packageName ?? "Downloading"
+                return "\r\u{1B}[2K  🚚 \(label) [\(event.completed)/\(event.total)]"
+            case .linking:
+                return "\r\u{1B}[2K  📦 Linking [\(event.completed)/\(event.total)]"
+            case .savingLockfile:
+                return "\r\u{1B}[2K  🔒 Saving lockfile..."
+            }
+        }
+        if let line {
+            sink(line)
+        }
+    }
+
+    func clearProgressLine() {
+        sink("\r\u{1B}[2K")
+    }
+}
+
 private struct WorkspaceManifest: Sendable {
     let relativePath: String
     let url: URL
@@ -1109,6 +1409,7 @@ private struct PackageManifest: Codable, Sendable {
     let dependencies: [String: String]?
     let devDependencies: [String: String]?
     let optionalDependencies: [String: String]?
+    let peerDependencies: [String: String]?
     let workspaces: WorkspacesField?
     let scripts: [String: String]?
     let bin: BinField?
@@ -1466,9 +1767,11 @@ private actor InstallSessionState {
     private let archiveExtractor: any PackageArchiveExtracting
     private let metadataClient: RegistryMetadataClient
     private let lockPins: LockPins
+    private let existingLockfile: BunLockfileDocument?
     private let workspacesByName: [String: WorkspaceManifest]
     private let frozenLockfile: Bool
     private let production: Bool
+    private let onProgress: (@Sendable (NpmInstallProgress) -> Void)?
 
     private var plannedByInstallPath: [String: PlannedPackage] = [:]
     private var hoistedInstallPathByName: [String: String] = [:] // installName -> installRelativePath
@@ -1477,6 +1780,7 @@ private actor InstallSessionState {
     private var skippedOptionalPackages = Set<String>()
     private var warnings: [String] = []
     private var skippedLifecycleScriptCount = 0
+    private var newlyMaterializedCount = 0
     private var visitedResolutions = Set<String>()
 
     init(
@@ -1486,9 +1790,11 @@ private actor InstallSessionState {
         urlSession: URLSession,
         archiveExtractor: any PackageArchiveExtracting,
         lockPins: LockPins,
+        existingLockfile: BunLockfileDocument?,
         workspacesByName: [String: WorkspaceManifest],
         frozenLockfile: Bool,
-        production: Bool
+        production: Bool,
+        onProgress: (@Sendable (NpmInstallProgress) -> Void)? = nil
     ) {
         self.projectRoot = projectRoot
         self.cacheRoot = cacheRoot
@@ -1497,9 +1803,11 @@ private actor InstallSessionState {
         self.archiveExtractor = archiveExtractor
         self.metadataClient = RegistryMetadataClient(cacheRoot: cacheRoot, npmrc: npmrc, urlSession: urlSession)
         self.lockPins = lockPins
+        self.existingLockfile = existingLockfile
         self.workspacesByName = workspacesByName
         self.frozenLockfile = frozenLockfile
         self.production = production
+        self.onProgress = onProgress
     }
 
     func clearMetadataMemoryCache() async {
@@ -1528,6 +1836,7 @@ private actor InstallSessionState {
             enqueueDeps(from: ws.manifest, baseRelativeDir: ws.relativePath)
         }
 
+        var resolvedCount = 0
         do {
             while !queue.isEmpty {
                 let item = queue.removeFirst()
@@ -1538,6 +1847,14 @@ private actor InstallSessionState {
                     isOptional: item.isOptional
                 )
                 queue.append(contentsOf: children)
+                resolvedCount += 1
+                let estimatedTotal = max(resolvedCount, resolvedCount + queue.count)
+                onProgress?(NpmInstallProgress(
+                    phase: .resolving,
+                    packageName: item.installName,
+                    completed: resolvedCount,
+                    total: estimatedTotal
+                ))
             }
             await metadataClient.clearMemoryCache()
         } catch {
@@ -1859,10 +2176,23 @@ private actor InstallSessionState {
         }
 
         // Materialize all planned packages into their respective node_modules locations.
-        for pkg in plannedByInstallPath.values.sorted(by: { $0.installRelativePath < $1.installRelativePath }) {
+        let plannedList = plannedByInstallPath.values.sorted(by: { $0.installRelativePath < $1.installRelativePath })
+        newlyMaterializedCount = 0
+
+        for (index, pkg) in plannedList.enumerated() {
+            onProgress?(NpmInstallProgress(
+                phase: .linking,
+                packageName: pkg.installName,
+                completed: index + 1,
+                total: plannedList.count
+            ))
+
             let destURL = projectRoot.appendingPathComponent(pkg.installRelativePath, isDirectory: true)
             if pkg.isShimmed {
-                try Self.writeShimPackage(pkg: pkg, destURL: destURL)
+                if !Self.hasMatchingShimOnDisk(pkg: pkg, destURL: destURL) {
+                    try Self.writeShimPackage(pkg: pkg, destURL: destURL)
+                    newlyMaterializedCount += 1
+                }
                 continue
             }
 
@@ -1873,11 +2203,51 @@ private actor InstallSessionState {
             }
             guard let cacheDir = download.cacheDirectory else { continue }
 
-            try Self.cloneDirectoryContents(from: URL(fileURLWithPath: cacheDir, isDirectory: true), to: destURL)
+            if !Self.hasMatchingInstalledPackageOnDisk(
+                destURL: destURL,
+                expectedName: pkg.realPackageName,
+                expectedVersion: pkg.versionMeta.version
+            ) {
+                try Self.cloneDirectoryContents(from: URL(fileURLWithPath: cacheDir, isDirectory: true), to: destURL)
+                newlyMaterializedCount += 1
+            }
 
             // Count lifecycle scripts without executing any.
             let scriptsCount = countLifecycleScripts(in: pkg.versionMeta, extractedDir: destURL)
             skippedLifecycleScriptCount += scriptsCount
+        }
+    }
+
+    private static func hasMatchingShimOnDisk(pkg: PlannedPackage, destURL: URL) -> Bool {
+        let pkgJSON = destURL.appendingPathComponent("package.json")
+        return autoreleasepool {
+            guard let data = try? Data(contentsOf: pkgJSON),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (obj["vibearborShim"] as? Bool) == true,
+                  (obj["name"] as? String) == pkg.installName,
+                  (obj["version"] as? String) == pkg.versionMeta.version
+            else {
+                return false
+            }
+            return true
+        }
+    }
+
+    private static func hasMatchingInstalledPackageOnDisk(
+        destURL: URL,
+        expectedName: String,
+        expectedVersion: String
+    ) -> Bool {
+        let pkgJSON = destURL.appendingPathComponent("package.json")
+        return autoreleasepool {
+            guard let data = try? Data(contentsOf: pkgJSON),
+                  let manifest = try? JSONDecoder().decode(PackageManifest.self, from: data),
+                  manifest.name == expectedName,
+                  manifest.version == expectedVersion
+            else {
+                return false
+            }
+            return true
         }
     }
 
@@ -1913,9 +2283,13 @@ private actor InstallSessionState {
         }()
         let limit = (avail > 0 && avail < 256 * 1024 * 1024) ? 2 : min(NpmInstaller.maxConcurrentDownloads, 4)
 
+        let progressCallback = onProgress
+        var completedCount = 0
+        let totalCount = tasks.count
+
         return try await withThrowingTaskGroup(of: ResolvedDownload.self) { group in
             var results: [ResolvedDownload] = []
-            results.reserveCapacity(tasks.count)
+            results.reserveCapacity(totalCount)
             var nextIndex = 0
 
             func enqueueNext() {
@@ -1939,6 +2313,13 @@ private actor InstallSessionState {
 
             while let finished = try await group.next() {
                 results.append(finished)
+                completedCount += 1
+                progressCallback?(NpmInstallProgress(
+                    phase: .downloading,
+                    packageName: finished.packageName,
+                    completed: completedCount,
+                    total: totalCount
+                ))
                 enqueueNext()
             }
 
@@ -2285,9 +2666,12 @@ private actor InstallSessionState {
     }
 
     func writeOutputs(
+        rootManifest: PackageManifest,
         workspaceMap: [String: String],
+        workspaceNameByPath: [String: String],
+        currentWorkspaces: [String: BunLockfileWorkspace],
         initialWarnings: [String]
-    ) throws -> InstallSummary {
+    ) throws -> InstallDetails {
         var allWarnings = initialWarnings + warnings
         if skippedLifecycleScriptCount > 0 {
             allWarnings.append(
@@ -2300,8 +2684,14 @@ private actor InstallSessionState {
         try fm.createDirectory(at: rootNodeModules, withIntermediateDirectories: true)
 
         var bins: [String: String] = [:]
-        var lockedPackages: [String: VibeArborLockedPackage] = [:]
+        var lockPackages: [String: BunLockfilePackageEntry] = [:]
+        var resolvedNonShimmedPackages: [(realName: String, version: SemverVersion)] = []
+        var installedByInstallName: [String: String] = [:]
         var installedCount = 0
+
+        for (wsName, wsManifest) in workspacesByName.sorted(by: { $0.key < $1.key }) {
+            lockPackages[wsName] = .workspace(identifier: "\(wsName)@workspace:\(wsManifest.relativePath)")
+        }
 
         for (installRelPath, pkg) in plannedByInstallPath {
             let cacheKey = "\(pkg.realPackageName)@\(pkg.versionMeta.version)#\(pkg.versionMeta.dist?.integrity ?? pkg.versionMeta.dist?.shasum ?? "")"
@@ -2311,6 +2701,11 @@ private actor InstallSessionState {
             }
 
             installedCount += 1
+
+            let lockKey = BunLockfileCodec.lockfilePackageKey(
+                forInstallPath: installRelPath,
+                workspaceNameByPath: workspaceNameByPath
+            )
 
             // Collect bin entries (from hoisted/root node_modules packages, or all installed packages).
             var pkgBins = pkg.versionMeta.bin?.resolvedEntries(packageName: pkg.installName) ?? [:]
@@ -2326,6 +2721,14 @@ private actor InstallSessionState {
                 }
             }
             let isRootHoisted = (installRelPath == "node_modules/\(pkg.installName)")
+            if isRootHoisted {
+                if pkg.isShimmed {
+                    let preservedVersion = existingLockfile?.packages[lockKey]?.parsedNameAndVersion?.version.description
+                    installedByInstallName[pkg.installName] = preservedVersion ?? pkg.versionMeta.version
+                } else {
+                    installedByInstallName[pkg.installName] = pkg.versionMeta.version
+                }
+            }
             for (binName, relTarget) in pkgBins {
                 // Prefer top-level root node_modules bins over nested ones.
                 let fullTarget = "\(installRelPath)/\(relTarget)"
@@ -2334,15 +2737,34 @@ private actor InstallSessionState {
                 }
             }
 
-            lockedPackages[installRelPath] = VibeArborLockedPackage(
-                name: pkg.realPackageName,
-                version: pkg.versionMeta.version,
-                resolved: pkg.versionMeta.dist?.tarball,
-                integrity: pkg.versionMeta.dist?.integrity,
-                dependencies: pkg.versionMeta.dependencies ?? [:],
-                installPath: installRelPath,
-                shimmed: pkg.isShimmed
-            )
+            if pkg.isShimmed {
+                if let preserved = existingLockfile?.packages[lockKey] {
+                    lockPackages[lockKey] = preserved
+                }
+            } else {
+                if let parsedVer = SemverVersion.parse(pkg.versionMeta.version) {
+                    resolvedNonShimmedPackages.append((realName: pkg.realPackageName, version: parsedVer))
+                }
+                let optionalPeers = (pkg.versionMeta.peerDependenciesMeta ?? [:])
+                    .filter { $0.value.optional == true }
+                    .map(\.key)
+                    .sorted()
+                let meta = BunLockfilePackageMetadata(
+                    dependencies: pkg.versionMeta.dependencies ?? [:],
+                    optionalDependencies: pkg.versionMeta.optionalDependencies ?? [:],
+                    peerDependencies: pkg.versionMeta.peerDependencies ?? [:],
+                    optionalPeers: optionalPeers,
+                    bin: pkgBins,
+                    os: pkg.versionMeta.os ?? [],
+                    cpu: pkg.versionMeta.cpu ?? []
+                )
+                lockPackages[lockKey] = .registry(
+                    identifier: "\(pkg.realPackageName)@\(pkg.versionMeta.version)",
+                    registry: "",
+                    metadata: meta,
+                    integrity: pkg.versionMeta.dist?.integrity ?? ""
+                )
+            }
         }
 
         let reusedCount = downloadsByCacheKey.values.filter { $0.reusedFromCache && !$0.skippedOptional }.count
@@ -2354,21 +2776,47 @@ private actor InstallSessionState {
         let binsData = try encoder.encode(bins)
         try binsData.write(to: binsFileURL, options: .atomic)
 
-        let lockfilePayload = VibeArborLockfileV2(
-            lockfileVersion: 2,
-            packages: lockedPackages,
-            shimmed: shimmedPackages.sorted(),
-            skippedOptional: skippedOptionalPackages.sorted(),
-            bins: bins,
-            workspaceMap: workspaceMap,
-            skippedScripts: skippedLifecycleScriptCount,
-            warnings: allWarnings
-        )
-        let lockfileURL = projectRoot.appendingPathComponent("vibearbor.lock.json")
-        let lockData = try encoder.encode(lockfilePayload)
-        try lockData.write(to: lockfileURL, options: .atomic)
+        let lockfileURL = projectRoot.appendingPathComponent("bun.lock")
+        let shouldPreserveExisting: Bool
+        if let existingLockfile {
+            shouldPreserveExisting = frozenLockfile || BunLockfileCodec.isExistingLockfileUpToDate(
+                existing: existingLockfile,
+                currentWorkspaces: currentWorkspaces,
+                resolvedNonShimmedPackages: resolvedNonShimmedPackages
+            )
+        } else {
+            shouldPreserveExisting = false
+        }
 
-        return InstallSummary(
+        if !shouldPreserveExisting {
+            onProgress?(NpmInstallProgress(
+                phase: .savingLockfile,
+                packageName: nil,
+                completed: 0,
+                total: 1
+            ))
+            let document = BunLockfileDocument(
+                lockfileVersion: existingLockfile?.lockfileVersion ?? 1,
+                configVersion: existingLockfile?.configVersion,
+                workspaces: currentWorkspaces,
+                packages: lockPackages,
+                hasWorkspacesSection: true
+            )
+            let lockData = try BunLockfileCodec.serialize(document)
+            try lockData.write(to: lockfileURL, options: .atomic)
+        }
+
+        var declaredRootKeys = Set((rootManifest.dependencies ?? [:]).keys)
+        if !production {
+            declaredRootKeys.formUnion((rootManifest.devDependencies ?? [:]).keys)
+        }
+        declaredRootKeys.formUnion((rootManifest.optionalDependencies ?? [:]).keys)
+        let directDependencies: [(name: String, version: String)] = declaredRootKeys.sorted().compactMap { name in
+            guard let version = installedByInstallName[name] else { return nil }
+            return (name: name, version: version)
+        }
+
+        let summary = InstallSummary(
             installedCount: installedCount,
             reusedFromCacheCount: reusedCount,
             shimmedPackages: shimmedPackages.sorted(),
@@ -2376,6 +2824,12 @@ private actor InstallSessionState {
             skippedLifecycleScriptCount: skippedLifecycleScriptCount,
             warnings: allWarnings,
             lockfilePath: lockfileURL.path
+        )
+        return InstallDetails(
+            summary: summary,
+            didWriteLockfile: !shouldPreserveExisting,
+            directDependencies: directDependencies,
+            newlyMaterializedCount: newlyMaterializedCount
         )
     }
 

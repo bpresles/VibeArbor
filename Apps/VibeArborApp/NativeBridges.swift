@@ -278,6 +278,7 @@ public final class NativeShellRuntimeBridge: ShellRuntimeBridge, @unchecked Send
     private var _initialCwd: String
     private var activeExternalTask: Task<Void, Never>?
     private var activeExternalSemaphore: DispatchSemaphore?
+    private var activeStreamOutput: (@Sendable (String) -> Void)?
     private var wasInterrupted: Bool = false
 
     public init(
@@ -318,6 +319,7 @@ public final class NativeShellRuntimeBridge: ShellRuntimeBridge, @unchecked Send
             let current = handle
             handle = nil
             wasInterrupted = true
+            activeStreamOutput = nil
             let task = activeExternalTask
             let semaphore = activeExternalSemaphore
             activeExternalTask = nil
@@ -338,6 +340,7 @@ public final class NativeShellRuntimeBridge: ShellRuntimeBridge, @unchecked Send
     public func interrupt() async {
         let state = handleLock.withLock { () -> (OpaquePointer?, Task<Void, Never>?, DispatchSemaphore?) in
             wasInterrupted = true
+            activeStreamOutput = nil
             return (handle, activeExternalTask, activeExternalSemaphore)
         }
         state.1?.cancel()
@@ -348,6 +351,13 @@ public final class NativeShellRuntimeBridge: ShellRuntimeBridge, @unchecked Send
     }
 
     public func eval(_ commandLine: String) async -> ShellExecutionResult {
+        await eval(commandLine, onStreamOutput: nil)
+    }
+
+    public func eval(
+        _ commandLine: String,
+        onStreamOutput: (@Sendable (String) -> Void)?
+    ) async -> ShellExecutionResult {
         await withCheckedContinuation { continuation in
             evalQueue.async { [weak self] in
                 guard let self else {
@@ -364,7 +374,13 @@ public final class NativeShellRuntimeBridge: ShellRuntimeBridge, @unchecked Send
 
                 let snapshot = self.handleLock.withLock { () -> (OpaquePointer?, String) in
                     self.wasInterrupted = false
+                    self.activeStreamOutput = onStreamOutput
                     return (self.handle, self._initialCwd)
+                }
+                defer {
+                    self.handleLock.withLock {
+                        self.activeStreamOutput = nil
+                    }
                 }
                 guard let currentHandle = snapshot.0 else {
                     continuation.resume(
@@ -425,8 +441,14 @@ public final class NativeShellRuntimeBridge: ShellRuntimeBridge, @unchecked Send
             return (130, "", "Interrupted (^C)\n")
         }
 
+        let streamHandler = handleLock.withLock { activeStreamOutput }
         let task = Task.detached(priority: .userInitiated) {
-            let outcome = await router.executeExternalCommand(argv: argv, cwd: cwd, stdin: stdin)
+            let outcome = await router.executeExternalCommand(
+                argv: argv,
+                cwd: cwd,
+                stdin: stdin,
+                onStreamOutput: streamHandler
+            )
             if !Task.isCancelled {
                 box.set(outcome)
             }

@@ -139,6 +139,7 @@ struct RootIDEView: View {
     @State private var modelCatalogRefreshTask: Task<Void, Never>?
     @State private var modelCatalogRefreshGeneration: Int = 0
     @State private var ompConfigSyncGeneration: UInt64 = 0
+    @State private var lastSyncedFromOmpKey: OmpTUIAppearanceSyncKey?
     @State private var isShowingPaywallSheet: Bool = false
     @State private var isShowingCommandPalette: Bool = false
     @State private var isShowingSettingsSheet: Bool = false
@@ -267,7 +268,12 @@ struct RootIDEView: View {
     @ViewBuilder
     private func applyOmpPreferenceObserver<Content: View>(to content: Content) -> some View {
         content
-            .onChange(of: ompTUIAppearanceSyncKey) { _, _ in
+            .onChange(of: ompTUIAppearanceSyncKey) { _, newKey in
+                let suppressedKey = lastSyncedFromOmpKey
+                lastSyncedFromOmpKey = nil
+                if suppressedKey == newKey {
+                    return
+                }
                 Task {
                     await syncOmpConfigurationToRuntime(reloadDiscovery: false, rehydrateVFS: false)
                 }
@@ -359,6 +365,9 @@ struct RootIDEView: View {
             multiSceneSyncCoordinator.startObserving()
             _ = await fileProviderSyncNotifier.registerDomainIfNeeded()
             reloadLLMProviders()
+            if (try? ompConfigStore.loadRawConfigFiles()["config.yml"]) != nil {
+                syncPreferencesFromOmpConfigStore()
+            }
             if let rules = try? ompConfigStore.loadApprovalRules() {
                 permissionPolicy.setCustomRules(rules)
             }
@@ -1750,6 +1759,27 @@ struct RootIDEView: View {
         #endif
     }
 
+    @MainActor
+    private func syncPreferencesFromOmpConfigStore() {
+        guard let loaded = try? ompConfigStore.loadSnapshot().appearance else {
+            return
+        }
+        let maxCost = AppSettingsSnapshot.clampSessionCostUSD(max(0, loaded.sessionMaxCostUSD ?? 0), fallback: 0)
+        let rawWarn = AppSettingsSnapshot.clampSessionCostUSD(max(0, loaded.sessionWarnCostUSD ?? 0), fallback: 0)
+        let clampedWarn = maxCost > 0 ? min(rawWarn, maxCost) : rawWarn
+        let newKey = OmpTUIAppearanceSyncKey(
+            statuslineEnabled: preferencesStore.ompStatuslineEnabled,
+            showThinkingBlocks: !loaded.hideThinkingBlock,
+            warnCostUSD: clampedWarn,
+            maxCostUSD: maxCost
+        )
+        guard newKey != ompTUIAppearanceSyncKey else { return }
+        lastSyncedFromOmpKey = newKey
+        preferencesStore.ompShowThinkingBlocks = newKey.showThinkingBlocks
+        preferencesStore.ompSessionMaxCostUSD = newKey.maxCostUSD
+        preferencesStore.ompSessionWarnCostUSD = newKey.warnCostUSD
+    }
+
     private func refreshStaleModelCatalogsIfNeeded() {
         #if DEBUG
         if Self.isAutomatedSmokeLaunch {
@@ -2022,6 +2052,27 @@ struct RootIDEView: View {
         let sharedNpmCacheDir = layout?.internalRoot
             .appendingPathComponent("bun/install/cache", isDirectory: true)
             .path
+        let executeHostBun: CompositeExternalCommandRouter.StreamingCommandHandler = { [hostBunRuntime, canExecute] argv, cwd, _, onStreamOutput in
+            guard await canExecute() else {
+                return (1, "", Self.readOnlyExecuteMessage)
+            }
+
+            let scopedSandbox = await MainActor.run {
+                self.resolveBunSandboxRoot(preferredPath: cwd, fallback: fallbackSandboxRoot, layout: layout)
+            }
+
+            var bunEnv = ["VIBEARBOR_SANDBOX_ROOT": scopedSandbox]
+            if let sharedNpmCacheDir, !sharedNpmCacheDir.isEmpty {
+                bunEnv["VIBEARBOR_NPM_CACHE_DIR"] = sharedNpmCacheDir
+            }
+
+            return await hostBunRuntime.runCommand(
+                argv: argv,
+                cwd: cwd,
+                env: bunEnv,
+                onStreamOutput: onStreamOutput
+            )
+        }
         let baseRouter = CompositeExternalCommandRouter(
             internalCLIRouter: cliRouter,
             gitHandler: { [nativeGit, sshKeyManager, canExecute] argv, cwd, _ in
@@ -2059,22 +2110,10 @@ struct RootIDEView: View {
                 )
                 return (output.exitCode, output.stdout, output.stderr)
             },
-            bunHandler: { [hostBunRuntime, canExecute] argv, cwd, _ in
-                guard await canExecute() else {
-                    return (1, "", Self.readOnlyExecuteMessage)
-                }
-
-                let scopedSandbox = await MainActor.run {
-                    self.resolveBunSandboxRoot(preferredPath: cwd, fallback: fallbackSandboxRoot, layout: layout)
-                }
-
-                var bunEnv = ["VIBEARBOR_SANDBOX_ROOT": scopedSandbox]
-                if let sharedNpmCacheDir, !sharedNpmCacheDir.isEmpty {
-                    bunEnv["VIBEARBOR_NPM_CACHE_DIR"] = sharedNpmCacheDir
-                }
-
-                return await hostBunRuntime.runCommand(argv: argv, cwd: cwd, env: bunEnv)
+            bunHandler: { argv, cwd, stdin in
+                await executeHostBun(argv, cwd, stdin, nil)
             },
+            streamingBunHandler: executeHostBun,
             curlHandler: { [webFetchService, networkAuditLog, canExecute] argv, cwd, _ in
                 guard await canExecute() else {
                     return (1, "", Self.readOnlyExecuteMessage)
@@ -2414,6 +2453,14 @@ struct RootIDEView: View {
                 if bunWorkerHost.boundServerPort != nil {
                     _ = await bunWorkerHost.notifyFilesChanged(paths: paths)
                 }
+            }
+        }
+        ompHost.vfsBridge.onOmpConfigMutated = { paths in
+            guard paths.contains(where: { URL(fileURLWithPath: $0).lastPathComponent == "config.yml" }) else {
+                return
+            }
+            Task { @MainActor in
+                self.syncPreferencesFromOmpConfigStore()
             }
         }
         ompHost.workspaceFileListProvider = { worktreeRoot in
@@ -6920,6 +6967,13 @@ private final class GatedShellRuntimeBridge: ShellRuntimeBridge, @unchecked Send
     }
 
     func eval(_ commandLine: String) async -> ShellExecutionResult {
+        await eval(commandLine, onStreamOutput: nil)
+    }
+
+    func eval(
+        _ commandLine: String,
+        onStreamOutput: (@Sendable (String) -> Void)?
+    ) async -> ShellExecutionResult {
         guard await canExecute() else {
             let cwd = cwdLock.withLock { lastKnownCwd }
             return ShellExecutionResult(
@@ -6929,7 +6983,7 @@ private final class GatedShellRuntimeBridge: ShellRuntimeBridge, @unchecked Send
                 updatedCwd: cwd
             )
         }
-        let result = await underlying.eval(commandLine)
+        let result = await underlying.eval(commandLine, onStreamOutput: onStreamOutput)
         if !result.updatedCwd.isEmpty {
             cwdLock.withLock {
                 lastKnownCwd = result.updatedCwd
@@ -7127,6 +7181,15 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
         cwd: String,
         stdin: String?
     ) async -> (exitCode: Int32, stdout: String, stderr: String) {
+        await executeExternalCommand(argv: argv, cwd: cwd, stdin: stdin, onStreamOutput: nil)
+    }
+
+    func executeExternalCommand(
+        argv: [String],
+        cwd: String,
+        stdin: String?,
+        onStreamOutput: (@Sendable (String) -> Void)?
+    ) async -> (exitCode: Int32, stdout: String, stderr: String) {
         let command = argv.first?.lowercased() ?? ""
         if !InternalCLIRouter.handlesCommand(command) {
             guard await canExecute() else {
@@ -7219,7 +7282,12 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
                 return (0, "Run 'omp tui' in Terminal or switch to Agent → Terminal TUI (oh-my-pi 19.8.15 wasm32-wasip1).\n", "")
             }
         }
-        return await composite.executeExternalCommand(argv: argv, cwd: cwd, stdin: stdin)
+        return await composite.executeExternalCommand(
+            argv: argv,
+            cwd: cwd,
+            stdin: stdin,
+            onStreamOutput: onStreamOutput
+        )
     }
 }
 
@@ -7237,6 +7305,15 @@ private struct AgentScopedExternalCommandRouter: ExternalCommandRouting {
         argv: [String],
         cwd: String,
         stdin: String?
+    ) async -> (exitCode: Int32, stdout: String, stderr: String) {
+        await executeExternalCommand(argv: argv, cwd: cwd, stdin: stdin, onStreamOutput: nil)
+    }
+
+    func executeExternalCommand(
+        argv: [String],
+        cwd: String,
+        stdin: String?,
+        onStreamOutput: (@Sendable (String) -> Void)?
     ) async -> (exitCode: Int32, stdout: String, stderr: String) {
         if let first = argv.first, CurlCommandParser.isCurlBinary(first) {
             let sandbox = SandboxPolicy(sandboxRoot: cwd)

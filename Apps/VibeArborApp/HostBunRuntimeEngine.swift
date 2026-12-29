@@ -72,12 +72,13 @@ final class HostBunRuntimeEngine {
     func runCommand(
         argv: [String],
         cwd: String,
-        env: [String: String]
+        env: [String: String],
+        onStreamOutput: (@Sendable (String) -> Void)? = nil
     ) async -> (exitCode: Int32, stdout: String, stderr: String) {
         appendLog("Running host Bun command: \(argv.joined(separator: " "))")
         let runtime = jsRuntime
         let result = await Task.detached(priority: .userInitiated) {
-            await runtime.executeAsync(argv: argv, cwd: cwd, env: env)
+            await runtime.executeAsync(argv: argv, cwd: cwd, env: env, onStreamOutput: onStreamOutput)
         }.value
 
         _ = refreshDevServerStatus()

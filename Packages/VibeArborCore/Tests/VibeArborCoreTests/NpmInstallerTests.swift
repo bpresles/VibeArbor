@@ -165,13 +165,15 @@ struct NpmInstallerTests {
         let binsMap = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: binsURL))
         #expect(binsMap["mycli"] == "node_modules/my-cli/bin/cli.js")
 
-        // Verify lockfile v2 schema
+        // Verify standard bun.lock (and ensure vibearbor.lock.json is never created)
+        #expect(URL(fileURLWithPath: summary1.lockfilePath).lastPathComponent == "bun.lock")
+        #expect(!FileManager.default.fileExists(atPath: project1.appendingPathComponent("vibearbor.lock.json").path))
         let lockData = try Data(contentsOf: URL(fileURLWithPath: summary1.lockfilePath))
-        let lock = try JSONDecoder().decode(VibeArborLockfileV2.self, from: lockData)
-        #expect(lock.lockfileVersion == 2)
-        #expect(lock.packages["node_modules/zod"]?.version == "3.23.8")
-        #expect(lock.packages["node_modules/zod"]?.integrity == zodSRI)
-        #expect(lock.bins["mycli"] == "node_modules/my-cli/bin/cli.js")
+        let lock = try BunLockfileCodec.parse(data: lockData)
+        #expect(lock.lockfileVersion == 1)
+        #expect(lock.packages["zod"]?.parsedNameAndVersion?.version.description == "3.23.8")
+        #expect(lock.packages["zod"]?.integrity == zodSRI)
+        #expect(lock.packages["my-cli"]?.metadata?.bin["mycli"] == "bin/cli.js")
 
         // Second install in project2 reuses cache without downloading tarballs again (and uses ETag 304 if needed)
         let summary2 = try await installer.install(projectDir: project2.path)
@@ -348,18 +350,21 @@ struct NpmInstallerTests {
         let summary = try await installer.install(projectDir: root.path)
         #expect(summary.installedCount == 1)
 
-        // bun.lock must NOT be mutated
+        // bun.lock must NOT be mutated and vibearbor.lock.json must not exist
         #expect(try String(contentsOf: bunLockURL, encoding: .utf8) == bunLockOriginal)
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("vibearbor.lock.json").path))
 
-        let lock = try JSONDecoder().decode(VibeArborLockfileV2.self, from: Data(contentsOf: URL(fileURLWithPath: summary.lockfilePath)))
-        #expect(lock.packages["node_modules/pinpkg"]?.version == "1.2.0")
+        let lock = try BunLockfileCodec.parse(data: Data(contentsOf: URL(fileURLWithPath: summary.lockfilePath)))
+        #expect(lock.packages["pinpkg"]?.parsedNameAndVersion?.version.description == "1.2.0")
 
-        // Also test binary bun.lockb warning
+        // Also test binary bun.lockb warning + bun.lock output
         let lockbDir = makeTempDirectory(prefix: "npm-lockb")
         try #"{"name":"lockb-app","dependencies":{}}"#.write(to: lockbDir.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
         try Data([0x00, 0x01, 0x02]).write(to: lockbDir.appendingPathComponent("bun.lockb"))
         let lockbSummary = try await installer.install(projectDir: lockbDir.path)
         #expect(lockbSummary.warnings.contains { $0.contains("bun.lockb") })
+        #expect(FileManager.default.fileExists(atPath: lockbDir.appendingPathComponent("bun.lock").path))
+        #expect(!FileManager.default.fileExists(atPath: lockbDir.appendingPathComponent("vibearbor.lock.json").path))
     }
 
     // MARK: - Monorepo Workspaces Hoisting & Nesting
@@ -444,15 +449,16 @@ struct NpmInstallerTests {
         let summary = try await installer.install(projectDir: root.path)
         #expect(summary.installedCount == 2)
 
-        let lock = try JSONDecoder().decode(VibeArborLockfileV2.self, from: Data(contentsOf: URL(fileURLWithPath: summary.lockfilePath)))
-        #expect(lock.workspaceMap["@acme/shared"] == "packages/shared")
-        #expect(lock.workspaceMap["frontend"] == "frontend")
-        #expect(lock.workspaceMap["backend"] == "backend")
+        let lock = try BunLockfileCodec.parse(data: Data(contentsOf: URL(fileURLWithPath: summary.lockfilePath)))
+        let workspaceMap = lock.workspacePathByName()
+        #expect(workspaceMap["@acme/shared"] == "packages/shared")
+        #expect(workspaceMap["frontend"] == "frontend")
+        #expect(workspaceMap["backend"] == "backend")
 
-        // Compatible 2.1.3 hoisted at root (alphabetically backend < frontend < packages/shared; Wait: backend is enqueued BEFORE frontend/packages/shared! So 1.0.0 hoists at root and 2.1.3 nests in packages/shared, OR vice versa — both versions must exist in separate node_modules!)
-        let rootMs = lock.packages["node_modules/ms"]?.version
-        let nestedInShared = lock.packages["packages/shared/node_modules/ms"]?.version
-        let nestedInBackend = lock.packages["backend/node_modules/ms"]?.version
+        // Both hoisted root ms and nested workspace ms must exist in separate node_modules and bun.lock entries
+        let rootMs = lock.packages["ms"]?.parsedNameAndVersion?.version.description
+        let nestedInShared = lock.packages["@acme/shared/ms"]?.parsedNameAndVersion?.version.description
+        let nestedInBackend = lock.packages["backend/ms"]?.parsedNameAndVersion?.version.description
         #expect(rootMs != nil)
         #expect((rootMs == "1.0.0" && nestedInShared == "2.1.3") || (rootMs == "2.1.3" && nestedInBackend == "1.0.0"))
         #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("node_modules/@acme/shared/package.json").path))
@@ -749,8 +755,9 @@ struct NpmInstallerTests {
         #expect(!result.stdout.contains("ghp_super_secret_token_do_not_log"))
         #expect(!result.stderr.contains("ghp_super_secret_token_do_not_log"))
 
-        let lockText = try String(contentsOf: root.appendingPathComponent("vibearbor.lock.json"), encoding: .utf8)
+        let lockText = try String(contentsOf: root.appendingPathComponent("bun.lock"), encoding: .utf8)
         #expect(!lockText.contains("ghp_super_secret_token_do_not_log"))
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("vibearbor.lock.json").path))
     }
 
     // MARK: - Redirect SSRF & Authorization Stripping (Critical #2)
@@ -960,12 +967,12 @@ struct NpmInstallerTests {
         let summary = try await installer.install(projectDir: root.path)
         #expect(summary.installedCount == 5)
 
-        let lock = try JSONDecoder().decode(VibeArborLockfileV2.self, from: Data(contentsOf: URL(fileURLWithPath: summary.lockfilePath)))
-        #expect(lock.packages["node_modules/pkg-a"]?.version == "1.0.0")
-        #expect(lock.packages["node_modules/pkg-b"]?.version == "1.0.0")
-        #expect(lock.packages["node_modules/pkg-c"]?.version == "1.0.0")
-        #expect(lock.packages["node_modules/pkg-c/node_modules/pkg-a"]?.version == "2.0.0")
-        #expect(lock.packages["node_modules/pkg-c/node_modules/pkg-a/node_modules/pkg-b"]?.version == "2.0.0")
+        let lock = try BunLockfileCodec.parse(data: Data(contentsOf: URL(fileURLWithPath: summary.lockfilePath)))
+        #expect(lock.packages["pkg-a"]?.parsedNameAndVersion?.version.description == "1.0.0")
+        #expect(lock.packages["pkg-b"]?.parsedNameAndVersion?.version.description == "1.0.0")
+        #expect(lock.packages["pkg-c"]?.parsedNameAndVersion?.version.description == "1.0.0")
+        #expect(lock.packages["pkg-c/pkg-a"]?.parsedNameAndVersion?.version.description == "2.0.0")
+        #expect(lock.packages["pkg-c/pkg-a/pkg-b"]?.parsedNameAndVersion?.version.description == "2.0.0")
         #expect(lock.packages.count == 5)
         #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("node_modules/pkg-c/node_modules/pkg-a/node_modules/pkg-b/node_modules/pkg-a").path) == false)
     }
@@ -1272,6 +1279,669 @@ struct NpmInstallerTests {
         #expect(sawIfNoneMatch.get() == true)
         #expect(syncCalls.value == 0)
         #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("node_modules/mini-pkg/package.json").path))
+    }
+
+    // MARK: - Native bun.lock Support
+
+    @Test("NpmInstaller preserves JSONC bun.lock byte-for-byte on no-op install with shims and skipped optionals")
+    func noOpBunInstallPreservesJsoncBunLock() async throws {
+        let root = makeTempDirectory(prefix: "npm-noop-bunlock")
+        let cacheDir = root.appendingPathComponent("cache", isDirectory: true)
+        try """
+        {
+          "name": "simulateur2027",
+          "dependencies": {
+            "esbuild": "^0.24.0",
+            "zod": "^3.23.0"
+          },
+          "optionalDependencies": {
+            "@tailwindcss/oxide-darwin-arm64": "^4.0.0"
+          }
+        }
+        """.write(to: root.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+
+        let originalBunLock = """
+        {
+          // Preserve existing comments, trailing commas, and lockfileVersion 2
+          "lockfileVersion": 2,
+          "configVersion": 1,
+          "workspaces": {
+            "": {
+              "name": "simulateur2027",
+              "dependencies": {
+                "esbuild": "^0.24.0",
+                "zod": "^3.23.0",
+              },
+              "optionalDependencies": {
+                "@tailwindcss/oxide-darwin-arm64": "^4.0.0",
+              },
+            },
+          },
+          "packages": {
+            "@tailwindcss/oxide-darwin-arm64": ["@tailwindcss/oxide-darwin-arm64@4.0.0", "", {"os": "darwin", "cpu": "arm64"}, "sha512-oxide"],
+            "esbuild": ["esbuild@0.24.2", "", {"bin": {"esbuild": "bin/esbuild"}}, "sha512-esbuild"],
+            "zod": ["zod@3.23.8", "", {}, "sha512-zod"],
+          },
+        }
+        """
+        let bunLockURL = root.appendingPathComponent("bun.lock")
+        let originalBytes = Data(originalBunLock.utf8)
+        try originalBytes.write(to: bunLockURL)
+
+        let tarZod = Data("zod-3.23.8".utf8)
+        let sriZod = sha512SRI(of: tarZod)
+        let session = makeMockSession { request in
+            let url = try #require(request.url)
+            switch url.absoluteString {
+            case "https://registry.npmjs.org/zod":
+                return Self.jsonResponse(url: url, statusCode: 200, json: [
+                    "name": "zod",
+                    "versions": [
+                        "3.23.8": ["version": "3.23.8", "dist": ["tarball": "https://registry.npmjs.org/zod/-/3.23.8.tgz", "integrity": sriZod]],
+                        "3.24.0": ["version": "3.24.0", "dist": ["tarball": "https://registry.npmjs.org/zod/-/3.24.0.tgz", "integrity": "sha512-newer"]],
+                    ],
+                ])
+            case "https://registry.npmjs.org/zod/-/3.23.8.tgz":
+                return Self.dataResponse(url: url, data: tarZod)
+            default:
+                Issue.record("Unexpected URL: \(url.absoluteString)")
+                return Self.dataResponse(url: url, statusCode: 404, data: Data())
+            }
+        }
+
+        let installer = NpmInstaller(urlSession: session, archiveExtractor: Self.simpleExtractor(), cacheRoot: cacheDir.path)
+        let cliResult = await installer.executeCLI(subcommand: "install", args: [], cwd: root.path, env: [:])
+        #expect(cliResult.exitCode == 0, "stderr: \(cliResult.stderr)")
+        #expect(cliResult.stdout.hasPrefix("bun install v1.5.0 (vibearbor)\n"))
+        #expect(cliResult.stdout.contains("+ esbuild@0.24.2\n"))
+        #expect(cliResult.stdout.contains("+ zod@3.23.8\n"))
+        #expect(cliResult.stdout.contains("2 packages installed ["))
+        #expect(try Data(contentsOf: bunLockURL) == originalBytes)
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("vibearbor.lock.json").path))
+    }
+
+    @Test("Fresh bun.lock generation captures metadata, aliases, nested/workspace keys, and round-trips cleanly")
+    func freshBunLockGenerationAndCodecRoundTrip() async throws {
+        let root = makeTempDirectory(prefix: "npm-fresh-bunlock")
+        let cacheDir = root.appendingPathComponent("cache", isDirectory: true)
+        let sharedDir = root.appendingPathComponent("packages/shared", isDirectory: true)
+        try FileManager.default.createDirectory(at: sharedDir, withIntermediateDirectories: true)
+
+        try """
+        {
+          "name": "fresh-app",
+          "version": "1.0.0",
+          "workspaces": ["packages/*"],
+          "dependencies": {
+            "@acme/shared": "workspace:*",
+            "pkg-a": "^1.0.0",
+            "pkg-c": "^1.0.0",
+            "tailwindcss-v3": "npm:tailwindcss@^3.4.0"
+          }
+        }
+        """.write(to: root.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+
+        try """
+        {
+          "name": "@acme/shared",
+          "version": "1.0.0",
+          "dependencies": {
+            "pkg-a": "^2.0.0"
+          }
+        }
+        """.write(to: sharedDir.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+
+        let tarA1 = Data("a1".utf8)
+        let tarA2 = Data("a2".utf8)
+        let tarC1 = Data("c1".utf8)
+        let tarTW = Data("tw3419".utf8)
+        let sriA1 = sha512SRI(of: tarA1)
+        let sriA2 = sha512SRI(of: tarA2)
+        let sriC1 = sha512SRI(of: tarC1)
+        let sriTW = sha512SRI(of: tarTW)
+
+        let session = makeMockSession { request in
+            let url = try #require(request.url)
+            switch url.absoluteString {
+            case "https://registry.npmjs.org/pkg-a":
+                return Self.jsonResponse(url: url, statusCode: 200, json: [
+                    "name": "pkg-a",
+                    "versions": [
+                        "1.0.0": [
+                            "version": "1.0.0",
+                            "bin": ["pkga": "./bin/pkga.js"],
+                            "peerDependencies": ["react": "^18.0.0"],
+                            "peerDependenciesMeta": ["react": ["optional": true]],
+                            "dist": ["tarball": "https://registry.npmjs.org/pkg-a/-/1.0.0.tgz", "integrity": sriA1],
+                        ],
+                        "2.0.0": [
+                            "version": "2.0.0",
+                            "dist": ["tarball": "https://registry.npmjs.org/pkg-a/-/2.0.0.tgz", "integrity": sriA2],
+                        ],
+                    ],
+                ])
+            case "https://registry.npmjs.org/pkg-c":
+                return Self.jsonResponse(url: url, statusCode: 200, json: [
+                    "name": "pkg-c",
+                    "versions": [
+                        "1.0.0": [
+                            "version": "1.0.0",
+                            "dependencies": ["pkg-a": "^2.0.0"],
+                            "dist": ["tarball": "https://registry.npmjs.org/pkg-c/-/1.0.0.tgz", "integrity": sriC1],
+                        ],
+                    ],
+                ])
+            case "https://registry.npmjs.org/tailwindcss":
+                return Self.jsonResponse(url: url, statusCode: 200, json: [
+                    "name": "tailwindcss",
+                    "versions": [
+                        "3.4.19": [
+                            "version": "3.4.19",
+                            "os": ["!win32"],
+                            "dist": ["tarball": "https://registry.npmjs.org/tailwindcss/-/3.4.19.tgz", "integrity": sriTW],
+                        ],
+                    ],
+                ])
+            case "https://registry.npmjs.org/pkg-a/-/1.0.0.tgz":
+                return Self.dataResponse(url: url, data: tarA1)
+            case "https://registry.npmjs.org/pkg-a/-/2.0.0.tgz":
+                return Self.dataResponse(url: url, data: tarA2)
+            case "https://registry.npmjs.org/pkg-c/-/1.0.0.tgz":
+                return Self.dataResponse(url: url, data: tarC1)
+            case "https://registry.npmjs.org/tailwindcss/-/3.4.19.tgz":
+                return Self.dataResponse(url: url, data: tarTW)
+            default:
+                return Self.dataResponse(url: url, statusCode: 404, data: Data())
+            }
+        }
+
+        let installer = NpmInstaller(urlSession: session, archiveExtractor: Self.simpleExtractor(), cacheRoot: cacheDir.path)
+        let summary = try await installer.install(projectDir: root.path)
+        #expect(URL(fileURLWithPath: summary.lockfilePath).lastPathComponent == "bun.lock")
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("vibearbor.lock.json").path))
+
+        let lockData = try Data(contentsOf: URL(fileURLWithPath: summary.lockfilePath))
+        let doc = try BunLockfileCodec.parse(data: lockData)
+        #expect(doc.lockfileVersion == 1)
+        #expect(doc.configVersion == nil)
+        #expect(doc.workspaces[""]?.dependencies["tailwindcss-v3"] == "npm:tailwindcss@^3.4.0")
+        #expect(doc.workspaces["packages/shared"]?.name == "@acme/shared")
+        #expect(doc.packages["@acme/shared"] == .workspace(identifier: "@acme/shared@workspace:packages/shared"))
+        #expect(doc.packages["@acme/shared/pkg-a"]?.parsedNameAndVersion?.version.description == "2.0.0")
+        #expect(doc.packages["pkg-c/pkg-a"]?.parsedNameAndVersion?.version.description == "2.0.0")
+
+        let pkgA = doc.packages["pkg-a"]
+        #expect(pkgA?.metadata?.bin["pkga"] == "bin/pkga.js")
+        #expect(pkgA?.metadata?.peerDependencies["react"] == "^18.0.0")
+        #expect(pkgA?.metadata?.optionalPeers == ["react"])
+        #expect(pkgA?.integrity == sriA1)
+
+        let aliasEntry = doc.packages["tailwindcss-v3"]
+        #expect(aliasEntry?.identifier == "tailwindcss@3.4.19")
+        #expect(aliasEntry?.metadata?.os == ["!win32"])
+        #expect(aliasEntry?.integrity == sriTW)
+
+        // Round-trip serialization
+        let reserialized = try BunLockfileCodec.serialize(doc)
+        let reparsed = try BunLockfileCodec.parse(data: reserialized)
+        #expect(reparsed == doc)
+
+        // Invalid lockfile rejection
+        #expect(throws: BunLockfileCodecError.self) {
+            _ = try BunLockfileCodec.parse(data: Data("[]".utf8))
+        }
+        #expect(throws: BunLockfileCodecError.self) {
+            _ = try BunLockfileCodec.parse(data: Data("{\"packages\":{\"x\":123}}".utf8))
+        }
+    }
+
+    @Test("bun add & bun remove update bun.lock, preserve shims, and prune transitive orphan scoped packages")
+    func bunAddAndRemoveUpdateLockfileAndPruneOrphans() async throws {
+        let root = makeTempDirectory(prefix: "npm-add-remove-bunlock")
+        let cacheDir = root.appendingPathComponent("cache", isDirectory: true)
+        try """
+        {
+          "name": "add-remove-app",
+          "dependencies": {
+            "esbuild": "^0.24.0"
+          }
+        }
+        """.write(to: root.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+
+        let initialLock = """
+        {
+          "lockfileVersion": 1,
+          "workspaces": {
+            "": {
+              "name": "add-remove-app",
+              "dependencies": {
+                "esbuild": "^0.24.0",
+              },
+            },
+          },
+          "packages": {
+            "esbuild": ["esbuild@0.24.2", "", {}, "sha512-esbuild"],
+          },
+        }
+        """
+        let bunLockURL = root.appendingPathComponent("bun.lock")
+        try initialLock.write(to: bunLockURL, atomically: true, encoding: .utf8)
+
+        let tarParent = Data("parent-1.0.0".utf8)
+        let tarChild = Data("child-1.0.0".utf8)
+        let sriParent = sha512SRI(of: tarParent)
+        let sriChild = sha512SRI(of: tarChild)
+
+        let session = makeMockSession { request in
+            let url = try #require(request.url)
+            switch url.absoluteString {
+            case "https://registry.npmjs.org/parent-pkg":
+                return Self.jsonResponse(url: url, statusCode: 200, json: [
+                    "name": "parent-pkg",
+                    "dist-tags": ["latest": "1.0.0"],
+                    "versions": [
+                        "1.0.0": [
+                            "version": "1.0.0",
+                            "dependencies": ["@scope/child": "^1.0.0"],
+                            "dist": ["tarball": "https://registry.npmjs.org/parent-pkg/-/1.0.0.tgz", "integrity": sriParent],
+                        ],
+                    ],
+                ])
+            case "https://registry.npmjs.org/@scope%2Fchild",
+                 "https://registry.npmjs.org/%40scope%2Fchild",
+                 "https://registry.npmjs.org/@scope%2fchild",
+                 "https://registry.npmjs.org/@scope/child":
+                return Self.jsonResponse(url: url, statusCode: 200, json: [
+                    "name": "@scope/child",
+                    "versions": [
+                        "1.0.0": [
+                            "version": "1.0.0",
+                            "dist": ["tarball": "https://registry.npmjs.org/@scope/child/-/1.0.0.tgz", "integrity": sriChild],
+                        ],
+                    ],
+                ])
+            case "https://registry.npmjs.org/parent-pkg/-/1.0.0.tgz":
+                return Self.dataResponse(url: url, data: tarParent)
+            case "https://registry.npmjs.org/@scope/child/-/1.0.0.tgz":
+                return Self.dataResponse(url: url, data: tarChild)
+            default:
+                return Self.dataResponse(url: url, statusCode: 404, data: Data())
+            }
+        }
+
+        let installer = NpmInstaller(urlSession: session, archiveExtractor: Self.simpleExtractor(), cacheRoot: cacheDir.path)
+        _ = try await installer.add(packages: ["parent-pkg@^1.0.0"], projectDir: root.path)
+
+        let afterAdd = try BunLockfileCodec.parse(data: Data(contentsOf: bunLockURL))
+        #expect(afterAdd.packages["parent-pkg"] != nil)
+        #expect(afterAdd.packages["@scope/child"] != nil)
+        #expect(afterAdd.packages["esbuild"]?.identifier == "esbuild@0.24.2")
+        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("node_modules/@scope/child/package.json").path))
+
+        _ = try await installer.remove(packages: ["parent-pkg"], projectDir: root.path)
+        let afterRemove = try BunLockfileCodec.parse(data: Data(contentsOf: bunLockURL))
+        #expect(afterRemove.packages["parent-pkg"] == nil)
+        #expect(afterRemove.packages["@scope/child"] == nil)
+        #expect(afterRemove.packages["esbuild"]?.identifier == "esbuild@0.24.2")
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("node_modules/parent-pkg").path))
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("node_modules/@scope/child").path))
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("node_modules/@scope").path))
+    }
+
+    @Test("NpmInstaller --frozen-lockfile enforces bun.lock presence, valid syntax, and package.json parity")
+    func frozenLockfileStrictValidation() async throws {
+        let tarZod = Data("zod-3.23.8".utf8)
+        let sriZod = sha512SRI(of: tarZod)
+        let session = makeMockSession { request in
+            let url = try #require(request.url)
+            switch url.absoluteString {
+            case "https://registry.npmjs.org/zod":
+                return Self.jsonResponse(url: url, statusCode: 200, json: [
+                    "name": "zod",
+                    "versions": [
+                        "3.23.8": ["version": "3.23.8", "dist": ["tarball": "https://registry.npmjs.org/zod/-/3.23.8.tgz", "integrity": sriZod]],
+                    ],
+                ])
+            case "https://registry.npmjs.org/zod/-/3.23.8.tgz":
+                return Self.dataResponse(url: url, data: tarZod)
+            default:
+                return Self.dataResponse(url: url, statusCode: 404, data: Data())
+            }
+        }
+
+        // 1. Missing bun.lock -> frozenLockfileViolation
+        do {
+            let dir = makeTempDirectory(prefix: "npm-frozen-missing")
+            try #"{"name":"a","dependencies":{}}"#.write(to: dir.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+            let installer = NpmInstaller(urlSession: session, archiveExtractor: Self.simpleExtractor(), cacheRoot: dir.appendingPathComponent("cache").path)
+            await #expect(throws: NpmInstallerError.self) {
+                _ = try await installer.install(projectDir: dir.path, options: NpmInstallOptions(frozenLockfile: true))
+            }
+        }
+
+        // 2. Binary bun.lockb -> frozenLockfileViolation
+        do {
+            let dir = makeTempDirectory(prefix: "npm-frozen-lockb")
+            try #"{"name":"a","dependencies":{}}"#.write(to: dir.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+            try Data([0x01, 0x02]).write(to: dir.appendingPathComponent("bun.lockb"))
+            let installer = NpmInstaller(urlSession: session, archiveExtractor: Self.simpleExtractor(), cacheRoot: dir.appendingPathComponent("cache").path)
+            await #expect(throws: NpmInstallerError.self) {
+                _ = try await installer.install(projectDir: dir.path, options: NpmInstallOptions(frozenLockfile: true))
+            }
+        }
+
+        // 3. Unparseable bun.lock -> frozenLockfileViolation
+        do {
+            let dir = makeTempDirectory(prefix: "npm-frozen-corrupt")
+            try #"{"name":"a","dependencies":{}}"#.write(to: dir.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+            try "{not valid json".write(to: dir.appendingPathComponent("bun.lock"), atomically: true, encoding: .utf8)
+            let installer = NpmInstaller(urlSession: session, archiveExtractor: Self.simpleExtractor(), cacheRoot: dir.appendingPathComponent("cache").path)
+            await #expect(throws: NpmInstallerError.self) {
+                _ = try await installer.install(projectDir: dir.path, options: NpmInstallOptions(frozenLockfile: true))
+            }
+        }
+
+        // 4. package.json drift (added or removed dep) -> frozenLockfileViolation; exact match -> succeeds without mutating bun.lock
+        do {
+            let dir = makeTempDirectory(prefix: "npm-frozen-parity")
+            let lockURL = dir.appendingPathComponent("bun.lock")
+            let lockText = """
+            {
+              "lockfileVersion": 1,
+              "workspaces": {
+                "": {
+                  "name": "parity-app",
+                  "dependencies": {
+                    "zod": "^3.23.0"
+                  }
+                }
+              },
+              "packages": {
+                "zod": ["zod@3.23.8", "", {}, "\(sriZod)"]
+              }
+            }
+            """
+            try lockText.write(to: lockURL, atomically: true, encoding: .utf8)
+
+            let installer = NpmInstaller(urlSession: session, archiveExtractor: Self.simpleExtractor(), cacheRoot: dir.appendingPathComponent("cache").path)
+
+            // Removed dependency in package.json -> violation
+            try #"{"name":"parity-app","dependencies":{}}"#.write(to: dir.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+            await #expect(throws: NpmInstallerError.self) {
+                _ = try await installer.install(projectDir: dir.path, options: NpmInstallOptions(frozenLockfile: true))
+            }
+
+            // Added extra dependency in package.json -> violation
+            try #"{"name":"parity-app","dependencies":{"zod":"^3.23.0","extra":"^1.0.0"}}"#.write(to: dir.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+            await #expect(throws: NpmInstallerError.self) {
+                _ = try await installer.install(projectDir: dir.path, options: NpmInstallOptions(frozenLockfile: true))
+            }
+
+            // Matching package.json -> succeeds and leaves bun.lock untouched
+            try #"{"name":"parity-app","dependencies":{"zod":"^3.23.0"}}"#.write(to: dir.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+            let summary = try await installer.install(projectDir: dir.path, options: NpmInstallOptions(frozenLockfile: true))
+            #expect(summary.installedCount == 1)
+            #expect(try String(contentsOf: lockURL, encoding: .utf8) == lockText)
+        }
+    }
+
+    @Test("BunLockfileCodec.installRelativePath rejects traversal keys and prevents bun remove outside node_modules")
+    func bunLockfileCodecSecurityAndPruneSafety() async throws {
+        let wsMap = ["@acme/shared": "packages/shared", "evil-ws": "../outside"]
+        for badKey in ["../src", "foo/../../etc", ".hidden", "@scope", "foo//bar", "/abs", "pkg/", "pkg\0", "pkg\\sub", "evil-ws/ms"] {
+            #expect(BunLockfileCodec.installRelativePath(forLockfileKey: badKey, workspacePathByName: wsMap) == nil)
+        }
+
+        #expect(BunLockfileCodec.installRelativePath(forLockfileKey: "zod", workspacePathByName: wsMap) == "node_modules/zod")
+        #expect(BunLockfileCodec.installRelativePath(forLockfileKey: "@types/node", workspacePathByName: wsMap) == "node_modules/@types/node")
+        #expect(
+            BunLockfileCodec.installRelativePath(forLockfileKey: "pkg-c/pkg-a/pkg-b", workspacePathByName: wsMap)
+                == "node_modules/pkg-c/node_modules/pkg-a/node_modules/pkg-b"
+        )
+        #expect(
+            BunLockfileCodec.installRelativePath(forLockfileKey: "@acme/shared/ms", workspacePathByName: wsMap)
+                == "packages/shared/node_modules/ms"
+        )
+
+        // Ensure a poisoned bun.lock traversal key cannot delete src/ during bun remove
+        let root = makeTempDirectory(prefix: "npm-prune-guard")
+        let srcDir = root.appendingPathComponent("src", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        let keepFile = srcDir.appendingPathComponent("index.ts")
+        try "export const ok = true;\n".write(to: keepFile, atomically: true, encoding: .utf8)
+        try #"{"name":"guard-app","dependencies":{}}"#.write(to: root.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+        try """
+        {
+          "lockfileVersion": 1,
+          "workspaces": {"": {"name": "guard-app"}},
+          "packages": {
+            "../src": ["evil@1.0.0", "", {}, "sha512-x"]
+          }
+        }
+        """.write(to: root.appendingPathComponent("bun.lock"), atomically: true, encoding: .utf8)
+
+        let installer = NpmInstaller(archiveExtractor: Self.simpleExtractor(), cacheRoot: root.appendingPathComponent("cache").path)
+        _ = try await installer.remove(packages: ["nonexistent"], projectDir: root.path)
+        #expect(FileManager.default.fileExists(atPath: keepFile.path))
+    }
+
+    // MARK: - Live Streaming Progress & Authentic Bun 1.5.0 CLI Output
+
+    @Test("executeCLI streams live Bun 1.5.0 progress phases and clears line before returning stdout")
+    func executeCLIStreamsLiveProgressAndBun15Format() async throws {
+        let root = makeTempDirectory(prefix: "npm-stream-cli")
+        let cacheDir = root.appendingPathComponent("cache", isDirectory: true)
+        try """
+        {
+          "name": "stream-app",
+          "dependencies": {
+            "zod": "^3.23.0"
+          }
+        }
+        """.write(to: root.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+
+        let tarZod = Data("zod-3.23.8".utf8)
+        let sriZod = sha512SRI(of: tarZod)
+        let session = makeMockSession { request in
+            let url = try #require(request.url)
+            switch url.absoluteString {
+            case "https://registry.npmjs.org/zod":
+                return Self.jsonResponse(url: url, statusCode: 200, json: [
+                    "name": "zod",
+                    "versions": [
+                        "3.23.8": ["version": "3.23.8", "dist": ["tarball": "https://registry.npmjs.org/zod/-/3.23.8.tgz", "integrity": sriZod]],
+                    ],
+                ])
+            case "https://registry.npmjs.org/zod/-/3.23.8.tgz":
+                return Self.dataResponse(url: url, data: tarZod)
+            default:
+                return Self.dataResponse(url: url, statusCode: 404, data: Data())
+            }
+        }
+
+        let matchingExtractor = MockArchiveExtractor { _, destDir, _ in
+            let dest = URL(fileURLWithPath: destDir, isDirectory: true)
+            try? FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
+            try? #"{"name":"zod","version":"3.23.8"}"#.write(to: dest.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+            try? "module.exports = {};\n".write(to: dest.appendingPathComponent("index.js"), atomically: true, encoding: .utf8)
+            return ArchiveExtractResult(status: "ok", extractedFileCount: 2, extractedBytes: 64)
+        }
+
+        let chunks = LockedBox<[String]>([])
+        let installer = NpmInstaller(urlSession: session, archiveExtractor: matchingExtractor, cacheRoot: cacheDir.path)
+        let res = await installer.executeCLI(subcommand: "install", args: [], cwd: root.path, env: [:]) { chunk in
+            chunks.mutate { $0.append(chunk) }
+        }
+
+        #expect(res.exitCode == 0, "stderr: \(res.stderr)")
+        let streamed = chunks.get()
+        #expect(streamed.first?.contains("bun install") == true)
+        #expect(streamed.first?.contains("v1.5.0") == true)
+        let joinedStream = streamed.joined()
+        #expect(joinedStream.contains("🔍"))
+        #expect(joinedStream.contains("🚚"))
+        #expect(joinedStream.contains("📦"))
+        #expect(joinedStream.contains("🔒"))
+        #expect(streamed.last == "\r\u{1B}[2K")
+
+        #expect(res.stdout.contains("\u{1B}[32m+\u{1B}[0m "))
+        #expect(res.stdout.contains("zod"))
+        #expect(res.stdout.contains("@3.23.8"))
+        #expect(res.stdout.contains("\u{1B}[32m1\u{1B}[0m package installed"))
+    }
+
+    @Test("Repeat bun install prints Checked ... (no changes) and skips re-cloning materialized packages")
+    func repeatBunInstallReportsNoChangesAndSkipsReclone() async throws {
+        let root = makeTempDirectory(prefix: "npm-repeat-noop")
+        let cacheDir = root.appendingPathComponent("cache", isDirectory: true)
+        try """
+        {
+          "name": "repeat-app",
+          "dependencies": {
+            "zod": "^3.23.0"
+          }
+        }
+        """.write(to: root.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+
+        let tarZod = Data("zod-3.23.8".utf8)
+        let sriZod = sha512SRI(of: tarZod)
+        let session = makeMockSession { request in
+            let url = try #require(request.url)
+            switch url.absoluteString {
+            case "https://registry.npmjs.org/zod":
+                return Self.jsonResponse(url: url, statusCode: 200, json: [
+                    "name": "zod",
+                    "versions": [
+                        "3.23.8": ["version": "3.23.8", "dist": ["tarball": "https://registry.npmjs.org/zod/-/3.23.8.tgz", "integrity": sriZod]],
+                    ],
+                ])
+            case "https://registry.npmjs.org/zod/-/3.23.8.tgz":
+                return Self.dataResponse(url: url, data: tarZod)
+            default:
+                return Self.dataResponse(url: url, statusCode: 404, data: Data())
+            }
+        }
+
+        let matchingExtractor = MockArchiveExtractor { _, destDir, _ in
+            let dest = URL(fileURLWithPath: destDir, isDirectory: true)
+            try? FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
+            try? #"{"name":"zod","version":"3.23.8"}"#.write(to: dest.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+            try? "module.exports = {};\n".write(to: dest.appendingPathComponent("index.js"), atomically: true, encoding: .utf8)
+            return ArchiveExtractResult(status: "ok", extractedFileCount: 2, extractedBytes: 64)
+        }
+
+        let installer = NpmInstaller(urlSession: session, archiveExtractor: matchingExtractor, cacheRoot: cacheDir.path)
+        let first = await installer.executeCLI(subcommand: "install", args: [], cwd: root.path, env: [:])
+        #expect(first.exitCode == 0)
+        #expect(first.stdout.contains("+ zod@3.23.8"))
+
+        // Drop a marker file inside node_modules/zod; if repeat install skips re-cloning, the marker stays intact.
+        let markerURL = root.appendingPathComponent("node_modules/zod/.skip-reclone-marker")
+        try Data("keep".utf8).write(to: markerURL)
+
+        let second = await installer.executeCLI(subcommand: "install", args: [], cwd: root.path, env: [:])
+        #expect(second.exitCode == 0)
+        #expect(second.stdout.contains("Checked 1 install across 2 packages (no changes)"))
+        #expect(FileManager.default.fileExists(atPath: markerURL.path))
+    }
+
+    @Test("bun add and bun remove emit authentic Bun 1.5.0 installed/removed summaries")
+    func bunAddAndRemoveAuthenticOutput() async throws {
+        let root = makeTempDirectory(prefix: "npm-add-remove-fmt")
+        let cacheDir = root.appendingPathComponent("cache", isDirectory: true)
+        try #"{"name":"fmt-app","dependencies":{}}"#.write(
+            to: root.appendingPathComponent("package.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let tarZod = Data("zod-3.23.8".utf8)
+        let sriZod = sha512SRI(of: tarZod)
+        let session = makeMockSession { request in
+            let url = try #require(request.url)
+            switch url.absoluteString {
+            case "https://registry.npmjs.org/zod":
+                return Self.jsonResponse(url: url, statusCode: 200, json: [
+                    "name": "zod",
+                    "dist-tags": ["latest": "3.23.8"],
+                    "versions": [
+                        "3.23.8": ["version": "3.23.8", "dist": ["tarball": "https://registry.npmjs.org/zod/-/3.23.8.tgz", "integrity": sriZod]],
+                    ],
+                ])
+            case "https://registry.npmjs.org/zod/-/3.23.8.tgz":
+                return Self.dataResponse(url: url, data: tarZod)
+            default:
+                return Self.dataResponse(url: url, statusCode: 404, data: Data())
+            }
+        }
+
+        let installer = NpmInstaller(urlSession: session, archiveExtractor: Self.simpleExtractor(), cacheRoot: cacheDir.path)
+        let addRes = await installer.executeCLI(subcommand: "add", args: ["zod"], cwd: root.path, env: [:])
+        #expect(addRes.exitCode == 0, "stderr: \(addRes.stderr)")
+        #expect(addRes.stdout.hasPrefix("bun add v1.5.0 (vibearbor)\n"))
+        #expect(addRes.stdout.contains("installed zod@3.23.8\n"))
+        #expect(addRes.stdout.contains("1 package installed ["))
+
+        let rmRes = await installer.executeCLI(subcommand: "rm", args: ["zod"], cwd: root.path, env: [:])
+        #expect(rmRes.exitCode == 0, "stderr: \(rmRes.stderr)")
+        #expect(rmRes.stdout.hasPrefix("bun remove v1.5.0 (vibearbor)\n"))
+        #expect(rmRes.stdout.contains("- zod\n"))
+        #expect(rmRes.stdout.contains("1 package removed ["))
+    }
+
+    @Test("executeCLI streaming error path still emits final line clear before returning stderr")
+    func executeCLIStreamingErrorClearsProgressLine() async throws {
+        let root = makeTempDirectory(prefix: "npm-stream-err")
+        let chunks = LockedBox<[String]>([])
+        let installer = NpmInstaller(cacheRoot: root.appendingPathComponent("cache").path)
+
+        let res = await installer.executeCLI(subcommand: "install", args: [], cwd: root.path, env: [:]) { chunk in
+            chunks.mutate { $0.append(chunk) }
+        }
+        #expect(res.exitCode == 1)
+        #expect(res.stderr.contains("error:"))
+
+        let streamed = chunks.get()
+        #expect(streamed.first?.contains("bun install") == true)
+        #expect(streamed.last == "\r\u{1B}[2K")
+    }
+
+    @Test("Non-interactive executeCLI output has zero ANSI escapes and starts with bun install v1.5.0")
+    func nonInteractiveExecuteCLIHasNoANSIEscapes() async throws {
+        let root = makeTempDirectory(prefix: "npm-plain-cli")
+        let cacheDir = root.appendingPathComponent("cache", isDirectory: true)
+        try #"{"name":"plain-app","dependencies":{"zod":"^3.23.0"}}"#.write(
+            to: root.appendingPathComponent("package.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let tarZod = Data("zod-3.23.8".utf8)
+        let sriZod = sha512SRI(of: tarZod)
+        let session = makeMockSession { request in
+            let url = try #require(request.url)
+            switch url.absoluteString {
+            case "https://registry.npmjs.org/zod":
+                return Self.jsonResponse(url: url, statusCode: 200, json: [
+                    "name": "zod",
+                    "versions": [
+                        "3.23.8": ["version": "3.23.8", "dist": ["tarball": "https://registry.npmjs.org/zod/-/3.23.8.tgz", "integrity": sriZod]],
+                    ],
+                ])
+            case "https://registry.npmjs.org/zod/-/3.23.8.tgz":
+                return Self.dataResponse(url: url, data: tarZod)
+            default:
+                return Self.dataResponse(url: url, statusCode: 404, data: Data())
+            }
+        }
+
+        let installer = NpmInstaller(urlSession: session, archiveExtractor: Self.simpleExtractor(), cacheRoot: cacheDir.path)
+        let res = await installer.executeCLI(subcommand: "i", args: [], cwd: root.path, env: [:])
+        #expect(res.exitCode == 0, "stderr: \(res.stderr)")
+        #expect(res.stdout.hasPrefix("bun install v1.5.0 (vibearbor)\n"))
+        #expect(res.stdout.contains("+ zod@3.23.8\n"))
+        #expect(res.stdout.contains("1 package installed ["))
+        #expect(!res.stdout.contains("\u{1B}["))
     }
 
     // MARK: - Helpers
