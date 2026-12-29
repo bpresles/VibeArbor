@@ -18,6 +18,7 @@ public struct ChangesPaneView: View {
     @State private var status: GitRepoStatus?
     @State private var diffs: [GitDiffEntry] = []
     @State private var selectedFilePath: String?
+    @State private var collapsedFilePaths: Set<String> = []
     @State private var commitMessage: String = ""
 
     @State private var isBusy: Bool = false
@@ -93,8 +94,13 @@ public struct ChangesPaneView: View {
                         fileListPane
                             .frame(width: min(280, max(210, geometry.size.width * 0.3)))
                         Divider()
-                        diffDetailPane
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        VStack(spacing: 0) {
+                            wideDiffHeaderBar
+                            Divider()
+                            diffDetailPane
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 } else {
                     VStack(spacing: 0) {
@@ -114,6 +120,7 @@ public struct ChangesPaneView: View {
             await performRefresh()
         }
         .onChange(of: workspacePath) { _, _ in
+            collapsedFilePaths.removeAll()
             Task { await performRefresh() }
         }
         .onChange(of: refreshTrigger) { _, _ in
@@ -209,6 +216,65 @@ public struct ChangesPaneView: View {
     private var filteredDiffs: [GitDiffEntry] {
         guard let selectedFilePath else { return diffs }
         return diffs.filter { $0.path == selectedFilePath }
+    }
+
+    private var visibleDiffPaths: [String] {
+        filteredDiffs.map(\.path)
+    }
+
+    private var hasAnyCollapsedVisibleDiff: Bool {
+        filteredDiffs.contains { collapsedFilePaths.contains($0.path) }
+    }
+
+    private var allVisibleDiffsCollapsed: Bool {
+        !filteredDiffs.isEmpty && filteredDiffs.allSatisfy { collapsedFilePaths.contains($0.path) }
+    }
+
+    private var diffFoldButtons: some View {
+        HStack(spacing: 4) {
+            Button {
+                collapsedFilePaths.subtract(visibleDiffPaths)
+            } label: {
+                Image(systemName: "rectangle.expand.vertical")
+                    .font(.system(size: 13, weight: .medium))
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .disabled(filteredDiffs.isEmpty || !hasAnyCollapsedVisibleDiff)
+            .accessibilityLabel("Expand All Files")
+            .help("Expand All")
+
+            Button {
+                collapsedFilePaths.formUnion(visibleDiffPaths)
+            } label: {
+                Image(systemName: "rectangle.compress.vertical")
+                    .font(.system(size: 13, weight: .medium))
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .disabled(filteredDiffs.isEmpty || allVisibleDiffsCollapsed)
+            .accessibilityLabel("Collapse All Files")
+            .help("Collapse All")
+        }
+        .fixedSize()
+    }
+
+    private var wideDiffHeaderBar: some View {
+        HStack(spacing: 8) {
+            Text(selectedFilePath ?? "Diffs (\(filteredDiffs.count))")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.head)
+            Spacer()
+            diffFoldButtons
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 2)
+        .frame(minHeight: 32)
+        .background(Color(.secondarySystemBackground))
     }
 
     private var fileListPane: some View {
@@ -308,6 +374,7 @@ public struct ChangesPaneView: View {
             }
             .pickerStyle(.menu)
             Spacer()
+            diffFoldButtons
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
@@ -360,7 +427,17 @@ public struct ChangesPaneView: View {
             } else {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     ForEach(filteredDiffs) { entry in
-                        DiffFileCard(entry: entry)
+                        DiffFileCard(
+                            entry: entry,
+                            isCollapsed: collapsedFilePaths.contains(entry.path),
+                            onToggleCollapse: {
+                                if collapsedFilePaths.contains(entry.path) {
+                                    collapsedFilePaths.remove(entry.path)
+                                } else {
+                                    collapsedFilePaths.insert(entry.path)
+                                }
+                            }
+                        )
                     }
                 }
                 .padding(10)
@@ -534,6 +611,7 @@ public struct ChangesPaneView: View {
         let (newStatus, newDiffs, error) = await onRefresh()
         status = newStatus
         diffs = newDiffs
+        collapsedFilePaths.formIntersection(Set(newDiffs.map(\.path)))
         if let selectedFilePath, !allFilePaths.contains(selectedFilePath) {
             self.selectedFilePath = nil
         }
@@ -611,53 +689,67 @@ public struct ChangesPaneView: View {
 
 private struct DiffFileCard: View {
     let entry: GitDiffEntry
+    let isCollapsed: Bool
+    let onToggleCollapse: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Image(systemName: "doc.plaintext")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if let oldPath = entry.oldPath, oldPath != entry.path {
-                    Text("\(oldPath) -> \(entry.path)")
-                        .font(.caption.weight(.semibold).monospaced())
-                        .lineLimit(1)
-                } else {
-                    Text(entry.path)
-                        .font(.caption.weight(.semibold).monospaced())
-                        .lineLimit(1)
-                }
-                Spacer()
-                HStack(spacing: 6) {
-                    Text("+\(entry.additions)")
-                        .foregroundStyle(.green)
-                    Text("-\(entry.deletions)")
-                        .foregroundStyle(.red)
-                }
-                .font(.caption2.weight(.semibold).monospacedDigit())
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color(.secondarySystemBackground))
-
-            Divider()
-
-            ScrollView(.horizontal, showsIndicators: true) {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    let lines = entry.patch.split(separator: "\n", omittingEmptySubsequences: false)
-                    ForEach(Array(lines.enumerated()), id: \.offset) { _, rawLine in
-                        let line = String(rawLine)
-                        let style = DiffLineStyle.classify(line)
-                        Text(line.isEmpty ? " " : line)
-                            .font(.system(size: 12, weight: style.isBold ? .semibold : .regular, design: .monospaced))
-                            .foregroundStyle(style.foregroundColor)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(style.backgroundColor)
+            Button(action: onToggleCollapse) {
+                HStack(spacing: 8) {
+                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 12)
+                    Image(systemName: "doc.plaintext")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if let oldPath = entry.oldPath, oldPath != entry.path {
+                        Text("\(oldPath) -> \(entry.path)")
+                            .font(.caption.weight(.semibold).monospaced())
+                            .lineLimit(1)
+                    } else {
+                        Text(entry.path)
+                            .font(.caption.weight(.semibold).monospaced())
+                            .lineLimit(1)
                     }
+                    Spacer()
+                    HStack(spacing: 6) {
+                        Text("+\(entry.additions)")
+                            .foregroundStyle(.green)
+                        Text("-\(entry.deletions)")
+                            .foregroundStyle(.red)
+                    }
+                    .font(.caption2.weight(.semibold).monospacedDigit())
                 }
-                .frame(minWidth: 420, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color(.secondarySystemBackground))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isCollapsed ? "Expand \(entry.path)" : "Collapse \(entry.path)")
+            .accessibilityHint("Toggles unified diff visibility")
+
+            if !isCollapsed {
+                Divider()
+
+                ScrollView(.horizontal, showsIndicators: true) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        let lines = entry.patch.split(separator: "\n", omittingEmptySubsequences: false)
+                        ForEach(Array(lines.enumerated()), id: \.offset) { _, rawLine in
+                            let line = String(rawLine)
+                            let style = DiffLineStyle.classify(line)
+                            Text(line.isEmpty ? " " : line)
+                                .font(.system(size: 12, weight: style.isBold ? .semibold : .regular, design: .monospaced))
+                                .foregroundStyle(style.foregroundColor)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(style.backgroundColor)
+                        }
+                    }
+                    .frame(minWidth: 420, alignment: .leading)
+                }
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 8))
