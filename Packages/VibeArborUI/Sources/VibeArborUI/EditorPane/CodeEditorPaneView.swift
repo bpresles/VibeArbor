@@ -989,6 +989,14 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         Coordinator(parent: self)
     }
 
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        uiView: CodeEditorContainerView,
+        context: Context
+    ) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
     func makeUIView(context: Context) -> CodeEditorContainerView {
         let container = CodeEditorContainerView()
         let textView = container.textView
@@ -1007,6 +1015,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         context.coordinator.applySyntaxHighlighting(in: container, forceFull: true)
         container.gutterView.invalidateLineCache()
         container.gutterView.setNeedsDisplay()
+        container.recalculateScrollContentSize()
         context.coordinator.isSyncingFromSwiftUI = false
         textView.delegate = context.coordinator
         return container
@@ -1053,10 +1062,12 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
             context.coordinator.applySyntaxHighlighting(in: container, forceFull: true)
             container.gutterView.invalidateLineCache()
             container.gutterView.setNeedsDisplay()
+            container.recalculateScrollContentSize()
         } else if (themeChanged || fontChanged) && textView.markedTextRange == nil {
             context.coordinator.applySyntaxHighlighting(in: container, forceFull: fontChanged)
             if fontChanged {
                 container.gutterView.invalidateLineCache()
+                container.recalculateScrollContentSize()
             }
             container.gutterView.setNeedsDisplay()
         }
@@ -1114,6 +1125,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
                 }
                 container.gutterView.invalidateLineCache()
                 container.gutterView.setNeedsDisplay()
+                container.recalculateScrollContentSize()
             }
             isApplyingInternalEdit = false
             emitCursorContext(for: textView)
@@ -1141,6 +1153,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         func applySyntaxHighlighting(in container: CodeEditorContainerView, forceFull: Bool) {
             let textView = container.textView
             let selected = textView.selectedRange
+            let preservedOffset = textView.contentOffset
             let visibleRange: NSRange? = forceFull ? nil : visibleCharacterRange(in: textView)
             let uiStyle: UIUserInterfaceStyle = parent.colorScheme == .dark ? .dark : .light
             lastHighlightedRange = SyntaxHighlighter.applyHighlighting(
@@ -1153,7 +1166,16 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
             let total = (textView.text as NSString?)?.length ?? 0
             let clampedLoc = min(selected.location, total)
             let clampedLen = min(selected.length, max(0, total - clampedLoc))
-            textView.selectedRange = NSRange(location: clampedLoc, length: clampedLen)
+            let clampedRange = NSRange(location: clampedLoc, length: clampedLen)
+            if textView.selectedRange != clampedRange {
+                textView.selectedRange = clampedRange
+            }
+            if !forceFull,
+               (textView.isDragging || textView.isDecelerating),
+               abs(textView.contentOffset.y - preservedOffset.y) > 0.5
+            {
+                textView.setContentOffset(preservedOffset, animated: false)
+            }
         }
 
         private func isRange(_ inner: NSRange, containedIn outer: NSRange) -> Bool {
@@ -1221,6 +1243,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
             }
             container.gutterView.invalidateLineCache()
             container.gutterView.setNeedsDisplay()
+            container.recalculateScrollContentSize()
             emitCursorContext(for: textView)
         }
 
@@ -1265,9 +1288,10 @@ private final class CodeEditorContainerView: UIView {
     var editorFont: UIFont = UIFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
     let gutterView: LineNumberGutterView
     let textView: UITextView
+    private var lastLayoutSize: CGSize = .zero
 
     override init(frame: CGRect) {
-        self.textView = UITextView(frame: .zero)
+        self.textView = UITextView(usingTextLayoutManager: false)
         self.gutterView = LineNumberGutterView(textView: textView)
         super.init(frame: frame)
 
@@ -1283,8 +1307,13 @@ private final class CodeEditorContainerView: UIView {
         textView.smartInsertDeleteType = .no
         textView.spellCheckingType = .no
         textView.keyboardDismissMode = .interactive
+        textView.isScrollEnabled = true
         textView.alwaysBounceVertical = true
-        textView.textContainerInset = UIEdgeInsets(top: 10, left: 6, bottom: 20, right: 10)
+        textView.layoutManager.allowsNonContiguousLayout = false
+        textView.textContainer.widthTracksTextView = true
+        textView.textContainer.heightTracksTextView = false
+        textView.textContainer.size = CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainerInset = UIEdgeInsets(top: 10, left: 6, bottom: 48, right: 10)
         textView.translatesAutoresizingMaskIntoConstraints = false
 
         gutterView.translatesAutoresizingMaskIntoConstraints = false
@@ -1308,6 +1337,47 @@ private final class CodeEditorContainerView: UIView {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard textView.bounds.width > 0 && textView.bounds.height > 0 else { return }
+        if abs(lastLayoutSize.width - textView.bounds.width) > 0.5
+            || abs(lastLayoutSize.height - textView.bounds.height) > 0.5
+        {
+            lastLayoutSize = textView.bounds.size
+            if !textView.isDragging && !textView.isDecelerating {
+                recalculateScrollContentSize()
+            }
+            gutterView.setNeedsDisplay()
+        }
+    }
+
+    func recalculateScrollContentSize() {
+        guard textView.bounds.width > 0 else { return }
+        let availableWidth = max(
+            1,
+            textView.bounds.width - textView.textContainerInset.left - textView.textContainerInset.right
+        )
+        if abs(textView.textContainer.size.width - availableWidth) > 0.5
+            || textView.textContainer.size.height < 1_000_000
+        {
+            textView.textContainer.size = CGSize(
+                width: availableWidth,
+                height: .greatestFiniteMagnitude
+            )
+        }
+        textView.layoutManager.ensureLayout(for: textView.textContainer)
+        let usedRect = textView.layoutManager.usedRect(for: textView.textContainer)
+        let requiredHeight = ceil(usedRect.height)
+            + textView.textContainerInset.top
+            + textView.textContainerInset.bottom
+        let targetSize = CGSize(width: textView.bounds.width, height: requiredHeight)
+        if abs(textView.contentSize.width - targetSize.width) > 0.5
+            || abs(textView.contentSize.height - targetSize.height) > 0.5
+        {
+            textView.contentSize = targetSize
+        }
     }
 
     func updateEditorFont(size: CGFloat) {
