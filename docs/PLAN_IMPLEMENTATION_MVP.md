@@ -395,6 +395,8 @@ Objectif : aligner l'ergonomie d'iPadOS sur **Paradev Desktop** tout en restant 
 
 - **Audit complet des barres d'outils de tous les panneaux** (*Code Editor*, *Browser*, *Changes*, *Terminal*, *Pages*, *Split Pane*) aux largeurs étroites (Right Sidebar, iPad Split View 1/3, écran 11").
 - **Remplacement des boutons larges à libellé qui se coupent** (ex. `Fil/es`, `Se/arc/h`, `Sa/ve` dans la barre d'outils de `Code Editor`) par des **boutons compacts icône seule** (`36–40 pt`, SF Symbols nets, style cohérent, fond subtil au tap/état actif) accompagnés de `.accessibilityLabel` (VoiceOver) et `.help(...)` (survol trackpad / iPadOS pointer).
+- **Redimensionnement de la largeur du panneau latéral droit (*Right Sidebar*)** : poignée de glissement tactile le long du bord gauche du panneau latéral droit permettant d'ajuster librement sa largeur (bornée entre une largeur minimale et maximale adaptée à la zone centrale, persistée).
+- **Compteur de changements en bas du panneau latéral gauche (au-dessus de la section *Settings*)** : capsule compacte affichant l'icône de diff/modifications, le libellé *Modifications / Changes* et le cumul en temps réel des lignes ajoutées en vert (`+N`) et supprimées en rouge (`-M`) sur le worktree actif ; un tap dessus ouvre (ou met au premier plan) un onglet **`Changes`** dans la vue centrale (`SplitPaneTreeView`).
 - Vérification visuelle par captures d'écran simulateur en mode sombre et clair, à plusieurs largeurs de panneau.
 
 ### 6.8 Jalon M14 — Préparation automatisée de la Release App Store 1.0
