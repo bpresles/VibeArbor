@@ -343,25 +343,29 @@ Découpé en **3 phases** :
   - `WebSearchService.swift` BYOK (**Brave Search**, **Tavily**, **Exa**) avec clés stockées strictement dans le Keychain `ThisDeviceOnly`, redirections 3xx bloquées (zéro fuite de clé API), outil OMP `web_search` médié par `ACPPermissionPolicy` (`.webSearch`) et réglage temporaire dans `SettingsView.swift` (réorganisé en M10).
   - Suite `#if DEBUG && os(iOS)` `M9SmokeRunner.swift` (`--auto-m9-smoke`), mesure `footprint`, mise à jour de `APP_STORE_REVIEW_NOTES.md` et audit Release 6 binaires (`nm -u -m`, `strings`, `plutil -lint`, intégrité `OmpRuntime/` & `BunRuntime/`).
 
-### 6.4 Jalon M10 — Refonte des Réglages façon « Réglages iPadOS »
+### 6.4 Jalon M10 — Refonte des Réglages façon « Réglages iPadOS » & Découverte dynamique des modèles
 
-- **Navigation split-view en popover / sheet large (`NavigationSplitView` 2 colonnes, raccourci `⌘,`) :** Accessible depuis la barre latérale sans réinitialiser ni masquer l'état du workspace actif.
-- **Colonne de gauche à sections claires (badges SF Symbols colorés style iPadOS) séparant nettement Git et Oh My Pi :**
+Découpé en **3 phases** :
+
+- **M10.1 *(Livré — `8870811`)* — Contrats & stores Core :** `AppSettingsSnapshot`, `AppPreferencesStore`, `GitIdentityInjector`, `KnownHostsStore`, `MCPServerStore` (miroir `<ompConfigRoot>/agent/mcp.json` sans secret + secret Keychain `ThisDeviceOnly` + fusion automatique dans `OmpMCPClient.resolve`), `LLMProviderStore.reorderProviders`, et `RuntimeMaintenanceService` (mesure/purge cache sûre contre les symlinks + rapport diagnostics anonymisé).
+- **M10.2 *(En cours)* — Navigation split-view en popover / sheet large (`NavigationSplitView` 2 colonnes, `.presentationSizing(.page)`, raccourci `⌘,`) :** Accessible depuis la barre latérale sans réinitialiser ni masquer l'état du workspace actif, avec 6 catégories à badges SF Symbols colorés style iPadOS séparant nettement Git et Oh My Pi :
   1. **Général & Apparence** — Thème, maintien d'écran actif (`isIdleTimerDisabled`), police/taille du terminal et de l'éditeur.
   2. **Git & Forges** — Identité (`user.name` / `user.email`), clés SSH (Keychain `ThisDeviceOnly` / Face ID) + `known_hosts` TOFU, comptes GitHub (Device Flow / PAT) & GitLab (Cloud / Self-Hosted).
-  3. **Oh My Pi (Agent IA)** — Providers BYOK/LAN & ordre de priorité, statusline & apparence TUI, permissions & budgets de session, serveurs MCP HTTP/SSE, et accès vers Agents & Rôles (M11).
+  3. **Oh My Pi (Agent IA)** — Providers BYOK/LAN & ordre de priorité, Web Search BYOK, RTK & statistiques, statusline & apparence TUI, permissions & budgets de session, serveurs MCP HTTP/SSE, et accès vers Agents & Rôles (M11).
   4. **Runtime & Réseau local** — Cache global Bun + purge, exposition LAN du serveur dev, gestion `PGlite`.
   5. **Abonnement VibeArbor Pro** — État StoreKit 2, changement d'offre, *Restaurer les achats*, `.offerCodeRedemption`.
   6. **Diagnostics & Mémoire** — `MemoryGovernor`, télémétrie Jetsam, export de journaux anonymisés, licences open-source.
+- **M10.3 — Configuration par clé API uniquement & découverte dynamique de tous les modèles autorisés :**
+  - Suppression du champ obligatoire *Default Model* lors de l'ajout/édition d'un provider : l'utilisateur renseigne simplement sa clé API (Keychain `ThisDeviceOnly`) et le type de provider (URL personnalisée / LAN et modèle par défaut optionnels repliés dans *Advanced*).
+  - Nouveau `ProviderModelCatalogService` 100 % natif Swift (`URLSession`, blocage des redirections 3xx sur requêtes authentifiées, plafond streaming 8 Mio, timeout 20 s, rédaction des secrets) découvrant dynamiquement **tous les modèles autorisés par la clé API** : OpenRouter (`GET /models/user` avec repli `/models`), Anthropic (`GET /v1/models` paginé), OpenAI (`GET /v1/models` filtré hors embeddings/audio/image), Google Gemini (`GET /v1beta/models` via header `x-goog-api-key`, jamais en query string), Mistral (`GET /v1/models`), et endpoints LAN/Tailscale Ollama/LM Studio (`GET /v1/models` avec repli `/api/tags`).
+  - Cache disque non-secret (`provider-model-catalogs.json`), vérification de connexion via `fetchModels` (zéro token consommé si aucun modèle par défaut n'est défini), navigateur de modèles recherchable dans les Réglages, persistance du dernier modèle choisi via `/model`, et transmission des vrais `contextWindow` (ex. `1M` au lieu du fallback `128K`), `maxTokens`, capacités (`reasoning`, `vision`) et tarifs vers `ModelRegistryShim` afin que `/model` dans le TUI Oh My Pi liste l'ensemble des modèles autorisés.
 
 ### 6.5 Jalon M11 — Personnalisation avancée d'Oh My Pi (Agents, Rôles, Modèles & Suggestions)
 
-Source de vérité unique dans `ompConfigRoot` (`/workspace/.omp/agent/{config.yml,models.yml,agents/*.md,skills/,prompts/}`) lue nativement par `@oh-my-pi/pi-coding-agent` v19.8.15.
+Source de vérité unique dans `ompConfigRoot` (`/workspace/.omp/agent/{config.yml,models.yml,agents/*.md,skills/,prompts/}`) lue nativement par `@oh-my-pi/pi-coding-agent` v19.8.15. **S'appuie directement sur le catalogue dynamique découvert en M10.3** (auto-découverte des modèles autorisés et de leurs fenêtres de contexte).
 
 - **Rôles & Modèles (`modelRoles`) :** Gestion des rôles intégrés (`default`, `smol`, `slow`, `plan`, `commit`, `task`, `vision`, `tiny`, `memory`, `advisor`) et création de rôles personnalisés (`architect`, `dev`, `review`, …), affectation `provider/model:thinkingLevel`, sélection `enabledModels` et ordre `modelProviderOrder`.
-- **Fenêtre de contexte & métadonnées par modèle (`models.yml` + auto-découverte) :**
-  - Auto-découverte native Swift des catalogues modèles (ex. `GET https://openrouter.ai/api/v1/models`, `/v1/models` et `/api/show` pour Ollama/LM Studio LAN) afin de récupérer automatiquement la vraie fenêtre de contexte (`contextWindow`, ex. `1M` pour `deepseek/deepseek-v4.1-flash-1214` au lieu du fallback `128K` actuel de `ModelRegistryShim`), `maxTokens` de sortie, tarification *input/output/cache* et capacités (`reasoning`, `vision`).
-  - Édition et surcharge manuelle par modèle dans l'UI M11 (`contextWindow`, `maxTokens`, `reasoning`, coût `input`/`output`, seuil d'auto-compaction) persistée dans `/workspace/.omp/agent/models.yml` et synchronisée vers `ModelRegistryShim` et la statusline.
+- **Surcharges manuelles des métadonnées par modèle (`models.yml`) :** Édition et surcharge manuelle par modèle dans l'UI M11 (`contextWindow`, `maxTokens`, `reasoning`, coût `input`/`output`, seuil d'auto-compaction) persistée dans `/workspace/.omp/agent/models.yml` et synchronisée vers `ModelRegistryShim` et la statusline (complétant l'auto-découverte livrée en M10.3, avec support optionnel `/api/show` pour Ollama LAN).
 - **Éditeur d'Agents personnalisés (`agents/*.md`) avec 4 exemples clonables :** `software-architect`, `senior-dev`, `code-reviewer`, `scout` — édition guidée du frontmatter YAML (`name`, `description`, chaîne de repli `model` avec alias `@role`, `thinkingLevel`, `tools`, `spawns`, `memory`, `agentSoftRequestBudget`, `disabledAgents`) et éditeur Markdown du *system prompt*.
 - **5 suggestions concrètes retenues pour M11 :**
   1. **Skills & Prompt Templates** (`.omp/agent/skills/*.md` et slash-commands réutilisables comme `/review-pr`, `/fix-tests`).
