@@ -581,6 +581,14 @@ struct M103ModelCatalogTests {
                 }
                 """)
             },
+            { req in
+                #expect(req.url?.absoluteString == "http://192.168.1.10:11434/api/show")
+                return jsonResponse(url: req.url!, statusCode: 404, json: #"{"error":"not found"}"#)
+            },
+            { req in
+                #expect(req.url?.absoluteString == "http://192.168.1.10:11434/api/show")
+                return jsonResponse(url: req.url!, statusCode: 404, json: #"{"error":"not found"}"#)
+            },
         ])
         let ollamaLAN = LLMProviderConfig(
             kind: .customOpenAILAN,

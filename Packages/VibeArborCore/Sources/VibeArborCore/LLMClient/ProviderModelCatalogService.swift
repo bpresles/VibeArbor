@@ -13,6 +13,8 @@ public final class ProviderModelCatalogService: @unchecked Sendable {
     public static let defaultTimeoutSeconds: TimeInterval = 20.0
     public static let maxResponseBytes: Int = 8 * 1024 * 1024 // 8 MiB
     public static let maxPaginationPages: Int = 5
+    public static let maxOllamaShowEnrichments: Int = 12
+    public static let ollamaShowTimeoutSeconds: TimeInterval = 3.0
 
     public enum CatalogError: Error, LocalizedError, Sendable, Equatable {
         case redirectBlocked(statusCode: Int)
@@ -354,7 +356,74 @@ public final class ProviderModelCatalogService: @unchecked Sendable {
         let tagsURL = try Self.ollamaTagsURL(from: baseURL)
         let tagsRequest = makeGETRequest(url: tagsURL, headers: headers)
         let (tagsData, tagsResponse) = try await performValidatedRequest(tagsRequest, secrets: secrets)
-        return try Self.parseOllamaTags(data: tagsData, response: tagsResponse)
+        let models = try Self.parseOllamaTags(data: tagsData, response: tagsResponse)
+        return try await enrichOllamaModelsWithShow(models, baseURL: baseURL, headers: headers, secrets: secrets)
+    }
+
+    private func enrichOllamaModelsWithShow(
+        _ models: [DiscoveredModelMetadata],
+        baseURL: URL,
+        headers: [String: String],
+        secrets: [String]
+    ) async throws -> [DiscoveredModelMetadata] {
+        guard let showURL = try? Self.ollamaShowURL(from: baseURL) else {
+            return models
+        }
+
+        let showTimeout = min(timeoutSeconds, Self.ollamaShowTimeoutSeconds)
+        var enriched = models
+        var attempts = 0
+
+        for index in enriched.indices {
+            try Task.checkCancellation()
+            guard attempts < Self.maxOllamaShowEnrichments else { break }
+            let model = enriched[index]
+            guard model.contextWindow == nil else { continue }
+            attempts += 1
+
+            do {
+                let bodyData = try JSONSerialization.data(withJSONObject: ["name": model.id])
+                let request = makePOSTRequest(
+                    url: showURL,
+                    headers: headers,
+                    body: bodyData,
+                    timeout: showTimeout
+                )
+                let (showData, _) = try await performValidatedRequest(
+                    request,
+                    secrets: secrets,
+                    timeoutOverride: showTimeout
+                )
+                if let contextWindow = Self.parseOllamaShowContextWindow(data: showData) {
+                    enriched[index] = DiscoveredModelMetadata(
+                        id: model.id,
+                        name: model.name,
+                        contextWindow: contextWindow,
+                        maxOutputTokens: model.maxOutputTokens,
+                        supportsReasoning: model.supportsReasoning,
+                        supportsVision: model.supportsVision,
+                        inputCostPerMillionUSD: model.inputCostPerMillionUSD,
+                        outputCostPerMillionUSD: model.outputCostPerMillionUSD,
+                        cacheReadCostPerMillionUSD: model.cacheReadCostPerMillionUSD,
+                        cacheWriteCostPerMillionUSD: model.cacheWriteCostPerMillionUSD
+                    )
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let catalogError as CatalogError {
+                switch catalogError {
+                case .redirectBlocked, .responseTooLarge:
+                    throw catalogError
+                default:
+                    continue
+                }
+            } catch {
+                // Best-effort enrichment: never fail the whole catalog fetch if `/api/show` fails.
+                continue
+            }
+        }
+
+        return enriched
     }
 
     // MARK: - JSON Parsing
@@ -598,6 +667,37 @@ public final class ProviderModelCatalogService: @unchecked Sendable {
         }
     }
 
+    internal static func parseOllamaShowContextWindow(data: Data) -> Int? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+
+        if let modelInfo = root["model_info"] as? [String: Any] {
+            for key in modelInfo.keys.sorted() where key.hasSuffix(".context_length") {
+                if let value = positiveInt(modelInfo[key]) {
+                    return value
+                }
+            }
+        }
+
+        if let parameters = root["parameters"] as? String {
+            let pattern = #"(?i)\bnum_ctx\s+(\d+)\b"#
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                let nsRange = NSRange(parameters.startIndex..<parameters.endIndex, in: parameters)
+                if let match = regex.firstMatch(in: parameters, options: [], range: nsRange),
+                   match.numberOfRanges >= 2,
+                   let numRange = Range(match.range(at: 1), in: parameters),
+                   let parsed = Int(parameters[numRange]),
+                   parsed > 0
+                {
+                    return parsed
+                }
+            }
+        }
+
+        return nil
+    }
+
     // MARK: - Networking & Security Helpers
 
     private func makeGETRequest(url: URL, headers: [String: String]) -> URLRequest {
@@ -611,10 +711,29 @@ public final class ProviderModelCatalogService: @unchecked Sendable {
         return request
     }
 
+    private func makePOSTRequest(
+        url: URL,
+        headers: [String: String],
+        body: Data,
+        timeout: TimeInterval
+    ) -> URLRequest {
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        request.httpMethod = "POST"
+        request.httpBody = body
+        request.httpShouldHandleCookies = false
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for (field, value) in headers {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
+        return request
+    }
+
     private func performValidatedRequest(
         _ request: URLRequest,
         secrets: [String],
-        throwOnHTTPError: Bool = true
+        throwOnHTTPError: Bool = true,
+        timeoutOverride: TimeInterval? = nil
     ) async throws -> (Data, HTTPURLResponse) {
         let data: Data
         let response: HTTPURLResponse
@@ -630,7 +749,11 @@ public final class ProviderModelCatalogService: @unchecked Sendable {
             data = rawData
             response = httpResponse
         } else {
-            let transfer = try await performStreamingURLSessionRequest(request, secrets: secrets)
+            let transfer = try await performStreamingURLSessionRequest(
+                request,
+                secrets: secrets,
+                timeoutOverride: timeoutOverride
+            )
             guard let httpResponse = transfer.httpResponse else {
                 throw CatalogError.invalidResponse
             }
@@ -646,11 +769,12 @@ public final class ProviderModelCatalogService: @unchecked Sendable {
 
     private func performStreamingURLSessionRequest(
         _ request: URLRequest,
-        secrets: [String]
+        secrets: [String],
+        timeoutOverride: TimeInterval? = nil
     ) async throws -> TransferResult {
         let delegate = CatalogTaskDelegate(
             maxResponseBytes: maxResponseBytes,
-            timeoutSeconds: timeoutSeconds,
+            timeoutSeconds: timeoutOverride ?? timeoutSeconds,
             secretsToRedact: secrets
         )
 
@@ -695,13 +819,21 @@ public final class ProviderModelCatalogService: @unchecked Sendable {
     }
 
     private static func ollamaTagsURL(from baseURL: URL) throws -> URL {
+        try ollamaEndpointURL(from: baseURL, path: "/api/tags")
+    }
+
+    private static func ollamaShowURL(from baseURL: URL) throws -> URL {
+        try ollamaEndpointURL(from: baseURL, path: "/api/show")
+    }
+
+    private static func ollamaEndpointURL(from baseURL: URL, path: String) throws -> URL {
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: true),
               components.scheme != nil,
               components.host != nil
         else {
             throw LLMProviderStore.StoreError.invalidEndpointURL(baseURL.absoluteString)
         }
-        components.path = "/api/tags"
+        components.path = path
         components.query = nil
         components.fragment = nil
         guard let url = components.url else {

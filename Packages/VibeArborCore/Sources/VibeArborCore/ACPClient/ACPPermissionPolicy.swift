@@ -49,6 +49,7 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
     private var approvedToolKindsByWorktree: [String: Set<ACPToolKind>] = [:]
     private var approvedHostsByWorktree: [String: Set<String>] = [:]
     private var deniedHostsByWorktree: [String: Set<String>] = [:]
+    private var userApprovalRules: [OmpApprovalRule] = []
 
     public init(appGroupContainer: AppGroupContainer = AppGroupContainer()) {
         let rawDB = appGroupContainer.layoutURLs().db
@@ -57,6 +58,20 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
 
     public init(protectedDBURL: URL) {
         self.protectedDBURL = Self.canonicalizePath(protectedDBURL.path, relativeTo: nil) ?? protectedDBURL.standardizedFileURL
+    }
+
+    /// Replaces the active custom approval rules (`OmpApprovalRule`) evaluated after inviolable security guards.
+    public func setCustomRules(_ rules: [OmpApprovalRule]) {
+        lock.withLock {
+            userApprovalRules = rules
+        }
+    }
+
+    /// Returns a snapshot of the currently configured custom approval rules.
+    public func customRules() -> [OmpApprovalRule] {
+        lock.withLock {
+            userApprovalRules
+        }
     }
 
     /// Evaluates whether `action` may run automatically, requires explicit user confirmation, or must be denied.
@@ -69,6 +84,7 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             )
         }
 
+        var sensitiveFileReason: String?
         var resolvedTarget: URL?
         if let rawTarget = action.targetPath?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawTarget.isEmpty
@@ -99,18 +115,12 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             }
 
             if isSensitiveFilename(candidate.lastPathComponent) {
-                return ACPPolicyEvaluation(
-                    decision: .requireUserConfirmation(
-                        reason: "Accessing sensitive file '\(candidate.lastPathComponent)' requires explicit confirmation."
-                    ),
-                    isDestructive: false,
-                    resolvedTargetPath: candidate.path
-                )
+                sensitiveFileReason = "Accessing sensitive file '\(candidate.lastPathComponent)' requires explicit confirmation."
             }
         }
 
         if let cmd = action.commandLine, !cmd.isEmpty {
-            let tokens = tokenizeCommand(cmd)
+            let tokens = tokenizeShellTokensWithRedirections(cmd)
             if let deniedReason = checkCommandLinePathViolations(tokens: tokens, worktree: canonicalWorktree) {
                 return ACPPolicyEvaluation(
                     decision: .deny(reason: deniedReason),
@@ -118,19 +128,36 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
                     resolvedTargetPath: resolvedTarget?.path
                 )
             }
-            if let sensitiveName = tokens.compactMap({ token -> String? in
-                guard !token.contains("://") else { return nil }
-                let name = URL(fileURLWithPath: token).lastPathComponent
-                return isSensitiveFilename(name) ? name : nil
-            }).first {
-                return ACPPolicyEvaluation(
-                    decision: .requireUserConfirmation(
-                        reason: "Command references sensitive file '\(sensitiveName)'."
-                    ),
-                    isDestructive: false,
-                    resolvedTargetPath: resolvedTarget?.path
-                )
+            if sensitiveFileReason == nil,
+               let sensitiveName = tokens.compactMap({ token -> String? in
+                   guard !token.contains("://") else { return nil }
+                   let name = URL(fileURLWithPath: token).lastPathComponent
+                   return isSensitiveFilename(name) ? name : nil
+               }).first
+            {
+                sensitiveFileReason = "Command references sensitive file '\(sensitiveName)'."
             }
+        }
+
+        let activeRules = enabledCustomRules()
+
+        // Precedence: custom `.deny` wins even over sensitive-file prompt (stricter).
+        if let denyEval = evaluateCustomDenyRules(action, rules: activeRules, resolvedTarget: resolvedTarget) {
+            return denyEval
+        }
+
+        // Inviolable sensitive-file guard: NEVER bypassed by any `.allow` custom rule.
+        if let sensitiveFileReason {
+            return ACPPolicyEvaluation(
+                decision: .requireUserConfirmation(reason: sensitiveFileReason),
+                isDestructive: false,
+                resolvedTargetPath: resolvedTarget?.path
+            )
+        }
+
+        // Precedence: `.ask` wins over `.allow` and default auto-approve.
+        if let askEval = evaluateCustomAskRules(action, rules: activeRules, resolvedTarget: resolvedTarget) {
+            return askEval
         }
 
         switch action.toolKind {
@@ -142,19 +169,35 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             )
 
         case .gitCommand:
-            return evaluateGitCommand(action.commandLine ?? "", worktree: canonicalWorktree, resolvedTarget: resolvedTarget)
+            return evaluateGitCommand(
+                action.commandLine ?? "",
+                worktree: canonicalWorktree,
+                resolvedTarget: resolvedTarget,
+                rules: activeRules
+            )
 
         case .bunCommand:
-            return evaluateBunCommand(action.commandLine ?? "", worktree: canonicalWorktree, resolvedTarget: resolvedTarget)
+            return evaluateBunCommand(
+                action.commandLine ?? "",
+                worktree: canonicalWorktree,
+                resolvedTarget: resolvedTarget,
+                rules: activeRules
+            )
 
         case .runShell:
-            return evaluateShellCommand(action.commandLine ?? "", worktree: canonicalWorktree, resolvedTarget: resolvedTarget)
+            return evaluateShellCommand(
+                action.commandLine ?? "",
+                worktree: canonicalWorktree,
+                resolvedTarget: resolvedTarget,
+                rules: activeRules
+            )
 
         case .webFetch:
             return evaluateWebFetch(
                 host: Self.normalizeHost(action.host ?? "") ?? Self.extractHost(fromCommandLine: action.commandLine),
                 worktree: canonicalWorktree,
-                resolvedTarget: resolvedTarget
+                resolvedTarget: resolvedTarget,
+                rules: activeRules
             )
 
         case .webSearch:
@@ -169,10 +212,13 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
                 }
                 if isHostApproved(scopedHost, forWorktree: canonicalWorktree.path)
                     || isToolApproved(.webSearch, forWorktree: canonicalWorktree.path)
+                    || matchesCustomAllow(toolKind: .webSearch, host: scopedHost, rules: activeRules)
                 {
                     return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
                 }
-            } else if isToolApproved(.webSearch, forWorktree: canonicalWorktree.path) {
+            } else if isToolApproved(.webSearch, forWorktree: canonicalWorktree.path)
+                || matchesCustomToolRule(toolKind: .webSearch, action: .allow, rules: activeRules) != nil
+            {
                 return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
             }
             let queryDesc = scopedHost ?? action.commandLine ?? "web search"
@@ -184,7 +230,10 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
 
         case .browserAction:
             if let host = action.host?.lowercased(), host != "127.0.0.1", host != "localhost" {
-                if isToolApproved(action.toolKind, forWorktree: canonicalWorktree.path) {
+                let normalizedHost = Self.normalizeHost(host)
+                if isToolApproved(action.toolKind, forWorktree: canonicalWorktree.path)
+                    || matchesCustomAllow(toolKind: .browserAction, host: normalizedHost, rules: activeRules)
+                {
                     return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
                 }
                 return ACPPolicyEvaluation(
@@ -196,7 +245,10 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
 
         case .spawnSubAgent:
-            if action.subAgentCount > 3 && !isToolApproved(.spawnSubAgent, forWorktree: canonicalWorktree.path) {
+            if action.subAgentCount > 3
+                && !isToolApproved(.spawnSubAgent, forWorktree: canonicalWorktree.path)
+                && matchesCustomToolRule(toolKind: .spawnSubAgent, action: .allow, rules: activeRules) == nil
+            {
                 return ACPPolicyEvaluation(
                     decision: .requireUserConfirmation(
                         reason: "Spawning \(action.subAgentCount) sub-agents exceeds the auto-approve threshold (3)."
@@ -343,9 +395,11 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
     private func evaluateGitCommand(
         _ commandLine: String,
         worktree: URL,
-        resolvedTarget: URL?
+        resolvedTarget: URL?,
+        rules: [OmpApprovalRule]
     ) -> ACPPolicyEvaluation {
-        let tokens = tokenizeCommand(commandLine)
+        let trimmed = commandLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tokens = tokenizeCommand(trimmed)
         let subcommand = firstNonFlagGitToken(in: tokens)
 
         if subcommand == "push" {
@@ -364,7 +418,9 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
                     resolvedTargetPath: resolvedTarget?.path
                 )
             }
-            if isToolApproved(.gitCommand, forWorktree: worktree.path) {
+            if isToolApproved(.gitCommand, forWorktree: worktree.path)
+                || matchesCustomCommandAllow(segment: trimmed, toolKind: .gitCommand, rules: rules)
+            {
                 return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
             }
             return ACPPolicyEvaluation(
@@ -397,7 +453,9 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
         }
 
-        if isToolApproved(.gitCommand, forWorktree: worktree.path) {
+        if isToolApproved(.gitCommand, forWorktree: worktree.path)
+            || matchesCustomCommandAllow(segment: trimmed, toolKind: .gitCommand, rules: rules)
+        {
             return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
         }
         return ACPPolicyEvaluation(
@@ -410,14 +468,19 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
     private func evaluateBunCommand(
         _ commandLine: String,
         worktree: URL,
-        resolvedTarget: URL?
+        resolvedTarget: URL?,
+        rules: [OmpApprovalRule]
     ) -> ACPPolicyEvaluation {
-        let tokens = tokenizeCommand(commandLine)
+        let trimmed = commandLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tokens = tokenizeCommand(trimmed)
         let args = tokens.first?.lowercased() == "bun" ? Array(tokens.dropFirst()) : tokens
         let sub = args.first?.lowercased() ?? ""
 
         let autoApproved: Set<String> = ["install", "test", "run", "check", "--version", "-v", "x", "bunx"]
-        if autoApproved.contains(sub) || isToolApproved(.bunCommand, forWorktree: worktree.path) {
+        if autoApproved.contains(sub)
+            || isToolApproved(.bunCommand, forWorktree: worktree.path)
+            || matchesCustomCommandAllow(segment: trimmed, toolKind: .bunCommand, rules: rules)
+        {
             return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
         }
 
@@ -431,7 +494,8 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
     private func evaluateShellCommand(
         _ commandLine: String,
         worktree: URL,
-        resolvedTarget: URL?
+        resolvedTarget: URL?,
+        rules: [OmpApprovalRule]
     ) -> ACPPolicyEvaluation {
         let trimmed = commandLine.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -442,7 +506,12 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
         var strictestConfirmation: ACPPolicyEvaluation?
 
         for segment in segments {
-            let eval = evaluateSingleShellSegment(segment, worktree: worktree, resolvedTarget: resolvedTarget)
+            let eval = evaluateSingleShellSegment(
+                segment,
+                worktree: worktree,
+                resolvedTarget: resolvedTarget,
+                rules: rules
+            )
             switch eval.decision {
             case .deny:
                 return eval
@@ -493,21 +562,23 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
     private func evaluateSingleShellSegment(
         _ segment: String,
         worktree: URL,
-        resolvedTarget: URL?
+        resolvedTarget: URL?,
+        rules: [OmpApprovalRule]
     ) -> ACPPolicyEvaluation {
-        let tokens = tokenizeCommand(segment)
+        let trimmedSegment = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tokens = tokenizeShellTokensWithRedirections(trimmedSegment)
         guard let cmd = tokens.first?.lowercased(), !cmd.isEmpty else {
             return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
         }
 
         if cmd == "git" {
-            return evaluateGitCommand(segment, worktree: worktree, resolvedTarget: resolvedTarget)
+            return evaluateGitCommand(trimmedSegment, worktree: worktree, resolvedTarget: resolvedTarget, rules: rules)
         }
         if cmd == "bun" || cmd == "bunx" {
-            return evaluateBunCommand(segment, worktree: worktree, resolvedTarget: resolvedTarget)
+            return evaluateBunCommand(trimmedSegment, worktree: worktree, resolvedTarget: resolvedTarget, rules: rules)
         }
         if CurlCommandParser.isCurlBinary(cmd) {
-            return evaluateCurlSegment(segment, worktree: worktree, resolvedTarget: resolvedTarget)
+            return evaluateCurlSegment(trimmedSegment, worktree: worktree, resolvedTarget: resolvedTarget, rules: rules)
         }
         if cmd == "rm", tokens.contains(where: { $0.hasPrefix("-") && $0.contains("r") && $0.contains("f") }) {
             return ACPPolicyEvaluation(
@@ -518,7 +589,10 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
         }
 
         let safeBuiltins: Set<String> = ["rg", "jq", "ls", "pwd", "cat", "echo", "mkdir", "touch", "head", "tail", "grep", "wc", "varbor"]
-        if safeBuiltins.contains(cmd) || isToolApproved(.runShell, forWorktree: worktree.path) {
+        if safeBuiltins.contains(cmd)
+            || isToolApproved(.runShell, forWorktree: worktree.path)
+            || matchesCustomCommandAllow(segment: trimmedSegment, toolKind: .runShell, rules: rules)
+        {
             return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
         }
 
@@ -672,16 +746,17 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
     private func evaluateCurlSegment(
         _ segment: String,
         worktree: URL,
-        resolvedTarget: URL?
+        resolvedTarget: URL?,
+        rules: [OmpApprovalRule]
     ) -> ACPPolicyEvaluation {
         let targets = CurlCommandParser.extractURLsAndHosts(fromSegment: segment)
         if targets.isEmpty {
-            return evaluateWebFetch(host: nil, worktree: worktree, resolvedTarget: resolvedTarget)
+            return evaluateWebFetch(host: nil, worktree: worktree, resolvedTarget: resolvedTarget, rules: rules)
         }
 
         var firstConfirmation: ACPPolicyEvaluation?
         for target in targets {
-            let eval = evaluateWebFetch(host: target.host, worktree: worktree, resolvedTarget: resolvedTarget)
+            let eval = evaluateWebFetch(host: target.host, worktree: worktree, resolvedTarget: resolvedTarget, rules: rules)
             switch eval.decision {
             case .deny:
                 return eval
@@ -703,7 +778,8 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
     private func evaluateWebFetch(
         host: String?,
         worktree: URL,
-        resolvedTarget: URL?
+        resolvedTarget: URL?,
+        rules: [OmpApprovalRule]
     ) -> ACPPolicyEvaluation {
         if let host {
             if isHostDenied(host, forWorktree: worktree.path) {
@@ -713,7 +789,10 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
                     resolvedTargetPath: resolvedTarget?.path
                 )
             }
-            if isHostApproved(host, forWorktree: worktree.path) || isToolApproved(.webFetch, forWorktree: worktree.path) {
+            if isHostApproved(host, forWorktree: worktree.path)
+                || isToolApproved(.webFetch, forWorktree: worktree.path)
+                || matchesCustomAllow(toolKind: .webFetch, host: host, rules: rules)
+            {
                 return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
             }
             return ACPPolicyEvaluation(
@@ -723,7 +802,9 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             )
         }
 
-        if isToolApproved(.webFetch, forWorktree: worktree.path) {
+        if isToolApproved(.webFetch, forWorktree: worktree.path)
+            || matchesCustomToolRule(toolKind: .webFetch, action: .allow, rules: rules) != nil
+        {
             return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
         }
         return ACPPolicyEvaluation(
@@ -731,6 +812,213 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             isDestructive: false,
             resolvedTargetPath: resolvedTarget?.path
         )
+    }
+
+    // MARK: - Custom OmpApprovalRule Evaluation
+
+    private func enabledCustomRules() -> [OmpApprovalRule] {
+        customRules().filter {
+            $0.enabled && !$0.pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    private func evaluateCustomDenyRules(
+        _ action: ACPActionDescriptor,
+        rules: [OmpApprovalRule],
+        resolvedTarget: URL?
+    ) -> ACPPolicyEvaluation? {
+        if let matched = matchCustomRule(action: action, ruleAction: .deny, rules: rules) {
+            return ACPPolicyEvaluation(
+                decision: .deny(reason: "Denied by custom approval rule (\(matched.scope.displayName): '\(matched.pattern)')."),
+                isDestructive: false,
+                resolvedTargetPath: resolvedTarget?.path
+            )
+        }
+        return nil
+    }
+
+    private func evaluateCustomAskRules(
+        _ action: ACPActionDescriptor,
+        rules: [OmpApprovalRule],
+        resolvedTarget: URL?
+    ) -> ACPPolicyEvaluation? {
+        if let matched = matchCustomRule(action: action, ruleAction: .ask, rules: rules) {
+            return ACPPolicyEvaluation(
+                decision: .requireUserConfirmation(
+                    reason: "Confirmation required by custom approval rule (\(matched.scope.displayName): '\(matched.pattern)')."
+                ),
+                isDestructive: false,
+                resolvedTargetPath: resolvedTarget?.path
+            )
+        }
+        return nil
+    }
+
+    private func matchCustomRule(
+        action: ACPActionDescriptor,
+        ruleAction: OmpApprovalRuleAction,
+        rules: [OmpApprovalRule]
+    ) -> OmpApprovalRule? {
+        if let toolMatch = matchesCustomToolRule(toolKind: action.toolKind, action: ruleAction, rules: rules) {
+            return toolMatch
+        }
+
+        if let cmd = action.commandLine?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !cmd.isEmpty,
+           action.toolKind == .runShell || action.toolKind == .gitCommand || action.toolKind == .bunCommand
+        {
+            let segments = splitShellSegments(cmd)
+            for rule in rules where rule.action == ruleAction && rule.scope == .commandPrefix {
+                if Self.matchesCommandPrefix(rule.pattern, command: cmd)
+                    || segments.contains(where: { Self.matchesCommandPrefix(rule.pattern, command: $0) })
+                {
+                    return rule
+                }
+            }
+        }
+
+        let hosts = extractActionHosts(for: action)
+        if !hosts.isEmpty {
+            for rule in rules where rule.action == ruleAction && rule.scope == .domain {
+                if hosts.contains(where: { Self.matchesDomainPattern(rule.pattern, host: $0) }) {
+                    return rule
+                }
+            }
+        }
+
+        return nil
+    }
+
+    private func matchesCustomToolRule(
+        toolKind: ACPToolKind,
+        action ruleAction: OmpApprovalRuleAction,
+        rules: [OmpApprovalRule]
+    ) -> OmpApprovalRule? {
+        rules.first {
+            $0.action == ruleAction
+                && $0.scope == .tool
+                && Self.matchesToolPattern($0.pattern, toolKind: toolKind)
+        }
+    }
+
+    private func matchesCustomAllow(
+        toolKind: ACPToolKind,
+        host: String?,
+        rules: [OmpApprovalRule]
+    ) -> Bool {
+        if matchesCustomToolRule(toolKind: toolKind, action: .allow, rules: rules) != nil {
+            return true
+        }
+        guard let host else { return false }
+        return rules.contains {
+            $0.action == .allow && $0.scope == .domain && Self.matchesDomainPattern($0.pattern, host: host)
+        }
+    }
+
+    private func matchesCustomCommandAllow(
+        segment: String,
+        toolKind: ACPToolKind,
+        rules: [OmpApprovalRule]
+    ) -> Bool {
+        if matchesCustomToolRule(toolKind: toolKind, action: .allow, rules: rules) != nil {
+            return true
+        }
+        guard !segment.isEmpty else { return false }
+        return rules.contains {
+            $0.action == .allow && $0.scope == .commandPrefix && Self.matchesCommandPrefix($0.pattern, command: segment)
+        }
+    }
+
+    private func extractActionHosts(for action: ACPActionDescriptor) -> [String] {
+        var hosts: [String] = []
+        if let rawHost = action.host, let normalized = Self.normalizeHost(rawHost) {
+            hosts.append(normalized)
+        }
+        if action.toolKind == .webFetch || action.toolKind == .runShell {
+            for target in CurlCommandParser.extractAllCurlTargets(fromCommandLine: action.commandLine) {
+                if let host = target.host {
+                    hosts.append(host)
+                }
+            }
+            if action.toolKind == .webFetch,
+               hosts.isEmpty,
+               let fallback = Self.extractHost(fromCommandLine: action.commandLine)
+            {
+                hosts.append(fallback)
+            }
+        }
+        return hosts
+    }
+
+    private static func matchesToolPattern(_ rawPattern: String, toolKind: ACPToolKind) -> Bool {
+        let pattern = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !pattern.isEmpty else { return false }
+        if pattern == toolKind.rawValue.lowercased() {
+            return true
+        }
+
+        let resolvedAlias: ACPToolKind? = {
+            switch pattern {
+            case "read", "readfile", "read_file":
+                return .readFile
+            case "write", "writefile", "write_file":
+                return .writeFile
+            case "edit", "editfile", "edit_file", "editfilehashline":
+                return .editFileHashline
+            case "search", "grep", "find", "glob", "searchfiles", "search_files":
+                return .searchFiles
+            case "bash", "shell", "runshell", "run_shell":
+                return .runShell
+            case "git", "gitcommand", "git_command":
+                return .gitCommand
+            case "bun", "buncommand", "bun_command":
+                return .bunCommand
+            case "web_fetch", "webfetch":
+                return .webFetch
+            case "web_search", "websearch":
+                return .webSearch
+            case "browser", "browseraction", "browser_action":
+                return .browserAction
+            case "task", "subagent", "spawnsubagent", "spawn_subagent":
+                return .spawnSubAgent
+            default:
+                return nil
+            }
+        }()
+
+        return resolvedAlias == toolKind
+    }
+
+    private static func matchesCommandPrefix(_ rawPattern: String, command: String) -> Bool {
+        let prefix = rawPattern.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let cmd = command.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !prefix.isEmpty, !cmd.isEmpty else { return false }
+        if cmd == prefix {
+            return true
+        }
+        guard cmd.hasPrefix(prefix) else { return false }
+        let nextIndex = cmd.index(cmd.startIndex, offsetBy: prefix.count)
+        return cmd[nextIndex].isWhitespace
+    }
+
+    private static func matchesDomainPattern(_ rawPattern: String, host: String) -> Bool {
+        guard var pattern = normalizeHost(rawPattern) else { return false }
+        while pattern.hasSuffix(".") {
+            pattern.removeLast()
+        }
+        guard !pattern.isEmpty else { return false }
+
+        if pattern.hasPrefix("*.") {
+            let suffix = String(pattern.dropFirst(2))
+            guard !suffix.isEmpty else { return false }
+            return host.hasSuffix("." + suffix)
+        }
+        if pattern.hasPrefix(".") {
+            let apex = String(pattern.dropFirst(1))
+            guard !apex.isEmpty else { return false }
+            return host == apex || host.hasSuffix("." + apex)
+        }
+        return host == pattern
     }
 
     /// Extracts a normalized target host from a URL string or shell/curl command line using `CurlCommandParser`.
@@ -801,9 +1089,37 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
     }
 
     private func tokenizeCommand(_ commandLine: String) -> [String] {
-        commandLine
-            .split(whereSeparator: \.isWhitespace)
-            .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: "\"'")) }
+        CurlCommandParser.shellSplitTokens(commandLine)
+    }
+
+    private func tokenizeShellTokensWithRedirections(_ commandLine: String) -> [String] {
+        let segments = CurlCommandParser.splitShellSegments(commandLine)
+        var result: [String] = []
+        for segment in segments {
+            for rawToken in CurlCommandParser.shellSplitTokens(segment) {
+                if rawToken.contains("://") {
+                    result.append(rawToken)
+                    continue
+                }
+                let redirParts = rawToken.split(whereSeparator: { $0 == "<" || $0 == ">" }).map(String.init)
+                for part in redirParts where !part.isEmpty {
+                    var cleaned = part
+                    if cleaned.hasPrefix("$(") {
+                        cleaned = String(cleaned.dropFirst(2))
+                    }
+                    cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: "()`"))
+                    guard !cleaned.isEmpty else { continue }
+                    result.append(cleaned)
+                    if let eqIdx = cleaned.firstIndex(of: "=") {
+                        let rhs = String(cleaned[cleaned.index(after: eqIdx)...])
+                        if !rhs.isEmpty {
+                            result.append(rhs)
+                        }
+                    }
+                }
+            }
+        }
+        return result
     }
 
     private func firstNonFlagGitToken(in tokens: [String]) -> String? {
