@@ -105,17 +105,37 @@ public struct SidebarLayoutState: Codable, Sendable, Equatable {
     public let fullScreen: Bool
     public let activeTabID: UUID?
     public let tabs: [WorkspaceTabState]
+    public let widthFraction: Double?
 
     public init(
         open: Bool = false,
         fullScreen: Bool = false,
         activeTabID: UUID? = nil,
-        tabs: [WorkspaceTabState] = []
+        tabs: [WorkspaceTabState] = [],
+        widthFraction: Double? = nil
     ) {
         self.open = open
         self.fullScreen = fullScreen
         self.activeTabID = activeTabID
         self.tabs = tabs
+        self.widthFraction = widthFraction
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case open
+        case fullScreen
+        case activeTabID
+        case tabs
+        case widthFraction
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.open = try container.decode(Bool.self, forKey: .open)
+        self.fullScreen = try container.decode(Bool.self, forKey: .fullScreen)
+        self.activeTabID = try container.decodeIfPresent(UUID.self, forKey: .activeTabID)
+        self.tabs = try container.decode([WorkspaceTabState].self, forKey: .tabs)
+        self.widthFraction = try container.decodeIfPresent(Double.self, forKey: .widthFraction)
     }
 }
 

@@ -38,10 +38,33 @@ public struct ComputedSplitLayout: Sendable, Equatable {
     }
 }
 
+/// Computed main and right-sidebar widths for a split-pane container.
+public struct SplitAreaWidths: Sendable, Equatable {
+    public let showMain: Bool
+    public let mainWidth: CGFloat
+    public let showSidebar: Bool
+    public let sidebarWidth: CGFloat
+
+    public init(
+        showMain: Bool,
+        mainWidth: CGFloat,
+        showSidebar: Bool,
+        sidebarWidth: CGFloat
+    ) {
+        self.showMain = showMain
+        self.mainWidth = mainWidth
+        self.showSidebar = showSidebar
+        self.sidebarWidth = sidebarWidth
+    }
+}
+
 /// Pure functional operations over `WorkspaceLayoutState` matching `paradev-panes` semantics.
 public struct SplitPaneTreeEngine: Sendable {
     public static let minimumSplitRatio: Double = 0.05
     public static let maximumSplitRatio: Double = 0.95
+    public static let defaultSidebarWidthFraction: Double = 0.38
+    public static let minimumSidebarWidthFraction: Double = 0.22
+    public static let maximumSidebarWidthFraction: Double = 0.65
 
     /// Pane kinds allowed in the primary split area. Defaults to Oh My Pi on new worktrees while
     /// allowing users to split/open any workspace component, with the Right Sidebar serving as the
@@ -133,7 +156,8 @@ public struct SplitPaneTreeEngine: Sendable {
                 open: state.sidebar.open,
                 fullScreen: state.sidebar.fullScreen,
                 activeTabID: state.sidebar.activeTabID,
-                tabs: updatedSidebarTabs
+                tabs: updatedSidebarTabs,
+                widthFraction: state.sidebar.widthFraction
             )
         )
     }
@@ -156,7 +180,8 @@ public struct SplitPaneTreeEngine: Sendable {
                 open: true,
                 fullScreen: state.sidebar.fullScreen,
                 activeTabID: tab.id,
-                tabs: state.sidebar.tabs + [tab]
+                tabs: state.sidebar.tabs + [tab],
+                widthFraction: state.sidebar.widthFraction
             )
             let updated = WorkspaceLayoutState(
                 workspaceID: state.workspaceID,
@@ -215,7 +240,8 @@ public struct SplitPaneTreeEngine: Sendable {
                 open: state.sidebar.open,
                 fullScreen: state.sidebar.fullScreen,
                 activeTabID: state.sidebar.activeTabID,
-                tabs: updatedSidebarTabs
+                tabs: updatedSidebarTabs,
+                widthFraction: state.sidebar.widthFraction
             )
         )
     }
@@ -259,7 +285,8 @@ public struct SplitPaneTreeEngine: Sendable {
                 open: state.sidebar.open,
                 fullScreen: state.sidebar.fullScreen,
                 activeTabID: state.sidebar.activeTabID,
-                tabs: updatedSidebarTabs
+                tabs: updatedSidebarTabs,
+                widthFraction: state.sidebar.widthFraction
             )
         )
     }
@@ -297,7 +324,8 @@ public struct SplitPaneTreeEngine: Sendable {
                 open: state.sidebar.open,
                 fullScreen: state.sidebar.fullScreen,
                 activeTabID: state.sidebar.activeTabID,
-                tabs: updatedSidebarTabs
+                tabs: updatedSidebarTabs,
+                widthFraction: state.sidebar.widthFraction
             )
         )
     }
@@ -330,7 +358,8 @@ public struct SplitPaneTreeEngine: Sendable {
                 open: state.sidebar.open,
                 fullScreen: state.sidebar.fullScreen,
                 activeTabID: state.sidebar.activeTabID,
-                tabs: updatedSidebarTabs
+                tabs: updatedSidebarTabs,
+                widthFraction: state.sidebar.widthFraction
             )
         )
     }
@@ -356,7 +385,8 @@ public struct SplitPaneTreeEngine: Sendable {
             open: sidebarHasTabs ? state.sidebar.open : false,
             fullScreen: sidebarHasTabs ? state.sidebar.fullScreen : false,
             activeTabID: sidebarResult.activeTabID,
-            tabs: sidebarResult.tabs
+            tabs: sidebarResult.tabs,
+            widthFraction: state.sidebar.widthFraction
         )
 
         return WorkspaceLayoutState(
@@ -388,7 +418,8 @@ public struct SplitPaneTreeEngine: Sendable {
                         open: background ? state.sidebar.open : true,
                         fullScreen: state.sidebar.fullScreen,
                         activeTabID: background ? (state.sidebar.activeTabID ?? tab.id) : tab.id,
-                        tabs: state.sidebar.tabs
+                        tabs: state.sidebar.tabs,
+                        widthFraction: state.sidebar.widthFraction
                     )
                     let updated = WorkspaceLayoutState(
                         workspaceID: state.workspaceID,
@@ -418,7 +449,8 @@ public struct SplitPaneTreeEngine: Sendable {
             open: background ? state.sidebar.open : true,
             fullScreen: state.sidebar.fullScreen,
             activeTabID: background ? (state.sidebar.activeTabID ?? tab.id) : tab.id,
-            tabs: state.sidebar.tabs + [tab]
+            tabs: state.sidebar.tabs + [tab],
+            widthFraction: state.sidebar.widthFraction
         )
         let updated = WorkspaceLayoutState(
             workspaceID: state.workspaceID,
@@ -470,7 +502,8 @@ public struct SplitPaneTreeEngine: Sendable {
                     open: true,
                     fullScreen: state.sidebar.fullScreen,
                     activeTabID: matchedTab.id,
-                    tabs: updatedTabs
+                    tabs: updatedTabs,
+                    widthFraction: state.sidebar.widthFraction
                 )
                 let updatedState = WorkspaceLayoutState(
                     workspaceID: state.workspaceID,
@@ -516,7 +549,8 @@ public struct SplitPaneTreeEngine: Sendable {
                     open: true,
                     fullScreen: state.sidebar.fullScreen,
                     activeTabID: sidebarTab.id,
-                    tabs: state.sidebar.tabs
+                    tabs: state.sidebar.tabs,
+                    widthFraction: state.sidebar.widthFraction
                 )
             )
         }
@@ -546,9 +580,100 @@ public struct SplitPaneTreeEngine: Sendable {
                 open: open,
                 fullScreen: resolvedFullScreen,
                 activeTabID: resolvedActiveTab,
-                tabs: state.sidebar.tabs
+                tabs: state.sidebar.tabs,
+                widthFraction: state.sidebar.widthFraction
             )
         )
+    }
+
+    /// Clamps `widthFraction` to `minimumSidebarWidthFraction...maximumSidebarWidthFraction`
+    /// and stores it on `state.sidebar.widthFraction`.
+    public static func resizeSidebar(
+        in state: WorkspaceLayoutState,
+        widthFraction: Double
+    ) -> WorkspaceLayoutState {
+        guard widthFraction.isFinite else { return state }
+        let clamped = min(
+            maximumSidebarWidthFraction,
+            max(minimumSidebarWidthFraction, widthFraction)
+        )
+        return WorkspaceLayoutState(
+            workspaceID: state.workspaceID,
+            activeTabID: state.activeTabID,
+            tabs: state.tabs,
+            sidebar: SidebarLayoutState(
+                open: state.sidebar.open,
+                fullScreen: state.sidebar.fullScreen,
+                activeTabID: state.sidebar.activeTabID,
+                tabs: state.sidebar.tabs,
+                widthFraction: clamped
+            )
+        )
+    }
+
+    /// Computes main and right-sidebar widths for a given container width and sidebar state.
+    public static func computeAreaWidths(
+        totalWidth: CGFloat,
+        sidebarOpen: Bool,
+        sidebarFullScreen: Bool,
+        sidebarWidthFraction: Double?,
+        dividerThickness: CGFloat = 10
+    ) -> SplitAreaWidths {
+        let width = max(0, totalWidth)
+        guard sidebarOpen else {
+            return SplitAreaWidths(showMain: true, mainWidth: width, showSidebar: false, sidebarWidth: 0)
+        }
+        if sidebarFullScreen || width < 360 {
+            return SplitAreaWidths(showMain: false, mainWidth: 0, showSidebar: true, sidebarWidth: width)
+        }
+
+        let effectiveDivider = max(0, dividerThickness)
+        let available = max(0, width - effectiveDivider)
+        let minMain: CGFloat = width >= 541 ? 260 : 120
+        let minSidebar: CGFloat = width >= 600 ? 290 : (width >= 541 ? 260 : 120)
+        let rawFraction = sidebarWidthFraction ?? defaultSidebarWidthFraction
+        let fraction = rawFraction.isFinite
+            ? min(maximumSidebarWidthFraction, max(minimumSidebarWidthFraction, rawFraction))
+            : defaultSidebarWidthFraction
+        let rawSidebar = floor(available * CGFloat(fraction))
+        let clampedSidebar = min(max(rawSidebar, minSidebar), max(minSidebar, available - minMain))
+        let sidebarWidth = min(available, clampedSidebar)
+        let mainWidth = max(0, available - sidebarWidth)
+        return SplitAreaWidths(
+            showMain: true,
+            mainWidth: mainWidth,
+            showSidebar: true,
+            sidebarWidth: sidebarWidth
+        )
+    }
+
+    /// Focuses an existing main-area tab containing a pane of `kind`, or opens a new main tab if absent.
+    /// Does not inspect or modify right-sidebar tabs.
+    public static func openOrFocusMainTab(
+        in state: WorkspaceLayoutState,
+        kind: PaneKind,
+        title: String,
+        paneID: UUID = UUID()
+    ) -> (state: WorkspaceLayoutState, paneID: UUID) {
+        if let matchedTab = state.tabs.first(where: { $0.panes.contains(where: { $0.kind == kind }) }),
+           let matchedPane = matchedTab.panes.first(where: { $0.kind == kind })
+        {
+            let updated = WorkspaceLayoutState(
+                workspaceID: state.workspaceID,
+                activeTabID: matchedTab.id,
+                tabs: state.tabs,
+                sidebar: state.sidebar
+            )
+            return (updated, matchedPane.id)
+        }
+
+        let created = newTab(
+            in: state,
+            pane: PaneDescriptor(id: paneID, kind: kind, title: title),
+            title: title,
+            inSidebar: false
+        )
+        return (created.state, paneID)
     }
 
     /// Returns all pane descriptors across main tabs followed by sidebar tabs.

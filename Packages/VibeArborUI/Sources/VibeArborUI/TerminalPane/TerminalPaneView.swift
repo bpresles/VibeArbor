@@ -120,6 +120,7 @@ public struct TerminalPaneView: View {
                 .foregroundStyle(.secondary)
             Text(title)
                 .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
             Text(currentCwd)
                 .font(.caption.monospaced())
                 .foregroundStyle(.secondary)
@@ -133,17 +134,17 @@ public struct TerminalPaneView: View {
                     .padding(.vertical, 3)
                     .foregroundStyle(SwiftUI.Color.accentColor)
                     .background(SwiftUI.Color.accentColor.opacity(0.14), in: Capsule())
+                    .fixedSize()
 
                 if dedicatedTUIExited {
-                    Button {
+                    PaneIconButton(
+                        systemImage: "arrow.clockwise",
+                        variant: .active,
+                        accessibilityLabel: "Restart oh-my-pi TUI",
+                        help: "Restart oh-my-pi TUI"
+                    ) {
                         controller.restartDedicatedTUI()
-                    } label: {
-                        Label("Restart", systemImage: "arrow.clockwise")
-                            .font(.caption.weight(.semibold))
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("Restart oh-my-pi TUI")
                 }
             } else if isInTUIPassthrough {
                 Text("oh-my-pi TUI · /exit or Ctrl+D")
@@ -152,20 +153,19 @@ public struct TerminalPaneView: View {
                     .padding(.vertical, 3)
                     .foregroundStyle(SwiftUI.Color.accentColor)
                     .background(SwiftUI.Color.accentColor.opacity(0.14), in: Capsule())
+                    .fixedSize()
             } else {
-                Button {
+                PaneIconButton(
+                    systemImage: "trash",
+                    accessibilityLabel: "Clear Terminal",
+                    help: "Clear Terminal (Ctrl+L)"
+                ) {
                     controller.sendBytes([0x0C]) // Ctrl+L clear
-                } label: {
-                    Label("Clear", systemImage: "trash")
-                        .labelStyle(.iconOnly)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Clear Terminal (Ctrl+L)")
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 6)
         .background(SwiftUI.Color(.secondarySystemBackground))
     }
 

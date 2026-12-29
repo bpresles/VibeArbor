@@ -21,6 +21,7 @@ public final class AppPreferencesBacking: @unchecked Sendable {
         public static let gitUserEmail = "\(keyPrefix)gitUserEmail"
         public static let lastSelectedProviderID = "\(keyPrefix)lastSelectedProviderID"
         public static let lastSelectedModelID = "\(keyPrefix)lastSelectedModelID"
+        public static let rightSidebarWidthFraction = "\(keyPrefix)rightSidebarWidthFraction"
 
         public static let all: [String] = [
             appearanceMode,
@@ -37,6 +38,7 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             gitUserEmail,
             lastSelectedProviderID,
             lastSelectedModelID,
+            rightSidebarWidthFraction,
         ]
     }
 
@@ -241,6 +243,36 @@ public final class AppPreferencesBacking: @unchecked Sendable {
         return sanitized
     }
 
+    public func rightSidebarWidthFraction() -> Double {
+        lock.withLock {
+            Self.clampSidebarWidthFraction(
+                readDouble(
+                    forKey: Keys.rightSidebarWidthFraction,
+                    default: SplitPaneTreeEngine.defaultSidebarWidthFraction
+                )
+            )
+        }
+    }
+
+    @discardableResult
+    public func setRightSidebarWidthFraction(_ fraction: Double) -> Double {
+        let clamped = Self.clampSidebarWidthFraction(fraction)
+        lock.withLock {
+            defaults.set(clamped, forKey: Keys.rightSidebarWidthFraction)
+        }
+        return clamped
+    }
+
+    private static func clampSidebarWidthFraction(_ raw: Double) -> Double {
+        guard raw.isFinite else {
+            return SplitPaneTreeEngine.defaultSidebarWidthFraction
+        }
+        return min(
+            SplitPaneTreeEngine.maximumSidebarWidthFraction,
+            max(SplitPaneTreeEngine.minimumSidebarWidthFraction, raw)
+        )
+    }
+
     private static func sanitizeOptionalSelection(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let sanitized = AppSettingsSnapshot.sanitizeGitIdentityValue(raw)
@@ -430,6 +462,16 @@ public final class AppPreferencesStore {
         }
     }
 
+    public var rightSidebarWidthFraction: Double {
+        didSet {
+            guard !isSynchronizing else { return }
+            let clamped = backing.setRightSidebarWidthFraction(rightSidebarWidthFraction)
+            if clamped != rightSidebarWidthFraction {
+                withSynchronizing { rightSidebarWidthFraction = clamped }
+            }
+        }
+    }
+
     @ObservationIgnored
     private let backing: AppPreferencesBacking
 
@@ -453,6 +495,7 @@ public final class AppPreferencesStore {
         self.gitUserEmail = initial.gitUserEmail
         self.lastSelectedProviderID = backing.lastSelectedProviderID()
         self.lastSelectedModelID = backing.lastSelectedModelID()
+        self.rightSidebarWidthFraction = backing.rightSidebarWidthFraction()
     }
 
     public convenience init(defaults: UserDefaults) {
@@ -493,6 +536,7 @@ public final class AppPreferencesStore {
             gitUserEmail = defaults.gitUserEmail
             lastSelectedProviderID = nil
             lastSelectedModelID = nil
+            rightSidebarWidthFraction = SplitPaneTreeEngine.defaultSidebarWidthFraction
         }
     }
 

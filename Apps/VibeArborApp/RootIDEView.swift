@@ -153,12 +153,15 @@ struct RootIDEView: View {
     #if DEBUG
     @State private var isShowingDiagnosticsSpikeSheet: Bool = false
     #endif
-    @State private var preferencesStore = AppPreferencesStore()
+    @State private var preferencesStore: AppPreferencesStore
     @State private var isExportingWorkspace: Bool = false
     @State private var exportedArchiveItem: ExportedArchiveItem?
     @State private var alertMessage: String?
     @State private var pendingTerminalLinkURL: URL?
     @State private var changesRefreshToken: Int = 0
+    @State private var workspaceDiffSummary: GitDiffSummary = .zero
+    @State private var diffSummaryRefreshTask: Task<Void, Never>?
+    @State private var diffSummaryGeneration: UInt64 = 0
     @State private var activeSmokeStatus: String?
 
     init(
@@ -235,9 +238,15 @@ struct RootIDEView: View {
             initialValue: MultiSceneSyncCoordinator(sceneID: "ide-main-\(UUID().uuidString.prefix(8))")
         )
 
+        let initialPreferencesStore = AppPreferencesStore()
+        self._preferencesStore = State(initialValue: initialPreferencesStore)
+
         let initialWorkspacePath = layoutURLs.repos.path
         let initialWorkspaceID = UUID()
-        let initialLayout = SplitPaneTreeEngine.defaultOmpWorkspaceLayout(workspaceID: initialWorkspaceID)
+        let initialLayout = SplitPaneTreeEngine.resizeSidebar(
+            in: SplitPaneTreeEngine.defaultOmpWorkspaceLayout(workspaceID: initialWorkspaceID),
+            widthFraction: initialPreferencesStore.rightSidebarWidthFraction
+        )
         self._selectedWorkspacePath = State(initialValue: initialWorkspacePath)
         self._activeShellCwd = State(initialValue: initialWorkspacePath)
         self._lastActivatedWorkspacePath = State(initialValue: initialWorkspacePath)
@@ -280,6 +289,9 @@ struct RootIDEView: View {
                 Task {
                     await syncOmpConfigurationToRuntime(reloadDiscovery: false, rehydrateVFS: false)
                 }
+            }
+            .onChange(of: changesRefreshToken) { _, _ in
+                scheduleWorkspaceDiffSummaryRefresh()
             }
     }
 
@@ -381,6 +393,10 @@ struct RootIDEView: View {
                 permissionPolicy.setCustomRules(rules)
             }
             await bootstrapWorkspaceShell()
+            workspaceLayout = SplitPaneTreeEngine.resizeSidebar(
+                in: workspaceLayout,
+                widthFraction: preferencesStore.rightSidebarWidthFraction
+            )
             await refreshOrchestrationState()
             #if DEBUG
             await runAutoM1SmokeIfRequested()
@@ -475,6 +491,7 @@ struct RootIDEView: View {
                     needsBiometricUnlockOnActive = false
                     _ = triggerSinglePromptBiometricUnlockIfNeeded()
                 }
+                scheduleWorkspaceDiffSummaryRefresh(debounceMs: 200)
                 Task {
                     await entitlementGate.refreshEntitlements()
                 }
@@ -504,6 +521,8 @@ struct RootIDEView: View {
         .onDisappear {
             entitlementExpiryTask?.cancel()
             entitlementExpiryTask = nil
+            diffSummaryRefreshTask?.cancel()
+            diffSummaryRefreshTask = nil
             multiSceneSyncCoordinator.stopObserving()
         }
         .onChange(of: selectedWorkspacePath) { _, newPath in
@@ -815,6 +834,10 @@ struct RootIDEView: View {
                 }
             )
 
+            if !isContainerRootWorkspacePath(selectedWorkspacePath) {
+                workspaceChangesCounterButton
+            }
+
             Divider()
 
             HStack(spacing: 8) {
@@ -947,6 +970,124 @@ struct RootIDEView: View {
         }
     }
 
+    private var workspaceChangesCounterButton: some View {
+        let additions = workspaceDiffSummary.additions
+        let deletions = workspaceDiffSummary.deletions
+
+        return Button {
+            openChangesInMainWorkspace()
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Text("Changes")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                HStack(spacing: 6) {
+                    Text("+\(additions)")
+                        .foregroundStyle(additions > 0 ? Color.green : Color.secondary)
+                    Text("−\(deletions)")
+                        .foregroundStyle(deletions > 0 ? Color.red : Color.secondary)
+                }
+                .font(.subheadline.monospacedDigit().weight(.semibold))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(.tertiarySystemGroupedBackground))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            #if os(iOS)
+            .hoverEffect(.automatic)
+            #endif
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .accessibilityLabel("Changes, \(additions) additions, \(deletions) deletions")
+        .help("Open Changes in Main Workspace")
+    }
+
+    @MainActor
+    private func openChangesInMainWorkspace() {
+        let alreadyHasMainChanges = workspaceLayout.tabs.contains {
+            $0.panes.contains { $0.kind == .changes }
+        }
+        let result = SplitPaneTreeEngine.openOrFocusMainTab(
+            in: workspaceLayout,
+            kind: .changes,
+            title: "Changes"
+        )
+        workspaceLayout = result.state
+        focusedPaneID = result.paneID
+        if alreadyHasMainChanges {
+            changesRefreshToken &+= 1
+        }
+    }
+
+    @MainActor
+    private func scheduleWorkspaceDiffSummaryRefresh(debounceMs: UInt64 = 150) {
+        diffSummaryRefreshTask?.cancel()
+        diffSummaryGeneration &+= 1
+        let generation = diffSummaryGeneration
+        let repoPath = selectedWorkspacePath
+
+        guard !repoPath.isEmpty, !isContainerRootWorkspacePath(repoPath) else {
+            workspaceDiffSummary = .zero
+            return
+        }
+
+        let gitService = nativeGit
+        diffSummaryRefreshTask = Task { @MainActor in
+            if debounceMs > 0 {
+                try? await Task.sleep(for: .milliseconds(debounceMs))
+            }
+            guard !Task.isCancelled,
+                  generation == diffSummaryGeneration,
+                  selectedWorkspacePath == repoPath
+            else {
+                return
+            }
+
+            let summary = await Task.detached(priority: .utility) { () -> GitDiffSummary in
+                switch gitService.status(repoPath: repoPath) {
+                case let .success(status):
+                    switch gitService.diff(repoPath: repoPath) {
+                    case let .success(diffs):
+                        let merged = GitUntrackedDiffBuilder.mergeUntrackedDiffs(
+                            status: status,
+                            existingDiffs: diffs,
+                            repoPath: repoPath
+                        )
+                        return GitUntrackedDiffBuilder.summarize(status: status, diffs: merged)
+                    case .failure:
+                        let merged = GitUntrackedDiffBuilder.mergeUntrackedDiffs(
+                            status: status,
+                            existingDiffs: [],
+                            repoPath: repoPath
+                        )
+                        return GitUntrackedDiffBuilder.summarize(status: status, diffs: merged)
+                    }
+                case .failure:
+                    return .zero
+                }
+            }.value
+
+            guard !Task.isCancelled,
+                  generation == diffSummaryGeneration,
+                  selectedWorkspacePath == repoPath
+            else {
+                return
+            }
+            workspaceDiffSummary = summary
+        }
+    }
+
     // MARK: - Detail Content
 
     private var detailContent: some View {
@@ -971,6 +1112,9 @@ struct RootIDEView: View {
                         sidebarAllowedPaneKinds: SplitPaneTreeEngine.rightSidebarPaneKinds,
                         onQuickOpenSidebarPane: { kind in
                             openRightSidebarPane(kind: kind)
+                        },
+                        onSidebarWidthFractionChanged: { newFraction in
+                            preferencesStore.rightSidebarWidthFraction = newFraction
                         },
                         onCreatePane: { kind in
                             makePaneDescriptor(for: kind)
@@ -1335,13 +1479,25 @@ struct RootIDEView: View {
             workspacePath: selectedWorkspacePath,
             refreshTrigger: changesRefreshToken,
             onRefresh: { [nativeGit] in
-                let (repoPath, isContainerRoot) = await MainActor.run {
-                    (self.selectedWorkspacePath, self.isContainerRootWorkspacePath(self.selectedWorkspacePath))
+                let (repoPath, isContainerRoot, generation) = await MainActor.run {
+                    self.diffSummaryRefreshTask?.cancel()
+                    self.diffSummaryRefreshTask = nil
+                    self.diffSummaryGeneration &+= 1
+                    return (
+                        self.selectedWorkspacePath,
+                        self.isContainerRootWorkspacePath(self.selectedWorkspacePath),
+                        self.diffSummaryGeneration
+                    )
                 }
                 guard !isContainerRoot else {
+                    await MainActor.run {
+                        if self.diffSummaryGeneration == generation && self.selectedWorkspacePath == repoPath {
+                            self.workspaceDiffSummary = .zero
+                        }
+                    }
                     return (nil, [], Self.noRepositorySelectedMessage)
                 }
-                return await Task.detached(priority: .userInitiated) {
+                let result: (GitRepoStatus?, [GitDiffEntry], String?, GitDiffSummary) = await Task.detached(priority: .userInitiated) {
                     switch nativeGit.status(repoPath: repoPath) {
                     case let .success(status):
                         switch nativeGit.diff(repoPath: repoPath) {
@@ -1351,23 +1507,31 @@ struct RootIDEView: View {
                                 existingDiffs: diffs,
                                 repoPath: repoPath
                             )
-                            return (status, merged, nil)
+                            let summary = GitUntrackedDiffBuilder.summarize(status: status, diffs: merged)
+                            return (status, merged, nil, summary)
                         case let .failure(diffError):
                             let merged = GitUntrackedDiffBuilder.mergeUntrackedDiffs(
                                 status: status,
                                 existingDiffs: [],
                                 repoPath: repoPath
                             )
-                            return (status, merged, diffError.localizedDescription)
+                            let summary = GitUntrackedDiffBuilder.summarize(status: status, diffs: merged)
+                            return (status, merged, diffError.localizedDescription, summary)
                         }
                     case let .failure(statusError):
                         let lower = statusError.localizedDescription.lowercased()
                         if lower.contains("could not find repository") || lower.contains("not a git repository") {
-                            return (nil, [], Self.noRepositorySelectedMessage)
+                            return (nil, [], Self.noRepositorySelectedMessage, .zero)
                         }
-                        return (nil, [], statusError.localizedDescription)
+                        return (nil, [], statusError.localizedDescription, .zero)
                     }
                 }.value
+                await MainActor.run {
+                    if self.diffSummaryGeneration == generation && self.selectedWorkspacePath == repoPath {
+                        self.workspaceDiffSummary = result.3
+                    }
+                }
+                return (result.0, result.1, result.2)
             },
             onStageAll: {
                 let allowed = await MainActor.run { self.entitlementGate.canMutate }
@@ -4279,16 +4443,24 @@ struct RootIDEView: View {
             if !newPath.isEmpty {
                 if let existingLayout = layoutsByWorkspacePath[newPath] {
                     let restoredID = workspaceIDsByPath[newPath] ?? existingLayout.workspaceID
+                    let syncedLayout = SplitPaneTreeEngine.resizeSidebar(
+                        in: existingLayout,
+                        widthFraction: preferencesStore.rightSidebarWidthFraction
+                    )
                     workspaceIDsByPath[newPath] = restoredID
+                    layoutsByWorkspacePath[newPath] = syncedLayout
                     activeWorkspaceID = restoredID
-                    workspaceLayout = existingLayout
-                    let activeTab = existingLayout.tabs.first(where: { $0.id == existingLayout.activeTabID })
-                        ?? existingLayout.tabs.first
+                    workspaceLayout = syncedLayout
+                    let activeTab = syncedLayout.tabs.first(where: { $0.id == syncedLayout.activeTabID })
+                        ?? syncedLayout.tabs.first
                     focusedPaneID = activeTab?.panes.first?.id
-                        ?? SplitPaneTreeEngine.allPanes(in: existingLayout).first?.id
+                        ?? SplitPaneTreeEngine.allPanes(in: syncedLayout).first?.id
                 } else {
                     let nextWorkspaceID = workspaceIDsByPath[newPath] ?? UUID()
-                    let freshLayout = SplitPaneTreeEngine.defaultOmpWorkspaceLayout(workspaceID: nextWorkspaceID)
+                    let freshLayout = SplitPaneTreeEngine.resizeSidebar(
+                        in: SplitPaneTreeEngine.defaultOmpWorkspaceLayout(workspaceID: nextWorkspaceID),
+                        widthFraction: preferencesStore.rightSidebarWidthFraction
+                    )
                     workspaceIDsByPath[newPath] = nextWorkspaceID
                     layoutsByWorkspacePath[newPath] = freshLayout
                     activeWorkspaceID = nextWorkspaceID
@@ -4310,6 +4482,7 @@ struct RootIDEView: View {
         }
 
         reloadDetectedPorts(for: newPath)
+        scheduleWorkspaceDiffSummaryRefresh()
 
         #if os(iOS)
         if !newPath.isEmpty, !isContainerRootWorkspacePath(newPath) {

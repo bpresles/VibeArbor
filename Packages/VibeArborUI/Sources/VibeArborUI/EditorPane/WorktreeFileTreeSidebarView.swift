@@ -273,8 +273,11 @@ public struct WorktreeFileTreeSidebarView: View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.caption.weight(.medium))
-                .frame(minWidth: 28, minHeight: 32)
+                .frame(minWidth: 32, minHeight: 32)
                 .contentShape(Rectangle())
+                #if os(iOS)
+                .hoverEffect(.automatic)
+                #endif
         }
         .buttonStyle(.plain)
         .foregroundStyle(disabled ? Color.secondary.opacity(0.4) : Color.primary)

@@ -14,6 +14,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
     private let mainAllowedPaneKinds: [PaneKind]
     private let sidebarAllowedPaneKinds: [PaneKind]
     private let onQuickOpenSidebarPane: ((PaneKind) -> Void)?
+    private let onSidebarWidthFractionChanged: ((Double) -> Void)?
     private let onCreatePane: (PaneKind) -> PaneDescriptor
     @ViewBuilder private let paneContent: (PaneDescriptor, Bool) -> PaneContent
 
@@ -23,6 +24,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         mainAllowedPaneKinds: [PaneKind] = SplitPaneTreeEngine.mainAreaPaneKinds,
         sidebarAllowedPaneKinds: [PaneKind] = SplitPaneTreeEngine.rightSidebarPaneKinds,
         onQuickOpenSidebarPane: ((PaneKind) -> Void)? = nil,
+        onSidebarWidthFractionChanged: ((Double) -> Void)? = nil,
         onCreatePane: @escaping (PaneKind) -> PaneDescriptor,
         @ViewBuilder paneContent: @escaping (PaneDescriptor, Bool) -> PaneContent
     ) {
@@ -31,13 +33,22 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         self.mainAllowedPaneKinds = mainAllowedPaneKinds
         self.sidebarAllowedPaneKinds = sidebarAllowedPaneKinds
         self.onQuickOpenSidebarPane = onQuickOpenSidebarPane
+        self.onSidebarWidthFractionChanged = onSidebarWidthFractionChanged
         self.onCreatePane = onCreatePane
         self.paneContent = paneContent
     }
 
+    private static var sidebarResizeDividerThickness: CGFloat { 10 }
+
     public var body: some View {
         GeometryReader { geometry in
-            let widths = computeAreaWidths(totalWidth: geometry.size.width)
+            let widths = SplitPaneTreeEngine.computeAreaWidths(
+                totalWidth: geometry.size.width,
+                sidebarOpen: layout.sidebar.open,
+                sidebarFullScreen: layout.sidebar.fullScreen,
+                sidebarWidthFraction: layout.sidebar.widthFraction,
+                dividerThickness: Self.sidebarResizeDividerThickness
+            )
             HStack(spacing: 0) {
                 if widths.showMain {
                     mainArea(availableWidth: widths.mainWidth)
@@ -47,7 +58,17 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
 
                 if widths.showSidebar {
                     if widths.showMain {
-                        Divider()
+                        RightSidebarResizeHandle(
+                            availableWidth: max(1, geometry.size.width - Self.sidebarResizeDividerThickness),
+                            currentSidebarWidth: widths.sidebarWidth,
+                            onPreviewFraction: { fraction in
+                                layout = SplitPaneTreeEngine.resizeSidebar(in: layout, widthFraction: fraction)
+                            },
+                            onCommitFraction: { fraction in
+                                layout = SplitPaneTreeEngine.resizeSidebar(in: layout, widthFraction: fraction)
+                                onSidebarWidthFractionChanged?(fraction)
+                            }
+                        )
                     }
                     sidebarArea
                         .frame(width: widths.sidebarWidth)
@@ -59,29 +80,6 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         .onAppear {
             ensureValidFocus()
         }
-    }
-
-    private struct SplitAreaWidths {
-        let showMain: Bool
-        let mainWidth: CGFloat
-        let showSidebar: Bool
-        let sidebarWidth: CGFloat
-    }
-
-    private func computeAreaWidths(totalWidth: CGFloat) -> SplitAreaWidths {
-        let width = max(0, totalWidth)
-        guard layout.sidebar.open else {
-            return SplitAreaWidths(showMain: true, mainWidth: width, showSidebar: false, sidebarWidth: 0)
-        }
-        if layout.sidebar.fullScreen || width < 360 {
-            return SplitAreaWidths(showMain: false, mainWidth: 0, showSidebar: true, sidebarWidth: width)
-        }
-        let available = max(0, width - 1)
-        let mainWidth = width >= 541
-            ? floor(max(280, available * 0.62))
-            : max(120, floor(available * 0.52))
-        let sidebarWidth = max(0, available - mainWidth)
-        return SplitAreaWidths(showMain: true, mainWidth: mainWidth, showSidebar: true, sidebarWidth: sidebarWidth)
     }
 
     // MARK: - Main Workspace Area
@@ -194,21 +192,16 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                             }
                         }
                     } label: {
-                        Image(systemName: "plus")
-                            .font(.caption.weight(.semibold))
-                            .padding(7)
-                            .background(
-                                RoundedRectangle(cornerRadius: 7)
-                                    .fill(Color(.tertiarySystemBackground))
-                            )
+                        PaneIconMenuLabel(systemImage: "plus")
                     }
+                    .menuIndicator(.hidden)
                     .accessibilityLabel("New Main Tab")
                     .help("New Main Tab")
                 }
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
-            HStack(spacing: 4) {
+            HStack(spacing: 6) {
                 if isCompactToolbar {
                     Menu {
                         Menu {
@@ -274,19 +267,20 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                             )
                         }
                     } label: {
-                        Image(systemName: "ellipsis.circle")
+                        PaneIconMenuLabel(systemImage: "ellipsis.circle")
                     }
+                    .menuIndicator(.hidden)
                     .accessibilityLabel("Workspace Actions")
                     .help("Workspace Actions")
 
-                    Button {
+                    PaneIconButton(
+                        systemImage: layout.sidebar.open ? "sidebar.right" : "sidebar.trailing",
+                        variant: layout.sidebar.open ? .active : .standard,
+                        accessibilityLabel: "Toggle Right Sidebar",
+                        help: "Toggle Right Sidebar"
+                    ) {
                         layout = SplitPaneTreeEngine.setSidebar(in: layout, open: !layout.sidebar.open)
-                    } label: {
-                        Image(systemName: layout.sidebar.open ? "sidebar.right" : "sidebar.trailing")
-                            .foregroundStyle(layout.sidebar.open ? Color.accentColor : Color.primary)
                     }
-                    .accessibilityLabel("Toggle Right Sidebar")
-                    .help("Toggle Right Sidebar")
                 } else {
                     Menu {
                         ForEach(mainAllowedPaneKinds, id: \.self) { kind in
@@ -297,7 +291,10 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                             }
                         }
                     } label: {
-                        Image(systemName: "rectangle.split.2x1")
+                        PaneIconMenuLabel(
+                            systemImage: "rectangle.split.2x1",
+                            isDisabled: mainTargetPaneID == nil
+                        )
                     }
                     .menuIndicator(.hidden)
                     .disabled(mainTargetPaneID == nil)
@@ -313,7 +310,10 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                             }
                         }
                     } label: {
-                        Image(systemName: "rectangle.split.1x2")
+                        PaneIconMenuLabel(
+                            systemImage: "rectangle.split.1x2",
+                            isDisabled: mainTargetPaneID == nil
+                        )
                     }
                     .menuIndicator(.hidden)
                     .disabled(mainTargetPaneID == nil)
@@ -321,67 +321,63 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                     .help("Split Down…")
 
                     if hasMultipleMainPanes {
-                        Button {
+                        PaneIconButton(
+                            systemImage: "equal.square",
+                            isDisabled: activeMainTab == nil,
+                            accessibilityLabel: "Equalize Splits",
+                            help: "Equalize Splits"
+                        ) {
                             layout = SplitPaneTreeEngine.equalize(in: layout, tabID: activeMainTab?.id)
-                        } label: {
-                            Image(systemName: "equal.square")
                         }
-                        .disabled(activeMainTab == nil)
-                        .accessibilityLabel("Equalize Splits")
-                        .help("Equalize Splits")
                     }
 
                     if !quickOpenKinds.isEmpty {
                         Divider()
-                            .frame(height: 16)
+                            .frame(height: 18)
                             .padding(.horizontal, 2)
 
                         ForEach(quickOpenKinds, id: \.self) { kind in
                             let isActive = isSidebarKindActive(kind)
-                            Button {
+                            PaneIconButton(
+                                systemImage: kind.symbolName,
+                                variant: isActive ? .active : .standard,
+                                accessibilityLabel: kind.displayName,
+                                help: "Open \(kind.displayName)"
+                            ) {
                                 quickOpenSidebarPane(kind)
-                            } label: {
-                                Image(systemName: kind.symbolName)
-                                    .foregroundStyle(isActive ? Color.accentColor : Color.primary)
                             }
-                            .tint(isActive ? Color.accentColor : nil)
-                            .accessibilityLabel(kind.displayName)
-                            .help("Open \(kind.displayName)")
                         }
                     }
 
                     Divider()
-                        .frame(height: 16)
+                        .frame(height: 18)
                         .padding(.horizontal, 2)
 
-                    Button {
+                    PaneIconButton(
+                        systemImage: layout.sidebar.open ? "sidebar.right" : "sidebar.trailing",
+                        variant: layout.sidebar.open ? .active : .standard,
+                        accessibilityLabel: "Toggle Right Sidebar",
+                        help: "Toggle Right Sidebar"
+                    ) {
                         layout = SplitPaneTreeEngine.setSidebar(in: layout, open: !layout.sidebar.open)
-                    } label: {
-                        Image(systemName: layout.sidebar.open ? "sidebar.right" : "sidebar.trailing")
-                            .foregroundStyle(layout.sidebar.open ? Color.accentColor : Color.primary)
                     }
-                    .accessibilityLabel("Toggle Right Sidebar")
-                    .help("Toggle Right Sidebar")
 
-                    Button {
+                    PaneIconButton(
+                        systemImage: layout.sidebar.fullScreen
+                            ? "arrow.down.right.and.arrow.up.left"
+                            : "arrow.up.left.and.arrow.down.right",
+                        variant: layout.sidebar.fullScreen ? .active : .standard,
+                        accessibilityLabel: "Toggle Fullscreen Sidebar",
+                        help: "Toggle Fullscreen Sidebar"
+                    ) {
                         layout = SplitPaneTreeEngine.setSidebar(
                             in: layout,
                             open: true,
                             fullScreen: !layout.sidebar.fullScreen
                         )
-                    } label: {
-                        Image(
-                            systemName: layout.sidebar.fullScreen
-                                ? "arrow.down.right.and.arrow.up.left"
-                                : "arrow.up.left.and.arrow.down.right"
-                        )
                     }
-                    .accessibilityLabel("Toggle Fullscreen Sidebar")
-                    .help("Toggle Fullscreen Sidebar")
                 }
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -463,7 +459,8 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                                     open: true,
                                     fullScreen: layout.sidebar.fullScreen,
                                     activeTabID: tab.id,
-                                    tabs: layout.sidebar.tabs
+                                    tabs: layout.sidebar.tabs,
+                                    widthFraction: layout.sidebar.widthFraction
                                 )
                             )
                             if let firstPane = tab.panes.first {
@@ -500,14 +497,9 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                             }
                         }
                     } label: {
-                        Image(systemName: "plus")
-                            .font(.caption.weight(.semibold))
-                            .padding(6)
-                            .background(
-                                RoundedRectangle(cornerRadius: 7)
-                                    .fill(Color(.tertiarySystemBackground))
-                            )
+                        PaneIconMenuLabel(systemImage: "plus")
                     }
+                    .menuIndicator(.hidden)
                     .accessibilityLabel("New Sidebar Pane")
                     .help("New Sidebar Pane")
                 }
@@ -515,33 +507,30 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
 
             Spacer(minLength: 4)
 
-            HStack(spacing: 4) {
-                Button {
+            HStack(spacing: 6) {
+                PaneIconButton(
+                    systemImage: layout.sidebar.fullScreen
+                        ? "arrow.down.right.and.arrow.up.left"
+                        : "arrow.up.left.and.arrow.down.right",
+                    variant: layout.sidebar.fullScreen ? .active : .standard,
+                    accessibilityLabel: layout.sidebar.fullScreen ? "Exit Fullscreen Sidebar" : "Fullscreen Sidebar",
+                    help: layout.sidebar.fullScreen ? "Exit Fullscreen Sidebar" : "Fullscreen Sidebar"
+                ) {
                     layout = SplitPaneTreeEngine.setSidebar(
                         in: layout,
                         open: true,
                         fullScreen: !layout.sidebar.fullScreen
                     )
-                } label: {
-                    Image(
-                        systemName: layout.sidebar.fullScreen
-                            ? "arrow.down.right.and.arrow.up.left"
-                            : "arrow.up.left.and.arrow.down.right"
-                    )
                 }
-                .accessibilityLabel(layout.sidebar.fullScreen ? "Exit Fullscreen Sidebar" : "Fullscreen Sidebar")
-                .help(layout.sidebar.fullScreen ? "Exit Fullscreen Sidebar" : "Fullscreen Sidebar")
 
-                Button {
+                PaneIconButton(
+                    systemImage: "xmark",
+                    accessibilityLabel: "Hide Sidebar",
+                    help: "Hide Sidebar"
+                ) {
                     layout = SplitPaneTreeEngine.setSidebar(in: layout, open: false, fullScreen: false)
-                } label: {
-                    Image(systemName: "xmark")
                 }
-                .accessibilityLabel("Hide Sidebar")
-                .help("Hide Sidebar")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -793,6 +782,74 @@ private struct SplitTabCanvasView<PaneContent: View>: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 2)
         .background(isFocused ? Color.accentColor.opacity(0.08) : Color(.secondarySystemBackground))
+    }
+}
+
+private struct RightSidebarResizeHandle: View {
+    let availableWidth: CGFloat
+    let currentSidebarWidth: CGFloat
+    let onPreviewFraction: (Double) -> Void
+    let onCommitFraction: (Double) -> Void
+
+    @State private var dragStartFraction: Double?
+    @GestureState private var isDragging: Bool = false
+
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .fill(Color.clear)
+            Rectangle()
+                .fill(Color(.separator))
+                .frame(width: 1)
+            Capsule()
+                .fill(isDragging ? Color.accentColor : Color.secondary.opacity(0.45))
+                .frame(width: 4, height: 32)
+        }
+        .frame(width: 10)
+        .frame(maxHeight: .infinity)
+        .contentShape(Rectangle())
+        #if os(iOS)
+        .hoverEffect(.automatic)
+        #endif
+        .accessibilityLabel("Resize Right Sidebar")
+        .help("Drag to resize right sidebar; double-tap to reset")
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .updating($isDragging) { _, state, _ in
+                    state = true
+                }
+                .onChanged { value in
+                    if dragStartFraction == nil {
+                        dragStartFraction = Double(currentSidebarWidth) / Double(max(1, availableWidth))
+                    }
+                    let baseFraction = dragStartFraction ?? SplitPaneTreeEngine.defaultSidebarWidthFraction
+                    let delta = -Double(value.translation.width) / Double(max(1, availableWidth))
+                    let updated = clampedFraction(baseFraction + delta)
+                    onPreviewFraction(updated)
+                }
+                .onEnded { value in
+                    let baseFraction = dragStartFraction
+                        ?? (Double(currentSidebarWidth) / Double(max(1, availableWidth)))
+                    let delta = -Double(value.translation.width) / Double(max(1, availableWidth))
+                    let finalFraction = clampedFraction(baseFraction + delta)
+                    dragStartFraction = nil
+                    onCommitFraction(finalFraction)
+                }
+        )
+        .onTapGesture(count: 2) {
+            dragStartFraction = nil
+            onCommitFraction(SplitPaneTreeEngine.defaultSidebarWidthFraction)
+        }
+    }
+
+    private func clampedFraction(_ raw: Double) -> Double {
+        guard raw.isFinite else {
+            return SplitPaneTreeEngine.defaultSidebarWidthFraction
+        }
+        return min(
+            SplitPaneTreeEngine.maximumSidebarWidthFraction,
+            max(SplitPaneTreeEngine.minimumSidebarWidthFraction, raw)
+        )
     }
 }
 

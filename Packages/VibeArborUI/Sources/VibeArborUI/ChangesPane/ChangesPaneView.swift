@@ -22,6 +22,7 @@ public struct ChangesPaneView: View {
     @State private var commitMessage: String = ""
 
     @State private var isBusy: Bool = false
+    @State private var refreshGeneration: UInt64 = 0
     @State private var statusBanner: String?
     @State private var errorBanner: String?
     @State private var createdPullRequest: ForgePullRequest?
@@ -142,15 +143,18 @@ public struct ChangesPaneView: View {
                 Text(status.isDetached ? "HEAD detached" : status.branch)
                     .font(.subheadline.weight(.semibold).monospaced())
                     .lineLimit(1)
+                    .truncationMode(.middle)
 
                 if let oid = status.headOID, !oid.isEmpty {
                     Text(String(oid.prefix(7)))
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
+                        .fixedSize()
                 }
             } else {
                 Text("Changes")
                     .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
             }
 
             let changeCount = status?.changes.count ?? diffs.count
@@ -163,22 +167,19 @@ public struct ChangesPaneView: View {
                         .fill(Color(.tertiarySystemBackground))
                 )
                 .foregroundStyle(.secondary)
+                .fixedSize()
 
-            Spacer()
+            Spacer(minLength: 4)
 
-            Button {
+            PaneIconButton(
+                systemImage: "arrow.clockwise",
+                isBusy: isBusy,
+                isDisabled: isBusy,
+                accessibilityLabel: "Refresh Changes",
+                help: "Refresh Changes"
+            ) {
                 Task { await performRefresh() }
-            } label: {
-                if isBusy {
-                    ProgressView()
-                        .controlSize(.small)
-                } else {
-                    Label("Refresh", systemImage: "arrow.clockwise")
-                }
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(isBusy)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -231,32 +232,24 @@ public struct ChangesPaneView: View {
     }
 
     private var diffFoldButtons: some View {
-        HStack(spacing: 4) {
-            Button {
+        HStack(spacing: 6) {
+            PaneIconButton(
+                systemImage: "rectangle.expand.vertical",
+                isDisabled: filteredDiffs.isEmpty || !hasAnyCollapsedVisibleDiff,
+                accessibilityLabel: "Expand All Files",
+                help: "Expand All"
+            ) {
                 collapsedFilePaths.subtract(visibleDiffPaths)
-            } label: {
-                Image(systemName: "rectangle.expand.vertical")
-                    .font(.system(size: 13, weight: .medium))
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.borderless)
-            .disabled(filteredDiffs.isEmpty || !hasAnyCollapsedVisibleDiff)
-            .accessibilityLabel("Expand All Files")
-            .help("Expand All")
 
-            Button {
+            PaneIconButton(
+                systemImage: "rectangle.compress.vertical",
+                isDisabled: filteredDiffs.isEmpty || allVisibleDiffsCollapsed,
+                accessibilityLabel: "Collapse All Files",
+                help: "Collapse All"
+            ) {
                 collapsedFilePaths.formUnion(visibleDiffPaths)
-            } label: {
-                Image(systemName: "rectangle.compress.vertical")
-                    .font(.system(size: 13, weight: .medium))
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.borderless)
-            .disabled(filteredDiffs.isEmpty || allVisibleDiffsCollapsed)
-            .accessibilityLabel("Collapse All Files")
-            .help("Collapse All")
         }
         .fixedSize()
     }
@@ -449,53 +442,86 @@ public struct ChangesPaneView: View {
     // MARK: - Commit & Git Actions
 
     private var commitAndGitActionBar: some View {
-        VStack(spacing: 8) {
+        ViewThatFits(in: .horizontal) {
             HStack(spacing: 8) {
-                TextField("Commit message...", text: $commitMessage)
-                    .textFieldStyle(.roundedBorder)
-                    .disabled(isReadOnly || isBusy)
+                commitMessageField
+                    .frame(minWidth: 220, maxWidth: .infinity)
+                gitActionButtonsRow
+            }
 
-                Button("Stage All") {
-                    Task { await performStageAll() }
+            VStack(spacing: 8) {
+                commitMessageField
+                    .frame(maxWidth: .infinity)
+                HStack {
+                    Spacer(minLength: 0)
+                    gitActionButtonsRow
                 }
-                .buttonStyle(.bordered)
-                .disabled(isReadOnly || isBusy)
-
-                Button("Commit") {
-                    Task { await performCommit() }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(isReadOnly || isBusy || commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                Button("Push") {
-                    Task { await performPush() }
-                }
-                .buttonStyle(.bordered)
-                .disabled(isReadOnly || isBusy)
-
-                Button {
-                    if prTitle.isEmpty {
-                        let firstLine = commitMessage
-                            .split(separator: "\n", maxSplits: 1)
-                            .first
-                            .map(String.init) ?? ""
-                        prTitle = firstLine
-                    }
-                    if prBaseBranch.isEmpty {
-                        prBaseBranch = defaultBaseBranch
-                    }
-                    prSheetError = nil
-                    showCreatePRSheet = true
-                } label: {
-                    Label("Create PR", systemImage: "arrow.triangle.pull")
-                }
-                .buttonStyle(.bordered)
-                .disabled(isReadOnly || isBusy)
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background(Color(.secondarySystemBackground))
+    }
+
+    private var commitMessageField: some View {
+        TextField("Commit message...", text: $commitMessage)
+            .textFieldStyle(.roundedBorder)
+            .disabled(isReadOnly || isBusy)
+    }
+
+    private var gitActionButtonsRow: some View {
+        let canCommit = !isReadOnly && !isBusy && !commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        return HStack(spacing: 6) {
+            PaneIconButton(
+                systemImage: "plus.circle",
+                isDisabled: isReadOnly || isBusy,
+                accessibilityLabel: "Stage All",
+                help: "Stage All Changes"
+            ) {
+                Task { await performStageAll() }
+            }
+
+            PaneIconButton(
+                systemImage: "checkmark",
+                variant: canCommit ? .prominent : .standard,
+                isDisabled: !canCommit,
+                accessibilityLabel: "Commit",
+                help: "Commit Staged Changes"
+            ) {
+                Task { await performCommit() }
+            }
+
+            PaneIconButton(
+                systemImage: "arrow.up.circle",
+                isDisabled: isReadOnly || isBusy,
+                accessibilityLabel: "Push",
+                help: "Push to Remote"
+            ) {
+                Task { await performPush() }
+            }
+
+            PaneIconButton(
+                systemImage: "arrow.triangle.pull",
+                isDisabled: isReadOnly || isBusy,
+                accessibilityLabel: "Create Pull Request",
+                help: "Create Pull Request"
+            ) {
+                if prTitle.isEmpty {
+                    let firstLine = commitMessage
+                        .split(separator: "\n", maxSplits: 1)
+                        .first
+                        .map(String.init) ?? ""
+                    prTitle = firstLine
+                }
+                if prBaseBranch.isEmpty {
+                    prBaseBranch = defaultBaseBranch
+                }
+                prSheetError = nil
+                showCreatePRSheet = true
+            }
+        }
+        .fixedSize()
     }
 
     // MARK: - Create PR Sheet
@@ -606,9 +632,11 @@ public struct ChangesPaneView: View {
     // MARK: - Async Action Drivers
 
     private func performRefresh() async {
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
         isBusy = true
-        defer { isBusy = false }
         let (newStatus, newDiffs, error) = await onRefresh()
+        guard refreshGeneration == generation else { return }
         status = newStatus
         diffs = newDiffs
         collapsedFilePaths.formIntersection(Set(newDiffs.map(\.path)))
@@ -620,6 +648,7 @@ public struct ChangesPaneView: View {
         } else {
             errorBanner = nil
         }
+        isBusy = false
     }
 
     private func performStageAll() async {

@@ -152,95 +152,114 @@ public struct EnhancedBrowserPaneView: View {
 
     private var browserToolbar: some View {
         ViewThatFits(in: .horizontal) {
-            browserToolbarRow(compact: false)
-            browserToolbarRow(compact: true)
+            HStack(spacing: 8) {
+                browserNavigationButtons(spacing: 6)
+                urlInputField
+                    .frame(minWidth: 160, maxWidth: .infinity)
+                browserActionButtons(spacing: 6)
+            }
+            .padding(.horizontal, 10)
+
+            VStack(spacing: 6) {
+                urlInputField
+                    .frame(maxWidth: .infinity)
+                HStack(spacing: 4) {
+                    browserNavigationButtons(spacing: 4)
+                    Spacer(minLength: 0)
+                    browserActionButtons(spacing: 4)
+                }
+            }
+            .padding(.horizontal, 8)
         }
-        .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background(Self.secondaryBackground)
     }
 
-    private func browserToolbarRow(compact: Bool) -> some View {
-        HStack(spacing: compact ? 6 : 8) {
+    private func browserNavigationButtons(spacing: CGFloat) -> some View {
+        HStack(spacing: spacing) {
+            PaneIconButton(
+                systemImage: "chevron.left",
+                isDisabled: !canGoBack,
+                accessibilityLabel: "Back",
+                help: "Back"
+            ) {
+                navigationHandle.goBack()
+            }
+
+            PaneIconButton(
+                systemImage: "chevron.right",
+                isDisabled: !canGoForward,
+                accessibilityLabel: "Forward",
+                help: "Forward"
+            ) {
+                navigationHandle.goForward()
+            }
+
+            PaneIconButton(
+                systemImage: isLoading ? "xmark" : "arrow.clockwise",
+                accessibilityLabel: isLoading ? "Stop Loading" : "Reload",
+                help: isLoading ? "Stop / Reload" : "Reload"
+            ) {
+                statusErrorMessage = nil
+                reloadToken &+= 1
+            }
+        }
+        .fixedSize()
+    }
+
+    private var urlInputField: some View {
+        HStack(spacing: 6) {
             Image(systemName: "globe")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
-                .frame(width: 24, height: 24)
-                .background(Self.tertiaryBackground, in: Circle())
-                .accessibilityLabel(title)
-                .help(title)
+                .accessibilityHidden(true)
 
-            HStack(spacing: compact ? 2 : 4) {
-                Button {
-                    navigationHandle.goBack()
-                } label: {
-                    Image(systemName: "chevron.left")
-                }
-                .disabled(!canGoBack)
-                .accessibilityLabel("Back")
-                .help("Back")
-
-                Button {
-                    navigationHandle.goForward()
-                } label: {
-                    Image(systemName: "chevron.right")
-                }
-                .disabled(!canGoForward)
-                .accessibilityLabel("Forward")
-                .help("Forward")
-
-                Button {
-                    statusErrorMessage = nil
-                    reloadToken &+= 1
-                } label: {
-                    Image(systemName: isLoading ? "xmark" : "arrow.clockwise")
-                }
-                .accessibilityLabel(isLoading ? "Stop Loading" : "Reload")
-                .help(isLoading ? "Stop / Reload" : "Reload")
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .fixedSize()
-
-            HStack(spacing: 6) {
-                TextField("http://127.0.0.1:3000", text: $urlInput)
-                    .textFieldStyle(.plain)
-                    .font(.caption.monospaced())
-                    .autocorrectionDisabled()
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    .keyboardType(.URL)
-                    #endif
-                    .onSubmit {
-                        navigateToInputURL()
-                    }
-
-                Button("Go") {
+            TextField("http://127.0.0.1:3000", text: $urlInput)
+                .textFieldStyle(.plain)
+                .font(.caption.monospaced())
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .keyboardType(.URL)
+                #endif
+                .onSubmit {
                     navigateToInputURL()
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.mini)
-                .fixedSize()
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .frame(minWidth: compact ? 72 : 220, maxWidth: .infinity)
-            .background(Self.primaryBackground, in: RoundedRectangle(cornerRadius: 8))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
-            )
 
-            portsMenu(compact: compact)
-                .fixedSize()
-            lanToggleButton(compact: compact)
-                .fixedSize()
-            devToolsToggleButton(compact: compact)
-                .fixedSize()
+            Button {
+                navigateToInputURL()
+            } label: {
+                Image(systemName: "arrow.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 28, height: 28)
+                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .accessibilityLabel("Go")
+            .help("Navigate to URL")
         }
+        .padding(.horizontal, 8)
+        .frame(minHeight: 36)
+        .background(Self.primaryBackground, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+        )
     }
 
-    private func portsMenu(compact: Bool) -> some View {
+    private func browserActionButtons(spacing: CGFloat) -> some View {
+        HStack(spacing: spacing) {
+            portsMenu
+            lanToggleButton
+            devToolsToggleButton
+        }
+        .fixedSize()
+    }
+
+    private var portsMenu: some View {
         Menu {
             if detectedPorts.isEmpty {
                 Text("No detected ports")
@@ -260,80 +279,46 @@ public struct EnhancedBrowserPaneView: View {
                 }
             }
         } label: {
-            if compact {
-                Image(systemName: "point.3.connected.trianglepath.dotted")
-                    .lineLimit(1)
-                    .accessibilityLabel("Ports")
-            } else {
-                Label("Ports", systemImage: "point.3.connected.trianglepath.dotted")
-                    .font(.caption.weight(.medium))
-                    .lineLimit(1)
-            }
+            PaneIconMenuLabel(systemImage: "point.3.connected.trianglepath.dotted")
         }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
+        .menuIndicator(.hidden)
+        .accessibilityLabel("Ports")
         .help("Detected Workspace Ports")
     }
 
-    private func lanToggleButton(compact: Bool) -> some View {
-        Button {
+    private var lanToggleButton: some View {
+        PaneIconButton(
+            systemImage: allowLAN ? "exclamationmark.shield.fill" : "lock.shield",
+            variant: allowLAN ? .warning : .standard,
+            accessibilityLabel: allowLAN ? "LAN Exposed" : "Loopback Only",
+            help: allowLAN
+                ? "LAN 0.0.0.0 exposure active (\(currentLANAddress ?? "no active LAN IP")): local servers reachable on your Wi-Fi network."
+                : "Loopback only (127.0.0.1). Tap to switch to LAN 0.0.0.0 preview URLs."
+        ) {
             allowLAN.toggle()
             currentLANAddress = LocalNetworkAddressResolver.currentIPv4Address()
             try? browserBridge.setAllowLAN(workspaceID: workspaceID, paneID: paneID, allowLAN: allowLAN)
             onAllowLANChanged(allowLAN)
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: allowLAN ? "exclamationmark.shield.fill" : "lock.shield")
-                    .foregroundStyle(allowLAN ? .orange : .secondary)
-                if !compact {
-                    Text(allowLAN ? (currentLANAddress ?? "0.0.0.0") : "127.0.0.1")
-                        .font(.caption.monospaced())
-                        .lineLimit(1)
-                }
-            }
-            .accessibilityLabel(allowLAN ? "LAN Exposed" : "Loopback Only")
         }
-        .buttonStyle(.bordered)
-        .tint(allowLAN ? .orange : .secondary)
-        .controlSize(.small)
-        .help(
-            allowLAN
-                ? "LAN 0.0.0.0 exposure active (\(currentLANAddress ?? "no active LAN IP")): local servers reachable on your Wi-Fi network."
-                : "Loopback only (127.0.0.1). Tap to switch to LAN 0.0.0.0 preview URLs."
-        )
     }
 
-    private func devToolsToggleButton(compact: Bool) -> some View {
+    private var devToolsToggleButton: some View {
         let errorCount = browserBridge.consoleLogs(workspaceID: workspaceID, paneID: paneID)
             .filter { $0.level == .error || $0.level == .exception }
             .count
-        return Button {
+        return PaneIconBadgeButton(
+            systemImage: "wrench.and.screwdriver",
+            badgeText: errorCount > 0 ? "\(errorCount)" : nil,
+            badgeFill: errorCount > 0 ? .red : nil,
+            badgeTextColor: .white,
+            variant: isDevToolsExpanded ? .active : .standard,
+            accessibilityLabel: errorCount > 0 ? "DevTools, \(errorCount) errors" : "DevTools",
+            help: "Toggle Mini-DevTools"
+        ) {
             withAnimation(.easeInOut(duration: 0.15)) {
                 isDevToolsExpanded.toggle()
             }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "wrench.and.screwdriver")
-                if !compact {
-                    Text("DevTools")
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
-                }
-                if errorCount > 0 {
-                    Text("\(errorCount)")
-                        .font(.caption2.weight(.bold))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.red, in: Capsule())
-                        .foregroundStyle(.white)
-                }
-            }
-            .accessibilityLabel("DevTools")
         }
-        .buttonStyle(.bordered)
-        .tint(isDevToolsExpanded ? .accentColor : .secondary)
-        .controlSize(.small)
-        .help("Toggle Mini-DevTools")
     }
 
     private func devServerStatusPillBar(_ status: DevServerStatus) -> some View {
@@ -400,16 +385,12 @@ public struct EnhancedBrowserPaneView: View {
                 Button {
                     onStopDevServer?()
                 } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "stop.fill")
-                            .font(.system(size: 9))
-                        Text("Stop")
-                            .font(.caption2.weight(.semibold))
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.red.opacity(0.14), in: Capsule())
-                    .foregroundStyle(.red)
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .frame(width: 24, height: 24)
+                        .background(Color.red.opacity(0.16), in: Circle())
+                        .foregroundStyle(.red)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Stop Dev Server")
@@ -568,22 +549,29 @@ public struct EnhancedBrowserPaneView: View {
 
     private var consoleHeaderControls: some View {
         HStack(spacing: 6) {
-            ForEach(ConsoleFilter.allCases) { filter in
-                Button(filter.rawValue) {
-                    consoleFilter = filter
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(ConsoleFilter.allCases) { filter in
+                        Button(filter.rawValue) {
+                            consoleFilter = filter
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(consoleFilter == filter ? .accentColor : .secondary)
+                        .controlSize(.mini)
+                    }
                 }
-                .buttonStyle(.bordered)
-                .tint(consoleFilter == filter ? .accentColor : .secondary)
-                .controlSize(.mini)
             }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .trailing)
+
             Button {
                 browserBridge.clearConsoleLogs(paneID: paneID)
             } label: {
-                Label("Clear", systemImage: "trash")
-                    .labelStyle(.iconOnly)
+                Image(systemName: "trash")
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)
+            .fixedSize()
+            .accessibilityLabel("Clear Console")
             .help("Clear Console")
         }
     }
@@ -594,15 +582,17 @@ public struct EnhancedBrowserPaneView: View {
             Text("\(count) requests")
                 .font(.caption2.monospaced())
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
             Button {
                 browserBridge.clearNetworkLogs(paneID: paneID)
                 expandedNetworkEntryIDs.removeAll()
             } label: {
-                Label("Clear", systemImage: "trash")
-                    .labelStyle(.iconOnly)
+                Image(systemName: "trash")
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)
+            .fixedSize()
+            .accessibilityLabel("Clear Network Log")
             .help("Clear Network Log")
         }
     }

@@ -186,19 +186,33 @@ public struct CodeEditorPaneView: View {
     // MARK: - Toolbar & Tab Bar
 
     private var editorToolbar: some View {
-        HStack(spacing: 8) {
-            Button {
+        let errorCount = diagnostics.filter { $0.severity == .error }.count
+        let warningCount = diagnostics.filter { $0.severity == .warning }.count
+        let totalDiagnosticsCount = errorCount + warningCount
+        let diagnosticsIcon: String = {
+            if errorCount > 0 { return "xmark.octagon.fill" }
+            if warningCount > 0 { return "exclamationmark.triangle.fill" }
+            return "checkmark.seal"
+        }()
+        let diagnosticsTint: Color = {
+            if errorCount > 0 { return .red }
+            if warningCount > 0 { return .orange }
+            return .secondary
+        }()
+        let canSave = !isReadOnly && activeTab?.isDirty == true
+
+        return HStack(spacing: 6) {
+            PaneIconButton(
+                systemImage: showFileBrowser ? "sidebar.left" : "folder",
+                variant: showFileBrowser ? .active : .standard,
+                accessibilityLabel: showFileBrowser ? "Hide Worktree Files" : "Show Worktree Files",
+                help: "Toggle Worktree File Browser"
+            ) {
                 if !showFileBrowser {
                     refreshWorkspaceFiles()
                 }
                 showFileBrowser.toggle()
-            } label: {
-                Label("Files", systemImage: showFileBrowser ? "sidebar.left" : "folder")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help("Toggle Worktree File Browser")
-            .accessibilityLabel(showFileBrowser ? "Hide Worktree Files" : "Show Worktree Files")
 
             if let tab = activeTab {
                 Text(relativeDisplayPath(for: tab.filePath))
@@ -206,64 +220,55 @@ public struct CodeEditorPaneView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             } else {
                 Text("No file open")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             }
-
-            Spacer()
 
             if isReadOnly {
-                Label("Read Only", systemImage: "lock.fill")
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        Capsule()
-                            .fill(Color.orange.opacity(0.15))
-                    )
+                Image(systemName: "lock.fill")
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.orange)
+                    .frame(width: 28, height: 28)
+                    .background(Color.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .fixedSize()
+                    .accessibilityLabel("Read & Export Only")
+                    .help("Read & Export Only")
             }
 
-            Button {
+            PaneIconButton(
+                systemImage: "magnifyingglass",
+                accessibilityLabel: "Workspace Search",
+                help: "Search Across Workspace"
+            ) {
                 showGlobalSearchSheet = true
-            } label: {
-                Label("Search", systemImage: "magnifyingglass")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .accessibilityLabel("Workspace Search")
 
-            Button {
+            PaneIconBadgeButton(
+                systemImage: diagnosticsIcon,
+                iconTint: diagnosticsTint,
+                badgeText: "\(totalDiagnosticsCount)",
+                badgeTextColor: errorCount > 0 ? .red : (warningCount > 0 ? .orange : .secondary),
+                variant: showDiagnosticsPanel && !diagnostics.isEmpty ? .active : .standard,
+                accessibilityLabel: "Diagnostics: \(errorCount) errors, \(warningCount) warnings",
+                help: "Toggle Diagnostics Panel"
+            ) {
                 showDiagnosticsPanel.toggle()
-            } label: {
-                let errors = diagnostics.filter { $0.severity == .error }.count
-                let warnings = diagnostics.filter { $0.severity == .warning }.count
-                HStack(spacing: 4) {
-                    Image(systemName: errors > 0 ? "xmark.octagon.fill" : "checkmark.seal")
-                        .foregroundStyle(errors > 0 ? .red : .secondary)
-                    Text("\(errors + warnings)")
-                        .font(.caption.monospacedDigit())
-                }
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help("Toggle Diagnostics Panel")
-            .accessibilityLabel(
-                "Diagnostics: \(diagnostics.filter { $0.severity == .error }.count) errors, \(diagnostics.filter { $0.severity == .warning }.count) warnings"
-            )
-            .accessibilityHint("Toggles the diagnostics panel")
 
-            Button {
+            PaneIconButton(
+                systemImage: "square.and.arrow.down",
+                variant: canSave ? .prominent : .standard,
+                isDisabled: !canSave,
+                accessibilityLabel: "Save File",
+                help: "Save File (⌘S)"
+            ) {
                 Task { await saveActiveTab() }
-            } label: {
-                Label("Save", systemImage: "square.and.arrow.down")
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .disabled(isReadOnly || activeTab?.isDirty != true)
-            .accessibilityLabel("Save File")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -411,11 +416,14 @@ public struct CodeEditorPaneView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button("Hide") {
+                PaneIconButton(
+                    systemImage: "xmark",
+                    size: 32,
+                    accessibilityLabel: "Hide Diagnostics",
+                    help: "Hide Diagnostics"
+                ) {
                     showDiagnosticsPanel = false
                 }
-                .font(.caption)
-                .buttonStyle(.plain)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 4)

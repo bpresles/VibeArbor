@@ -68,6 +68,25 @@ public struct GitDiffEntry: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+/// Aggregated working-tree change summary for workspace headers and sidebars.
+public struct GitDiffSummary: Codable, Sendable, Equatable {
+    public let changedFileCount: Int
+    public let additions: Int
+    public let deletions: Int
+
+    public static let zero = GitDiffSummary(changedFileCount: 0, additions: 0, deletions: 0)
+
+    public var hasChanges: Bool {
+        changedFileCount > 0 || additions > 0 || deletions > 0
+    }
+
+    public init(changedFileCount: Int, additions: Int, deletions: Int) {
+        self.changedFileCount = changedFileCount
+        self.additions = additions
+        self.deletions = deletions
+    }
+}
+
 /// Metadata describing a Git worktree.
 public struct GitWorktreeInfo: Codable, Sendable, Equatable, Identifiable {
     public var id: String { path }

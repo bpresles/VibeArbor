@@ -8,6 +8,28 @@ public enum GitUntrackedDiffBuilder: Sendable {
     public static let maxPreviewFileBytes: Int = 256 * 1024
     public static let maxPreviewLines: Int = 2_000
 
+    /// Summarizes unique changed file paths across `status` and `diffs` alongside total added/deleted lines.
+    public static func summarize(status: GitRepoStatus?, diffs: [GitDiffEntry]) -> GitDiffSummary {
+        var uniquePaths = Set<String>()
+        for change in status?.changes ?? [] where !change.path.isEmpty {
+            uniquePaths.insert(change.path)
+        }
+        var additions = 0
+        var deletions = 0
+        for entry in diffs {
+            if !entry.path.isEmpty {
+                uniquePaths.insert(entry.path)
+            }
+            additions += max(0, entry.additions)
+            deletions += max(0, entry.deletions)
+        }
+        return GitDiffSummary(
+            changedFileCount: uniquePaths.count,
+            additions: additions,
+            deletions: deletions
+        )
+    }
+
     public static func mergeUntrackedDiffs(
         status: GitRepoStatus,
         existingDiffs: [GitDiffEntry],
