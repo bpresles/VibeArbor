@@ -290,6 +290,20 @@ const TOOL_SPECS: Array<{ name: string; label: string; description: string; para
 		description: "Invoke VibeArbor IDE CLI commands (panes, browser, pages, tasks, workspaces).",
 		parameters: { type: "object", properties: { args: { type: "array", items: { type: "string" } } }, required: ["args"] },
 	},
+	{
+		name: "web_fetch",
+		label: "Web Fetch",
+		description: "Fetch a public HTTPS URL via native URLSession and convert HTML/JSON/RSS/XML/text safely.",
+		parameters: {
+			type: "object",
+			properties: {
+				url: { type: "string" },
+				format: { type: "string", enum: ["markdown", "text", "raw"] },
+				maxChars: { type: "number" },
+			},
+			required: ["url"],
+		},
+	},
 ];
 
 const DEFAULT_TOOL_OUTPUT_MAX_CHARS = 48_000;
@@ -300,6 +314,7 @@ const TOOL_OUTPUT_CHAR_LIMITS: Readonly<Record<string, number>> = {
 	varbor: 24_000,
 	grep: 24_000,
 	find: 24_000,
+	web_fetch: 24_000,
 };
 
 function isHighSurrogate(code: number): boolean {

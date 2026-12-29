@@ -951,11 +951,29 @@ public final class ACPOrchestrator {
                             status: "denied"
                         )
                     } else {
-                        permissionPolicy.recordApproval(
-                            for: action.toolKind,
-                            response: response,
-                            worktreeRoot: worktreeRoot
-                        )
+                        if action.toolKind == .webFetch {
+                            permissionPolicy.recordApproval(
+                                for: .webFetch,
+                                response: response,
+                                worktreeRoot: worktreeRoot,
+                                host: action.host ?? ACPPermissionPolicy.extractHost(fromCommandLine: action.commandLine)
+                            )
+                        } else if action.toolKind == .runShell,
+                                  let curlHost = ACPPermissionPolicy.extractCurlHost(from: action.commandLine)
+                        {
+                            permissionPolicy.recordApproval(
+                                for: .webFetch,
+                                response: response,
+                                worktreeRoot: worktreeRoot,
+                                host: curlHost
+                            )
+                        } else {
+                            permissionPolicy.recordApproval(
+                                for: action.toolKind,
+                                response: response,
+                                worktreeRoot: worktreeRoot
+                            )
+                        }
                         toolOutput = await runToolSafely(call, worktreeRoot: worktreeRoot)
                     }
                 }
@@ -1072,6 +1090,8 @@ public final class ACPOrchestrator {
 
     public nonisolated static func inferToolKind(from name: String) -> ACPToolKind {
         let lower = name.lowercased()
+        if lower == "web_search" || lower == "websearch" { return .webSearch }
+        if lower == "web_fetch" || lower == "webfetch" { return .webFetch }
         if lower.contains("read") { return .readFile }
         if lower.contains("hashline") || lower.contains("edit") { return .editFileHashline }
         if lower.contains("write") { return .writeFile }
@@ -1202,7 +1222,7 @@ private final class PermissionContinuationBox: @unchecked Sendable {
 }
 
 extension ACPOrchestrator {
-    private nonisolated static func actionDescriptor(from toolCall: LLMToolCall) -> ACPActionDescriptor {
+    public nonisolated static func actionDescriptor(from toolCall: LLMToolCall) -> ACPActionDescriptor {
         let kind = inferToolKind(from: toolCall.name)
         let args = (try? JSONSerialization.jsonObject(with: Data(toolCall.argumentsJSON.utf8)) as? [String: Any]) ?? [:]
         let targetPath = (args["path"] as? String)
@@ -1211,8 +1231,13 @@ extension ACPOrchestrator {
         let commandLine = (args["command"] as? String)
             ?? (args["cmd"] as? String)
             ?? ((args["argv"] as? [String])?.joined(separator: " "))
-        let host = (args["host"] as? String)
-            ?? (args["url"] as? String).flatMap { URL(string: $0)?.host }
+        let rawURL = (args["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedURLHost = rawURL.flatMap { URL(string: $0)?.host }.flatMap(ACPPermissionPolicy.normalizeHost)
+        let host: String? = if kind == .webFetch {
+            parsedURLHost
+        } else {
+            parsedURLHost ?? (args["host"] as? String).flatMap(ACPPermissionPolicy.normalizeHost)
+        }
         let subAgentCount = args["subAgentCount"] as? Int ?? 1
 
         return ACPActionDescriptor(

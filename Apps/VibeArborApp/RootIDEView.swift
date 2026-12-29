@@ -51,6 +51,8 @@ struct RootIDEView: View {
     private let forgeAccountStore: ForgeAccountStore
     private let llmProviderStore: LLMProviderStore
     private let llmClient = UnifiedLLMClient()
+    private let webFetchService = WebFetchService()
+    private let networkAuditLog = NetworkAuditLog()
     private let permissionPolicy: ACPPermissionPolicy
     private let liveOrchestratorBox: LiveOrchestratorBox
     private let githubClient = GitHubForgeClient()
@@ -1508,6 +1510,22 @@ struct RootIDEView: View {
                 }
                 return (1, "", "Bun worker command failed.\n")
             },
+            curlHandler: { [webFetchService, networkAuditLog, canExecute] argv, cwd, _ in
+                guard await canExecute() else {
+                    return (1, "", Self.readOnlyExecuteMessage)
+                }
+                let sandbox = SandboxPolicy(sandboxRoot: cwd)
+                return await webFetchService.executeCurl(
+                    argv: argv,
+                    cwd: cwd,
+                    sandbox: sandbox,
+                    allowLoopback: true,
+                    allowPlaintextHTTP: false,
+                    allowLANHosts: false,
+                    permissionEvaluator: nil,
+                    auditLog: networkAuditLog
+                )
+            },
             sshKeygenHandler: { [sshKeyManager, entitlementGate] argv, _, _ in
                 await Self.handleSSHKeygenCLI(
                     argv: argv,
@@ -1622,6 +1640,8 @@ struct RootIDEView: View {
             agentWorkerHost,
             gitWorkerHost,
             bunWorkerHost,
+            webFetchService,
+            networkAuditLog,
             entitlementGate,
             permissionPolicy,
             activeRTKFilter,
@@ -1653,11 +1673,29 @@ struct RootIDEView: View {
                 argumentsJSON: normalizedArgsJSON
             )
             let action = Self.actionDescriptor(from: call)
+            let curlTargets = action.toolKind == .runShell
+                ? ACPPermissionPolicy.extractCurlTargets(from: action.commandLine)
+                : []
+            let networkTargetHost: String? = if action.toolKind == .webFetch {
+                action.host ?? ACPPermissionPolicy.extractHost(fromCommandLine: action.commandLine)
+            } else if action.toolKind == .runShell {
+                ACPPermissionPolicy.extractCurlHost(from: action.commandLine)
+            } else {
+                nil
+            }
             let evaluation = permissionPolicy.evaluate(action, worktreeRoot: worktreeRoot)
             switch evaluation.decision {
             case .autoApprove:
                 break
             case let .deny(reason):
+                Self.recordDeniedNetworkAuditEntries(
+                    for: call,
+                    action: action,
+                    curlTargets: curlTargets,
+                    fallbackHost: networkTargetHost,
+                    reason: reason,
+                    auditLog: networkAuditLog
+                )
                 return (
                     ok: false,
                     title: toolName,
@@ -1685,11 +1723,27 @@ struct RootIDEView: View {
                     },
                     onDecision: { response in
                         if response == .approveForWorktree {
-                            permissionPolicy.recordApproval(
-                                for: action.toolKind,
-                                response: .approveForWorktree,
-                                worktreeRoot: worktreeRoot
-                            )
+                            if action.toolKind == .webFetch {
+                                permissionPolicy.recordApproval(
+                                    for: .webFetch,
+                                    response: .approveForWorktree,
+                                    worktreeRoot: worktreeRoot,
+                                    host: networkTargetHost
+                                )
+                            } else if action.toolKind == .runShell, let curlHost = networkTargetHost {
+                                permissionPolicy.recordApproval(
+                                    for: .webFetch,
+                                    response: .approveForWorktree,
+                                    worktreeRoot: worktreeRoot,
+                                    host: curlHost
+                                )
+                            } else {
+                                permissionPolicy.recordApproval(
+                                    for: action.toolKind,
+                                    response: .approveForWorktree,
+                                    worktreeRoot: worktreeRoot
+                                )
+                            }
                         }
                     }
                 )
@@ -1697,6 +1751,14 @@ struct RootIDEView: View {
                 case .approveOnce, .approveForWorktree:
                     break
                 case .deny:
+                    Self.recordDeniedNetworkAuditEntries(
+                        for: call,
+                        action: action,
+                        curlTargets: curlTargets,
+                        fallbackHost: networkTargetHost,
+                        reason: reason,
+                        auditLog: networkAuditLog
+                    )
                     return (
                         ok: false,
                         title: toolName,
@@ -1716,7 +1778,10 @@ struct RootIDEView: View {
                     bunWorkerHost: bunWorkerHost,
                     externalRouter: rootRouter,
                     entitlementGate: entitlementGate,
-                    rtkFilter: activeRTKFilter
+                    rtkFilter: activeRTKFilter,
+                    webFetchService: webFetchService,
+                    networkAuditLog: networkAuditLog,
+                    permissionPolicy: permissionPolicy
                 )
                 let succeeded = output.status == "completed" || output.status == "ok"
                 return (
@@ -1768,10 +1833,11 @@ struct RootIDEView: View {
             let worktreeRoot = await MainActor.run {
                 self.currentOmpWorktreeRoot()
             }
+            let scopedMCPHost = "mcp:\(serverID)"
             let action = ACPActionDescriptor(
                 toolKind: .webFetch,
                 commandLine: "\(serverID)::\(toolName)",
-                host: serverID
+                host: scopedMCPHost
             )
             let evaluation = permissionPolicy.evaluate(action, worktreeRoot: worktreeRoot)
             switch evaluation.decision {
@@ -1779,13 +1845,14 @@ struct RootIDEView: View {
                 return true
             case .deny:
                 return false
-            case let .requireUserConfirmation(reason):
+            case .requireUserConfirmation:
                 guard let orchestrator else { return false }
+                let mcpReason = "MCP server '\(serverID)' tool '\(toolName)' requires confirmation."
                 let decision = await orchestrator.requestExternalPermission(
                     toolCallID: "mcp-\(UUID().uuidString)",
                     toolName: "mcp.\(serverID).\(toolName)",
                     argumentsJSON: argumentsJSON,
-                    reason: reason,
+                    reason: mcpReason,
                     recheckAutoApproved: {
                         permissionPolicy.evaluate(action, worktreeRoot: worktreeRoot).decision == .autoApprove
                     },
@@ -1794,7 +1861,8 @@ struct RootIDEView: View {
                             permissionPolicy.recordApproval(
                                 for: .webFetch,
                                 response: .approveForWorktree,
-                                worktreeRoot: worktreeRoot
+                                worktreeRoot: worktreeRoot,
+                                host: scopedMCPHost
                             )
                         }
                     }
@@ -2043,7 +2111,7 @@ struct RootIDEView: View {
         #endif
 
         // Wire live out-of-process tools onto the existing @State ACPOrchestrator and attach OmpWebKitHost.
-        acpOrchestrator.setToolExecutor { [agentWorkerHost, gitWorkerHost, bunWorkerHost, entitlementGate, activeRTKFilter] toolCall, worktreeRoot in
+        acpOrchestrator.setToolExecutor { [agentWorkerHost, gitWorkerHost, bunWorkerHost, webFetchService, networkAuditLog, permissionPolicy, entitlementGate, activeRTKFilter] toolCall, worktreeRoot in
             try await Self.executeACPTool(
                 toolCall: toolCall,
                 worktreeRoot: worktreeRoot,
@@ -2052,7 +2120,10 @@ struct RootIDEView: View {
                 bunWorkerHost: bunWorkerHost,
                 externalRouter: rootRouter,
                 entitlementGate: entitlementGate,
-                rtkFilter: activeRTKFilter
+                rtkFilter: activeRTKFilter,
+                webFetchService: webFetchService,
+                networkAuditLog: networkAuditLog,
+                permissionPolicy: permissionPolicy
             )
         }
         #if os(iOS)
@@ -2419,7 +2490,63 @@ struct RootIDEView: View {
         if lower == "find" || lower == "find_files" {
             return .searchFiles
         }
+        if lower == "web_fetch" || lower == "webfetch" {
+            return .webFetch
+        }
+        if lower == "web_search" || lower == "websearch" {
+            return .webSearch
+        }
         return ACPOrchestrator.inferToolKind(from: toolName)
+    }
+
+    private nonisolated static func recordDeniedNetworkAuditEntries(
+        for toolCall: LLMToolCall,
+        action: ACPActionDescriptor,
+        curlTargets: [CurlCommandParser.ExtractedTarget],
+        fallbackHost: String?,
+        reason: String,
+        auditLog: NetworkAuditLog
+    ) {
+        if action.toolKind == .webFetch {
+            let args = (try? JSONSerialization.jsonObject(with: Data(toolCall.argumentsJSON.utf8)) as? [String: Any]) ?? [:]
+            let rawURL = (args["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            auditLog.record(
+                tool: "web_fetch",
+                method: "GET",
+                url: rawURL.isEmpty ? (fallbackHost ?? "") : rawURL,
+                host: fallbackHost,
+                decision: .denied,
+                errorSummary: reason
+            )
+            return
+        }
+        if !curlTargets.isEmpty {
+            for target in curlTargets {
+                auditLog.record(
+                    tool: "curl",
+                    method: "GET",
+                    url: target.url,
+                    host: target.host,
+                    decision: .denied,
+                    errorSummary: reason
+                )
+            }
+            return
+        }
+        if let commandLine = action.commandLine,
+           CurlCommandParser.splitShellSegments(commandLine).contains(where: {
+               CurlCommandParser.isCurlBinary(CurlCommandParser.shellSplitTokens($0).first ?? "")
+           })
+        {
+            auditLog.record(
+                tool: "curl",
+                method: "GET",
+                url: commandLine,
+                host: fallbackHost,
+                decision: .denied,
+                errorSummary: reason
+            )
+        }
     }
 
     private nonisolated static func actionDescriptor(from toolCall: LLMToolCall) -> ACPActionDescriptor {
@@ -2431,8 +2558,13 @@ struct RootIDEView: View {
         let commandLine = (args["command"] as? String)
             ?? (args["cmd"] as? String)
             ?? ((args["argv"] as? [String])?.joined(separator: " "))
-        let host = (args["host"] as? String)
-            ?? (args["url"] as? String).flatMap { URL(string: $0)?.host }
+        let rawURL = (args["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedURLHost = rawURL.flatMap { URL(string: $0)?.host }.flatMap(ACPPermissionPolicy.normalizeHost)
+        let host: String? = if kind == .webFetch {
+            parsedURLHost
+        } else {
+            parsedURLHost ?? (args["host"] as? String).flatMap(ACPPermissionPolicy.normalizeHost)
+        }
         let subAgentCount = args["subAgentCount"] as? Int ?? 1
 
         return ACPActionDescriptor(
@@ -2691,7 +2823,10 @@ struct RootIDEView: View {
         bunWorkerHost: BunWorkerHost,
         externalRouter: ExternalCommandRouting,
         entitlementGate: EntitlementGate,
-        rtkFilter: (any RTKOutputFiltering)? = nil
+        rtkFilter: (any RTKOutputFiltering)? = nil,
+        webFetchService: WebFetchService = WebFetchService(),
+        networkAuditLog: NetworkAuditLog? = nil,
+        permissionPolicy: ACPPermissionPolicy? = nil
     ) async throws -> ACPToolExecutionOutput {
         let kind = resolveToolKind(from: toolCall.name)
         let (canMutate, canExecute) = await MainActor.run {
@@ -3008,6 +3143,65 @@ struct RootIDEView: View {
                 status: "failed"
             )
 
+        case .webFetch:
+            let rawURL = (args["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawURL.isEmpty else {
+                return ACPToolExecutionOutput(
+                    toolKind: .webFetch,
+                    title: "web_fetch",
+                    outputSummary: "Missing required 'url' string for web_fetch.",
+                    diffPatch: nil,
+                    status: "failed"
+                )
+            }
+            let rawFormat = (args["format"] as? String)?.lowercased() ?? "markdown"
+            let format = WebFetchFormat(rawValue: rawFormat) ?? .markdown
+            let requestedMaxChars = (args["maxChars"] as? Int)
+                ?? (args["max_chars"] as? Int)
+                ?? (args["maxChars"] as? Double).map(Int.init)
+                ?? RTKToolLimits.defaultMaxChars
+            let effectiveMaxChars = max(256, min(requestedMaxChars, RTKToolLimits.defaultMaxChars))
+            let hostLabel = URL(string: rawURL)?.host ?? rawURL
+            do {
+                let result = try await webFetchService.fetch(
+                    urlString: rawURL,
+                    format: format,
+                    maxChars: effectiveMaxChars,
+                    allowPlaintextHTTP: false,
+                    allowLoopback: false,
+                    allowLANHosts: false,
+                    auditLog: networkAuditLog
+                )
+                let outputText: String
+                if format == .raw {
+                    outputText = RTKToolLimits.truncatePreservingFormatting(result.content, maxChars: effectiveMaxChars)
+                } else {
+                    let filtered = Self.filterToolOutput(
+                        result.content,
+                        commandLabel: "web_fetch \(result.finalURL)",
+                        toolName: toolCall.name,
+                        toolKind: .webFetch,
+                        rtkFilter: rtkFilter
+                    )
+                    outputText = RTKToolLimits.truncatePreservingFormatting(filtered, maxChars: effectiveMaxChars)
+                }
+                return ACPToolExecutionOutput(
+                    toolKind: .webFetch,
+                    title: "Fetch \(hostLabel)",
+                    outputSummary: outputText,
+                    diffPatch: nil,
+                    status: "completed"
+                )
+            } catch {
+                return ACPToolExecutionOutput(
+                    toolKind: .webFetch,
+                    title: "Fetch \(hostLabel)",
+                    outputSummary: error.localizedDescription,
+                    diffPatch: nil,
+                    status: "failed"
+                )
+            }
+
         default:
             if toolCall.name.lowercased() == "varbor",
                let explicitArgv = (args["argv"] as? [String]) ?? (args["args"] as? [String])
@@ -3033,10 +3227,21 @@ struct RootIDEView: View {
                 )
             }
             let command = (args["command"] as? String) ?? (args["cmd"] as? String) ?? ""
+            let approvedStaticHosts = Set(
+                ACPPermissionPolicy.extractCurlTargets(from: command).compactMap(\.host)
+            )
+            let agentRouter = AgentScopedExternalCommandRouter(
+                underlying: externalRouter,
+                webFetchService: webFetchService,
+                networkAuditLog: networkAuditLog,
+                permissionPolicy: permissionPolicy,
+                worktreeRoot: worktreeRoot,
+                approvedStaticHosts: approvedStaticHosts
+            )
             let scopedBridge = NativeShellRuntimeBridge(
                 initialCwd: worktreeRoot,
                 sandboxRoot: worktreeRoot,
-                router: externalRouter
+                router: agentRouter
             )
             let result = await scopedBridge.eval(command)
             GatedShellRuntimeBridge.syncRTKPreferenceIfNeeded(for: command, rtkFilter: rtkFilter)
@@ -5918,5 +6123,58 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
             }
         }
         return await composite.executeExternalCommand(argv: argv, cwd: cwd, stdin: stdin)
+    }
+}
+
+/// Wraps the host external command router for agent `bash` calls so `curl` strictly enforces `allowLoopback: false`
+/// and validates runtime-expanded target hosts against `ACPPermissionPolicy`.
+private struct AgentScopedExternalCommandRouter: ExternalCommandRouting {
+    let underlying: ExternalCommandRouting
+    let webFetchService: WebFetchService
+    let networkAuditLog: NetworkAuditLog?
+    let permissionPolicy: ACPPermissionPolicy?
+    let worktreeRoot: String
+    let approvedStaticHosts: Set<String>
+
+    func executeExternalCommand(
+        argv: [String],
+        cwd: String,
+        stdin: String?
+    ) async -> (exitCode: Int32, stdout: String, stderr: String) {
+        if let first = argv.first, CurlCommandParser.isCurlBinary(first) {
+            let sandbox = SandboxPolicy(sandboxRoot: cwd)
+            let policy = permissionPolicy
+            let root = worktreeRoot
+            let staticHosts = approvedStaticHosts
+            let runtimeEvaluator: (@Sendable (String) async -> ACPPermissionDecision)? = policy.map { policy in
+                { @Sendable resolvedHost in
+                    guard let normalized = ACPPermissionPolicy.normalizeHost(resolvedHost) else {
+                        return .deny(reason: "Invalid curl target host '\(resolvedHost)'.")
+                    }
+                    if policy.isHostDenied(normalized, forWorktree: root) {
+                        return .deny(reason: "Outbound web fetch to '\(normalized)' is denied for this worktree.")
+                    }
+                    let eval = policy.evaluate(
+                        ACPActionDescriptor(toolKind: .webFetch, host: normalized),
+                        worktreeRoot: root
+                    )
+                    if eval.decision == .autoApprove || staticHosts.contains(normalized) {
+                        return .autoApprove
+                    }
+                    return .deny(reason: "Runtime curl target '\(normalized)' was not approved for this command.")
+                }
+            }
+            return await webFetchService.executeCurl(
+                argv: Array(argv.dropFirst()),
+                cwd: cwd,
+                sandbox: sandbox,
+                allowLoopback: false,
+                allowPlaintextHTTP: false,
+                allowLANHosts: false,
+                permissionEvaluator: runtimeEvaluator,
+                auditLog: networkAuditLog
+            )
+        }
+        return await underlying.executeExternalCommand(argv: argv, cwd: cwd, stdin: stdin)
     }
 }

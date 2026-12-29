@@ -865,10 +865,14 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 		"completeSimple must route through HostBridge streamFn during session runtime",
 	);
 
-	// Verify TOOL_SPECS.execute applies capToolOutput (24_000 for bash, 48_000 for read)
+	// Verify TOOL_SPECS.execute applies capToolOutput (24_000 for bash & web_fetch, 48_000 for read)
 	{
 		const bashTool = runtime.agent!.state.tools.find((t: any) => t.name === "bash")!;
 		const readTool = runtime.agent!.state.tools.find((t: any) => t.name === "read")!;
+		const webFetchTool = runtime.agent!.state.tools.find((t: any) => t.name === "web_fetch")!;
+		assert.ok(webFetchTool, "Expected web_fetch tool in agent tools");
+		assert.deepEqual(webFetchTool.parameters?.required, ["url"]);
+		assert.deepEqual(webFetchTool.parameters?.properties?.format?.enum, ["markdown", "text", "raw"]);
 		const origCallHostTool = runtime.bridge.callHostTool.bind(runtime.bridge);
 		const hugeOutput = "B".repeat(200_000);
 		(runtime.bridge as any).callHostTool = async () => ({
@@ -881,6 +885,14 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 			const bashText = (bashRes.content[0] as { text: string }).text;
 			assert.ok(bashText.length < 24_000, `Expected bash tool output < 24000, got ${bashText.length}`);
 			assert.ok(bashText.includes("output truncated by VibeArbor safety cap"));
+
+			const webFetchRes = await webFetchTool.execute("tc-cap-webfetch", {
+				url: "https://docs.rs/tokio",
+				format: "markdown",
+			});
+			const webFetchText = (webFetchRes.content[0] as { text: string }).text;
+			assert.ok(webFetchText.length < 24_000, `Expected web_fetch tool output < 24000, got ${webFetchText.length}`);
+			assert.ok(webFetchText.includes("output truncated by VibeArbor safety cap"));
 
 			const readRes = await readTool.execute("tc-cap-read", { path: "big.txt" });
 			const readText = (readRes.content[0] as { text: string }).text;

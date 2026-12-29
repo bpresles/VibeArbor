@@ -129,7 +129,7 @@ public actor ShellSessionManager {
     }
 }
 
-/// Reusable Swift router connecting external shell commands (`varbor`/`paradev`/`superset`, `git`, `bun`, `ssh-keygen`, `ssh`)
+/// Reusable Swift router connecting external shell commands (`varbor`/`paradev`/`superset`, `git`, `bun`, `curl`, `ssh-keygen`, `ssh`)
 /// to their iPadOS native/worker implementations.
 public struct CompositeExternalCommandRouter: ExternalCommandRouting {
     public typealias CommandHandler = @Sendable (_ argv: [String], _ cwd: String, _ stdin: String?) async -> (exitCode: Int32, stdout: String, stderr: String)
@@ -137,6 +137,7 @@ public struct CompositeExternalCommandRouter: ExternalCommandRouting {
     private let internalCLIRouter: InternalCLIRouter
     private let gitHandler: CommandHandler
     private let bunHandler: CommandHandler
+    private let curlHandler: CommandHandler
     private let sshKeygenHandler: CommandHandler
 
     public init(
@@ -147,6 +148,9 @@ public struct CompositeExternalCommandRouter: ExternalCommandRouting {
         bunHandler: @escaping CommandHandler = { argv, _, _ in
             (127, "", "bun worker unavailable for command: bun \(argv.joined(separator: " "))\n")
         },
+        curlHandler: @escaping CommandHandler = { argv, _, _ in
+            (127, "", "curl handler unavailable for command: curl \(argv.joined(separator: " "))\n")
+        },
         sshKeygenHandler: @escaping CommandHandler = { _, _, _ in
             (0, "Use VibeArbor Settings > SSH Keys to generate and manage Keychain-backed SSH keys.\n", "")
         }
@@ -154,6 +158,7 @@ public struct CompositeExternalCommandRouter: ExternalCommandRouting {
         self.internalCLIRouter = internalCLIRouter
         self.gitHandler = gitHandler
         self.bunHandler = bunHandler
+        self.curlHandler = curlHandler
         self.sshKeygenHandler = sshKeygenHandler
     }
 
@@ -178,6 +183,8 @@ public struct CompositeExternalCommandRouter: ExternalCommandRouting {
             return await bunHandler(Array(argv.dropFirst()), cwd, stdin)
         case "node", "npx", "vite", "vitest", "tsc":
             return await bunHandler(argv, cwd, stdin)
+        case "curl":
+            return await curlHandler(Array(argv.dropFirst()), cwd, stdin)
         case "ssh-keygen":
             return await sshKeygenHandler(Array(argv.dropFirst()), cwd, stdin)
         case "ssh":
@@ -190,7 +197,7 @@ public struct CompositeExternalCommandRouter: ExternalCommandRouting {
             return (
                 127,
                 "",
-                "\(command): command not available in sandboxed iPadOS shell (supported external tools: git, bun, bunx, node, npx, vite, vitest, tsc, varbor, paradev, superset, ssh-keygen).\n"
+                "\(command): command not available in sandboxed iPadOS shell (supported external tools: git, bun, bunx, node, npx, vite, vitest, tsc, curl, varbor, paradev, superset, ssh-keygen).\n"
             )
         }
     }

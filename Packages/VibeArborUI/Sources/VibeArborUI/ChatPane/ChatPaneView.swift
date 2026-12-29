@@ -390,6 +390,7 @@ private struct ToolCallDisclosureCard: View {
         case .bunCommand: return "shippingbox"
         case .browserAction: return "globe"
         case .webFetch: return "network"
+        case .webSearch: return "magnifyingglass.circle"
         case .spawnSubAgent: return "person.3"
         }
     }

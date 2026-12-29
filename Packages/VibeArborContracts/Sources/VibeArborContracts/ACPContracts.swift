@@ -27,6 +27,7 @@ public enum ACPToolKind: String, Codable, Sendable, CaseIterable {
     case bunCommand
     case browserAction
     case webFetch
+    case webSearch = "web_search"
     case spawnSubAgent
 }
 
