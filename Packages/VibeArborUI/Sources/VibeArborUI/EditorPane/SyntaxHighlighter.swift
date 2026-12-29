@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import VibeArborCore
 
 /// Supported programming and markup languages for native `UITextView` syntax highlighting.
 public enum SyntaxLanguage: String, Sendable, CaseIterable {
@@ -139,6 +140,7 @@ public struct SyntaxHighlighter: Sendable {
         }
 
         let rules = CompiledRuleSet.rules(for: language)
+        let boldFont = UIFont.monospacedSystemFont(ofSize: baseFont.pointSize, weight: .semibold)
         for rule in rules {
             let resolvedColor = Palette.resolve(rule.color, for: userInterfaceStyle)
             rule.regex.enumerateMatches(in: string, options: [], range: targetRange) { match, _, _ in
@@ -147,8 +149,38 @@ public struct SyntaxHighlighter: Sendable {
                 guard range.location != NSNotFound, range.length > 0 else { return }
                 attributedString.addAttribute(.foregroundColor, value: resolvedColor, range: range)
                 if rule.isBold {
-                    let boldFont = UIFont.monospacedSystemFont(ofSize: baseFont.pointSize, weight: .semibold)
                     attributedString.addAttribute(.font, value: boldFont, range: range)
+                }
+            }
+        }
+
+        if let lexicalMode = language.lexicalMode {
+            let scanRange = EditorTextRange(location: targetRange.location, length: targetRange.length)
+            let tokens = SyntaxLexicalScanner.scan(string, in: scanRange, mode: lexicalMode)
+            if !tokens.isEmpty {
+                let stringColor = Palette.resolve(Palette.string, for: userInterfaceStyle)
+                let commentColor = Palette.resolve(Palette.comment, for: userInterfaceStyle)
+                let propertyColor = Palette.resolve(Palette.property, for: userInterfaceStyle)
+                let totalLength = attributedString.length
+                for token in tokens {
+                    guard token.range.location >= 0,
+                          token.range.length > 0,
+                          token.range.upperBound <= totalLength
+                    else {
+                        continue
+                    }
+                    let tokenColor: UIColor = switch token.kind {
+                    case .string: stringColor
+                    case .comment: commentColor
+                    case .jsonPropertyKey: propertyColor
+                    }
+                    attributedString.addAttributes(
+                        [
+                            .foregroundColor: tokenColor,
+                            .font: baseFont,
+                        ],
+                        range: token.range.nsRange
+                    )
                 }
             }
         }
@@ -261,9 +293,6 @@ private enum CompiledRuleSet {
             color: Palette.keyword
         ),
         HighlightRule(#"@[A-Za-z_][A-Za-z0-9_]*"#, color: Palette.annotation),
-        HighlightRule(#"`(?:\\.|[^`\\])*`"#, options: [.dotMatchesLineSeparators], color: Palette.string),
-        HighlightRule(#"'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*""#, color: Palette.string),
-        HighlightRule(#"//[^\n]*|/\*[\s\S]*?\*/"#, color: Palette.comment),
     ]
 
     private static let swiftRules: [HighlightRule] = [
@@ -274,8 +303,6 @@ private enum CompiledRuleSet {
             color: Palette.keyword
         ),
         HighlightRule(#"@[A-Za-z_][A-Za-z0-9_]*|#[A-Za-z_][A-Za-z0-9_]*"#, color: Palette.annotation),
-        HighlightRule(#"\"\"\"[\s\S]*?\"\"\"|"(?:\\.|[^"\\\n])*""#, color: Palette.string),
-        HighlightRule(#"//[^\n]*|/\*[\s\S]*?\*/"#, color: Palette.comment),
     ]
 
     private static let rustRules: [HighlightRule] = [
@@ -286,15 +313,11 @@ private enum CompiledRuleSet {
             color: Palette.keyword
         ),
         HighlightRule(#"#!?\[[^\]]*\]|'[a-z_][A-Za-z0-9_]*"#, color: Palette.annotation),
-        HighlightRule(##"r#*"[\s\S]*?"#*|\b?"(?:\\.|[^"\\\n])*""##, color: Palette.string),
-        HighlightRule(#"//[^\n]*|/\*[\s\S]*?\*/"#, color: Palette.comment),
     ]
 
     private static let jsonRules: [HighlightRule] = [
         HighlightRule(#"\b-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b"#, color: Palette.number),
         HighlightRule(#"\b(?:true|false|null)\b"#, color: Palette.keyword),
-        HighlightRule(#""(?:\\.|[^"\\\n])*""#, color: Palette.string),
-        HighlightRule(#"("(?:\\.|[^"\\\n])*")\s*:"#, color: Palette.property, captureGroup: 1),
     ]
 
     private static let tomlRules: [HighlightRule] = [
@@ -302,8 +325,6 @@ private enum CompiledRuleSet {
         HighlightRule(#"^\s*([A-Za-z0-9_.-]+)\s*="#, options: [.anchorsMatchLines], color: Palette.property, captureGroup: 1),
         HighlightRule(#"\b(?:true|false)\b"#, color: Palette.keyword),
         HighlightRule(#"\b\d+(?:\.\d+)?\b"#, color: Palette.number),
-        HighlightRule(#"'(?:[^'\n]*)'|"(?:\\.|[^"\\\n])*""#, color: Palette.string),
-        HighlightRule(#"#[^\n]*"#, color: Palette.comment),
     ]
 
     private static let htmlRules: [HighlightRule] = [
@@ -317,8 +338,6 @@ private enum CompiledRuleSet {
         HighlightRule(#"@[a-zA-Z-]+"#, color: Palette.annotation),
         HighlightRule(#"([a-zA-Z-]+)\s*:"#, color: Palette.property, captureGroup: 1),
         HighlightRule(#"#[0-9a-fA-F]{3,8}\b|\b\d+(?:\.\d+)?(?:px|rem|em|vh|vw|%|s|ms)?\b"#, color: Palette.number),
-        HighlightRule(#"'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*""#, color: Palette.string),
-        HighlightRule(#"/\*[\s\S]*?\*/"#, color: Palette.comment),
     ]
 
     private static let sqlRules: [HighlightRule] = [
@@ -327,8 +346,6 @@ private enum CompiledRuleSet {
             #"(?i)\b(?:ADD|ALL|ALTER|AND|AS|ASC|BETWEEN|BY|CASE|CHECK|COLUMN|CONSTRAINT|CREATE|DATABASE|DEFAULT|DELETE|DESC|DISTINCT|DROP|ELSE|END|EXISTS|FROM|FULL|GROUP|HAVING|IN|INDEX|INNER|INSERT|INTO|IS|JOIN|KEY|LEFT|LIKE|LIMIT|NOT|NULL|ON|OR|ORDER|OUTER|PRIMARY|REFERENCES|RIGHT|SELECT|SET|TABLE|THEN|UNION|UNIQUE|UPDATE|VALUES|VIEW|WHEN|WHERE)\b"#,
             color: Palette.keyword
         ),
-        HighlightRule(#"'(?:''|[^'])*'"#, color: Palette.string),
-        HighlightRule(#"--[^\n]*|/\*[\s\S]*?\*/"#, color: Palette.comment),
     ]
 
     private static let shellRules: [HighlightRule] = [
@@ -338,8 +355,6 @@ private enum CompiledRuleSet {
             color: Palette.keyword
         ),
         HighlightRule(#"\b\d+\b"#, color: Palette.number),
-        HighlightRule(#"'(?:[^']*)'|"(?:\\.|[^"\\])*""#, color: Palette.string),
-        HighlightRule(#"#[^\n]*"#, color: Palette.comment),
     ]
 
     private static let markdownRules: [HighlightRule] = [
@@ -349,4 +364,29 @@ private enum CompiledRuleSet {
         HighlightRule(#"```[\s\S]*?```"#, color: Palette.annotation),
         HighlightRule(#"\[[^\]]+\]\([^)]+\)"#, color: Palette.type),
     ]
+}
+
+private extension SyntaxLanguage {
+    var lexicalMode: SyntaxLexicalMode? {
+        switch self {
+        case .typescript, .javascript:
+            return .javascript
+        case .swift:
+            return .swift
+        case .rust:
+            return .rust
+        case .json:
+            return .json
+        case .css:
+            return .css
+        case .toml:
+            return .toml
+        case .sql:
+            return .sql
+        case .shell:
+            return .shell
+        case .html, .markdown, .plainText:
+            return nil
+        }
+    }
 }
