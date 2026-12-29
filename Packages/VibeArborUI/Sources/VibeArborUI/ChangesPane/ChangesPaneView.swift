@@ -355,18 +355,51 @@ public struct ChangesPaneView: View {
     }
 
     private var compactFilePicker: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Text("Filter:")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
-            Picker("File", selection: $selectedFilePath) {
-                Text("All Files (\(diffs.count))").tag(String?.none)
-                ForEach(allFilePaths, id: \.self) { path in
-                    Text(path).tag(Optional(path))
+                .lineLimit(1)
+                .fixedSize()
+
+            Menu {
+                Button {
+                    selectedFilePath = nil
+                } label: {
+                    if selectedFilePath == nil {
+                        Label("All Files (\(diffs.count))", systemImage: "checkmark")
+                    } else {
+                        Text("All Files (\(diffs.count))")
+                    }
                 }
+
+                ForEach(allFilePaths, id: \.self) { path in
+                    Button {
+                        selectedFilePath = path
+                    } label: {
+                        if selectedFilePath == path {
+                            Label(path, systemImage: "checkmark")
+                        } else {
+                            Text(path)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(selectedFilePath ?? "All Files (\(diffs.count))")
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2.weight(.semibold))
+                }
+                .foregroundStyle(Color.accentColor)
+                .frame(minHeight: 32)
+                .contentShape(Rectangle())
             }
-            .pickerStyle(.menu)
-            Spacer()
+            .layoutPriority(1)
+
+            Spacer(minLength: 4)
             diffFoldButtons
         }
         .padding(.horizontal, 10)

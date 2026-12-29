@@ -1693,6 +1693,41 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 
 		statusline.dispose();
 
+		// Light-mode vs Dark-mode ANSI-256 palette switching via isDark callback
+		let statuslineDark = true;
+		const themeWidgetUpdates: Array<{ key: string; content: string[] | undefined }> = [];
+		const themedStatusline = new PastelStatuslineController({
+			bridge,
+			getSession: () => null,
+			getSessionManager: () =>
+				({
+					getUsageStatistics: () => ({ input: 500, output: 100, cacheRead: 0, cacheWrite: 0, cost: 0.42 }),
+				}) as any,
+			getSettings: () => null,
+			getSessionModes: () => undefined,
+			getModel: () => modelRegistryShim.getSelectedModel() as any,
+			getWorktreeRoot: () => "/workspace/m11",
+			setWidget: (key, content) => {
+				themeWidgetUpdates.push({ key, content });
+			},
+			onChanged: () => {},
+			columns: 100,
+			isDark: () => statuslineDark,
+		});
+		themedStatusline.configure({ enabled: true, preset: "compactIPadSplit" });
+		themedStatusline.start();
+		const darkAnsi = (themeWidgetUpdates.at(-1)?.content ?? []).join("\n");
+		assert.ok(darkAnsi.includes("\x1b[38;5;218m"), `Expected dark pink (218) in dark mode, got: ${JSON.stringify(darkAnsi)}`);
+		assert.ok(darkAnsi.includes("\x1b[38;5;240m"), `Expected dark track (240) in dark mode, got: ${JSON.stringify(darkAnsi)}`);
+
+		statuslineDark = false;
+		themedStatusline.refresh(true);
+		const lightAnsi = (themeWidgetUpdates.at(-1)?.content ?? []).join("\n");
+		assert.ok(lightAnsi.includes("\x1b[38;5;162m"), `Expected light pink (162) in light mode, got: ${JSON.stringify(lightAnsi)}`);
+		assert.ok(lightAnsi.includes("\x1b[38;5;252m"), `Expected light track (252) in light mode, got: ${JSON.stringify(lightAnsi)}`);
+		assert.ok(!lightAnsi.includes("\x1b[38;5;218m"), "Light mode must not emit dark-pastel 218");
+		themedStatusline.dispose();
+
 		// NaN / negative inputs in stream usage, session stats, contextUsage, and OpenRouter keyInfo must never produce "NaN%" or negative amounts
 		let returnRejectedKeyInfo = false;
 		let holdLoading = true;
@@ -2236,6 +2271,52 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 
 		await runtime.stopTUI();
 		runtime.dispose();
+		modelRegistryShim.resetForTest();
+	}
+
+	// 6f. Cold launch in Light Mode + runtime.setTheme(true/false) updates statusline ANSI palette
+	{
+		resetVfsForTest();
+		resetVcsForTest();
+		modelRegistryShim.resetForTest();
+
+		const lightRuntime = new OmpAgentRuntime({
+			dark: false,
+			columns: 100,
+			rows: 30,
+			transport: () => {},
+		});
+		setDefaultHostBridge(lightRuntime.bridge);
+		await lightRuntime.init(wasmBytes);
+		await lightRuntime.startTUI({ columns: 100, rows: 30, dark: false, worktreeRoot: "/workspace/light-proj" });
+		await new Promise(r => setTimeout(r, 40));
+
+		const belowWidgetsColdLight = (lightRuntime.mode?.hud.widgets.below() ?? []).find(
+			(w: any) => w.key === "openrouter-statusline",
+		);
+		const coldLightContent = Array.isArray(belowWidgetsColdLight?.content)
+			? belowWidgetsColdLight.content.join("\n")
+			: "";
+		assert.ok(
+			coldLightContent.includes("\x1b[38;5;162m"),
+			`Expected light statusline ANSI-256 (162) on cold launch with dark: false, got: ${JSON.stringify(coldLightContent)}`,
+		);
+
+		lightRuntime.setTheme(true);
+		await new Promise(r => setTimeout(r, 30));
+		const belowWidgetsAfterDark = (lightRuntime.mode?.hud.widgets.below() ?? []).find(
+			(w: any) => w.key === "openrouter-statusline",
+		);
+		const afterDarkContent = Array.isArray(belowWidgetsAfterDark?.content)
+			? belowWidgetsAfterDark.content.join("\n")
+			: "";
+		assert.ok(
+			afterDarkContent.includes("\x1b[38;5;218m"),
+			`Expected dark statusline ANSI-256 (218) after setTheme(true), got: ${JSON.stringify(afterDarkContent)}`,
+		);
+
+		await lightRuntime.stopTUI();
+		lightRuntime.dispose();
 		modelRegistryShim.resetForTest();
 	}
 

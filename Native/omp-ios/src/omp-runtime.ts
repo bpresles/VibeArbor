@@ -1665,6 +1665,14 @@ export class OmpAgentRuntime {
 			if (this.settings && cfgSymbolPreset.provenance(this.settings) === "default") {
 				await setSymbolPreset("nerd");
 			}
+			if (!this.#dark) {
+				await setTheme(this.settings ? cfgThemeLight.get(this.settings) : "light").catch(() => {});
+			} else if (this.settings && cfgThemeDark.provenance(this.settings) !== "default") {
+				const darkTheme = cfgThemeDark.get(this.settings);
+				if (darkTheme) {
+					await setTheme(darkTheme).catch(() => {});
+				}
+			}
 			this.#installPostInitHooks(mode);
 			mode.statusLine.finishStartup();
 			mode.statusLine.refreshVcs();
@@ -1691,6 +1699,7 @@ export class OmpAgentRuntime {
 					}
 				},
 				columns: this.#columns,
+				isDark: () => this.#dark,
 			});
 			this.#pastelStatusline = statusline;
 			statusline.configure(this.#statuslineConfig);
@@ -2184,7 +2193,21 @@ export class OmpAgentRuntime {
 	setTheme(dark: boolean): void {
 		this.#dark = dark;
 		this.driver?.setDark(dark);
-		void setTheme(dark ? "dark" : "light").catch(() => {});
+		const targetTheme = dark
+			? (this.settings && cfgThemeDark.provenance(this.settings) !== "default"
+				? cfgThemeDark.get(this.settings)
+				: "dark")
+			: (this.settings ? cfgThemeLight.get(this.settings) : "light");
+		void setTheme(targetTheme || (dark ? "dark" : "light"))
+			.then(() => {
+				if (!this.#disposed && this.#tuiRunning) {
+					this.#pastelStatusline?.refresh(true);
+					this.mode?.shell.host?.presentNow?.();
+				}
+			})
+			.catch(() => {});
+		this.#pastelStatusline?.refresh(true);
+		this.mode?.shell.host?.presentNow?.();
 	}
 
 	async flushVfsWrites(): Promise<void> {

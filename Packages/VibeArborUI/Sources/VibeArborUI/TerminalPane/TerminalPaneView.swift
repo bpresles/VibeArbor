@@ -430,6 +430,11 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                 terminalView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             ])
         }
+        terminalView.isOpaque = false
+        terminalView.backgroundColor = .clear
+        if let bgColor = terminalView.layer.backgroundColor {
+            container.layer.backgroundColor = bgColor
+        }
         container.attachedTerminalView = terminalView
         container.layoutIfNeeded()
         terminalView.setNeedsLayout()
@@ -649,28 +654,35 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                 tuiBridge?.setDark(colorScheme == .dark)
             }
 
+            let bg: UIColor
             if colorScheme == .dark {
-                let bg = UIColor(red: 0.04, green: 0.05, blue: 0.07, alpha: 1.0)
+                bg = UIColor(red: 0.04, green: 0.05, blue: 0.07, alpha: 1.0)
                 let fg = UIColor(red: 0.93, green: 0.95, blue: 0.98, alpha: 1.0)
                 view.overrideUserInterfaceStyle = .dark
                 view.keyboardAppearance = .dark
-                view.backgroundColor = bg
                 view.nativeBackgroundColor = bg
                 view.nativeForegroundColor = fg
                 view.caretColor = UIColor(red: 0.35, green: 0.85, blue: 1.0, alpha: 1.0)
                 view.linkColor = UIColor(red: 0.45, green: 0.80, blue: 1.0, alpha: 1.0)
                 view.installColors(Self.darkANSIPalette)
             } else {
+                bg = UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
                 let fg = UIColor(red: 0.10, green: 0.12, blue: 0.16, alpha: 1.0)
                 view.overrideUserInterfaceStyle = .light
                 view.keyboardAppearance = .light
-                view.backgroundColor = UIColor.white
-                view.nativeBackgroundColor = UIColor.white
+                view.nativeBackgroundColor = bg
                 view.nativeForegroundColor = fg
                 view.caretColor = UIColor.systemBlue
                 view.linkColor = UIColor.systemBlue
                 view.installColors(Self.lightANSIPalette)
             }
+            // SwiftTerm draws default cells with `context.clear(dirtyRect)` over `layer.backgroundColor`;
+            // keeping `isOpaque = false` and `backgroundColor = .clear` avoids black #000000 clearing in Light Mode.
+            view.isOpaque = false
+            view.backgroundColor = .clear
+            view.layer.backgroundColor = bg.cgColor
+            view.superview?.backgroundColor = bg
+            view.superview?.layer.backgroundColor = bg.cgColor
             view.setNeedsDisplay()
         }
 

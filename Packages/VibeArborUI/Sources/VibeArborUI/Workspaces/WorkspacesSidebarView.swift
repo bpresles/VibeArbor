@@ -365,7 +365,7 @@ public struct WorkspacesSidebarView: View {
             .accessibilityLabel("Clone Repository")
             .help("Clone / Add Repository")
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 8)
         .padding(.vertical, 2)
     }
 
@@ -398,8 +398,8 @@ public struct WorkspacesSidebarView: View {
         .padding(.horizontal, 10)
         .frame(minHeight: 44)
         .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .padding(.horizontal, 12)
-        .padding(.bottom, 8)
+        .padding(.horizontal, 6)
+        .padding(.bottom, 6)
     }
 
     // MARK: - List & Rows
@@ -437,66 +437,70 @@ public struct WorkspacesSidebarView: View {
             ContentUnavailableView.search(text: searchQuery)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            List {
-                if let errorMessage {
-                    Section {
+            ScrollView {
+                LazyVStack(spacing: 6) {
+                    if let errorMessage {
                         Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                             .font(.caption)
                             .foregroundStyle(.red)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+
+                    ForEach(items) { repo in
+                        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let isExpanded = !trimmedQuery.isEmpty
+                            || expandedRepoPaths.contains(repo.path)
+                        let mainInfo = repo.worktrees.first(where: { $0.isMain || $0.path == repo.path })
+                        let linkedWorktrees = repo.worktrees.filter { !$0.isMain && $0.path != repo.path }
+                        let shouldShowMainRow = mainInfo != nil
+                            || trimmedQuery.isEmpty
+                            || repo.name.localizedCaseInsensitiveContains(trimmedQuery)
+                            || linkedWorktrees.isEmpty
+                        let mainTitle: String = {
+                            if let branch = mainInfo?.branch, !branch.isEmpty {
+                                return "Main (\(branch))"
+                            }
+                            return "Main"
+                        }()
+
+                        VStack(spacing: 2) {
+                            projectHeaderRow(repo: repo, isExpanded: isExpanded)
+                            if isExpanded {
+                                if shouldShowMainRow {
+                                    worktreeRow(
+                                        title: mainTitle,
+                                        path: mainInfo?.path ?? repo.path,
+                                        systemImage: "folder.fill"
+                                    )
+                                    .padding(.leading, 10)
+                                }
+
+                                ForEach(linkedWorktrees) { wt in
+                                    let wtSubtitle = (wt.branch != nil && !wt.branch!.isEmpty && wt.branch != wt.name)
+                                        ? wt.branch
+                                        : nil
+                                    worktreeRow(
+                                        title: wt.name,
+                                        subtitle: wtSubtitle,
+                                        path: wt.path,
+                                        systemImage: "arrow.triangle.branch"
+                                    )
+                                    .padding(.leading, 10)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                 }
-
-                ForEach(items) { repo in
-                    let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let isExpanded = !trimmedQuery.isEmpty
-                        || expandedRepoPaths.contains(repo.path)
-                    let mainInfo = repo.worktrees.first(where: { $0.isMain || $0.path == repo.path })
-                    let linkedWorktrees = repo.worktrees.filter { !$0.isMain && $0.path != repo.path }
-                    let shouldShowMainRow = mainInfo != nil
-                        || trimmedQuery.isEmpty
-                        || repo.name.localizedCaseInsensitiveContains(trimmedQuery)
-                        || linkedWorktrees.isEmpty
-                    let mainTitle: String = {
-                        if let branch = mainInfo?.branch, !branch.isEmpty {
-                            return "Main (\(branch))"
-                        }
-                        return "Main"
-                    }()
-
-                    Section {
-                        projectHeaderRow(repo: repo, isExpanded: isExpanded)
-                            .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 4))
-                            .listRowSeparator(.hidden)
-
-                        if isExpanded {
-                            if shouldShowMainRow {
-                                worktreeRow(
-                                    title: mainTitle,
-                                    path: mainInfo?.path ?? repo.path,
-                                    systemImage: "folder.fill"
-                                )
-                                .listRowInsets(EdgeInsets(top: 0, leading: 22, bottom: 0, trailing: 8))
-                                .listRowSeparator(.hidden)
-                            }
-
-                            ForEach(linkedWorktrees) { wt in
-                                let wtSubtitle = (wt.branch != nil && !wt.branch!.isEmpty && wt.branch != wt.name)
-                                    ? wt.branch
-                                    : nil
-                                worktreeRow(
-                                    title: wt.name,
-                                    subtitle: wtSubtitle,
-                                    path: wt.path,
-                                    systemImage: "arrow.triangle.branch"
-                                )
-                                .listRowInsets(EdgeInsets(top: 0, leading: 22, bottom: 0, trailing: 8))
-                                .listRowSeparator(.hidden)
-                            }
-                        }
-                    }
-                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 6)
             }
-            .listStyle(.sidebar)
+            .background(Color(.systemGroupedBackground))
         }
     }
 

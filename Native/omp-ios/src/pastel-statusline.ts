@@ -12,7 +12,21 @@ import type { HostBridge, OmpVcsSnapshot, StreamUsageEvent } from "./host-bridge
 
 type Span = [text: string, color?: number];
 
-const P = {
+type PastelPalette = {
+	readonly pink: number;
+	readonly lavender: number;
+	readonly blue: number;
+	readonly powder: number;
+	readonly mint: number;
+	readonly peach: number;
+	readonly yellow: number;
+	readonly gray: number;
+	readonly track: number;
+	readonly rose: number;
+	readonly coral: number;
+};
+
+const P_DARK: PastelPalette = {
 	pink: 218,
 	lavender: 183,
 	blue: 153,
@@ -24,7 +38,21 @@ const P = {
 	track: 240,
 	rose: 216,
 	coral: 210,
-} as const;
+};
+
+const P_LIGHT: PastelPalette = {
+	pink: 162,
+	lavender: 91,
+	blue: 25,
+	powder: 31,
+	mint: 28,
+	peach: 130,
+	yellow: 136,
+	gray: 242,
+	track: 252,
+	rose: 160,
+	coral: 166,
+};
 
 const RESET = "\x1b[0m";
 export const BAR_WIDTH = 6;
@@ -81,6 +109,7 @@ export interface PastelStatuslineOptions {
 	setWidget: (key: string, content: string[] | undefined, options?: { placement?: "aboveEditor" | "belowEditor" }) => void;
 	onChanged: () => void;
 	columns: number;
+	isDark?: () => boolean;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -120,9 +149,9 @@ function spanWidth(spans: Span[]): number {
 	return width;
 }
 
-export function clipSpans(spans: Span[], width: number): Span[] {
+export function clipSpans(spans: Span[], width: number, palette: PastelPalette = P_DARK): Span[] {
 	if (spanWidth(spans) <= width) return spans;
-	if (width <= 1) return [["…", P.gray]];
+	if (width <= 1) return [["…", palette.gray]];
 	const out: Span[] = [];
 	let remaining = width - 1;
 	for (const [text, color] of spans) {
@@ -143,7 +172,7 @@ export function clipSpans(spans: Span[], width: number): Span[] {
 		if (part) out.push(color === undefined ? [part] : [part, color]);
 		break;
 	}
-	out.push(["…", P.gray]);
+	out.push(["…", palette.gray]);
 	return out;
 }
 
@@ -183,26 +212,31 @@ export function fmtUsd(value: number): string {
 	return `$${(Number.isFinite(value) ? Math.max(0, value) : 0).toFixed(2)}`;
 }
 
-export function barSpans(percent: number, width: number, color: number): Span[] {
+export function barSpans(
+	percent: number,
+	width: number,
+	color: number,
+	trackColor: number = P_DARK.track,
+): Span[] {
 	const clamped = Math.max(0, Math.min(100, Number.isFinite(percent) ? percent : 0));
 	const filled = clamped <= 0 ? 0 : Math.max(0, Math.min(width, Math.round((clamped / 100) * width)));
 	const spans: Span[] = [];
 	if (filled > 0) spans.push(["█".repeat(filled), color]);
-	if (filled < width) spans.push(["░".repeat(width - filled), P.track]);
+	if (filled < width) spans.push(["░".repeat(width - filled), trackColor]);
 	return spans;
 }
 
-export function contextBarColor(percent: number): number {
-	if (percent >= 90) return P.coral;
-	if (percent >= 70) return P.peach;
-	if (percent >= 50) return P.yellow;
-	return P.mint;
+export function contextBarColor(percent: number, palette: PastelPalette = P_DARK): number {
+	if (percent >= 90) return palette.coral;
+	if (percent >= 70) return palette.peach;
+	if (percent >= 50) return palette.yellow;
+	return palette.mint;
 }
 
-export function limitBarColor(percent: number): number {
-	if (percent >= 90) return P.coral;
-	if (percent >= 75) return P.rose;
-	return P.pink;
+export function limitBarColor(percent: number, palette: PastelPalette = P_DARK): number {
+	if (percent >= 90) return palette.coral;
+	if (percent >= 75) return palette.rose;
+	return palette.pink;
 }
 
 function pad2(value: number): string {
@@ -236,11 +270,11 @@ function readVcsSnapshotForRoot(worktreeRoot: string): OmpVcsSnapshot | null {
 	return null;
 }
 
-function buildGitLine(snap: OmpVcsSnapshot | null, width: number): string | undefined {
+function buildGitLine(snap: OmpVcsSnapshot | null, width: number, palette: PastelPalette): string | undefined {
 	if (!snap) return undefined;
-	const sep: Span = [" │ ", P.gray];
+	const sep: Span = [" │ ", palette.gray];
 	const detached = !snap.branch || snap.branch === "(detached)" || snap.branch === "HEAD";
-	const branchColor = detached ? P.rose : P.blue;
+	const branchColor = detached ? palette.rose : palette.blue;
 	const rawBranch = detached ? `@${snap.headShortSha || "HEAD"}` : snap.branch!;
 	const branchText = truncateText(rawBranch, Math.max(12, Math.min(44, width - 36)));
 	const spans: Span[] = [
@@ -251,18 +285,18 @@ function buildGitLine(snap: OmpVcsSnapshot | null, width: number): string | unde
 	const staged = Math.max(0, snap.stagedCount ?? 0);
 	const dirty = Math.max(0, snap.dirtyCount ?? 0);
 	const worktreeParts: Span[] = [];
-	pushCountSpan(worktreeParts, "+", staged, P.mint);
-	pushCountSpan(worktreeParts, "~", dirty, P.peach);
-	spans.push(sep, ...(worktreeParts.length > 0 ? worktreeParts : ([["✓ clean", P.mint]] as Span[])));
+	pushCountSpan(worktreeParts, "+", staged, palette.mint);
+	pushCountSpan(worktreeParts, "~", dirty, palette.peach);
+	spans.push(sep, ...(worktreeParts.length > 0 ? worktreeParts : ([["✓ clean", palette.mint]] as Span[])));
 
 	const ahead = Math.max(0, snap.ahead ?? 0);
 	const behind = Math.max(0, snap.behind ?? 0);
 	const syncParts: Span[] = [];
-	pushCountSpan(syncParts, "↑", ahead, P.powder);
-	pushCountSpan(syncParts, "↓", behind, P.rose);
+	pushCountSpan(syncParts, "↑", ahead, palette.powder);
+	pushCountSpan(syncParts, "↓", behind, palette.rose);
 	if (syncParts.length > 0) spans.push(sep, ...syncParts);
 
-	return paint(clipSpans(spans, width));
+	return paint(clipSpans(spans, width, palette));
 }
 
 const PERIOD_ORDER: Record<string, number> = {
@@ -391,12 +425,12 @@ function budgetPercent(spent: number, limit: number | null): number {
 	return Math.max(0, Math.min(100, (finiteNonNegative(spent) / limit) * 100));
 }
 
-function resetSpans(resetsAt: string | null): Span[] {
+function resetSpans(resetsAt: string | null, palette: PastelPalette): Span[] {
 	const formatted = fmtResetAt(resetsAt);
 	if (!formatted) return [];
 	return [
-		[" ↻ ", P.gray],
-		[formatted, P.powder],
+		[" ↻ ", palette.gray],
+		[formatted, palette.powder],
 	];
 }
 
@@ -418,29 +452,37 @@ function computeGuardrailColumns(guardrails: GuardrailBudget[]): GuardrailColumn
 	return { periodWidth, spentWidth, limitWidth };
 }
 
-function buildGuardrailItemSpans(guardrail: GuardrailBudget, cols: GuardrailColumns): Span[] {
+function buildGuardrailItemSpans(
+	guardrail: GuardrailBudget,
+	cols: GuardrailColumns,
+	palette: PastelPalette,
+): Span[] {
 	const percent = budgetPercent(guardrail.spent, guardrail.limit);
 	const periodText = guardrail.period.padEnd(cols.periodWidth);
 	const spentText = `${fmtAmount(guardrail.spent)}$`.padStart(cols.spentWidth);
 	const limitText = `${fmtAmount(guardrail.limit)}$`.padEnd(cols.limitWidth);
 	return [
-		[`${periodText} `, P.lavender],
-		...barSpans(percent, BAR_WIDTH, limitBarColor(percent)),
+		[`${periodText} `, palette.lavender],
+		...barSpans(percent, BAR_WIDTH, limitBarColor(percent, palette), palette.track),
 		[" ", undefined],
-		[spentText, P.peach],
-		[" / ", P.gray],
-		[limitText, P.blue],
-		...resetSpans(guardrail.resetsAt),
+		[spentText, palette.peach],
+		[" / ", palette.gray],
+		[limitText, palette.blue],
+		...resetSpans(guardrail.resetsAt, palette),
 	];
 }
 
-function buildStackedGuardrailLines(guardrails: GuardrailBudget[], width: number): string[] {
+function buildStackedGuardrailLines(
+	guardrails: GuardrailBudget[],
+	width: number,
+	palette: PastelPalette,
+): string[] {
 	const prefixText = "global limits: ";
 	const indent = " ".repeat(prefixText.length);
 	const cols = computeGuardrailColumns(guardrails);
 	return guardrails.map((guardrail, index) => {
-		const prefix: Span = index === 0 ? [prefixText, P.gray] : [indent];
-		return paint(clipSpans([prefix, ...buildGuardrailItemSpans(guardrail, cols)], width));
+		const prefix: Span = index === 0 ? [prefixText, palette.gray] : [indent];
+		return paint(clipSpans([prefix, ...buildGuardrailItemSpans(guardrail, cols, palette)], width, palette));
 	});
 }
 
@@ -449,32 +491,47 @@ function buildKeyLimitSpans(
 	spent: number,
 	period: string | null,
 	resetsAt: string | null,
+	palette: PastelPalette,
 ): Span[] {
 	const percent = budgetPercent(spent, limit);
 	const spans: Span[] = [
-		["Key limit ", P.gray],
-		...barSpans(percent, BAR_WIDTH, limitBarColor(percent)),
+		["Key limit ", palette.gray],
+		...barSpans(percent, BAR_WIDTH, limitBarColor(percent, palette), palette.track),
 		[" ", undefined],
-		[`${fmtAmount(spent)}$`, P.peach],
-		[" / ", P.gray],
-		[limit === null ? "unlimited" : `${fmtAmount(limit)}$`, P.blue],
+		[`${fmtAmount(spent)}$`, palette.peach],
+		[" / ", palette.gray],
+		[limit === null ? "unlimited" : `${fmtAmount(limit)}$`, palette.blue],
 	];
 	if (limit !== null) {
-		spans.push([" ", undefined], [`(${period ?? "total"})`, P.lavender], ...resetSpans(resetsAt));
+		spans.push([" ", undefined], [`(${period ?? "total"})`, palette.lavender], ...resetSpans(resetsAt, palette));
 	}
 	return spans;
 }
 
-function buildLimitLines(limitState: LimitState, width: number): string[] {
+function buildLimitLines(limitState: LimitState, width: number, palette: PastelPalette): string[] {
 	if (limitState.status === "loading") {
-		return [paint(clipSpans([["limits ", P.gray], ...barSpans(0, BAR_WIDTH, P.pink), [" …", P.lavender]], width))];
+		return [
+			paint(
+				clipSpans(
+					[["limits ", palette.gray], ...barSpans(0, BAR_WIDTH, palette.pink, palette.track), [" …", palette.lavender]],
+					width,
+					palette,
+				),
+			),
+		];
 	}
 	if (limitState.status === "error") {
 		return [
 			paint(
 				clipSpans(
-					[["limits ", P.gray], ...barSpans(0, BAR_WIDTH, P.pink), [" ", undefined], [limitState.message, P.coral]],
+					[
+						["limits ", palette.gray],
+						...barSpans(0, BAR_WIDTH, palette.pink, palette.track),
+						[" ", undefined],
+						[limitState.message, palette.coral],
+					],
 					width,
+					palette,
 				),
 			),
 		];
@@ -485,15 +542,15 @@ function buildLimitLines(limitState: LimitState, width: number): string[] {
 	const hasGlobalLimits = guardrails.length > 0;
 
 	if (!hasKeyLimit && hasGlobalLimits) {
-		return buildStackedGuardrailLines(guardrails, width);
+		return buildStackedGuardrailLines(guardrails, width, palette);
 	}
 
-	const keyLimitLine = paint(clipSpans(buildKeyLimitSpans(limit, spent, period, resetsAt), width));
+	const keyLimitLine = paint(clipSpans(buildKeyLimitSpans(limit, spent, period, resetsAt, palette), width, palette));
 	if (!hasGlobalLimits) {
 		return [keyLimitLine];
 	}
 
-	return [keyLimitLine, ...buildStackedGuardrailLines(guardrails, width)];
+	return [keyLimitLine, ...buildStackedGuardrailLines(guardrails, width, palette)];
 }
 
 function sanitizeStatuslineLine(line: string): string {
@@ -622,6 +679,10 @@ export class PastelStatuslineController {
 	constructor(options: PastelStatuslineOptions) {
 		this.#opts = options;
 		this.#columns = Math.max(24, Math.floor(options.columns || 100));
+	}
+
+	#palette(): PastelPalette {
+		return (this.#opts.isDark?.() ?? true) ? P_DARK : P_LIGHT;
 	}
 
 	configure(config: Partial<StatuslineRuntimeConfig>): void {
@@ -802,10 +863,10 @@ export class PastelStatuslineController {
 		return localRunning + this.#remoteSubagentCount;
 	}
 
-	#branchBadge(snap: OmpVcsSnapshot | null, maxLen: number): { text: string; color: number } | null {
+	#branchBadge(snap: OmpVcsSnapshot | null, maxLen: number, palette: PastelPalette): { text: string; color: number } | null {
 		if (!snap) return null;
 		const detached = !snap.branch || snap.branch === "(detached)" || snap.branch === "HEAD";
-		const color = detached ? P.rose : P.blue;
+		const color = detached ? palette.rose : palette.blue;
 		const raw = detached ? `@${snap.headShortSha || "HEAD"}` : snap.branch!;
 		return { text: truncateText(raw, Math.max(8, maxLen)), color };
 	}
@@ -861,129 +922,130 @@ export class PastelStatuslineController {
 		};
 	}
 
-	#buildMinimalLines(width: number): string[] {
-		const sep: Span = [" │ ", P.gray];
+	#buildMinimalLines(width: number, palette: PastelPalette): string[] {
+		const sep: Span = [" │ ", palette.gray];
 		const m = this.#collectMetrics();
-		const branch = this.#branchBadge(m.vcsSnapshot, Math.max(10, Math.floor(width / 4)));
+		const branch = this.#branchBadge(m.vcsSnapshot, Math.max(10, Math.floor(width / 4)), palette);
 		const modelName = truncateText(m.modelNameRaw, Math.max(8, Math.min(28, width - 36)));
 		const spans: Span[] = [];
 		if (branch) {
 			spans.push(["⎇ ", branch.color], [branch.text, branch.color], sep);
 		}
 		spans.push(
-			["● ", P.pink],
-			[modelName, P.lavender],
+			["● ", palette.pink],
+			[modelName, palette.lavender],
 			sep,
-			["ctx ", P.gray],
-			[`${m.contextPercent.toFixed(1)}%`, P.yellow],
+			["ctx ", palette.gray],
+			[`${m.contextPercent.toFixed(1)}%`, palette.yellow],
 			sep,
-			[fmtUsd(m.cost), P.pink],
+			[fmtUsd(m.cost), palette.pink],
 		);
-		return [paint(clipSpans(spans, width))];
+		return [paint(clipSpans(spans, width, palette))];
 	}
 
-	#buildCompactIPadSplitLines(width: number): string[] {
-		const sep: Span = [" │ ", P.gray];
+	#buildCompactIPadSplitLines(width: number, palette: PastelPalette): string[] {
+		const sep: Span = [" │ ", palette.gray];
 		const m = this.#collectMetrics();
-		const branch = this.#branchBadge(m.vcsSnapshot, Math.max(10, Math.floor(width / 3)));
+		const branch = this.#branchBadge(m.vcsSnapshot, Math.max(10, Math.floor(width / 3)), palette);
 		const modelName = truncateText(m.modelNameRaw, Math.max(8, Math.min(28, width - 28)));
 
 		const line1: Span[] = [];
 		if (branch) {
 			line1.push(["⎇ ", branch.color], [branch.text, branch.color], sep);
 		}
-		line1.push(["● ", P.pink], [modelName, P.lavender]);
+		line1.push(["● ", palette.pink], [modelName, palette.lavender]);
 		if (m.thinking) {
-			line1.push([" ", undefined], [`[${m.thinking}]`, P.peach]);
+			line1.push([" ", undefined], [`[${m.thinking}]`, palette.peach]);
 		}
 
 		const line2: Span[] = [
-			["ctx ", P.gray],
-			...barSpans(m.contextPercent, BAR_WIDTH, contextBarColor(m.contextPercent)),
+			["ctx ", palette.gray],
+			...barSpans(m.contextPercent, BAR_WIDTH, contextBarColor(m.contextPercent, palette), palette.track),
 			[" ", undefined],
-			[`${m.contextPercent.toFixed(1)}%`, P.yellow],
+			[`${m.contextPercent.toFixed(1)}%`, palette.yellow],
 			sep,
-			[fmtUsd(m.cost), P.pink],
+			[fmtUsd(m.cost), palette.pink],
 		];
 
-		return [paint(clipSpans(line1, width)), paint(clipSpans(line2, width))];
+		return [paint(clipSpans(line1, width, palette)), paint(clipSpans(line2, width, palette))];
 	}
 
 	#buildLines(width: number): string[] {
 		if (!this.#config.enabled || this.#config.preset === "hidden") {
 			return [];
 		}
+		const palette = this.#palette();
 		if (this.#config.preset === "minimal") {
-			return this.#buildMinimalLines(width);
+			return this.#buildMinimalLines(width, palette);
 		}
 		if (this.#config.preset === "compactIPadSplit") {
-			return this.#buildCompactIPadSplitLines(width);
+			return this.#buildCompactIPadSplitLines(width, palette);
 		}
 
 		const lines: string[] = [];
-		const sep: Span = [" │ ", P.gray];
+		const sep: Span = [" │ ", palette.gray];
 		const m = this.#collectMetrics();
 
 		// Line 1: dedicated Git status line (when inside a git repository).
-		const gitLine = buildGitLine(m.vcsSnapshot, width);
+		const gitLine = buildGitLine(m.vcsSnapshot, width, palette);
 		if (gitLine) lines.push(gitLine);
 
 		// Line 2: model, thinking level, mode, sub-agents.
 		const modelName = truncateText(m.modelNameRaw, Math.max(8, Math.min(34, width - 38)));
-		const modelLine: Span[] = [["● ", P.pink], [modelName, P.lavender]];
-		if (m.thinking) modelLine.push([" ", undefined], [`[${m.thinking}]`, P.peach]);
+		const modelLine: Span[] = [["● ", palette.pink], [modelName, palette.lavender]];
+		if (m.thinking) modelLine.push([" ", undefined], [`[${m.thinking}]`, palette.peach]);
 		modelLine.push(
 			sep,
-			["mode ", P.gray],
-			[this.#resolveMode(this.#approvalMode()), P.mint],
+			["mode ", palette.gray],
+			[this.#resolveMode(this.#approvalMode()), palette.mint],
 			sep,
-			["sub-agents ", P.gray],
-			[String(this.#subagentCount()), P.yellow],
+			["sub-agents ", palette.gray],
+			[String(this.#subagentCount()), palette.yellow],
 		);
-		lines.push(paint(clipSpans(modelLine, width)));
+		lines.push(paint(clipSpans(modelLine, width, palette)));
 
 		// Line 3: context, tokens, session cost.
 		const contextHead: Span[] = [
-			["context ", P.gray],
-			...barSpans(m.contextPercent, BAR_WIDTH, contextBarColor(m.contextPercent)),
+			["context ", palette.gray],
+			...barSpans(m.contextPercent, BAR_WIDTH, contextBarColor(m.contextPercent, palette), palette.track),
 			[" ", undefined],
-			[`${m.contextPercent.toFixed(1)}%`, P.yellow],
+			[`${m.contextPercent.toFixed(1)}%`, palette.yellow],
 			[" ", undefined],
-			[`(${fmtTokens(m.contextTokens)}/${fmtTokens(m.contextWindow)})`, P.powder],
+			[`(${fmtTokens(m.contextTokens)}/${fmtTokens(m.contextWindow)})`, palette.powder],
 		];
 		const tokensFull: Span[] = [
-			[" · tokens ", P.gray],
-			[fmtTokens(m.totalTokens), P.peach],
-			[" (", P.gray],
-			["in ", P.gray],
-			[fmtTokens(m.input), P.powder],
-			[" out ", P.gray],
-			[fmtTokens(m.output), P.mint],
-			[" cache ", P.gray],
-			[fmtTokens(m.cache), P.lavender],
-			[")", P.gray],
+			[" · tokens ", palette.gray],
+			[fmtTokens(m.totalTokens), palette.peach],
+			[" (", palette.gray],
+			["in ", palette.gray],
+			[fmtTokens(m.input), palette.powder],
+			[" out ", palette.gray],
+			[fmtTokens(m.output), palette.mint],
+			[" cache ", palette.gray],
+			[fmtTokens(m.cache), palette.lavender],
+			[")", palette.gray],
 		];
-		const tokensMedium: Span[] = [[" · tokens ", P.gray], [fmtTokens(m.totalTokens), P.peach]];
-		const costSpan: Span[] = [sep, [fmtUsd(m.cost), P.pink]];
+		const tokensMedium: Span[] = [[" · tokens ", palette.gray], [fmtTokens(m.totalTokens), palette.peach]];
+		const costSpan: Span[] = [sep, [fmtUsd(m.cost), palette.pink]];
 
 		let line3: Span[] = [...contextHead, ...tokensFull, ...costSpan];
 		if (spanWidth(line3) > width) line3 = [...contextHead, ...tokensMedium, ...costSpan];
 		if (spanWidth(line3) > width) line3 = [...contextHead, ...costSpan];
 		if (spanWidth(line3) > width) {
 			line3 = [
-				["ctx ", P.gray],
-				...barSpans(m.contextPercent, BAR_WIDTH, contextBarColor(m.contextPercent)),
+				["ctx ", palette.gray],
+				...barSpans(m.contextPercent, BAR_WIDTH, contextBarColor(m.contextPercent, palette), palette.track),
 				[" ", undefined],
-				[`${m.contextPercent.toFixed(1)}%`, P.yellow],
+				[`${m.contextPercent.toFixed(1)}%`, palette.yellow],
 				...costSpan,
 			];
 		}
-		lines.push(paint(clipSpans(line3, width)));
+		lines.push(paint(clipSpans(line3, width, palette)));
 
 		// Line 4+: OpenRouter key limit & global guardrails (only when OpenRouter has a key).
 		if (hasOpenRouterKey()) {
 			const effectiveLimitState = mergeOpenRouterLimitOverrides(this.#limitState, this.#config, m.cost);
-			lines.push(...buildLimitLines(effectiveLimitState, width));
+			lines.push(...buildLimitLines(effectiveLimitState, width, palette));
 		}
 
 		return lines;
