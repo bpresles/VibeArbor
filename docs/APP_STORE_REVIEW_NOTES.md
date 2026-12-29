@@ -12,14 +12,10 @@ Ce document regroupe :
 
 Avant d'archiver en Release pour App Store Connect / TestFlight, vérifier dans **Apple Developer Portal → Certificates, Identifiers & Profiles → Identifiers** :
 
-- **Entitlements mémoire avancés** à activer sur l'App ID principal et sur les **3 App ID ExtensionKit** (`Config/App.entitlements` et `Config/WorkerExtension.entitlements`) :
+- **Entitlements mémoire avancés** à activer **uniquement sur l'App ID principal** (`Config/App.entitlements`, sous *Additional Capabilities* dans le portail Apple Developer) :
   - `com.apple.developer.kernel.increased-memory-limit`
   - `com.apple.developer.kernel.extended-virtual-addressing`
-  - Identifiants concernés :
-    - `app.vibearbor.ios` (`VibeArborApp`)
-    - `app.vibearbor.ios.bun-worker` (`BunRuntimeWorker`)
-    - `app.vibearbor.ios.git-worker` (`GitCommandWorker`)
-    - `app.vibearbor.ios.agent-worker` (`AgentRuntimeWorker`)
+  - Identifiant concerné : `app.vibearbor.ios` (`VibeArborApp`) uniquement — Apple restreint ces deux entitlements noyau à l'application principale et les rejette dans les profils de provisioning `.appex` (`Config/WorkerExtension.entitlements` ne déclare donc plus que l'App Group).
 - **App Group** `group.app.vibearbor.ios` à associer aux **6 App ID** de l'application :
   - `app.vibearbor.ios` (`Config/App.entitlements`)
   - `app.vibearbor.ios.bun-worker` (`Config/WorkerExtension.entitlements`)

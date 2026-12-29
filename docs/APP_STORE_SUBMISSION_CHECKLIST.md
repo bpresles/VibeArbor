@@ -15,12 +15,15 @@ Dans **Certificates, Identifiers & Profiles → Identifiers** :
 
 | Cible | Bundle ID | App Group | `Increased Memory Limit` + `Extended Virtual Addressing` | `In-App Purchase` |
 |---|---|---|---|---|
-| `VibeArborApp` | `app.vibearbor.ios` | `group.app.vibearbor.ios` | **Oui** | **Oui** |
-| `BunRuntimeWorker` | `app.vibearbor.ios.bun-worker` | `group.app.vibearbor.ios` | **Oui** | Non |
-| `GitCommandWorker` | `app.vibearbor.ios.git-worker` | `group.app.vibearbor.ios` | **Oui** | Non |
-| `AgentRuntimeWorker` | `app.vibearbor.ios.agent-worker` | `group.app.vibearbor.ios` | **Oui** | Non |
+| `VibeArborApp` | `app.vibearbor.ios` | `group.app.vibearbor.ios` | **Oui** *(Additional Capabilities)* | **Oui** |
+| `BunRuntimeWorker` | `app.vibearbor.ios.bun-worker` | `group.app.vibearbor.ios` | Non | Non |
+| `GitCommandWorker` | `app.vibearbor.ios.git-worker` | `group.app.vibearbor.ios` | Non | Non |
+| `AgentRuntimeWorker` | `app.vibearbor.ios.agent-worker` | `group.app.vibearbor.ios` | Non | Non |
 | `VibeArborFileProvider` | `app.vibearbor.ios.fileprovider` | `group.app.vibearbor.ios` | Non | Non |
 | `VibeArborWidgets` | `app.vibearbor.ios.widgets` | `group.app.vibearbor.ios` | Non | Non |
+
+> [!NOTE]
+> Apple restreint les entitlements noyau `com.apple.developer.kernel.increased-memory-limit` et `com.apple.developer.kernel.extended-virtual-addressing` à la cible **application principale** (`VibeArborApp` / `app.vibearbor.ios`, sous **Additional Capabilities**). Ils ont été retirés de `Config/WorkerExtension.entitlements` car les profils de provisioning `.appex` les rejettent.
 
 - [ ] Ne **pas** activer inutilement *Push Notifications*, *Network Extensions / VPN* (Tailscale passe par l’app VPN externe iPadOS), ni *Background Modes*.
 - [ ] Authentifier ton compte Apple (2FA) dans Xcode (`Team 5VQE5755TC`) pour générer les **6 profils de provisioning Distribution**.
