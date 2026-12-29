@@ -3,16 +3,18 @@ import Foundation
 import JavaScriptCore
 import VibeArborContracts
 
-/// Lightweight, offline TypeScript/JavaScript/JSON syntax analyzer, completion provider,
-/// and sandbox-safe workspace text search service backed by Apple `JavaScriptCore`.
+/// Offline TypeScript/JavaScript/JSON/JSONC/YAML syntax analyzer, context-aware completion provider,
+/// and sandbox-safe workspace text search service.
 public struct TypeScriptDiagnosticsService: Sendable {
     private static let supportedTSJSExtensions: Set<String> = [
-        "ts", "tsx", "js", "jsx", "mjs", "cjs",
+        "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs",
     ]
     private static let maxSearchFileSizeBytes: Int64 = 2 * 1024 * 1024
     private static let skippedDirectoryNames: Set<String> = [
         ".git", "node_modules", ".bun",
     ]
+
+    private let moduleCompiler: (any JSModuleCompiling)?
 
     /// Measures once at runtime how many header lines `JavaScriptCore`'s `new Function` wrapper prepends.
     private static let jsFunctionLineOffset: Int = {
@@ -26,21 +28,40 @@ public struct TypeScriptDiagnosticsService: Sendable {
         return reportedLine >= 3 ? (reportedLine - 3) : 0
     }()
 
-    public init() {}
+    public init(moduleCompiler: (any JSModuleCompiling)? = nil) {
+        self.moduleCompiler = moduleCompiler
+    }
 
     // MARK: - Diagnostics
 
-    /// Analyzes a file's contents for syntax errors (balanced delimiters, literals, JSON, and JS/TS parsing).
-    /// Returns an empty array for clean valid TypeScript, JavaScript, or JSON.
+    /// Analyzes a file's contents for syntax errors (OXC/JSC TS/JS/JSX, JSON/JSONC, and YAML).
+    /// Returns an empty array for clean valid source files.
     public func analyze(filePath: String, content: String) -> [EditorDiagnostic] {
-        let ext = URL(fileURLWithPath: filePath).pathExtension.lowercased()
+        let url = URL(fileURLWithPath: filePath)
+        let ext = url.pathExtension.lowercased()
+        let fileName = url.lastPathComponent.lowercased()
 
-        if ext == "json" {
-            return analyzeJSON(filePath: filePath, content: content)
+        if ext == "json" || ext == "jsonc" || ext == "webmanifest" || fileName == "bun.lock" {
+            let allowJSONC = ext == "jsonc"
+                || fileName == "bun.lock"
+                || (ext == "json" && (fileName.hasPrefix("tsconfig") || fileName.hasPrefix("jsconfig")))
+            return analyzeJSON(filePath: filePath, content: content, allowJSONC: allowJSONC)
+        }
+
+        if ext == "yml" || ext == "yaml" {
+            return analyzeYAML(filePath: filePath, content: content)
         }
 
         guard Self.supportedTSJSExtensions.contains(ext) else {
             return []
+        }
+
+        if let moduleCompiler {
+            return analyzeWithModuleCompiler(
+                moduleCompiler,
+                filePath: filePath,
+                content: content
+            )
         }
 
         let scannerDiagnostics = DelimiterAndLiteralScanner.scan(filePath: filePath, content: content)
@@ -58,73 +79,34 @@ public struct TypeScriptDiagnosticsService: Sendable {
 
     // MARK: - Completions
 
-    /// Returns deduplicated keyword and document-identifier completion items matching `prefix`.
+    /// Returns deduplicated completion items matching `prefix` (delegates to `EditorCompletionEngine`).
     public func completions(
         for prefix: String,
         in content: String,
         filePath: String
     ) -> [EditorCompletionItem] {
-        let ext = URL(fileURLWithPath: filePath).pathExtension.lowercased()
-        let keywords = Self.keywords(forExtension: ext)
-        let identifiers = Self.extractIdentifiers(from: content)
-        let normalizedPrefix = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lowerPrefix = normalizedPrefix.lowercased()
+        EditorCompletionEngine.completions(
+            for: prefix,
+            in: content,
+            filePath: filePath
+        )
+    }
 
-        var seen = Set<String>()
-        var items: [EditorCompletionItem] = []
-
-        for keyword in keywords {
-            if !lowerPrefix.isEmpty && !keyword.lowercased().hasPrefix(lowerPrefix) {
-                continue
-            }
-            if seen.insert(keyword).inserted {
-                items.append(
-                    EditorCompletionItem(
-                        id: "keyword:\(keyword)",
-                        label: keyword,
-                        insertText: keyword,
-                        detail: "Keyword",
-                        kind: "keyword"
-                    )
-                )
-            }
-        }
-
-        for ident in identifiers {
-            if !lowerPrefix.isEmpty && !ident.lowercased().hasPrefix(lowerPrefix) {
-                continue
-            }
-            if seen.insert(ident).inserted {
-                items.append(
-                    EditorCompletionItem(
-                        id: "identifier:\(ident)",
-                        label: ident,
-                        insertText: ident,
-                        detail: "Document symbol",
-                        kind: "identifier"
-                    )
-                )
-            }
-        }
-
-        items.sort { lhs, rhs in
-            if !normalizedPrefix.isEmpty {
-                let lhsExact = lhs.label.hasPrefix(normalizedPrefix)
-                let rhsExact = rhs.label.hasPrefix(normalizedPrefix)
-                if lhsExact != rhsExact {
-                    return lhsExact
-                }
-            }
-            if lhs.kind != rhs.kind {
-                return lhs.kind == "keyword"
-            }
-            return lhs.label.localizedCaseInsensitiveCompare(rhs.label) == .orderedAscending
-        }
-
-        if items.count > 64 {
-            return Array(items.prefix(64))
-        }
-        return items
+    /// Computes context-aware completions and UTF-16 replacement length at `cursorUTF16Offset`.
+    public func completionResult(
+        in content: String,
+        cursorUTF16Offset: Int,
+        filePath: String,
+        workspaceRoot: String? = nil,
+        explicitTrigger: Bool = false
+    ) -> EditorCompletionResult {
+        EditorCompletionEngine.completionResult(
+            in: content,
+            cursorUTF16Offset: cursorUTF16Offset,
+            filePath: filePath,
+            workspaceRoot: workspaceRoot,
+            explicitTrigger: explicitTrigger
+        )
     }
 
     // MARK: - Workspace Search
@@ -214,10 +196,76 @@ public struct TypeScriptDiagnosticsService: Sendable {
         return matches
     }
 
-    // MARK: - JSON Analysis
+    // MARK: - OXC Parser Analysis
 
-    private func analyzeJSON(filePath: String, content: String) -> [EditorDiagnostic] {
-        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+    private struct OxcDiagnosticPayload: Decodable {
+        let message: String
+        let severity: String
+        let line: Int
+        let column: Int
+    }
+
+    private func analyzeWithModuleCompiler(
+        _ compiler: any JSModuleCompiling,
+        filePath: String,
+        content: String
+    ) -> [EditorDiagnostic] {
+        let output = compiler.transform(source: content, filename: filePath, mode: .check)
+        if output.exitCode == 0 {
+            return []
+        }
+
+        if let jsonString = output.exportsJSON,
+           let data = jsonString.data(using: .utf8),
+           let payloads = try? JSONDecoder().decode([OxcDiagnosticPayload].self, from: data),
+           !payloads.isEmpty
+        {
+            return payloads.map { payload in
+                let severity: EditorDiagnosticSeverity = switch payload.severity.lowercased() {
+                case "warning": .warning
+                case "advice": .info
+                default: .error
+                }
+                return EditorDiagnostic(
+                    filePath: filePath,
+                    line: max(1, payload.line),
+                    column: max(1, payload.column),
+                    severity: severity,
+                    message: payload.message,
+                    source: "oxc-parser"
+                )
+            }
+        }
+
+        let fallbackMessage = (output.error?.isEmpty == false ? output.error : nil)
+            ?? "Syntax error"
+        return [
+            EditorDiagnostic(
+                filePath: filePath,
+                line: 1,
+                column: 1,
+                severity: .error,
+                message: fallbackMessage,
+                source: "oxc-parser"
+            ),
+        ]
+    }
+
+    // MARK: - JSON & JSONC Analysis
+
+    private func analyzeJSON(
+        filePath: String,
+        content: String,
+        allowJSONC: Bool
+    ) -> [EditorDiagnostic] {
+        if !allowJSONC,
+           let strictDiagnostic = Self.findStrictJSONViolation(filePath: filePath, content: content)
+        {
+            return [strictDiagnostic]
+        }
+
+        let normalized = allowJSONC ? Self.stripJSONCCommentsAndTrailingCommas(content) : content
+        let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return [
                 EditorDiagnostic(
@@ -231,14 +279,14 @@ public struct TypeScriptDiagnosticsService: Sendable {
             ]
         }
 
-        let data = Data(content.utf8)
+        let data = Data(normalized.utf8)
         do {
             _ = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
             return []
         } catch let error as NSError {
             let debugMessage = (error.userInfo[NSDebugDescriptionErrorKey] as? String)
                 ?? error.localizedDescription
-            let (line, column) = Self.extractJSONLocation(from: debugMessage, content: content)
+            let (line, column) = Self.extractJSONLocation(from: debugMessage, content: normalized)
             return [
                 EditorDiagnostic(
                     filePath: filePath,
@@ -250,6 +298,174 @@ public struct TypeScriptDiagnosticsService: Sendable {
                 ),
             ]
         }
+    }
+
+    private static func findStrictJSONViolation(filePath: String, content: String) -> EditorDiagnostic? {
+        let chars = Array(content)
+        let n = chars.count
+        var i = 0
+        var line = 1
+        var col = 1
+        var inString = false
+
+        func advance(_ c: Character) {
+            if c == "\n" {
+                line += 1
+                col = 1
+            } else {
+                col += 1
+            }
+        }
+
+        while i < n {
+            let c = chars[i]
+            if inString {
+                if c == "\\" && i + 1 < n {
+                    advance(c)
+                    advance(chars[i + 1])
+                    i += 2
+                    continue
+                }
+                if c == "\"" {
+                    inString = false
+                }
+                advance(c)
+                i += 1
+                continue
+            }
+
+            if c == "\"" {
+                inString = true
+            } else if c == "/" && i + 1 < n && (chars[i + 1] == "/" || chars[i + 1] == "*") {
+                return EditorDiagnostic(
+                    filePath: filePath,
+                    line: line,
+                    column: col,
+                    severity: .error,
+                    message: "Comments are not allowed in strict JSON",
+                    source: "json-parser"
+                )
+            } else if c == "," {
+                var lookahead = i + 1
+                while lookahead < n && chars[lookahead].isWhitespace {
+                    lookahead += 1
+                }
+                if lookahead < n && (chars[lookahead] == "}" || chars[lookahead] == "]") {
+                    return EditorDiagnostic(
+                        filePath: filePath,
+                        line: line,
+                        column: col,
+                        severity: .error,
+                        message: "Trailing comma is not allowed in strict JSON",
+                        source: "json-parser"
+                    )
+                }
+            }
+            advance(c)
+            i += 1
+        }
+        return nil
+    }
+
+    /// Strips `//` line comments, `/* */` block comments, and trailing commas outside string literals
+    /// while replacing stripped characters with spaces (preserving `\n`) so line/column offsets stay accurate.
+    private static func stripJSONCCommentsAndTrailingCommas(_ content: String) -> String {
+        let chars = Array(content)
+        let n = chars.count
+        var withoutComments = [Character]()
+        withoutComments.reserveCapacity(n)
+
+        var i = 0
+        var inString = false
+        while i < n {
+            let c = chars[i]
+            if inString {
+                withoutComments.append(c)
+                if c == "\\" && i + 1 < n {
+                    withoutComments.append(chars[i + 1])
+                    i += 2
+                    continue
+                }
+                if c == "\"" {
+                    inString = false
+                }
+                i += 1
+                continue
+            }
+
+            if c == "\"" {
+                inString = true
+                withoutComments.append(c)
+                i += 1
+            } else if c == "/" && i + 1 < n && chars[i + 1] == "/" {
+                withoutComments.append(" ")
+                withoutComments.append(" ")
+                i += 2
+                while i < n && chars[i] != "\n" {
+                    withoutComments.append(" ")
+                    i += 1
+                }
+            } else if c == "/" && i + 1 < n && chars[i + 1] == "*" {
+                withoutComments.append(" ")
+                withoutComments.append(" ")
+                i += 2
+                while i < n {
+                    if chars[i] == "*" && i + 1 < n && chars[i + 1] == "/" {
+                        withoutComments.append(" ")
+                        withoutComments.append(" ")
+                        i += 2
+                        break
+                    }
+                    withoutComments.append(chars[i] == "\n" ? "\n" : " ")
+                    i += 1
+                }
+            } else {
+                withoutComments.append(c)
+                i += 1
+            }
+        }
+
+        // Remove trailing commas `,` followed only by whitespace and `}` or `]` outside string literals.
+        var result = withoutComments
+        inString = false
+        i = 0
+        while i < result.count {
+            let c = result[i]
+            if inString {
+                if c == "\\" {
+                    i += 2
+                    continue
+                }
+                if c == "\"" {
+                    inString = false
+                }
+                i += 1
+                continue
+            }
+            if c == "\"" {
+                inString = true
+                i += 1
+                continue
+            }
+            if c == "," {
+                var lookahead = i + 1
+                while lookahead < result.count && result[lookahead].isWhitespace {
+                    lookahead += 1
+                }
+                if lookahead < result.count && (result[lookahead] == "}" || result[lookahead] == "]") {
+                    result[i] = " "
+                }
+            }
+            i += 1
+        }
+
+        return String(result)
+    }
+
+    // MARK: - YAML Analysis
+
+    private func analyzeYAML(filePath: String, content: String) -> [EditorDiagnostic] {
+        YAMLScanner.scan(filePath: filePath, content: content)
     }
 
     private static func extractJSONLocation(from message: String, content: String) -> (line: Int, column: Int) {
@@ -323,10 +539,12 @@ public struct TypeScriptDiagnosticsService: Sendable {
 
         guard let syntaxError else { return [] }
 
-        // JSX syntax (e.g., `<div>...</div>`) is not native ECMAScript in `new Function`.
-        // Avoid false-positive syntax errors caused solely by JSX `<` tokens in `.tsx`/`.jsx` files.
+        // JSX syntax (e.g., `<div>...</div>`, `<>...</>`) is not native ECMAScript in `new Function`.
+        // Avoid false-positive syntax errors caused solely by JSX tokens in `.tsx`/`.jsx` files.
         if isJSXFile,
-           syntaxError.message.contains("Unexpected token '<'") || syntaxError.message.contains("Unexpected identifier"),
+           syntaxError.message.contains("Unexpected token '<'")
+            || syntaxError.message.contains("Unexpected token '>'")
+            || syntaxError.message.contains("Unexpected identifier"),
            Self.containsLikelyJSX(content)
         {
             return []
@@ -345,7 +563,7 @@ public struct TypeScriptDiagnosticsService: Sendable {
     }
 
     private static func containsLikelyJSX(_ content: String) -> Bool {
-        content.range(of: #"<[A-Za-z_][A-Za-z0-9_.]*(\s[^>]*)?/?>|<>|</[A-Za-z_]"#, options: .regularExpression) != nil
+        content.range(of: #"<[A-Za-z_][A-Za-z0-9_.]*(?:\s|>|/>)|<>|</[A-Za-z_]"#, options: .regularExpression) != nil
     }
 
     // MARK: - Search Helpers
@@ -402,59 +620,322 @@ public struct TypeScriptDiagnosticsService: Sendable {
             lineNumber += 1
         }
     }
+}
 
-    // MARK: - Completion Helpers
+// MARK: - Lightweight YAML Scanner
 
-    private static func extractIdentifiers(from content: String) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: #"\b[A-Za-z_$][A-Za-z0-9_$]{1,}\b"#) else {
-            return []
-        }
-        let ns = content as NSString
-        let matches = regex.matches(in: content, range: NSRange(location: 0, length: ns.length))
-        var seen = Set<String>()
-        var result: [String] = []
-        for match in matches {
-            let token = ns.substring(with: match.range)
-            if seen.insert(token).inserted {
-                result.append(token)
-                if result.count >= 500 { break }
-            }
-        }
-        return result
+private enum YAMLScanner {
+    private struct BracketEntry {
+        let char: Character
+        let line: Int
+        let column: Int
     }
 
-    private static func keywords(forExtension ext: String) -> [String] {
-        switch ext {
-        case "ts", "tsx", "js", "jsx", "mjs", "cjs":
-            return [
-                "any", "Array", "as", "async", "await", "boolean", "break", "case", "catch",
-                "class", "console", "const", "continue", "debugger", "default", "delete", "do",
-                "else", "enum", "export", "extends", "false", "finally", "for", "function", "if",
-                "implements", "import", "in", "instanceof", "interface", "let", "never", "new",
-                "null", "number", "of", "Partial", "private", "Promise", "protected", "public",
-                "readonly", "Record", "Required", "return", "static", "string", "super", "switch",
-                "this", "throw", "true", "try", "type", "typeof", "undefined", "unknown", "var",
-                "void", "while", "yield",
-            ]
-        case "swift":
-            return [
-                "actor", "async", "await", "Binding", "class", "deinit", "else", "enum",
-                "extension", "false", "fileprivate", "for", "func", "guard", "if", "import",
-                "in", "init", "internal", "let", "MainActor", "nil", "override", "private",
-                "protocol", "public", "return", "self", "Self", "Sendable", "State", "static",
-                "struct", "switch", "throw", "throws", "true", "try", "var", "View", "where",
-                "while",
-            ]
-        case "rs":
-            return [
-                "as", "async", "await", "break", "const", "continue", "crate", "else", "enum",
-                "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match",
-                "mod", "move", "mut", "Option", "pub", "ref", "Result", "return", "self", "Self",
-                "static", "String", "struct", "super", "trait", "true", "type", "unsafe", "use",
-                "Vec", "where", "while",
-            ]
-        default:
-            return []
+    private struct OpenQuoteState {
+        let quote: Character
+        let line: Int
+        let column: Int
+    }
+
+    static func scan(filePath: String, content: String) -> [EditorDiagnostic] {
+        var diagnostics: [EditorDiagnostic] = []
+        let lines = content.split(separator: "\n", omittingEmptySubsequences: false)
+        var blockScalarIndent: Int? = nil
+        var bracketStack: [BracketEntry] = []
+        var openQuote: OpenQuoteState? = nil
+
+        for (zeroBasedLine, rawLineSlice) in lines.enumerated() {
+            let lineNumber = zeroBasedLine + 1
+            let line = String(rawLineSlice)
+            let chars = Array(line)
+
+            if openQuote != nil {
+                scanLineQuotesAndFlowBrackets(
+                    chars: chars,
+                    from: 0,
+                    filePath: filePath,
+                    lineNumber: lineNumber,
+                    bracketStack: &bracketStack,
+                    openQuote: &openQuote,
+                    diagnostics: &diagnostics
+                )
+                continue
+            }
+
+            // Count leading spaces (before any tab or non-whitespace) and detect leading tabs.
+            var leadingSpaces = 0
+            var firstTabColumn: Int? = nil
+            var firstNonWhitespaceIndex: Int? = nil
+
+            for (idx, ch) in chars.enumerated() {
+                if ch == " " {
+                    if firstTabColumn == nil {
+                        leadingSpaces += 1
+                    }
+                } else if ch == "\t" {
+                    if firstTabColumn == nil {
+                        firstTabColumn = idx + 1
+                    }
+                } else {
+                    firstNonWhitespaceIndex = idx
+                    break
+                }
+            }
+
+            // Blank / whitespace-only line
+            guard let contentStart = firstNonWhitespaceIndex else {
+                continue
+            }
+
+            // Block scalar continuation check: blank lines or lines indented strictly past blockScalarIndent belong to scalar.
+            if let scalarIndent = blockScalarIndent {
+                if firstTabColumn == nil && leadingSpaces > scalarIndent {
+                    continue
+                }
+                if let tabCol = firstTabColumn, tabCol - 1 > scalarIndent {
+                    continue
+                }
+                blockScalarIndent = nil
+            }
+
+            // Comment-only line `# ...` -> ignore tab/quote/bracket checks.
+            if chars[contentStart] == "#" {
+                continue
+            }
+
+            // 1. Flag leading tab indentation before non-whitespace outside block scalars.
+            if let tabColumn = firstTabColumn {
+                diagnostics.append(
+                    EditorDiagnostic(
+                        filePath: filePath,
+                        line: lineNumber,
+                        column: tabColumn,
+                        severity: .error,
+                        message: "Tab indentation is not allowed in YAML",
+                        source: "yaml-scanner"
+                    )
+                )
+            }
+
+            // Check if this line starts a block scalar (`|` or `>` at the end of a mapping/sequence value).
+            if bracketStack.isEmpty && opensBlockScalar(chars: chars, from: contentStart) {
+                blockScalarIndent = leadingSpaces
+                continue
+            }
+
+            // 2. Scan scalar quotes & 3. flow brackets `[` / `{` across lines (handling `#` comments and `${{ ... }}`).
+            scanLineQuotesAndFlowBrackets(
+                chars: chars,
+                from: contentStart,
+                filePath: filePath,
+                lineNumber: lineNumber,
+                bracketStack: &bracketStack,
+                openQuote: &openQuote,
+                diagnostics: &diagnostics
+            )
+        }
+
+        if let unclosedQuote = openQuote {
+            diagnostics.append(
+                EditorDiagnostic(
+                    filePath: filePath,
+                    line: unclosedQuote.line,
+                    column: unclosedQuote.column,
+                    severity: .error,
+                    message: "Unterminated quoted scalar",
+                    source: "yaml-scanner"
+                )
+            )
+        }
+
+        for unclosed in bracketStack {
+            diagnostics.append(
+                EditorDiagnostic(
+                    filePath: filePath,
+                    line: unclosed.line,
+                    column: unclosed.column,
+                    severity: .error,
+                    message: "Unclosed '\(unclosed.char)' in YAML flow expression",
+                    source: "yaml-scanner"
+                )
+            )
+        }
+
+        return diagnostics
+    }
+
+    private static func opensBlockScalar(chars: [Character], from start: Int) -> Bool {
+        // Strip trailing `# comment` outside quotes, then check for `: |`, `: >`, `- |`, `- >` (with optional `[+-]?[1-9]?`).
+        var end = chars.count
+        var inSingle = false
+        var inDouble = false
+        var i = start
+        while i < chars.count {
+            let c = chars[i]
+            if inSingle {
+                if c == "'" {
+                    if i + 1 < chars.count && chars[i + 1] == "'" { i += 2; continue }
+                    inSingle = false
+                }
+            } else if inDouble {
+                if c == "\\" { i += 2; continue }
+                if c == "\"" { inDouble = false }
+            } else {
+                if c == "'" { inSingle = true }
+                else if c == "\"" { inDouble = true }
+                else if c == "#" && (i == start || chars[i - 1].isWhitespace) {
+                    end = i
+                    break
+                }
+            }
+            i += 1
+        }
+
+        var tail = end - 1
+        while tail >= start && chars[tail].isWhitespace { tail -= 1 }
+        guard tail >= start else { return false }
+
+        // Skip optional chomping (`+`, `-`) and indent digit (`1`...`9`)
+        if chars[tail].isNumber { tail -= 1 }
+        if tail >= start && (chars[tail] == "+" || chars[tail] == "-") { tail -= 1 }
+        if tail >= start && chars[tail].isNumber { tail -= 1 }
+        guard tail >= start && (chars[tail] == "|" || chars[tail] == ">") else { return false }
+
+        // Must be preceded by whitespace (after `:` or `-`) or be at `start` after `- `
+        return tail > start && chars[tail - 1].isWhitespace
+    }
+
+    private static func scanLineQuotesAndFlowBrackets(
+        chars: [Character],
+        from start: Int,
+        filePath: String,
+        lineNumber: Int,
+        bracketStack: inout [BracketEntry],
+        openQuote: inout OpenQuoteState?,
+        diagnostics: inout [EditorDiagnostic]
+    ) {
+        var i = start
+        let n = chars.count
+        var scalarCanStart = true
+
+        if let activeQuote = openQuote {
+            var closed = false
+            while i < n {
+                if activeQuote.quote == "\"" {
+                    if chars[i] == "\\" {
+                        i += 2
+                        continue
+                    }
+                    if chars[i] == "\"" {
+                        closed = true
+                        i += 1
+                        break
+                    }
+                } else {
+                    if chars[i] == "'" {
+                        if i + 1 < n && chars[i + 1] == "'" {
+                            i += 2
+                            continue
+                        }
+                        closed = true
+                        i += 1
+                        break
+                    }
+                }
+                i += 1
+            }
+            if !closed {
+                return
+            }
+            openQuote = nil
+            scalarCanStart = false
+        }
+
+        while i < n {
+            let c = chars[i]
+
+            // Comment outside quotes
+            if c == "#" && (i == start || chars[i - 1].isWhitespace) {
+                break
+            }
+
+            // GitHub Actions / template expression `${{ ... }}`
+            if c == "$" && i + 2 < n && chars[i + 1] == "{" && chars[i + 2] == "{" {
+                bracketStack.append(BracketEntry(char: "{", line: lineNumber, column: i + 2))
+                bracketStack.append(BracketEntry(char: "{", line: lineNumber, column: i + 3))
+                i += 3
+                scalarCanStart = true
+                continue
+            }
+
+            if (c == "\"" || c == "'") && scalarCanStart {
+                let quote = c
+                let startCol = i + 1
+                i += 1
+                var closed = false
+                while i < n {
+                    if quote == "\"" {
+                        if chars[i] == "\\" {
+                            i += 2
+                            continue
+                        }
+                        if chars[i] == "\"" {
+                            closed = true
+                            i += 1
+                            break
+                        }
+                    } else {
+                        if chars[i] == "'" {
+                            if i + 1 < n && chars[i + 1] == "'" {
+                                i += 2
+                                continue
+                            }
+                            closed = true
+                            i += 1
+                            break
+                        }
+                    }
+                    i += 1
+                }
+                if !closed {
+                    openQuote = OpenQuoteState(quote: quote, line: lineNumber, column: startCol)
+                    return
+                }
+                scalarCanStart = false
+                continue
+            }
+
+            if c == "[" || c == "{" {
+                bracketStack.append(BracketEntry(char: c, line: lineNumber, column: i + 1))
+                scalarCanStart = true
+            } else if c == "]" || c == "}" {
+                let expectedOpen: Character = (c == "]") ? "[" : "{"
+                if let last = bracketStack.last, last.char == expectedOpen {
+                    bracketStack.removeLast()
+                } else {
+                    diagnostics.append(
+                        EditorDiagnostic(
+                            filePath: filePath,
+                            line: lineNumber,
+                            column: i + 1,
+                            severity: .error,
+                            message: "Unexpected closing '\(c)' in YAML flow expression",
+                            source: "yaml-scanner"
+                        )
+                    )
+                }
+                scalarCanStart = false
+            } else if c == ":" && (i + 1 == n || chars[i + 1].isWhitespace) {
+                scalarCanStart = true
+            } else if c == "-" && i == start && (i + 1 == n || chars[i + 1].isWhitespace) {
+                scalarCanStart = true
+            } else if c == "," {
+                scalarCanStart = true
+            } else if !c.isWhitespace {
+                scalarCanStart = false
+            }
+
+            i += 1
         }
     }
 }
@@ -976,46 +1457,300 @@ private enum LinePreservingTypeScriptStripper {
     }
 
     private static func stripInlineAnnotations(_ source: String) -> String {
-        var result = source
-
-        // Strip variable declaration types: `(const|let|var) ident: Type =`
-        let varPattern = #"\b(const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*:\s*[^=;{}()\n]+(?==)"#
-        result = replaceOutsideLiterals(in: result, pattern: varPattern) { match, ns in
-            let full = ns.substring(with: match.range)
-            if let colonIdx = full.firstIndex(of: ":") {
-                let prefix = String(full[..<colonIdx])
-                let suffix = String(full[colonIdx...])
-                return prefix + preserveNewlinesOnly(suffix)
-            }
-            return full
-        }
-
-        // Strip function return types: `): ReturnType {` or `): ReturnType =>`
-        let retPattern = #"\)\s*:\s*[A-Za-z_$][A-Za-z0-9_$<>\[\]|&\s,\.?]*(?=\s*(?:\{|=>))"#
-        result = replaceOutsideLiterals(in: result, pattern: retPattern) { match, ns in
-            let full = ns.substring(with: match.range)
-            return ")" + preserveNewlinesOnly(full)
-        }
-
-        // Strip parameter type annotations inside `(...)`: `(a: string, b?: Record<string, number>)`
-        let paramPattern = #"([\(,]\s*[A-Za-z_$][A-Za-z0-9_$]*)\??\s*:\s*[A-Za-z_$](?:[A-Za-z0-9_$\[\]|&\s\.]|<[^>\n]*>)*(?=\s*(?:[,)=]))"#
-        result = replaceOutsideLiterals(in: result, pattern: paramPattern) { match, ns in
-            let full = ns.substring(with: match.range)
-            let head = ns.substring(with: match.range(at: 1))
-            let tail = String(full.dropFirst(head.count))
-            return head + preserveNewlinesOnly(tail)
-        }
-
-        // Strip generic parameter lists on function/class declarations: `function foo<T, U>(`
-        let genericDeclPattern = #"\b(function\s+[A-Za-z_$][A-Za-z0-9_$]*|class\s+[A-Za-z_$][A-Za-z0-9_$]*)\s*<[^>\n]+>(?=\s*[\(\{])"#
-        result = replaceOutsideLiterals(in: result, pattern: genericDeclPattern) { match, ns in
-            ns.substring(with: match.range(at: 1))
-        }
-
-        // Strip `as Type` and `satisfies Type` expressions.
+        var result = stripGenericDeclarationParameters(source)
+        result = stripVariableTypeAnnotations(result)
+        result = stripFunctionParameterAndReturnTypes(result)
         result = stripTypeAssertionKeywords(result)
-
         return result
+    }
+
+    private static func stripGenericDeclarationParameters(_ source: String) -> String {
+        let chars = Array(source)
+        let n = chars.count
+        var out: [Character] = []
+        out.reserveCapacity(n)
+        var i = 0
+
+        while i < n {
+            if let skipped = skipLiteralOrComment(chars, at: i) {
+                out.append(contentsOf: chars[i..<skipped])
+                i = skipped
+                continue
+            }
+
+            if matchesKeyword(chars, at: i, keyword: "function") || matchesKeyword(chars, at: i, keyword: "class") {
+                let kwLen = matchesKeyword(chars, at: i, keyword: "function") ? 8 : 5
+                var j = i + kwLen
+                if kwLen == 8 {
+                    let ws = skipWhitespace(chars, from: j)
+                    if ws < n && chars[ws] == "*" { j = ws + 1 }
+                }
+                let nameStart = skipWhitespace(chars, from: j)
+                var nameEnd = nameStart
+                if nameEnd < n && isIdentStart(chars[nameEnd]) {
+                    nameEnd += 1
+                    while nameEnd < n && isIdentCont(chars[nameEnd]) { nameEnd += 1 }
+                }
+                let angleStart = skipWhitespace(chars, from: nameEnd)
+                if angleStart < n && chars[angleStart] == "<",
+                   let angleEnd = skipBalancedPair(chars, from: angleStart, open: "<")
+                {
+                    let afterAngle = skipWhitespace(chars, from: angleEnd)
+                    if afterAngle < n && (chars[afterAngle] == "(" || chars[afterAngle] == "{") {
+                        out.append(contentsOf: chars[i..<nameEnd])
+                        appendOnlyNewlines(chars[nameEnd..<angleEnd], to: &out)
+                        i = angleEnd
+                        continue
+                    }
+                }
+            }
+
+            out.append(chars[i])
+            i += 1
+        }
+        return String(out)
+    }
+
+    private static func stripVariableTypeAnnotations(_ source: String) -> String {
+        let chars = Array(source)
+        let n = chars.count
+        var out: [Character] = []
+        out.reserveCapacity(n)
+        var i = 0
+
+        while i < n {
+            if let skipped = skipLiteralOrComment(chars, at: i) {
+                out.append(contentsOf: chars[i..<skipped])
+                i = skipped
+                continue
+            }
+
+            let isVarKeyword = matchesKeyword(chars, at: i, keyword: "const")
+                || matchesKeyword(chars, at: i, keyword: "let")
+                || matchesKeyword(chars, at: i, keyword: "var")
+            if isVarKeyword {
+                let kwLen = matchesKeyword(chars, at: i, keyword: "const") ? 5 : 3
+                let identStart = skipWhitespace(chars, from: i + kwLen)
+                if identStart < n && isIdentStart(chars[identStart]) {
+                    var identEnd = identStart + 1
+                    while identEnd < n && isIdentCont(chars[identEnd]) { identEnd += 1 }
+                    var afterIdent = skipWhitespace(chars, from: identEnd)
+                    // Support definite assignment assertion `let x!: Type`
+                    if afterIdent < n && chars[afterIdent] == "!" {
+                        afterIdent = skipWhitespace(chars, from: afterIdent + 1)
+                    }
+                    if afterIdent < n && chars[afterIdent] == ":" {
+                        let typeStart = skipWhitespace(chars, from: afterIdent + 1)
+                        if let typeEnd = skipTypeExpression(chars, from: typeStart) {
+                            let afterType = skipWhitespace(chars, from: typeEnd)
+                            if afterType < n && chars[afterType] == "=" {
+                                out.append(contentsOf: chars[i..<identEnd])
+                                appendOnlyNewlines(chars[identEnd..<typeEnd], to: &out)
+                                i = typeEnd
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+
+            out.append(chars[i])
+            i += 1
+        }
+        return String(out)
+    }
+
+    private static func stripFunctionParameterAndReturnTypes(_ source: String) -> String {
+        let chars = Array(source)
+        let n = chars.count
+        var out: [Character] = []
+        out.reserveCapacity(n)
+        var i = 0
+
+        while i < n {
+            if let skipped = skipLiteralOrComment(chars, at: i) {
+                out.append(contentsOf: chars[i..<skipped])
+                i = skipped
+                continue
+            }
+
+            if chars[i] == "(" {
+                let prevWord = previousIdentifierWord(chars, before: i)
+                let isControlKeyword = prevWord == "if" || prevWord == "while" || prevWord == "for"
+                    || prevWord == "switch" || prevWord == "with" || prevWord == "case"
+
+                if !isControlKeyword, let closeParen = findMatchingParen(chars, from: i) {
+                    let afterClose = skipWhitespace(chars, from: closeParen + 1)
+                    var returnTypeRange: Range<Int>? = nil
+                    var isFuncOrArrow = false
+
+                    if afterClose < n && chars[afterClose] == ":" {
+                        let typeStart = skipWhitespace(chars, from: afterClose + 1)
+                        if let typeEnd = skipTypeExpression(chars, from: typeStart) {
+                            let afterType = skipWhitespace(chars, from: typeEnd)
+                            if afterType < n && (chars[afterType] == "{" || (chars[afterType] == "=" && afterType + 1 < n && chars[afterType + 1] == ">")) {
+                                returnTypeRange = afterClose..<typeEnd
+                                isFuncOrArrow = true
+                            }
+                        }
+                    } else if afterClose + 1 < n && chars[afterClose] == "=" && chars[afterClose + 1] == ">" {
+                        isFuncOrArrow = true
+                    } else if afterClose < n && chars[afterClose] == "{" {
+                        isFuncOrArrow = true
+                    } else if prevWord == "catch" {
+                        isFuncOrArrow = true
+                    } else if isPrecededByFunctionSignature(chars, beforeParen: i) {
+                        isFuncOrArrow = true
+                    }
+
+                    if isFuncOrArrow {
+                        let strippedParams = stripParameterTypesInsideParens(
+                            chars,
+                            openParen: i,
+                            closeParen: closeParen
+                        )
+                        out.append(contentsOf: strippedParams)
+                        if let retRange = returnTypeRange {
+                            appendOnlyNewlines(chars[(closeParen + 1)..<retRange.upperBound], to: &out)
+                            i = retRange.upperBound
+                        } else {
+                            i = closeParen + 1
+                        }
+                        continue
+                    }
+                }
+            }
+
+            out.append(chars[i])
+            i += 1
+        }
+        return String(out)
+    }
+
+    private static func stripParameterTypesInsideParens(
+        _ chars: [Character],
+        openParen: Int,
+        closeParen: Int
+    ) -> [Character] {
+        var out: [Character] = ["("]
+        var i = openParen + 1
+        var depth = 0
+        var sawTernaryQuestion = false
+
+        while i < closeParen {
+            if let skipped = skipLiteralOrComment(chars, at: i) {
+                let clampedEnd = min(skipped, closeParen)
+                out.append(contentsOf: chars[i..<clampedEnd])
+                i = clampedEnd
+                continue
+            }
+
+            let c = chars[i]
+            if c == "(" || c == "[" || c == "{" {
+                depth += 1
+                out.append(c)
+                i += 1
+                continue
+            }
+            if c == ")" || c == "]" || c == "}" {
+                depth = max(0, depth - 1)
+                out.append(c)
+                i += 1
+                continue
+            }
+
+            if depth == 0 {
+                if c == "," {
+                    sawTernaryQuestion = false
+                    out.append(c)
+                    i += 1
+                    continue
+                }
+                if c == "?" {
+                    let afterQ = skipWhitespace(chars, from: i + 1)
+                    if afterQ < closeParen && chars[afterQ] == ":" {
+                        // Optional parameter `param?: Type`
+                        let typeStart = skipWhitespace(chars, from: afterQ + 1)
+                        if let typeEnd = skipTypeExpression(chars, from: typeStart, stopBefore: closeParen) {
+                            let afterType = skipWhitespace(chars, from: typeEnd)
+                            if afterType >= closeParen || chars[afterType] == "," || chars[afterType] == "=" {
+                                appendOnlyNewlines(chars[i..<typeEnd], to: &out)
+                                i = typeEnd
+                                continue
+                            }
+                        }
+                    } else {
+                        sawTernaryQuestion = true
+                    }
+                } else if c == ":" && !sawTernaryQuestion {
+                    let typeStart = skipWhitespace(chars, from: i + 1)
+                    if let typeEnd = skipTypeExpression(chars, from: typeStart, stopBefore: closeParen) {
+                        let afterType = skipWhitespace(chars, from: typeEnd)
+                        if afterType >= closeParen || chars[afterType] == "," || chars[afterType] == "=" {
+                            appendOnlyNewlines(chars[i..<typeEnd], to: &out)
+                            i = typeEnd
+                            continue
+                        }
+                    }
+                }
+            }
+
+            out.append(c)
+            i += 1
+        }
+
+        out.append(")")
+        return out
+    }
+
+    private static func findMatchingParen(_ chars: [Character], from openParen: Int) -> Int? {
+        var i = openParen
+        let n = chars.count
+        var depth = 0
+        while i < n {
+            if let skipped = skipLiteralOrComment(chars, at: i) {
+                i = skipped
+                continue
+            }
+            if chars[i] == "(" { depth += 1 }
+            else if chars[i] == ")" {
+                depth -= 1
+                if depth == 0 { return i }
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    private static func previousIdentifierWord(_ chars: [Character], before index: Int) -> String {
+        var j = index - 1
+        while j >= 0 && chars[j].isWhitespace { j -= 1 }
+        guard j >= 0 && isIdentCont(chars[j]) else { return "" }
+        let end = j + 1
+        while j >= 0 && isIdentCont(chars[j]) { j -= 1 }
+        return String(chars[(j + 1)..<end])
+    }
+
+    private static func isPrecededByFunctionSignature(_ chars: [Character], beforeParen index: Int) -> Bool {
+        var j = index - 1
+        while j >= 0 && chars[j].isWhitespace { j -= 1 }
+        if j >= 0 && isIdentCont(chars[j]) {
+            let wEnd = j + 1
+            while j >= 0 && isIdentCont(chars[j]) { j -= 1 }
+            let word = String(chars[(j + 1)..<wEnd])
+            if word == "function" { return true }
+            while j >= 0 && chars[j].isWhitespace { j -= 1 }
+            if j >= 0 && chars[j] == "*" {
+                j -= 1
+                while j >= 0 && chars[j].isWhitespace { j -= 1 }
+            }
+            if j >= 0 && isIdentCont(chars[j]) {
+                let pEnd = j + 1
+                while j >= 0 && isIdentCont(chars[j]) { j -= 1 }
+                if String(chars[(j + 1)..<pEnd]) == "function" { return true }
+            }
+        }
+        return false
     }
 
     private static func stripTypeAssertionKeywords(_ source: String) -> String {
@@ -1063,40 +1798,111 @@ private enum LinePreservingTypeScriptStripper {
         return String(out)
     }
 
-    private static func skipTypeExpression(_ chars: [Character], from start: Int) -> Int? {
-        let n = chars.count
-        var i = start
+    /// Balanced TypeScript type expression scanner supporting modifiers (`readonly`, `keyof`, `typeof`, `infer`, `unique`),
+    /// object types (`{ ... }`), tuple/array types (`[ ... ]`), function/parenthesized types (`( ... ) => ...`),
+    /// generics (`<...>`), literal types, type predicates (`is`), array suffixes (`[]`), unions (`|`), and intersections (`&`).
+    private static func skipTypeExpression(
+        _ chars: [Character],
+        from start: Int,
+        stopBefore limit: Int? = nil
+    ) -> Int? {
+        let n = min(chars.count, limit ?? chars.count)
+        var i = skipWhitespace(chars, from: start, limit: n)
         guard i < n else { return nil }
+
+        // Support leading `|` or `&` in multiline union/intersection types
+        if chars[i] == "|" || chars[i] == "&" {
+            i = skipWhitespace(chars, from: i + 1, limit: n)
+        }
 
         var matchedAny = false
         while i < n {
+            // Consume prefix type operators: `readonly`, `keyof`, `typeof`, `infer`, `unique`, `asserts`
+            var consumedModifier = true
+            while consumedModifier && i < n {
+                consumedModifier = false
+                for modifier in ["readonly", "keyof", "typeof", "infer", "unique", "asserts"] {
+                    if matchesKeyword(chars, at: i, keyword: modifier) {
+                        let afterMod = i + modifier.count
+                        if afterMod < n && chars[afterMod].isWhitespace {
+                            i = skipWhitespace(chars, from: afterMod, limit: n)
+                            consumedModifier = true
+                            break
+                        }
+                    }
+                }
+            }
+            guard i < n else { break }
+
             let c = chars[i]
-            if c == "{" || c == "(" || c == "[" {
-                guard let end = skipBalancedPair(chars, from: i, open: c) else { break }
+            if c == "{" || c == "[" {
+                guard let end = skipBalancedPair(chars, from: i, open: c, limit: n) else { break }
                 i = end
+                matchedAny = true
+            } else if c == "(" {
+                guard let end = skipBalancedPair(chars, from: i, open: "(", limit: n) else { break }
+                i = end
+                matchedAny = true
+                let afterParen = skipWhitespace(chars, from: i, limit: n)
+                if afterParen + 1 < n && chars[afterParen] == "=" && chars[afterParen + 1] == ">" {
+                    let retStart = skipWhitespace(chars, from: afterParen + 2, limit: n)
+                    if let retEnd = skipTypeExpression(chars, from: retStart, stopBefore: n) {
+                        i = retEnd
+                        break
+                    }
+                }
+            } else if c == "\"" || c == "'" || c == "`" {
+                guard let end = skipLiteralOrComment(chars, at: i), end <= n else { break }
+                i = end
+                matchedAny = true
+            } else if c.isNumber || (c == "-" && i + 1 < n && chars[i + 1].isNumber) {
+                i += 1
+                while i < n && (chars[i].isNumber || chars[i] == "." || chars[i] == "_" || chars[i] == "n") {
+                    i += 1
+                }
                 matchedAny = true
             } else if isIdentStart(c) {
                 i += 1
                 while i < n && (isIdentCont(chars[i]) || chars[i] == ".") {
                     i += 1
                 }
-                if i < n && chars[i] == "<" {
-                    if let end = skipBalancedPair(chars, from: i, open: "<") {
+                let afterIdent = skipWhitespace(chars, from: i, limit: n)
+                if afterIdent < n && chars[afterIdent] == "<" {
+                    if let end = skipBalancedPair(chars, from: afterIdent, open: "<", limit: n) {
                         i = end
                     }
                 }
                 matchedAny = true
+
+                // Support type predicates `param is Type`
+                let maybeIs = skipWhitespace(chars, from: i, limit: n)
+                if maybeIs < n && matchesKeyword(chars, at: maybeIs, keyword: "is") {
+                    let afterIs = maybeIs + 2
+                    if afterIs < n && chars[afterIs].isWhitespace {
+                        let predStart = skipWhitespace(chars, from: afterIs, limit: n)
+                        if let predEnd = skipTypeExpression(chars, from: predStart, stopBefore: n) {
+                            i = predEnd
+                            break
+                        }
+                    }
+                }
             } else {
                 break
             }
 
-            while i + 1 < n && chars[i] == "[" && chars[i + 1] == "]" {
-                i += 2
+            // Consume array suffixes `[]` (and optional indexed access `['key']` / `[number]`)
+            while true {
+                let wsIdx = skipWhitespace(chars, from: i, limit: n)
+                if wsIdx + 1 < n && chars[wsIdx] == "[" && chars[wsIdx + 1] == "]" {
+                    i = wsIdx + 2
+                } else {
+                    break
+                }
             }
 
-            let next = skipWhitespace(chars, from: i)
+            let next = skipWhitespace(chars, from: i, limit: n)
             if next < n && (chars[next] == "|" || chars[next] == "&") {
-                i = skipWhitespace(chars, from: next + 1)
+                i = skipWhitespace(chars, from: next + 1, limit: n)
                 continue
             }
             break
@@ -1105,7 +1911,12 @@ private enum LinePreservingTypeScriptStripper {
         return matchedAny ? i : nil
     }
 
-    private static func skipBalancedPair(_ chars: [Character], from start: Int, open: Character) -> Int? {
+    private static func skipBalancedPair(
+        _ chars: [Character],
+        from start: Int,
+        open: Character,
+        limit: Int? = nil
+    ) -> Int? {
         let close: Character = switch open {
         case "{": "}"
         case "(": ")"
@@ -1114,12 +1925,12 @@ private enum LinePreservingTypeScriptStripper {
         default: "}"
         }
         var i = start
-        let n = chars.count
+        let n = min(chars.count, limit ?? chars.count)
         guard i < n, chars[i] == open else { return nil }
         var depth = 0
         while i < n {
             if let skipped = skipLiteralOrComment(chars, at: i) {
-                i = skipped
+                i = min(n, skipped)
                 continue
             }
             if chars[i] == open {
@@ -1135,71 +1946,10 @@ private enum LinePreservingTypeScriptStripper {
         return nil
     }
 
-    private static func replaceOutsideLiterals(
-        in source: String,
-        pattern: String,
-        transform: (NSTextCheckingResult, NSString) -> String
-    ) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return source }
-        let literalRanges = computeLiteralAndCommentRanges(source)
-        let ns = source as NSString
-        let matches = regex.matches(in: source, range: NSRange(location: 0, length: ns.length))
-        if matches.isEmpty { return source }
-
-        let mutable = NSMutableString(string: source)
-        for match in matches.reversed() {
-            let overlapsLiteral = literalRanges.contains { NSIntersectionRange($0, match.range).length > 0 }
-            if overlapsLiteral { continue }
-            let replacement = transform(match, ns)
-            mutable.replaceCharacters(in: match.range, with: replacement)
-        }
-        return mutable as String
-    }
-
-    private static func computeLiteralAndCommentRanges(_ source: String) -> [NSRange] {
-        let utf16 = Array(source.utf16)
-        let n = utf16.count
-        var ranges: [NSRange] = []
-        var i = 0
-
-        while i < n {
-            let ch = utf16[i]
-            if ch == 0x22 || ch == 0x27 || ch == 0x60 {
-                let quote = ch
-                let start = i
-                i += 1
-                while i < n {
-                    if utf16[i] == 0x5C {
-                        i = min(n, i + 2)
-                        continue
-                    }
-                    if utf16[i] == quote {
-                        i += 1
-                        break
-                    }
-                    i += 1
-                }
-                ranges.append(NSRange(location: start, length: i - start))
-                continue
-            }
-            if ch == 0x2F && i + 1 < n && utf16[i + 1] == 0x2F {
-                let start = i
-                i += 2
-                while i < n && utf16[i] != 0x0A { i += 1 }
-                ranges.append(NSRange(location: start, length: i - start))
-                continue
-            }
-            if ch == 0x2F && i + 1 < n && utf16[i + 1] == 0x2A {
-                let start = i
-                i += 2
-                while i + 1 < n && !(utf16[i] == 0x2A && utf16[i + 1] == 0x2F) { i += 1 }
-                i = min(n, i + 2)
-                ranges.append(NSRange(location: start, length: i - start))
-                continue
-            }
-            i += 1
-        }
-        return ranges
+    private static func skipWhitespace(_ chars: [Character], from start: Int, limit: Int) -> Int {
+        var i = start
+        while i < limit && chars[i].isWhitespace { i += 1 }
+        return i
     }
 
     private static func skipLiteralOrComment(_ chars: [Character], at i: Int) -> Int? {
@@ -1362,10 +2112,6 @@ private enum LinePreservingTypeScriptStripper {
         for c in slice where c == "\n" {
             out.append("\n")
         }
-    }
-
-    private static func preserveNewlinesOnly(_ text: String) -> String {
-        String(text.filter { $0 == "\n" })
     }
 
     private static func isIdentStart(_ c: Character) -> Bool {

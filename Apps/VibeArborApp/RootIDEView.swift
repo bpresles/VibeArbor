@@ -66,7 +66,7 @@ struct RootIDEView: View {
     #else
     private static let sharedRTKFilter: any RTKOutputFiltering = FallbackRTKOutputFilter()
     #endif
-    private let diagnosticsService = TypeScriptDiagnosticsService()
+    private let diagnosticsService = TypeScriptDiagnosticsService(moduleCompiler: RustRuntimeFFIAdapter())
     private let workspaceExporter = WorkspaceExporter()
     private let fileProviderSyncNotifier = FileProviderSyncNotifier()
     private let telemetryStore: MetricKitTelemetryStore

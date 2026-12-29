@@ -25,7 +25,11 @@ public struct CodeEditorPaneView: View {
     @State private var bufferVersions: [UUID: Int] = [:]
     @State private var diagnostics: [EditorDiagnostic] = []
     @State private var completions: [EditorCompletionItem] = []
-    @State private var activePrefix: String = ""
+    @State private var completionReplaceLengthUTF16: Int = 0
+    @State private var selectedCompletionIndex: Int = 0
+    @State private var completionCaretRect: CGRect = .zero
+    @State private var editorCanvasSize: CGSize = .zero
+    @State private var currentCursorUTF16Offset: Int = 0
 
     @State private var showFileBrowser: Bool = false
     @State private var showDiagnosticsPanel: Bool = true
@@ -42,6 +46,8 @@ public struct CodeEditorPaneView: View {
     @State private var jumpRequest: EditorJumpRequest?
     @State private var completionInsertRequest: EditorCompletionInsertRequest?
     @State private var diagnosticsTask: Task<Void, Never>?
+    @State private var completionTask: Task<Void, Never>?
+    @State private var completionVersion: Int = 0
 
     public init(
         worktreePath: String,
@@ -124,11 +130,6 @@ public struct CodeEditorPaneView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            if !isReadOnly && !completions.isEmpty && activeTab != nil {
-                Divider()
-                completionStrip
-            }
-
             if showDiagnosticsPanel && !diagnostics.isEmpty {
                 Divider()
                 diagnosticsPanel
@@ -144,10 +145,17 @@ public struct CodeEditorPaneView: View {
         .onChange(of: worktreePath) { _, _ in
             selectedDirectoryPath = nil
             expandedDirectoryPaths.removeAll()
+            dismissCompletions()
             refreshWorkspaceFiles()
+        }
+        .onChange(of: isReadOnly) { _, newValue in
+            if newValue {
+                dismissCompletions()
+            }
         }
         .onDisappear {
             diagnosticsTask?.cancel()
+            completionTask?.cancel()
         }
         .sheet(isPresented: $showGlobalSearchSheet) {
             globalSearchSheet
@@ -330,6 +338,7 @@ public struct CodeEditorPaneView: View {
     @ViewBuilder
     private var editorBody: some View {
         if let tab = activeTab {
+            let isPopupVisible = !isReadOnly && !completions.isEmpty
             NativeCodeTextViewRepresentable(
                 text: activeContentBinding,
                 activeTabID: tab.id,
@@ -337,24 +346,41 @@ public struct CodeEditorPaneView: View {
                 isReadOnly: isReadOnly,
                 fontSize: fontSize,
                 colorScheme: colorScheme,
+                isCompletionPopupVisible: isPopupVisible,
                 jumpRequest: $jumpRequest,
                 completionInsertRequest: $completionInsertRequest,
-                onCursorContextChanged: { line, prefix in
+                onCursorContextChanged: { line, cursorUTF16Offset, caretRect, isTypingEdit in
                     updateCursorLine(tab.id, line: line)
-                    activePrefix = prefix
-                    if isReadOnly || prefix.isEmpty {
-                        completions = []
+                    currentCursorUTF16Offset = cursorUTF16Offset
+                    completionCaretRect = caretRect
+                    if isReadOnly || !isTypingEdit {
+                        dismissCompletions()
                     } else {
-                        let content = buffers[tab.id] ?? ""
-                        completions = diagnosticsService.completions(
-                            for: prefix,
-                            in: content,
-                            filePath: tab.filePath
+                        refreshCompletions(
+                            for: tab,
+                            cursorUTF16Offset: cursorUTF16Offset,
+                            explicitTrigger: false
                         )
                     }
+                },
+                onCompletionKeyAction: { action in
+                    handleCompletionKeyAction(action, for: tab)
+                },
+                onEditorBlur: {
+                    dismissCompletions()
                 }
             )
             .id(tab.id)
+            .onGeometryChange(for: CGSize.self) { proxy in
+                proxy.size
+            } action: { newSize in
+                editorCanvasSize = newSize
+            }
+            .overlay(alignment: .topLeading) {
+                if isPopupVisible {
+                    floatingCompletionPopover
+                }
+            }
         } else {
             VStack(spacing: 10) {
                 Image(systemName: "doc.text.magnifyingglass")
@@ -373,40 +399,198 @@ public struct CodeEditorPaneView: View {
         }
     }
 
-    // MARK: - Completions & Diagnostics
+    // MARK: - Floating Caret-Anchored Completions & Diagnostics
 
-    private var completionStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(completions.prefix(16)) { item in
-                    Button {
-                        completionInsertRequest = EditorCompletionInsertRequest(
-                            prefixLength: activePrefix.utf16.count,
-                            insertText: item.insertText
-                        )
-                        completions = []
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(item.kind == "keyword" ? "K" : "S")
-                                .font(.caption2.weight(.bold).monospaced())
-                                .foregroundStyle(item.kind == "keyword" ? .pink : .teal)
-                            Text(item.label)
-                                .font(.caption.monospaced())
+    private var floatingCompletionPopover: some View {
+        let maxWidth: CGFloat = 320
+        let minWidth: CGFloat = 210
+        let availableWidth = max(minWidth, editorCanvasSize.width - 16)
+        let popoverWidth = min(maxWidth, availableWidth)
+        let rowHeight: CGFloat = 30
+        let popoverHeight = min(220, CGFloat(completions.count) * rowHeight + 12)
+
+        let caretX = completionCaretRect.isEmpty ? 54 : completionCaretRect.minX
+        let caretTop = completionCaretRect.isEmpty ? 16 : completionCaretRect.minY
+        let caretBottom = completionCaretRect.isEmpty ? 36 : completionCaretRect.maxY
+
+        let originX = min(
+            max(8, caretX),
+            max(8, editorCanvasSize.width - popoverWidth - 8)
+        )
+        let spaceBelow = editorCanvasSize.height - caretBottom - 8
+        let spaceAbove = caretTop - 8
+        let originY: CGFloat = if spaceBelow >= popoverHeight || spaceBelow >= spaceAbove {
+            min(max(8, caretBottom + 4), max(8, editorCanvasSize.height - popoverHeight - 8))
+        } else {
+            max(8, caretTop - popoverHeight - 4)
+        }
+
+        return ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: true) {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(completions.enumerated()), id: \.element.id) { index, item in
+                        let isSelected = index == selectedCompletionIndex
+                        let badge = completionBadge(forKind: item.kind)
+                        Button {
+                            acceptCompletion(item)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(badge.letter)
+                                    .font(.caption2.weight(.bold).monospaced())
+                                    .foregroundStyle(badge.color)
+                                    .frame(width: 18, height: 18)
+                                    .background(badge.color.opacity(0.14), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+
+                                Text(item.label)
+                                    .font(.caption.monospaced().weight(isSelected ? .semibold : .regular))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+
+                                Spacer(minLength: 8)
+
+                                if !item.detail.isEmpty {
+                                    Text(item.detail)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .frame(height: rowHeight - 2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
+                            )
+                            .contentShape(Rectangle())
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6)
-                                .fill(Color(.tertiarySystemBackground))
-                        )
+                        .buttonStyle(.plain)
+                        .id(item.id)
                     }
-                    .buttonStyle(.plain)
+                }
+                .padding(6)
+            }
+            .onChange(of: selectedCompletionIndex) { _, newIndex in
+                guard completions.indices.contains(newIndex) else { return }
+                withAnimation(.easeOut(duration: 0.08)) {
+                    proxy.scrollTo(completions[newIndex].id, anchor: .center)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
         }
-        .background(Color(.secondarySystemBackground))
+        .frame(width: popoverWidth, height: popoverHeight)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color(.separator).opacity(0.65), lineWidth: 0.75)
+        )
+        .shadow(color: Color.black.opacity(0.18), radius: 12, x: 0, y: 6)
+        .offset(x: originX, y: originY)
+    }
+
+    private func completionBadge(forKind kind: String) -> (letter: String, color: Color) {
+        switch kind.lowercased() {
+        case "keyword":
+            ("K", .pink)
+        case "function", "method":
+            ("F", .purple)
+        case "property", "attribute":
+            ("P", .orange)
+        case "snippet":
+            ("S", .blue)
+        case "type", "interface", "class":
+            ("T", .teal)
+        case "import":
+            ("I", .indigo)
+        default:
+            ("V", .green)
+        }
+    }
+
+    private func refreshCompletions(
+        for tab: EditorTabModel,
+        cursorUTF16Offset: Int,
+        explicitTrigger: Bool
+    ) {
+        guard !isReadOnly else {
+            dismissCompletions()
+            return
+        }
+        completionTask?.cancel()
+        completionVersion &+= 1
+        let requestVersion = completionVersion
+        let targetTabID = tab.id
+        let filePath = tab.filePath
+        let content = buffers[tab.id] ?? ""
+        let workspaceRoot = worktreePath
+        let service = diagnosticsService
+
+        completionTask = Task {
+            let work = Task.detached(priority: .userInitiated) {
+                service.completionResult(
+                    in: content,
+                    cursorUTF16Offset: cursorUTF16Offset,
+                    filePath: filePath,
+                    workspaceRoot: workspaceRoot,
+                    explicitTrigger: explicitTrigger
+                )
+            }
+            let result = await withTaskCancellationHandler {
+                await work.value
+            } onCancel: {
+                work.cancel()
+            }
+
+            guard !Task.isCancelled,
+                  !isReadOnly,
+                  activeTab?.id == targetTabID,
+                  completionVersion == requestVersion,
+                  currentCursorUTF16Offset == cursorUTF16Offset
+            else {
+                return
+            }
+            completionReplaceLengthUTF16 = result.replaceLengthUTF16
+            completions = result.items
+            selectedCompletionIndex = 0
+        }
+    }
+
+    private func handleCompletionKeyAction(_ action: CompletionKeyAction, for tab: EditorTabModel) {
+        switch action {
+        case .triggerExplicit:
+            refreshCompletions(
+                for: tab,
+                cursorUTF16Offset: currentCursorUTF16Offset,
+                explicitTrigger: true
+            )
+        case .moveDown:
+            guard !completions.isEmpty else { return }
+            selectedCompletionIndex = (selectedCompletionIndex + 1) % completions.count
+        case .moveUp:
+            guard !completions.isEmpty else { return }
+            selectedCompletionIndex = (selectedCompletionIndex - 1 + completions.count) % completions.count
+        case .accept:
+            guard completions.indices.contains(selectedCompletionIndex) else { return }
+            acceptCompletion(completions[selectedCompletionIndex])
+        case .dismiss:
+            dismissCompletions()
+        }
+    }
+
+    private func acceptCompletion(_ item: EditorCompletionItem) {
+        completionInsertRequest = EditorCompletionInsertRequest(
+            prefixLength: completionReplaceLengthUTF16,
+            insertText: item.insertText
+        )
+        dismissCompletions()
+    }
+
+    private func dismissCompletions() {
+        completionTask?.cancel()
+        completionTask = nil
+        completionVersion &+= 1
+        completions = []
+        completionReplaceLengthUTF16 = 0
+        selectedCompletionIndex = 0
     }
 
     private var diagnosticsPanel: some View {
@@ -788,7 +972,7 @@ public struct CodeEditorPaneView: View {
         bufferVersions[newTab.id] = 0
         activeTabID = newTab.id
         errorMessage = nil
-        completions = []
+        dismissCompletions()
         runDiagnosticsNow(filePath: safePath, content: content)
         if let jumpToLine {
             jumpRequest = EditorJumpRequest(line: jumpToLine, column: 1)
@@ -797,7 +981,7 @@ public struct CodeEditorPaneView: View {
 
     private func selectTab(_ tab: EditorTabModel) {
         activeTabID = tab.id
-        completions = []
+        dismissCompletions()
         let content = buffers[tab.id] ?? ""
         runDiagnosticsNow(filePath: tab.filePath, content: content)
     }
@@ -808,12 +992,12 @@ public struct CodeEditorPaneView: View {
         bufferVersions.removeValue(forKey: tabID)
         if activeTabID == tabID {
             activeTabID = tabs.first?.id
+            dismissCompletions()
             if let next = activeTab {
                 runDiagnosticsNow(filePath: next.filePath, content: buffers[next.id] ?? "")
             } else {
                 diagnosticsTask?.cancel()
                 diagnostics = []
-                completions = []
             }
         }
     }
@@ -928,6 +1112,14 @@ public struct CodeEditorPaneView: View {
 
 // MARK: - Helpers & Requests
 
+private enum CompletionKeyAction {
+    case moveDown
+    case moveUp
+    case accept
+    case dismiss
+    case triggerExplicit
+}
+
 private struct EditorJumpRequest: Equatable {
     let id = UUID()
     let line: Int
@@ -967,9 +1159,12 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
     let isReadOnly: Bool
     let fontSize: CGFloat
     let colorScheme: ColorScheme
+    let isCompletionPopupVisible: Bool
     @Binding var jumpRequest: EditorJumpRequest?
     @Binding var completionInsertRequest: EditorCompletionInsertRequest?
-    let onCursorContextChanged: @MainActor (Int, String) -> Void
+    let onCursorContextChanged: @MainActor (Int, Int, CGRect, Bool) -> Void
+    let onCompletionKeyAction: @MainActor (CompletionKeyAction) -> Void
+    let onEditorBlur: @MainActor () -> Void
 
     init(
         text: Binding<String>,
@@ -978,9 +1173,12 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         isReadOnly: Bool,
         fontSize: CGFloat = 13.5,
         colorScheme: ColorScheme = .light,
+        isCompletionPopupVisible: Bool = false,
         jumpRequest: Binding<EditorJumpRequest?>,
         completionInsertRequest: Binding<EditorCompletionInsertRequest?>,
-        onCursorContextChanged: @escaping @MainActor (Int, String) -> Void
+        onCursorContextChanged: @escaping @MainActor (Int, Int, CGRect, Bool) -> Void,
+        onCompletionKeyAction: @escaping @MainActor (CompletionKeyAction) -> Void,
+        onEditorBlur: @escaping @MainActor () -> Void
     ) {
         self._text = text
         self.activeTabID = activeTabID
@@ -988,9 +1186,12 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         self.isReadOnly = isReadOnly
         self.fontSize = fontSize
         self.colorScheme = colorScheme
+        self.isCompletionPopupVisible = isCompletionPopupVisible
         self._jumpRequest = jumpRequest
         self._completionInsertRequest = completionInsertRequest
         self.onCursorContextChanged = onCursorContextChanged
+        self.onCompletionKeyAction = onCompletionKeyAction
+        self.onEditorBlur = onEditorBlur
     }
 
     func makeCoordinator() -> Coordinator {
@@ -1010,6 +1211,10 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         let textView = container.textView
         textView.isEditable = !isReadOnly
         textView.isSelectable = true
+        textView.isCompletionPopupVisible = isCompletionPopupVisible
+        textView.onCompletionKeyAction = { [weak coordinator = context.coordinator] action in
+            coordinator?.parent.onCompletionKeyAction(action)
+        }
         container.updateEditorFont(size: fontSize)
         container.applyTheme(colorScheme: colorScheme)
         context.coordinator.isSyncingFromSwiftUI = true
@@ -1037,6 +1242,10 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         let textView = container.textView
         if textView.isEditable == isReadOnly {
             textView.isEditable = !isReadOnly
+        }
+        textView.isCompletionPopupVisible = isCompletionPopupVisible
+        textView.onCompletionKeyAction = { [weak coordinator = context.coordinator] action in
+            coordinator?.parent.onCompletionKeyAction(action)
         }
 
         let fontChanged = abs(context.coordinator.lastFontSize - fontSize) > 0.01
@@ -1113,6 +1322,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         var lastFontSize: CGFloat = 13.5
         var lastHandledJumpID: UUID?
         var lastHandledInsertID: UUID?
+        var suppressNextSelectionDismissalAtOffset: Int?
 
         init(parent: NativeCodeTextViewRepresentable) {
             self.parent = parent
@@ -1136,17 +1346,31 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
                 container.recalculateScrollContentSize()
             }
             isApplyingInternalEdit = false
-            emitCursorContext(for: textView)
+            suppressNextSelectionDismissalAtOffset = textView.selectedRange.location
+            emitCursorContext(for: textView, isTypingEdit: true)
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) {
             guard !isSyncingFromSwiftUI, !isApplyingInternalEdit else { return }
-            emitCursorContext(for: textView)
+            if let expectedOffset = suppressNextSelectionDismissalAtOffset {
+                suppressNextSelectionDismissalAtOffset = nil
+                if textView.selectedRange.location == expectedOffset {
+                    return
+                }
+            }
+            emitCursorContext(for: textView, isTypingEdit: false)
+        }
+
+        func textViewDidEndEditing(_ textView: UITextView) {
+            parent.onEditorBlur()
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             guard let container = scrollView.superview as? CodeEditorContainerView else { return }
             container.gutterView.setNeedsDisplay()
+            if scrollView.isDragging && parent.isCompletionPopupVisible {
+                parent.onEditorBlur()
+            }
             guard lastUTF8ByteCount > SyntaxHighlighter.maxFullHighlightByteCount else { return }
             if let visibleRange = visibleCharacterRange(in: container.textView),
                visibleRange.length > 0,
@@ -1252,26 +1476,23 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
             container.gutterView.invalidateLineCache()
             container.gutterView.setNeedsDisplay()
             container.recalculateScrollContentSize()
-            emitCursorContext(for: textView)
+            emitCursorContext(for: textView, isTypingEdit: false)
         }
 
-        private func emitCursorContext(for textView: UITextView) {
+        private func emitCursorContext(for textView: UITextView, isTypingEdit: Bool) {
             let nsText = (textView.text ?? "") as NSString
             let caret = min(textView.selectedRange.location, nsText.length)
             let prefixSubstring = nsText.substring(to: caret)
             let line = prefixSubstring.reduce(into: 1) { count, char in
                 if char == "\n" { count += 1 }
             }
-
-            var wordPrefix = ""
-            for scalar in prefixSubstring.unicodeScalars.reversed() {
-                if CharacterSet.alphanumerics.contains(scalar) || scalar == "_" || scalar == "$" {
-                    wordPrefix.unicodeScalars.insert(scalar, at: wordPrefix.unicodeScalars.startIndex)
-                } else {
-                    break
-                }
+            let caretRect: CGRect
+            if let container = textView.superview as? CodeEditorContainerView {
+                caretRect = container.caretRectInContainer()
+            } else {
+                caretRect = .zero
             }
-            parent.onCursorContextChanged(line, wordPrefix)
+            parent.onCursorContextChanged(line, caret, caretRect, isTypingEdit)
         }
 
         private func visibleCharacterRange(in textView: UITextView) -> NSRange? {
@@ -1289,17 +1510,96 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
     }
 }
 
+private final class CodeEditorTextView: UITextView {
+    var isCompletionPopupVisible: Bool = false
+    var onCompletionKeyAction: ((CompletionKeyAction) -> Void)?
+
+    override var keyCommands: [UIKeyCommand]? {
+        var commands: [UIKeyCommand] = super.keyCommands ?? []
+        if isEditable {
+            let triggerCommand = UIKeyCommand(
+                input: " ",
+                modifierFlags: .control,
+                action: #selector(handleCompletionTrigger)
+            )
+            triggerCommand.wantsPriorityOverSystemBehavior = true
+            commands.append(triggerCommand)
+        }
+        if isEditable && isCompletionPopupVisible {
+            let down = UIKeyCommand(
+                input: UIKeyCommand.inputDownArrow,
+                modifierFlags: [],
+                action: #selector(handleCompletionDown)
+            )
+            down.wantsPriorityOverSystemBehavior = true
+
+            let up = UIKeyCommand(
+                input: UIKeyCommand.inputUpArrow,
+                modifierFlags: [],
+                action: #selector(handleCompletionUp)
+            )
+            up.wantsPriorityOverSystemBehavior = true
+
+            let tab = UIKeyCommand(
+                input: "\t",
+                modifierFlags: [],
+                action: #selector(handleCompletionAccept)
+            )
+            tab.wantsPriorityOverSystemBehavior = true
+
+            let ret = UIKeyCommand(
+                input: "\r",
+                modifierFlags: [],
+                action: #selector(handleCompletionAccept)
+            )
+            ret.wantsPriorityOverSystemBehavior = true
+
+            let esc = UIKeyCommand(
+                input: UIKeyCommand.inputEscape,
+                modifierFlags: [],
+                action: #selector(handleCompletionDismiss)
+            )
+            esc.wantsPriorityOverSystemBehavior = true
+
+            commands.append(contentsOf: [down, up, tab, ret, esc])
+        }
+        return commands
+    }
+
+    @objc private func handleCompletionTrigger() {
+        onCompletionKeyAction?(.triggerExplicit)
+    }
+
+    @objc private func handleCompletionDown() {
+        onCompletionKeyAction?(.moveDown)
+    }
+
+    @objc private func handleCompletionUp() {
+        onCompletionKeyAction?(.moveUp)
+    }
+
+    @objc private func handleCompletionAccept() {
+        isCompletionPopupVisible = false
+        onCompletionKeyAction?(.accept)
+    }
+
+    @objc private func handleCompletionDismiss() {
+        isCompletionPopupVisible = false
+        onCompletionKeyAction?(.dismiss)
+    }
+}
+
 private final class CodeEditorContainerView: UIView {
     static let gutterFont = UIFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
     private static let gutterWidth: CGFloat = 46
 
     var editorFont: UIFont = UIFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
     let gutterView: LineNumberGutterView
-    let textView: UITextView
+    let textView: CodeEditorTextView
     private var lastLayoutSize: CGSize = .zero
 
     override init(frame: CGRect) {
-        self.textView = UITextView(usingTextLayoutManager: false)
+        self.textView = CodeEditorTextView(usingTextLayoutManager: false)
         self.gutterView = LineNumberGutterView(textView: textView)
         super.init(frame: frame)
 
@@ -1415,6 +1715,17 @@ private final class CodeEditorContainerView: UIView {
             .foregroundColor: editorFG,
         ]
         gutterView.applyTheme(isDark: isDark)
+    }
+
+    func caretRectInContainer() -> CGRect {
+        guard let end = textView.selectedTextRange?.end else {
+            return CGRect(x: gutterView.frame.maxX + 8, y: 12, width: 2, height: editorFont.lineHeight)
+        }
+        let raw = textView.caretRect(for: end)
+        guard !raw.isNull && !raw.isInfinite else {
+            return CGRect(x: gutterView.frame.maxX + 8, y: 12, width: 2, height: editorFont.lineHeight)
+        }
+        return textView.convert(raw, to: self)
     }
 }
 
