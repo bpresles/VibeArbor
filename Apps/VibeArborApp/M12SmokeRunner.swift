@@ -128,11 +128,11 @@ enum M12SmokeRunner {
             throw SmokeError.failed("Check 1 failed: expected acpOrchestrator.mode == .terminalTUI, got \(context.acpOrchestrator.mode.rawValue)")
         }
 
-        guard SplitPaneTreeEngine.mainAreaPaneKinds == [.chatACP, .terminal, .browser, .editor, .changes, .pages] else {
+        guard SplitPaneTreeEngine.mainAreaPaneKinds == [.chatACP, .terminal, .browser, .editor, .changes] else {
             throw SmokeError.failed("Check 1 failed: unexpected mainAreaPaneKinds \(SplitPaneTreeEngine.mainAreaPaneKinds)")
         }
 
-        guard SplitPaneTreeEngine.rightSidebarPaneKinds == [.editor, .changes, .browser, .pages, .terminal] else {
+        guard SplitPaneTreeEngine.rightSidebarPaneKinds == [.editor, .changes, .browser, .terminal] else {
             throw SmokeError.failed("Check 1 failed: unexpected rightSidebarPaneKinds \(SplitPaneTreeEngine.rightSidebarPaneKinds)")
         }
 
@@ -273,11 +273,6 @@ enum M12SmokeRunner {
             throw SmokeError.failed("Check 3 failed: opening .changes in right sidebar did not mount a .changes pane")
         }
 
-        context.openRightSidebarPane(.pages)
-        guard let pages1ID = activeSidebarPaneID(matching: .pages) else {
-            throw SmokeError.failed("Check 3 failed: opening .pages in right sidebar did not mount a .pages pane")
-        }
-
         context.openRightSidebarPane(.terminal)
         guard activeSidebarPaneID(matching: .terminal) != nil else {
             throw SmokeError.failed("Check 3 failed: opening .terminal in right sidebar did not mount a .terminal pane")
@@ -290,44 +285,41 @@ enum M12SmokeRunner {
 
         var state = context.getWorkspaceLayout()
         guard state.sidebar.open,
-              state.sidebar.tabs.count == 5,
+              state.sidebar.tabs.count == 4,
               state.tabs == originalMainTabs,
               state.activeTabID == originalActiveTabID
         else {
-            throw SmokeError.failed("Check 3 failed: opening 5 right sidebar panes altered main tab or produced wrong sidebar count (\(state.sidebar.tabs.count))")
+            throw SmokeError.failed("Check 3 failed: opening 4 right sidebar panes altered main tab or produced wrong sidebar count (\(state.sidebar.tabs.count))")
         }
 
-        // Reusing Editor / Changes / Pages should NOT create duplicate tabs
+        // Reusing Editor / Changes should NOT create duplicate tabs
         context.openRightSidebarPane(.editor)
         let editor2ID = activeSidebarPaneID(matching: .editor)
         context.openRightSidebarPane(.changes)
         let changes2ID = activeSidebarPaneID(matching: .changes)
-        context.openRightSidebarPane(.pages)
-        let pages2ID = activeSidebarPaneID(matching: .pages)
 
         state = context.getWorkspaceLayout()
         guard editor2ID == editor1ID,
               changes2ID == changes1ID,
-              pages2ID == pages1ID,
-              state.sidebar.tabs.count == 5
+              state.sidebar.tabs.count == 4
         else {
-            throw SmokeError.failed("Check 3 failed: Editor/Changes/Pages did not reuse existing sidebar tab")
+            throw SmokeError.failed("Check 3 failed: Editor/Changes did not reuse existing sidebar tab")
         }
 
-        // Opening Browser again MUST create a 6th distinct tab
+        // Opening Browser again MUST create a 5th distinct tab
         context.openRightSidebarPane(.browser)
         let browser2ID = activeSidebarPaneID(matching: .browser)
         state = context.getWorkspaceLayout()
 
         guard let browser2ID,
               browser2ID != browser1ID,
-              state.sidebar.tabs.count == 6,
+              state.sidebar.tabs.count == 5,
               state.tabs == originalMainTabs
         else {
-            throw SmokeError.failed("Check 3 failed: second Browser open did not create a 6th distinct sidebar tab (tabs=\(state.sidebar.tabs.count))")
+            throw SmokeError.failed("Check 3 failed: second Browser open did not create a 5th distinct sidebar tab (tabs=\(state.sidebar.tabs.count))")
         }
 
-        logger.notice("Check 3/6 OK: Live Right Sidebar placement, tab reuse (Editor/Changes/Pages), and new Browser tab verified")
+        logger.notice("Check 3/6 OK: Live Right Sidebar placement, tab reuse (Editor/Changes), and new Browser tab verified")
     }
 
     // MARK: - Check 4: WorkspacesSidebarView Filtering & Sorting
@@ -420,12 +412,14 @@ enum M12SmokeRunner {
             "section.editor",
             "section.changes",
             "section.browser",
-            "section.pages",
             "section.orchestration",
         ]
         let presentIDs = Set(items.map(\.id))
         for requiredID in requiredIDs where !presentIDs.contains(requiredID) {
             throw SmokeError.failed("Check 5 failed: missing CommandPaletteItem '\(requiredID)'")
+        }
+        guard !presentIDs.contains("section.pages") else {
+            throw SmokeError.failed("Check 5 failed: 'section.pages' should be removed from Command Palette")
         }
 
         logger.notice("Check 5/6 OK: Command Palette items clean (0 legacy Chat ACP strings, Right Sidebar + Orchestration + Oh My Pi present)")

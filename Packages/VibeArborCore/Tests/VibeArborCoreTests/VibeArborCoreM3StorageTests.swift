@@ -148,26 +148,11 @@ struct VibeArborCoreM3StorageTests {
         #expect(try await db.listTasks(projectID: project.id) == [task])
         #expect(try await db.listAllTasks() == [task])
 
-        // 7. Local Pages
-        let page = LocalPageRecord(
-            slug: "preview-m3",
-            workspaceID: childWorkspace.id,
-            title: "Preview Page",
-            directoryPath: "\(childWorkspace.worktreePath)/dist",
-            entryFile: "index.html",
-            createdAt: now
-        )
-        try await db.upsertLocalPage(page)
-        #expect(try await db.fetchLocalPage(slug: "preview-m3") == page)
-        #expect(try await db.listLocalPages(workspaceID: childWorkspace.id) == [page])
-        #expect(try await db.listLocalPages() == [page])
-
-        // Deleting childWorkspace cascades agent_sessions, terminals, local_pages and nulls scene_layouts/tasks workspaceID
+        // Deleting childWorkspace cascades agent_sessions, terminals and nulls scene_layouts/tasks workspaceID
         try await db.deleteWorkspace(id: childWorkspace.id)
         #expect(try await db.fetchWorkspace(id: childWorkspace.id) == nil)
         #expect(try await db.fetchAgentSession(id: session.id) == nil)
         #expect(try await db.fetchTerminal(id: terminal.id) == nil)
-        #expect(try await db.fetchLocalPage(slug: "preview-m3") == nil)
         #expect(try await db.fetchSceneLayout(sceneID: "scene-main-1")?.activeWorkspaceID == nil)
         #expect(try await db.fetchTask(id: task.id)?.workspaceID == nil)
 
@@ -185,49 +170,6 @@ struct VibeArborCoreM3StorageTests {
         #expect(try await db.fetchProject(id: project.id) == nil)
         #expect(try await db.fetchWorkspace(id: parentWorkspace.id) == nil)
         #expect(try await db.fetchTask(id: cascadeTask.id) == nil)
-
-        await db.close()
-    }
-
-    @Test("VibeArborDatabase.upsertLocalPage updates existing slug when called with a new UUID")
-    func upsertLocalPageReusesSlugOnConflict() async throws {
-        let tempRoot = try makeTempDirectory(prefix: "vibearbor-db-slug-test")
-        defer { try? FileManager.default.removeItem(at: tempRoot) }
-
-        let container = AppGroupContainer(rootURL: tempRoot, isUsingFallback: true)
-        let db = try VibeArborDatabase(appGroupContainer: container)
-        let now = Date(timeIntervalSince1970: 1_760_000_000)
-
-        let originalID = UUID()
-        let firstPage = LocalPageRecord(
-            id: originalID,
-            slug: "shared-preview",
-            workspaceID: nil,
-            title: "First Title",
-            directoryPath: "\(tempRoot.path)/pages/v1",
-            entryFile: "index.html",
-            createdAt: now
-        )
-        try await db.upsertLocalPage(firstPage)
-
-        let republishedPage = LocalPageRecord(
-            id: UUID(),
-            slug: "shared-preview",
-            workspaceID: nil,
-            title: "Updated Title",
-            directoryPath: "\(tempRoot.path)/pages/v2",
-            entryFile: "app.html",
-            createdAt: now.addingTimeInterval(60)
-        )
-        try await db.upsertLocalPage(republishedPage)
-
-        let fetched = try #require(try await db.fetchLocalPage(slug: "shared-preview"))
-        #expect(fetched.id == originalID)
-        #expect(fetched.title == "Updated Title")
-        #expect(fetched.directoryPath == "\(tempRoot.path)/pages/v2")
-        #expect(fetched.entryFile == "app.html")
-        #expect(fetched.createdAt == now.addingTimeInterval(60))
-        #expect(try await db.listLocalPages().count == 1)
 
         await db.close()
     }

@@ -383,12 +383,12 @@ struct VibeArborContractsTests {
         #expect(SplitInsertionDirection.right.rawValue == "right")
         #expect(SplitInsertionDirection.up.rawValue == "up")
         #expect(SplitInsertionDirection.down.rawValue == "down")
-        #expect(PaneKind.allCases == [.terminal, .chatACP, .editor, .changes, .browser, .pages])
+        #expect(PaneKind.allCases == [.terminal, .chatACP, .editor, .changes, .browser])
 
         let p1 = PaneDescriptor(id: pane1ID, kind: .terminal, title: "Shell", terminalID: terminalID)
         let p2 = PaneDescriptor(id: pane2ID, kind: .editor, title: "App.swift", filePath: "Apps/App.swift")
         let p3 = PaneDescriptor(id: pane3ID, kind: .browser, title: "Preview", urlString: "http://127.0.0.1:3000")
-        let p4 = PaneDescriptor(kind: .pages, title: "Report", pageSlug: "build-summary")
+        let p4 = PaneDescriptor(kind: .changes, title: "Changes")
 
         let nestedTree = SplitNode.split(
             direction: .row,
@@ -410,7 +410,7 @@ struct VibeArborContractsTests {
         )
         let sidebarTab = WorkspaceTabState(
             id: sidebarTabID,
-            title: "Pages",
+            title: "Changes",
             layout: .pane(paneID: p4.id),
             panes: [p4]
         )
@@ -622,17 +622,6 @@ struct VibeArborContractsTests {
             updatedAt: now
         )
         #expect(try JSONDecoder().decode(TaskRecord.self, from: JSONEncoder().encode(task)) == task)
-
-        let page = LocalPageRecord(
-            id: UUID(),
-            slug: "coverage-report",
-            workspaceID: workspaceID,
-            title: "Coverage Report",
-            directoryPath: "/pages/coverage-report",
-            entryFile: "index.html",
-            createdAt: now
-        )
-        #expect(try JSONDecoder().decode(LocalPageRecord.self, from: JSONEncoder().encode(page)) == page)
     }
 
     @Test("EditorContracts Codable round-trips")

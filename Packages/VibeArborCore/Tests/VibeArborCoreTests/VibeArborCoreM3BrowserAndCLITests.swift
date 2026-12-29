@@ -273,62 +273,6 @@ struct VibeArborCoreM3BrowserAndCLITests {
         #expect(bridge.listPanes(workspaceID: workspaceID).isEmpty)
     }
 
-    // MARK: - LocalPageStore
-
-    @Test("LocalPageStore publishes valid pages, rejects traversal slugs, and blocks escaping symlinks")
-    func localPageStoreSandboxing() throws {
-        let tempRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("vibearbor-pages-tests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempRoot) }
-
-        let pagesRoot = tempRoot.appendingPathComponent("pages", isDirectory: true)
-        let store = LocalPageStore(pagesRoot: pagesRoot)
-
-        let record = try store.publish(
-            slug: "build_report-1",
-            title: "Build Report",
-            htmlContent: "<h1>Report OK</h1>"
-        )
-        #expect(record.slug == "build_report-1")
-        #expect(store.listPages().map(\.slug) == ["build_report-1"])
-
-        let resolved = try store.resolveSafeEntryURL(for: "build_report-1")
-        #expect(resolved.entryURL.lastPathComponent == "index.html")
-        #expect(try String(contentsOf: resolved.entryURL, encoding: .utf8) == "<h1>Report OK</h1>")
-
-        for invalidSlug in ["../evil", "nested/path", "UpperCase", ".hidden", "", String(repeating: "a", count: 65)] {
-            #expect(throws: BrowserBridgeError.invalidPageSlug(invalidSlug)) {
-                _ = try store.publish(slug: invalidSlug, title: "Bad", htmlContent: "x")
-            }
-        }
-
-        // Symlink escape on index.html pointing outside page directory
-        let outsideSecret = tempRoot.appendingPathComponent("secret.txt", isDirectory: false)
-        try Data("TOP_SECRET".utf8).write(to: outsideSecret)
-
-        let escapeSlugDir = pagesRoot.appendingPathComponent("symlink-escape", isDirectory: true)
-        try FileManager.default.createDirectory(at: escapeSlugDir, withIntermediateDirectories: true)
-        let symlinkEntry = escapeSlugDir.appendingPathComponent("index.html", isDirectory: false)
-        try FileManager.default.createSymbolicLink(at: symlinkEntry, withDestinationURL: outsideSecret)
-
-        #expect(throws: BrowserBridgeError.pagePathEscape) {
-            _ = try store.resolveSafeEntryURL(for: "symlink-escape")
-        }
-
-        // Symlink escape on page directory itself
-        let outsideDir = tempRoot.appendingPathComponent("outside-dir", isDirectory: true)
-        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
-        try Data("<h1>Outside</h1>".utf8).write(to: outsideDir.appendingPathComponent("index.html"))
-        let symlinkDir = pagesRoot.appendingPathComponent("dir-escape", isDirectory: true)
-        try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: outsideDir)
-
-        #expect(throws: BrowserBridgeError.pagePathEscape) {
-            _ = try store.resolveSafeEntryURL(for: "dir-escape")
-        }
-        #expect(store.listPages().map(\.slug) == ["build_report-1"])
-    }
-
     // MARK: - LocalNetworkAddressResolver
 
     @Test("LocalNetworkAddressResolver builds loopback and LAN preview URLs")
@@ -351,7 +295,7 @@ struct VibeArborCoreM3BrowserAndCLITests {
 
     // MARK: - InternalCLIRouter M3 Verbs
 
-    @Test("InternalCLIRouter dispatches panes, browser, pages, and tasks verbs across aliases and rejects invalid subcommands")
+    @Test("InternalCLIRouter dispatches panes, browser, and tasks verbs across aliases and rejects invalid subcommands")
     func internalCLIRouterM3Verbs() async {
         let recorded = LockedCommands()
 
@@ -363,10 +307,6 @@ struct VibeArborCoreM3BrowserAndCLITests {
             browserHandler: { args, _ in
                 await recorded.append("browser:\(args.joined(separator: " "))")
                 return ShellExecutionResult(exitCode: 0, stdout: "browser ok\n", stderr: "", updatedCwd: "/tmp")
-            },
-            pagesHandler: { args, _ in
-                await recorded.append("pages:\(args.joined(separator: " "))")
-                return ShellExecutionResult(exitCode: 0, stdout: "pages ok\n", stderr: "", updatedCwd: "/tmp")
             },
             tasksHandler: { args, _ in
                 await recorded.append("tasks:\(args.joined(separator: " "))")
@@ -382,19 +322,14 @@ struct VibeArborCoreM3BrowserAndCLITests {
         #expect(r2.exitCode == 0)
         #expect(r2.stdout == "browser ok\n")
 
-        let r3 = await router.execute(argv: ["superset", "pages", "list"], cwd: "/tmp")
+        let r3 = await router.execute(argv: ["varbor", "tasks", "create", "Implement tests"], cwd: "/tmp")
         #expect(r3.exitCode == 0)
-        #expect(r3.stdout == "pages ok\n")
-
-        let r4 = await router.execute(argv: ["varbor", "tasks", "create", "Implement tests"], cwd: "/tmp")
-        #expect(r4.exitCode == 0)
-        #expect(r4.stdout == "tasks ok\n")
+        #expect(r3.stdout == "tasks ok\n")
 
         let calls = await recorded.snapshot()
         #expect(calls == [
             "panes:list",
             "browser:open http://localhost:3000",
-            "pages:list",
             "tasks:create Implement tests",
         ])
 
@@ -402,7 +337,7 @@ struct VibeArborCoreM3BrowserAndCLITests {
         let invalidInvocations: [[String]] = [
             ["varbor", "panes", "invalid-action"],
             ["paradev", "browser", "invalid-action"],
-            ["superset", "pages", "delete"],
+            ["superset", "pages", "list"],
             ["varbor", "tasks", "purge"],
             ["varbor", "unknown-domain"],
         ]

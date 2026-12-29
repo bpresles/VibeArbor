@@ -46,10 +46,10 @@ public struct SplitPaneTreeEngine: Sendable {
     /// Pane kinds allowed in the primary split area. Defaults to Oh My Pi on new worktrees while
     /// allowing users to split/open any workspace component, with the Right Sidebar serving as the
     /// 1-tap host for secondary panes.
-    public static let mainAreaPaneKinds: [PaneKind] = [.chatACP, .terminal, .browser, .editor, .changes, .pages]
+    public static let mainAreaPaneKinds: [PaneKind] = [.chatACP, .terminal, .browser, .editor, .changes]
 
     /// Pane kinds allowed in the right sidebar area.
-    public static let rightSidebarPaneKinds: [PaneKind] = [.editor, .changes, .browser, .pages, .terminal]
+    public static let rightSidebarPaneKinds: [PaneKind] = [.editor, .changes, .browser, .terminal]
 
     public init() {}
 
@@ -368,14 +368,13 @@ public struct SplitPaneTreeEngine: Sendable {
     }
 
     /// Opens or focuses a pane in the right sidebar.
-    /// Reuses an existing matching Changes/Editor/Pages tab; always creates a new tab for `.browser`.
+    /// Reuses an existing matching Changes/Editor tab; always creates a new tab for `.browser`.
     public static func openSidebarPane(
         in state: WorkspaceLayoutState,
         kind: PaneKind,
         title: String,
         filePath: String? = nil,
         urlString: String? = nil,
-        pageSlug: String? = nil,
         paneID: UUID = UUID(),
         allowLAN: Bool = false,
         background: Bool = false
@@ -383,7 +382,7 @@ public struct SplitPaneTreeEngine: Sendable {
         if kind != .browser {
             for tab in state.sidebar.tabs {
                 if let matched = tab.panes.first(where: {
-                    matchesSidebarPane($0, kind: kind, filePath: filePath, pageSlug: pageSlug)
+                    matchesSidebarPane($0, kind: kind, filePath: filePath)
                 }) {
                     let sidebar = SidebarLayoutState(
                         open: background ? state.sidebar.open : true,
@@ -408,7 +407,6 @@ public struct SplitPaneTreeEngine: Sendable {
             title: title,
             filePath: filePath,
             urlString: urlString,
-            pageSlug: pageSlug,
             allowLAN: allowLAN
         )
         let tab = WorkspaceTabState(
@@ -457,7 +455,6 @@ public struct SplitPaneTreeEngine: Sendable {
                     title: matchedPane.title,
                     filePath: matchedPane.filePath,
                     urlString: urlString,
-                    pageSlug: matchedPane.pageSlug,
                     allowLAN: matchedPane.allowLAN
                 )
                 let updatedTabs = state.sidebar.tabs.map { tab -> WorkspaceTabState in
@@ -975,8 +972,7 @@ public struct SplitPaneTreeEngine: Sendable {
     private static func matchesSidebarPane(
         _ pane: PaneDescriptor,
         kind: PaneKind,
-        filePath: String?,
-        pageSlug: String?
+        filePath: String?
     ) -> Bool {
         guard pane.kind == kind else { return false }
         switch kind {
@@ -985,11 +981,6 @@ public struct SplitPaneTreeEngine: Sendable {
         case .editor:
             if let filePath {
                 return pane.filePath == filePath
-            }
-            return true
-        case .pages:
-            if let pageSlug {
-                return pane.pageSlug == pageSlug
             }
             return true
         case .terminal, .chatACP:

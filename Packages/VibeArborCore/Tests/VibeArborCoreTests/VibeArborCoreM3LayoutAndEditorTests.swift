@@ -194,24 +194,6 @@ struct VibeArborCoreM3LayoutAndEditorTests {
         #expect(e2.paneID != e1.paneID)
         #expect(state.sidebar.tabs.count == 3)
 
-        // Pages reuses same pageSlug
-        let pg1 = SplitPaneTreeEngine.openSidebarPane(
-            in: state,
-            kind: .pages,
-            title: "Report",
-            pageSlug: "report"
-        )
-        state = pg1.state
-        let pg2 = SplitPaneTreeEngine.openSidebarPane(
-            in: state,
-            kind: .pages,
-            title: "Report",
-            pageSlug: "report"
-        )
-        state = pg2.state
-        #expect(pg1.paneID == pg2.paneID)
-        #expect(state.sidebar.tabs.count == 4)
-
         // Browser ALWAYS creates a new tab even with identical URL
         let b1 = SplitPaneTreeEngine.openSidebarPane(
             in: state,
@@ -228,7 +210,7 @@ struct VibeArborCoreM3LayoutAndEditorTests {
         )
         state = b2.state
         #expect(b1.paneID != b2.paneID)
-        #expect(state.sidebar.tabs.count == 6)
+        #expect(state.sidebar.tabs.count == 5)
 
         // Focus main pane activates main tab without hiding sidebar
         let focused = SplitPaneTreeEngine.focus(in: state, paneID: mainPane.id)

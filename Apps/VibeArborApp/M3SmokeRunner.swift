@@ -13,7 +13,6 @@ struct M3SmokeContext {
     let browserBridge: BrowserBridge
     let diagnosticsService: TypeScriptDiagnosticsService
     let workspaceExporter: WorkspaceExporter
-    let localPageStore: LocalPageStore
     let internalCLIRouter: InternalCLIRouter?
     let activeWorkspaceID: UUID
     let setSelectedSection: @MainActor (RootIDEView.SectionDestination) -> Void
@@ -59,10 +58,6 @@ enum M3SmokeRunner {
                 layout: layout
             )
             try await verifyBrowserBridgeAndLiveWebView(context: context)
-            try verifyLocalPageStoreContainment(
-                localPageStore: context.localPageStore,
-                workspaceID: context.activeWorkspaceID
-            )
             try verifyFileProviderPathFilter(layout: layout)
             try await verifyInternalCLIRouterM3Verbs(
                 router: context.internalCLIRouter,
@@ -150,19 +145,6 @@ enum M3SmokeRunner {
               fetchedTask.status == .inProgress
         else {
             throw SmokeError.failed("TaskRecord round-trip failed")
-        }
-
-        let page = LocalPageRecord(
-            slug: "m3-db-page",
-            workspaceID: workspace.id,
-            title: "DB Smoke Page",
-            directoryPath: layout.internalRoot.appendingPathComponent("pages/m3-db-page").path
-        )
-        try await db.upsertLocalPage(page)
-        guard let fetchedPage = try await db.fetchLocalPage(slug: page.slug),
-              fetchedPage.id == page.id
-        else {
-            throw SmokeError.failed("LocalPageRecord round-trip failed")
         }
 
         let scene = SceneLayoutRecord(
@@ -511,48 +493,10 @@ enum M3SmokeRunner {
             throw SmokeError.failed("BrowserBridge did not capture /health fetch network entry from WKWebView")
         }
 
-        logger.notice("Check 5/8 OK: BrowserBridge + live WKWebView (title='\(loadedTitle, privacy: .public)') verified")
+        logger.notice("Check 5/7 OK: BrowserBridge + live WKWebView (title='\(loadedTitle, privacy: .public)') verified")
     }
 
-    // MARK: - 6. LocalPageStore Containment
-
-    private static func verifyLocalPageStoreContainment(
-        localPageStore: LocalPageStore,
-        workspaceID: UUID
-    ) throws {
-        let html = """
-        <!doctype html>
-        <html>
-        <head><meta charset="utf-8"><title>M3 Smoke Page</title></head>
-        <body><h1>VibeArbor M3 Smoke Page</h1><p>Sandboxed local report.</p></body>
-        </html>
-        """
-        _ = try localPageStore.publish(
-            slug: "m3-smoke",
-            title: "M3 Smoke Report",
-            htmlContent: html,
-            workspaceID: workspaceID
-        )
-
-        let resolved = try localPageStore.resolveSafeEntryURL(for: "m3-smoke")
-        let expectedDirSegment = "/pages/m3-smoke"
-        guard resolved.directoryURL.path.hasSuffix(expectedDirSegment),
-              resolved.entryURL.path.hasPrefix(resolved.directoryURL.path + "/")
-        else {
-            throw SmokeError.failed("LocalPageStore resolved entry escaped pages/m3-smoke/: \(resolved.entryURL.path)")
-        }
-
-        do {
-            _ = try LocalPageStore.validateSlug("../escape")
-            throw SmokeError.failed("LocalPageStore.validateSlug failed to reject '../escape'")
-        } catch BrowserBridgeError.invalidPageSlug("../escape") {
-            // Expected
-        }
-
-        logger.notice("Check 6/8 OK: LocalPageStore containment verified")
-    }
-
-    // MARK: - 7. FileProviderPathFilter Checks
+    // MARK: - 6. FileProviderPathFilter Checks
 
     private static func verifyFileProviderPathFilter(layout: AppGroupContainer.LayoutURLs) throws {
         guard FileProviderPathFilter.isExcluded(relativePath: "repos/demo/node_modules/a.js") else {
@@ -568,10 +512,10 @@ enum M3SmokeRunner {
         guard resolvedEscape == nil else {
             throw SmokeError.failed("FileProviderPathFilter failed to reject ../db/vibearbor.sqlite")
         }
-        logger.notice("Check 7/8 OK: FileProviderPathFilter checks verified")
+        logger.notice("Check 6/7 OK: FileProviderPathFilter checks verified")
     }
 
-    // MARK: - 8. InternalCLIRouter M3 Verbs
+    // MARK: - 7. InternalCLIRouter M3 Verbs
 
     @MainActor
     private static func verifyInternalCLIRouterM3Verbs(
@@ -588,7 +532,6 @@ enum M3SmokeRunner {
             ["varbor", "panes", "list"],
             ["paradev", "browser", "list"],
             ["superset", "tasks", "list"],
-            ["varbor", "pages", "list"],
         ]
 
         for argv in commands {
@@ -605,7 +548,6 @@ enum M3SmokeRunner {
         defer { entitlementGate.setDebugOverrideStatus(.lifetimeUnlocked) }
 
         let blockedCommands: [[String]] = [
-            ["varbor", "pages", "publish", "smoke-blocked", "<p>blocked</p>"],
             ["superset", "tasks", "create", "smoke-blocked"],
             ["paradev", "browser", "open", "http://127.0.0.1:3000"],
         ]
@@ -618,7 +560,7 @@ enum M3SmokeRunner {
             }
         }
 
-        logger.notice("Check 8/8 OK: InternalCLIRouter M3 verbs + Read & Export Only CLI gating verified")
+        logger.notice("Check 7/7 OK: InternalCLIRouter M3 verbs + Read & Export Only CLI gating verified")
     }
 }
 

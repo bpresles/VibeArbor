@@ -482,74 +482,6 @@ public actor VibeArborDatabase {
         }
     }
 
-    // MARK: - Local Pages
-
-    public func upsertLocalPage(_ page: LocalPageRecord) throws {
-        let sql = """
-            INSERT INTO local_pages (
-                id, slug, workspace_id, title, directory_path, entry_file, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(slug) DO UPDATE SET
-                workspace_id = excluded.workspace_id,
-                title = excluded.title,
-                directory_path = excluded.directory_path,
-                entry_file = excluded.entry_file,
-                created_at = excluded.created_at;
-            """
-        try executeUpdate(sql) { stmt in
-            try bindText(page.id.uuidString, index: 1, in: stmt)
-            try bindText(page.slug, index: 2, in: stmt)
-            try bindOptionalText(page.workspaceID?.uuidString, index: 3, in: stmt)
-            try bindText(page.title, index: 4, in: stmt)
-            try bindText(page.directoryPath, index: 5, in: stmt)
-            try bindText(page.entryFile, index: 6, in: stmt)
-            try bindDate(page.createdAt, index: 7, in: stmt)
-        }
-    }
-
-    public func fetchLocalPage(slug: String) throws -> LocalPageRecord? {
-        let sql = """
-            SELECT id, slug, workspace_id, title, directory_path, entry_file, created_at
-            FROM local_pages
-            WHERE slug = ?
-            LIMIT 1;
-            """
-        return try executeQuery(
-            sql,
-            bind: { stmt in try bindText(slug, index: 1, in: stmt) },
-            mapRow: { stmt in try decodeLocalPage(from: stmt) }
-        ).first
-    }
-
-    public func listLocalPages(workspaceID: UUID? = nil) throws -> [LocalPageRecord] {
-        if let workspaceID {
-            let sql = """
-                SELECT id, slug, workspace_id, title, directory_path, entry_file, created_at
-                FROM local_pages
-                WHERE workspace_id = ?
-                ORDER BY created_at ASC, id ASC;
-                """
-            return try executeQuery(
-                sql,
-                bind: { stmt in try bindText(workspaceID.uuidString, index: 1, in: stmt) },
-                mapRow: { stmt in try decodeLocalPage(from: stmt) }
-            )
-        } else {
-            let sql = """
-                SELECT id, slug, workspace_id, title, directory_path, entry_file, created_at
-                FROM local_pages
-                ORDER BY created_at ASC, id ASC;
-                """
-            return try executeQuery(sql, mapRow: { stmt in try decodeLocalPage(from: stmt) })
-        }
-    }
-
-    public func deleteLocalPage(id: UUID) throws {
-        try executeUpdate("DELETE FROM local_pages WHERE id = ?;") { stmt in
-            try bindText(id.uuidString, index: 1, in: stmt)
-        }
-    }
-
     // MARK: - Omp Key-Value Store
 
     public func getOmpKV(namespace: String, key: String) throws -> String? {
@@ -826,17 +758,6 @@ public actor VibeArborDatabase {
             updated_at REAL NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_tasks_project_id ON tasks(project_id);
-
-        CREATE TABLE IF NOT EXISTS local_pages (
-            id TEXT PRIMARY KEY NOT NULL,
-            slug TEXT NOT NULL UNIQUE,
-            workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
-            title TEXT NOT NULL,
-            directory_path TEXT NOT NULL,
-            entry_file TEXT NOT NULL,
-            created_at REAL NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_local_pages_workspace_id ON local_pages(workspace_id);
         """
 
     private static let v2SchemaSQL = """
@@ -1087,18 +1008,6 @@ public actor VibeArborDatabase {
             status: status,
             dependenciesJSON: try columnText(stmt, index: 6, table: "tasks", column: "dependencies_json"),
             updatedAt: columnDate(stmt, index: 7)
-        )
-    }
-
-    private func decodeLocalPage(from stmt: OpaquePointer) throws -> LocalPageRecord {
-        LocalPageRecord(
-            id: try columnUUID(stmt, index: 0, table: "local_pages", column: "id"),
-            slug: try columnText(stmt, index: 1, table: "local_pages", column: "slug"),
-            workspaceID: try columnOptionalUUID(stmt, index: 2, table: "local_pages", column: "workspace_id"),
-            title: try columnText(stmt, index: 3, table: "local_pages", column: "title"),
-            directoryPath: try columnText(stmt, index: 4, table: "local_pages", column: "directory_path"),
-            entryFile: try columnText(stmt, index: 5, table: "local_pages", column: "entry_file"),
-            createdAt: columnDate(stmt, index: 6)
         )
     }
 }

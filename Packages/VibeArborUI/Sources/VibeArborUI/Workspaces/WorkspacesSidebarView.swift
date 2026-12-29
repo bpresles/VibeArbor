@@ -609,13 +609,6 @@ public struct WorkspacesSidebarView: View {
             }
             .disabled(onOpenRightSidebarPane == nil)
 
-            Button {
-                onOpenRightSidebarPane?(.pages, path)
-            } label: {
-                Label("Open Pages in Right Sidebar", systemImage: "doc.richtext")
-            }
-            .disabled(onOpenRightSidebarPane == nil)
-
             Divider()
 
             Button {

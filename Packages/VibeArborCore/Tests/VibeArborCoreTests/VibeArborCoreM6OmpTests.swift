@@ -599,9 +599,9 @@ struct VibeArborCoreM6OmpTests {
 
         // Varbor subcommands
         let varborSub = ShellTabCompleter.complete(line: "varbor pa", cursorOffset: 9, cwd: cwd)
-        #expect(varborSub.candidates == ["pages", "panes"])
-        #expect(varborSub.commonPrefix == "pa")
-        #expect(varborSub.isUniqueMatch == false)
+        #expect(varborSub.candidates == ["panes"])
+        #expect(varborSub.insertedText == "panes ")
+        #expect(varborSub.isUniqueMatch == true)
 
         // Omp subcommands
         let ompSub = ShellTabCompleter.complete(line: "omp t", cursorOffset: 5, cwd: cwd)

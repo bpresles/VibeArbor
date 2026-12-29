@@ -27,8 +27,8 @@ struct M12WorkspaceLayoutTests {
 
     @Test("SplitPaneTreeEngine zone pane kinds match Paradev Desktop main vs right sidebar rules")
     func zonePaneKindsMatchDesktopRules() {
-        #expect(SplitPaneTreeEngine.mainAreaPaneKinds == [.chatACP, .terminal, .browser, .editor, .changes, .pages])
-        #expect(SplitPaneTreeEngine.rightSidebarPaneKinds == [.editor, .changes, .browser, .pages, .terminal])
+        #expect(SplitPaneTreeEngine.mainAreaPaneKinds == [.chatACP, .terminal, .browser, .editor, .changes])
+        #expect(SplitPaneTreeEngine.rightSidebarPaneKinds == [.editor, .changes, .browser, .terminal])
     }
 
     @Test("Splitting default Oh My Pi main pane with .browser produces a main tab containing both .chatACP and .browser")

@@ -41,7 +41,7 @@ public enum ShellTabCompleter {
             "rev-parse", "stash", "status", "worktree",
         ],
         "varbor": [
-            "agents", "browser", "notifications", "pages", "panes",
+            "agents", "browser", "notifications", "panes",
             "sessions", "snapshot", "tasks", "terminals", "workspaces",
         ],
         "omp": [

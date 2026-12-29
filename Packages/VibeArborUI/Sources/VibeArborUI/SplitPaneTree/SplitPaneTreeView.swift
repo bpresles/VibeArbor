@@ -6,7 +6,7 @@ import VibeArborCore
 /// Recursive multi-tab and split-pane workspace container implementing `paradev-panes` semantics.
 public struct SplitPaneTreeView<PaneContent: View>: View {
     private static var quickOpenSidebarKinds: [PaneKind] {
-        [.editor, .changes, .browser, .pages]
+        [.editor, .changes, .browser]
     }
 
     @Binding private var layout: WorkspaceLayoutState
@@ -607,7 +607,6 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                 title: descriptor.title,
                 filePath: descriptor.filePath,
                 urlString: descriptor.urlString,
-                pageSlug: descriptor.pageSlug,
                 allowLAN: descriptor.allowLAN
             )
             layout = result.state
@@ -856,7 +855,6 @@ private extension PaneKind {
         case .editor: "Code Editor"
         case .changes: "Changes"
         case .browser: "Browser"
-        case .pages: "Pages"
         }
     }
 
@@ -867,7 +865,6 @@ private extension PaneKind {
         case .editor: "chevron.left.forwardslash.chevron.right"
         case .changes: "arrow.triangle.branch"
         case .browser: "globe"
-        case .pages: "doc.richtext"
         }
     }
 }

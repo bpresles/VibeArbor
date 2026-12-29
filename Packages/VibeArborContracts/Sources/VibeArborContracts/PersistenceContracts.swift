@@ -206,32 +206,3 @@ public struct TaskRecord: Codable, Sendable, Identifiable, Equatable {
         self.updatedAt = updatedAt
     }
 }
-
-/// Persisted locally served HTML/JS page bundle metadata.
-public struct LocalPageRecord: Codable, Sendable, Identifiable, Equatable {
-    public let id: UUID
-    public let slug: String
-    public let workspaceID: UUID?
-    public let title: String
-    public let directoryPath: String
-    public let entryFile: String
-    public let createdAt: Date
-
-    public init(
-        id: UUID = UUID(),
-        slug: String,
-        workspaceID: UUID? = nil,
-        title: String,
-        directoryPath: String,
-        entryFile: String = "index.html",
-        createdAt: Date = Date()
-    ) {
-        self.id = id
-        self.slug = slug
-        self.workspaceID = workspaceID
-        self.title = title
-        self.directoryPath = directoryPath
-        self.entryFile = entryFile
-        self.createdAt = createdAt
-    }
-}

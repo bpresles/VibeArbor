@@ -21,7 +21,6 @@ struct RootIDEView: View {
         case editor = "Editor"
         case changes = "Changes"
         case browser = "Browser"
-        case pages = "Pages"
         #if DEBUG
         case diagnostics = "Diagnostics"
         #endif
@@ -37,7 +36,6 @@ struct RootIDEView: View {
             case .editor: return "chevron.left.forwardslash.chevron.right"
             case .changes: return "arrow.triangle.branch"
             case .browser: return "globe"
-            case .pages: return "doc.richtext"
             #if DEBUG
             case .diagnostics: return "ladybug.fill"
             #endif
@@ -71,7 +69,6 @@ struct RootIDEView: View {
     private let diagnosticsService = TypeScriptDiagnosticsService()
     private let workspaceExporter = WorkspaceExporter()
     private let fileProviderSyncNotifier = FileProviderSyncNotifier()
-    private let localPageStore: LocalPageStore
     private let telemetryStore: MetricKitTelemetryStore
     private let memoryGovernor = MemoryGovernor()
 
@@ -169,8 +166,6 @@ struct RootIDEView: View {
         let policy = ACPPermissionPolicy(appGroupContainer: container)
         let providerStore = LLMProviderStore(keychain: keychain, appGroupContainer: container)
         let searchStore = WebSearchConfigStore(keychain: keychain, appGroupContainer: container)
-        let pagesRoot = layoutURLs.internalRoot
-            .appendingPathComponent("pages", isDirectory: true)
         let ompConfigRoot = layoutURLs.internalRoot
             .appendingPathComponent("omp", isDirectory: true)
 
@@ -197,7 +192,6 @@ struct RootIDEView: View {
         self._webSearchStore = State(initialValue: searchStore)
         self._webSearchService = State(initialValue: WebSearchService(configStore: searchStore))
         self.permissionPolicy = policy
-        self.localPageStore = LocalPageStore(pagesRoot: pagesRoot)
         self.telemetryStore = telemetryStore
 
         let initialOrchestrator = ACPOrchestrator(
@@ -1057,14 +1051,6 @@ struct RootIDEView: View {
                     }
                 }
             )
-
-        case .pages:
-            PagesPaneView(
-                pageStore: localPageStore,
-                workspaceID: activeWorkspaceID,
-                initialSlug: descriptor.pageSlug,
-                isReadOnly: entitlementGate.isReadOnly
-            )
         }
     }
 
@@ -1232,12 +1218,44 @@ struct RootIDEView: View {
     }
 
     private func makeCodeEditorPaneView(initialFilePath: String?) -> CodeEditorPaneView {
-        CodeEditorPaneView(
-            worktreePath: selectedWorkspacePath,
+        let workspacePath = selectedWorkspacePath
+        let gitService = nativeGit
+        return CodeEditorPaneView(
+            worktreePath: workspacePath,
             initialFilePath: initialFilePath,
             isReadOnly: entitlementGate.isReadOnly,
             fontSize: CGFloat(preferencesStore.editorFontSize),
             diagnosticsService: diagnosticsService,
+            gitStatusProvider: {
+                guard !workspacePath.isEmpty else { return [:] }
+                switch gitService.status(repoPath: workspacePath) {
+                case let .success(status):
+                    return WorktreeFileTreeEngine.gitBadges(from: status)
+                case .failure:
+                    return [:]
+                }
+            },
+            onWorkspaceFilesMutated: { paths in
+                await fileProviderSyncNotifier.scheduleWorkingSetSignal()
+                if hostBunRuntime.boundServerPort != nil {
+                    Task {
+                        _ = await hostBunRuntime.notifyFilesChanged(paths: paths)
+                    }
+                }
+                if bunWorkerHost.boundServerPort != nil {
+                    Task {
+                        _ = await bunWorkerHost.notifyFilesChanged(paths: paths)
+                    }
+                }
+                #if os(iOS)
+                if !workspacePath.isEmpty, !isContainerRootWorkspacePath(workspacePath) {
+                    if let snap = await ompHost.vcsSnapshotCache.refresh(worktreeRoot: workspacePath) {
+                        guard selectedWorkspacePath == workspacePath else { return }
+                        await ompHost.pushVcsSnapshot(snap)
+                    }
+                }
+                #endif
+            },
             onSaveFile: { filePath, content in
                 guard entitlementGate.canMutate else {
                     throw ReadOnlyMutationError.blocked(Self.readOnlyMutationMessage)
@@ -1521,8 +1539,6 @@ struct RootIDEView: View {
                 urlString: currentLoopbackURL?.absoluteString ?? defaultDetectedPreviewURLString,
                 allowLAN: preferencesStore.defaultDevServerAllowLAN
             )
-        case .pages:
-            return PaneDescriptor(kind: .pages, title: "Pages")
         }
     }
 
@@ -1954,9 +1970,6 @@ struct RootIDEView: View {
             },
             browserHandler: { args, cwd in
                 await self.handleBrowserCLI(args: args, cwd: cwd)
-            },
-            pagesHandler: { args, cwd in
-                await self.handlePagesCLI(args: args, cwd: cwd)
             },
             tasksHandler: { args, cwd in
                 await self.handleTasksCLI(args: args, cwd: cwd)
@@ -4258,7 +4271,7 @@ struct RootIDEView: View {
                     return ShellExecutionResult(
                         exitCode: 2,
                         stdout: "",
-                        stderr: "Unknown pane kind '\(rawKind)'. Expected: changes|editor|browser|pages|terminal|agent\n",
+                        stderr: "Unknown pane kind '\(rawKind)'. Expected: changes|editor|browser|terminal|agent\n",
                         updatedCwd: cwd
                     )
                 }
@@ -4284,7 +4297,6 @@ struct RootIDEView: View {
                     title: descriptor.title,
                     filePath: kind == .editor ? targetArg : nil,
                     urlString: kind == .browser ? (validatedURL ?? descriptor.urlString) : nil,
-                    pageSlug: kind == .pages ? targetArg : nil,
                     allowLAN: descriptor.allowLAN
                 )
                 workspaceLayout = result.state
@@ -4663,78 +4675,6 @@ struct RootIDEView: View {
         }
     }
 
-    private func handlePagesCLI(args: [String], cwd: String) async -> ShellExecutionResult {
-        let action = args.first?.lowercased() ?? "list"
-        let rest = Array(args.dropFirst())
-
-        switch action {
-        case "list":
-            let pages = localPageStore.listPages()
-            if pages.isEmpty {
-                return ShellExecutionResult(exitCode: 0, stdout: "Local pages: 0\n", stderr: "", updatedCwd: cwd)
-            }
-            let lines = pages.map { "- \($0.slug) | \($0.title) | \($0.directoryPath)" }
-            return ShellExecutionResult(
-                exitCode: 0,
-                stdout: "Local pages (\(pages.count)):\n" + lines.joined(separator: "\n") + "\n",
-                stderr: "",
-                updatedCwd: cwd
-            )
-
-        case "publish":
-            let canMutate = await MainActor.run { entitlementGate.canMutate }
-            guard canMutate else {
-                return ShellExecutionResult(
-                    exitCode: 1,
-                    stdout: "",
-                    stderr: "\(Self.readOnlyMutationMessage)\n",
-                    updatedCwd: cwd
-                )
-            }
-            guard rest.count >= 2 else {
-                return ShellExecutionResult(
-                    exitCode: 2,
-                    stdout: "",
-                    stderr: "Usage: pages publish <slug> [title] <html>\n",
-                    updatedCwd: cwd
-                )
-            }
-            let slug = rest[0]
-            let title = rest.count >= 3 ? rest[1] : slug
-            let html = rest.count >= 3 ? rest.dropFirst(2).joined(separator: " ") : rest[1]
-            let wsID = await MainActor.run { activeWorkspaceID }
-            let db = await MainActor.run { database }
-            do {
-                let record = try localPageStore.publish(
-                    slug: slug,
-                    title: title,
-                    htmlContent: html,
-                    workspaceID: wsID
-                )
-                if let db {
-                    do {
-                        try await db.upsertLocalPage(record)
-                    } catch {
-                        Self.persistenceLogger.error(
-                            "Failed to persist local page '\(record.slug, privacy: .public)': \(error.localizedDescription, privacy: .public)"
-                        )
-                    }
-                }
-                return ShellExecutionResult(
-                    exitCode: 0,
-                    stdout: "Published page '\(record.slug)' at \(record.directoryPath)\n",
-                    stderr: "",
-                    updatedCwd: cwd
-                )
-            } catch {
-                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "\(error.localizedDescription)\n", updatedCwd: cwd)
-            }
-
-        default:
-            return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Unknown pages action '\(action)'\n", updatedCwd: cwd)
-        }
-    }
-
     private func handleTasksCLI(args: [String], cwd: String) async -> ShellExecutionResult {
         let action = args.first?.lowercased() ?? "list"
         let rest = Array(args.dropFirst())
@@ -4886,8 +4826,6 @@ struct RootIDEView: View {
             return .changes
         case "browser", "web":
             return .browser
-        case "pages", "page":
-            return .pages
         default:
             return nil
         }
@@ -6052,9 +5990,6 @@ struct RootIDEView: View {
         case .browser:
             isShowingOrchestrationSheet = false
             openRightSidebarPane(kind: .browser)
-        case .pages:
-            isShowingOrchestrationSheet = false
-            openRightSidebarPane(kind: .pages)
         case .orchestration:
             isShowingOrchestrationSheet = true
             Task { await refreshOrchestrationState() }
@@ -6083,7 +6018,6 @@ struct RootIDEView: View {
             browserBridge: browserBridge,
             diagnosticsService: diagnosticsService,
             workspaceExporter: workspaceExporter,
-            localPageStore: localPageStore,
             internalCLIRouter: internalCLIRouter,
             activeWorkspaceID: activeWorkspaceID,
             setSelectedSection: { destination in
@@ -6446,7 +6380,6 @@ struct RootIDEView: View {
         ("1", "Open Code Editor (Right Sidebar)", .editor),
         ("2", "Open Changes (Right Sidebar)", .changes),
         ("3", "Open Browser (Right Sidebar)", .browser),
-        ("4", "Open Pages (Right Sidebar)", .pages),
     ]
 
     private var keyboardShortcutsView: some View {
@@ -6626,7 +6559,6 @@ struct RootIDEView: View {
             title: descriptor.title,
             filePath: descriptor.filePath,
             urlString: descriptor.urlString,
-            pageSlug: descriptor.pageSlug,
             paneID: targetPaneID,
             allowLAN: descriptor.allowLAN
         )
@@ -6739,14 +6671,6 @@ struct RootIDEView: View {
                 shortcutHint: "⌘3"
             ),
             CommandPaletteItem(
-                id: "section.pages",
-                title: "Open Pages (Right Sidebar)",
-                subtitle: "Open or focus Local Pages in the Right Sidebar (⌘4)",
-                category: "Right Sidebar",
-                systemImage: "doc.richtext",
-                shortcutHint: "⌘4"
-            ),
-            CommandPaletteItem(
                 id: "section.orchestration",
                 title: "Orchestration & Memory Monitor",
                 subtitle: "Inspect multi-agent workers, memory limits, and telemetry",
@@ -6842,8 +6766,6 @@ struct RootIDEView: View {
             openRightSidebarPane(kind: .changes)
         case "section.browser":
             openRightSidebarPane(kind: .browser)
-        case "section.pages":
-            openRightSidebarPane(kind: .pages)
         case "section.orchestration":
             Task { @MainActor in
                 await refreshOrchestrationState()

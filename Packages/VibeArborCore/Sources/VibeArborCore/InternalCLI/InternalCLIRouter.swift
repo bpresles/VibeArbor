@@ -42,9 +42,6 @@ public struct InternalCLIRouter: Sendable {
     private static let browserSubcommands: Set<String> = [
         "list", "open", "navigate", "console", "network", "eval", "screenshot",
     ]
-    private static let pagesSubcommands: Set<String> = [
-        "list", "publish",
-    ]
     private static let tasksSubcommands: Set<String> = [
         "list", "create", "update",
     ]
@@ -57,7 +54,6 @@ public struct InternalCLIRouter: Sendable {
     private let terminalSessionsProvider: @Sendable () async -> [TerminalSessionSummary]
     private let panesHandler: CommandHandler
     private let browserHandler: CommandHandler
-    private let pagesHandler: CommandHandler
     private let tasksHandler: CommandHandler
     private let workspacesHandler: CommandHandler?
     private let terminalsActionHandler: CommandHandler?
@@ -76,9 +72,6 @@ public struct InternalCLIRouter: Sendable {
         },
         browserHandler: @escaping CommandHandler = { args, cwd in
             InternalCLIRouter.defaultUnconfiguredResult(domain: "browser", args: args, cwd: cwd)
-        },
-        pagesHandler: @escaping CommandHandler = { args, cwd in
-            InternalCLIRouter.defaultUnconfiguredResult(domain: "pages", args: args, cwd: cwd)
         },
         tasksHandler: @escaping CommandHandler = { args, cwd in
             InternalCLIRouter.defaultUnconfiguredResult(domain: "tasks", args: args, cwd: cwd)
@@ -112,7 +105,6 @@ public struct InternalCLIRouter: Sendable {
         self.terminalSessionsProvider = terminalSessionsProvider
         self.panesHandler = panesHandler
         self.browserHandler = browserHandler
-        self.pagesHandler = pagesHandler
         self.tasksHandler = tasksHandler
         self.workspacesHandler = workspacesHandler
         self.terminalsActionHandler = terminalsActionHandler
@@ -270,16 +262,6 @@ public struct InternalCLIRouter: Sendable {
                 args: remainingArgs,
                 cwd: cwd,
                 handler: browserHandler
-            )
-
-        case "pages":
-            return await dispatchSubcommand(
-                invokedName: invokedName,
-                domain: "pages",
-                allowedActions: Self.pagesSubcommands,
-                args: remainingArgs,
-                cwd: cwd,
-                handler: pagesHandler
             )
 
         case "tasks":
@@ -468,7 +450,6 @@ public struct InternalCLIRouter: Sendable {
           \(command) notifications <show>
           \(command) panes <list|split|new-tab|resize|equalize|swap|close|open|sidebar>
           \(command) browser <list|open|navigate|console|network|eval|screenshot>
-          \(command) pages <list|publish>
           \(command) tasks <list|create|update>
           \(command) dev-server <status|start|stop|logs>
         """ + "\n"

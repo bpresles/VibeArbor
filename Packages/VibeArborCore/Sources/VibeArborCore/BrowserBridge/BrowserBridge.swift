@@ -9,7 +9,7 @@ import UIKit
 import AppKit
 #endif
 
-/// Errors raised by `BrowserURLPolicy`, `BrowserBridge`, and `LocalPageStore`.
+/// Errors raised by `BrowserURLPolicy` and `BrowserBridge`.
 public enum BrowserBridgeError: Error, LocalizedError, Sendable, Equatable {
     case disallowedScheme(String)
     case invalidURL(String)
@@ -18,8 +18,6 @@ public enum BrowserBridgeError: Error, LocalizedError, Sendable, Equatable {
     case webViewUnavailable(UUID)
     case evaluationFailed(String)
     case snapshotFailed(String)
-    case invalidPageSlug(String)
-    case pagePathEscape
 
     public var errorDescription: String? {
         switch self {
@@ -37,10 +35,6 @@ public enum BrowserBridgeError: Error, LocalizedError, Sendable, Equatable {
             return "JavaScript evaluation failed: \(message)"
         case let .snapshotFailed(message):
             return "Screenshot capture failed: \(message)"
-        case let .invalidPageSlug(slug):
-            return "Invalid local page slug '\(slug)'. Expected 1-64 lowercase alphanumeric, '-' or '_' characters."
-        case .pagePathEscape:
-            return "Resolved local page path escapes its sandboxed directory."
         }
     }
 }
@@ -813,219 +807,5 @@ public final class BrowserBridge {
             throw BrowserBridgeError.paneNotFound(paneID)
         }
         return pane
-    }
-}
-
-/// Manages locally published HTML/JS pages isolated inside `<pagesRoot>/<validated-slug>/`.
-public struct LocalPageStore: Sendable {
-    private struct StoredPageMetadata: Codable {
-        let id: UUID
-        let slug: String
-        let workspaceID: UUID?
-        let title: String
-        let createdAt: Date
-    }
-
-    private static let metadataFilename = ".vibearbor-page.json"
-    public let pagesRoot: URL
-
-    public init(pagesRoot: URL) {
-        self.pagesRoot = pagesRoot
-    }
-
-    public init(appGroupContainer: AppGroupContainer = AppGroupContainer()) {
-        self.pagesRoot = appGroupContainer.layoutURLs().internalRoot
-            .appendingPathComponent("pages", isDirectory: true)
-    }
-
-    /// Validates slug against `^[a-z0-9][a-z0-9-_]{0,63}$`.
-    public static func validateSlug(_ slug: String) throws -> String {
-        guard !slug.isEmpty, slug.count <= 64 else {
-            throw BrowserBridgeError.invalidPageSlug(slug)
-        }
-        let scalars = Array(slug.unicodeScalars)
-        guard let first = scalars.first, isLowerAlnum(first) else {
-            throw BrowserBridgeError.invalidPageSlug(slug)
-        }
-        for scalar in scalars.dropFirst() {
-            let valid = isLowerAlnum(scalar) || scalar == "-" || scalar == "_"
-            if !valid {
-                throw BrowserBridgeError.invalidPageSlug(slug)
-            }
-        }
-        return slug
-    }
-
-    /// Publishes an HTML bundle under `<pagesRoot>/<validated-slug>/index.html`.
-    @discardableResult
-    public func publish(
-        slug: String,
-        title: String,
-        htmlContent: String,
-        workspaceID: UUID? = nil
-    ) throws -> LocalPageRecord {
-        let validSlug = try Self.validateSlug(slug)
-        let fileManager = FileManager.default
-        try fileManager.createDirectory(at: pagesRoot, withIntermediateDirectories: true)
-
-        let canonicalRoot = pagesRoot.resolvingSymlinksInPath().standardizedFileURL
-        let rootPrefix = Self.directoryPrefix(for: canonicalRoot)
-        let rawPageDir = pagesRoot.appendingPathComponent(validSlug, isDirectory: true)
-
-        try ensureNotEscapingSymlink(at: rawPageDir, baseCanonicalDirectory: canonicalRoot)
-
-        if !fileManager.fileExists(atPath: rawPageDir.path) {
-            try fileManager.createDirectory(at: rawPageDir, withIntermediateDirectories: false)
-        }
-
-        let canonicalPageDir = rawPageDir.resolvingSymlinksInPath().standardizedFileURL
-        guard canonicalPageDir.path.hasPrefix(rootPrefix) else {
-            throw BrowserBridgeError.pagePathEscape
-        }
-
-        let rawEntryURL = canonicalPageDir.appendingPathComponent("index.html", isDirectory: false)
-        try ensureNotEscapingSymlink(at: rawEntryURL, baseCanonicalDirectory: canonicalPageDir)
-
-        let canonicalEntryURL = rawEntryURL.resolvingSymlinksInPath().standardizedFileURL
-        let pageDirPrefix = Self.directoryPrefix(for: canonicalPageDir)
-        guard canonicalEntryURL.path.hasPrefix(pageDirPrefix) else {
-            throw BrowserBridgeError.pagePathEscape
-        }
-
-        try Data(htmlContent.utf8).write(to: canonicalEntryURL, options: .atomic)
-
-        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedTitle = cleanTitle.isEmpty ? validSlug : cleanTitle
-        let recordID = UUID()
-        let createdAt = Date()
-
-        let metadata = StoredPageMetadata(
-            id: recordID,
-            slug: validSlug,
-            workspaceID: workspaceID,
-            title: resolvedTitle,
-            createdAt: createdAt
-        )
-        if let metadataData = try? JSONEncoder().encode(metadata) {
-            let metadataURL = canonicalPageDir.appendingPathComponent(Self.metadataFilename, isDirectory: false)
-            try? metadataData.write(to: metadataURL, options: .atomic)
-        }
-
-        return LocalPageRecord(
-            id: recordID,
-            slug: validSlug,
-            workspaceID: workspaceID,
-            title: resolvedTitle,
-            directoryPath: canonicalPageDir.path,
-            entryFile: "index.html",
-            createdAt: createdAt
-        )
-    }
-
-    /// Lists all valid, non-escaping local page directories containing `index.html`.
-    public func listPages() -> [LocalPageRecord] {
-        let fileManager = FileManager.default
-        guard let childNames = try? fileManager.contentsOfDirectory(atPath: pagesRoot.path) else {
-            return []
-        }
-
-        var records: [LocalPageRecord] = []
-        for name in childNames.sorted() {
-            guard (try? Self.validateSlug(name)) != nil else { continue }
-            guard let resolved = try? resolveSafeEntryURL(for: name) else { continue }
-
-            let metadataURL = resolved.directoryURL.appendingPathComponent(Self.metadataFilename, isDirectory: false)
-            if let data = try? Data(contentsOf: metadataURL),
-               let metadata = try? JSONDecoder().decode(StoredPageMetadata.self, from: data)
-            {
-                records.append(
-                    LocalPageRecord(
-                        id: metadata.id,
-                        slug: name,
-                        workspaceID: metadata.workspaceID,
-                        title: metadata.title,
-                        directoryPath: resolved.directoryURL.path,
-                        entryFile: "index.html",
-                        createdAt: metadata.createdAt
-                    )
-                )
-            } else {
-                records.append(
-                    LocalPageRecord(
-                        slug: name,
-                        workspaceID: nil,
-                        title: name,
-                        directoryPath: resolved.directoryURL.path,
-                        entryFile: "index.html"
-                    )
-                )
-            }
-        }
-        return records
-    }
-
-    /// Resolves `index.html` and its containing page directory, rejecting symlinks that escape the page sandbox.
-    public func resolveSafeEntryURL(for slug: String) throws -> (entryURL: URL, directoryURL: URL) {
-        let validSlug = try Self.validateSlug(slug)
-        let fileManager = FileManager.default
-
-        let canonicalRoot = pagesRoot.resolvingSymlinksInPath().standardizedFileURL
-        let rootPrefix = Self.directoryPrefix(for: canonicalRoot)
-        let rawPageDir = pagesRoot.appendingPathComponent(validSlug, isDirectory: true)
-
-        try ensureNotEscapingSymlink(at: rawPageDir, baseCanonicalDirectory: canonicalRoot)
-
-        var isDir: ObjCBool = false
-        guard fileManager.fileExists(atPath: rawPageDir.path, isDirectory: &isDir), isDir.boolValue else {
-            throw CocoaError(.fileReadNoSuchFile)
-        }
-
-        let canonicalPageDir = rawPageDir.resolvingSymlinksInPath().standardizedFileURL
-        guard canonicalPageDir.path.hasPrefix(rootPrefix) else {
-            throw BrowserBridgeError.pagePathEscape
-        }
-
-        let rawEntryURL = canonicalPageDir.appendingPathComponent("index.html", isDirectory: false)
-        try ensureNotEscapingSymlink(at: rawEntryURL, baseCanonicalDirectory: canonicalPageDir)
-
-        let canonicalEntryURL = rawEntryURL.resolvingSymlinksInPath().standardizedFileURL
-        let pageDirPrefix = Self.directoryPrefix(for: canonicalPageDir)
-        guard canonicalEntryURL.path.hasPrefix(pageDirPrefix) else {
-            throw BrowserBridgeError.pagePathEscape
-        }
-
-        var entryIsDir: ObjCBool = false
-        guard fileManager.fileExists(atPath: canonicalEntryURL.path, isDirectory: &entryIsDir), !entryIsDir.boolValue else {
-            throw CocoaError(.fileReadNoSuchFile)
-        }
-
-        return (entryURL: canonicalEntryURL, directoryURL: canonicalPageDir)
-    }
-
-    private func ensureNotEscapingSymlink(at url: URL, baseCanonicalDirectory: URL) throws {
-        let fileManager = FileManager.default
-        let basePrefix = Self.directoryPrefix(for: baseCanonicalDirectory)
-
-        if let destination = try? fileManager.destinationOfSymbolicLink(atPath: url.path) {
-            let parent = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
-            let targetURL: URL
-            if destination.hasPrefix("/") {
-                targetURL = URL(fileURLWithPath: destination).resolvingSymlinksInPath().standardizedFileURL
-            } else {
-                targetURL = parent.appendingPathComponent(destination).resolvingSymlinksInPath().standardizedFileURL
-            }
-            guard targetURL.path.hasPrefix(basePrefix) else {
-                throw BrowserBridgeError.pagePathEscape
-            }
-        }
-    }
-
-    private static func directoryPrefix(for directoryURL: URL) -> String {
-        let path = directoryURL.standardizedFileURL.path
-        return path.hasSuffix("/") ? path : path + "/"
-    }
-
-    private static func isLowerAlnum(_ scalar: UnicodeScalar) -> Bool {
-        (scalar >= "a" && scalar <= "z") || (scalar >= "0" && scalar <= "9")
     }
 }

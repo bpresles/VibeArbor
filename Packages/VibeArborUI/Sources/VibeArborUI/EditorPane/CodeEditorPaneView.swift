@@ -15,6 +15,8 @@ public struct CodeEditorPaneView: View {
     private let isReadOnly: Bool
     private let fontSize: CGFloat
     private let diagnosticsService: TypeScriptDiagnosticsService
+    private let gitStatusProvider: (@Sendable () -> [String: WorktreeGitBadge])?
+    private let onWorkspaceFilesMutated: (@MainActor (_ paths: [String]) async -> Void)?
     private let onSaveFile: (@MainActor (_ filePath: String, _ content: String) async throws -> Void)?
 
     @State private var tabs: [EditorTabModel] = []
@@ -28,7 +30,9 @@ public struct CodeEditorPaneView: View {
     @State private var showFileBrowser: Bool = false
     @State private var showDiagnosticsPanel: Bool = true
     @State private var showGlobalSearchSheet: Bool = false
-    @State private var workspaceFiles: [String] = []
+    @State private var fileTreeNodes: [WorktreeFileTreeNode] = []
+    @State private var expandedDirectoryPaths: Set<String> = []
+    @State private var selectedDirectoryPath: String?
 
     @State private var searchQuery: String = ""
     @State private var searchResults: [WorkspaceSearchMatch] = []
@@ -45,6 +49,8 @@ public struct CodeEditorPaneView: View {
         isReadOnly: Bool = false,
         fontSize: CGFloat = 13.5,
         diagnosticsService: TypeScriptDiagnosticsService = TypeScriptDiagnosticsService(),
+        gitStatusProvider: (@Sendable () -> [String: WorktreeGitBadge])? = nil,
+        onWorkspaceFilesMutated: (@MainActor (_ paths: [String]) async -> Void)? = nil,
         onSaveFile: (@MainActor (_ filePath: String, _ content: String) async throws -> Void)? = nil
     ) {
         self.worktreePath = worktreePath
@@ -52,6 +58,8 @@ public struct CodeEditorPaneView: View {
         self.isReadOnly = isReadOnly
         self.fontSize = fontSize
         self.diagnosticsService = diagnosticsService
+        self.gitStatusProvider = gitStatusProvider
+        self.onWorkspaceFilesMutated = onWorkspaceFilesMutated
         self.onSaveFile = onSaveFile
     }
 
@@ -79,8 +87,36 @@ public struct CodeEditorPaneView: View {
 
             HStack(spacing: 0) {
                 if showFileBrowser {
-                    fileBrowserSidebar
-                        .frame(width: 220)
+                    WorktreeFileTreeSidebarView(
+                        worktreePath: worktreePath,
+                        nodes: fileTreeNodes,
+                        activeFilePath: activeTab?.filePath,
+                        isReadOnly: isReadOnly,
+                        expandedPaths: $expandedDirectoryPaths,
+                        selectedDirectoryPath: $selectedDirectoryPath,
+                        onRefresh: {
+                            refreshWorkspaceFiles()
+                        },
+                        onSelectFile: { path in
+                            openFile(atPath: path)
+                        },
+                        onCreateFile: { name, directoryPath in
+                            handleCreateFile(named: name, inDirectory: directoryPath)
+                        },
+                        onCreateFolder: { name, directoryPath in
+                            handleCreateFolder(named: name, inDirectory: directoryPath)
+                        },
+                        onRenameItem: { path, newName in
+                            handleRenameItem(atPath: path, toNewName: newName)
+                        },
+                        onMoveItem: { sourcePath, destinationDir in
+                            handleMoveItem(fromPath: sourcePath, toDirectory: destinationDir)
+                        },
+                        onDeleteItem: { path in
+                            handleDeleteItem(atPath: path)
+                        }
+                    )
+                    .frame(width: 240)
                     Divider()
                 }
 
@@ -104,6 +140,11 @@ public struct CodeEditorPaneView: View {
             if tabs.isEmpty, let initialFilePath {
                 openFile(atPath: initialFilePath)
             }
+        }
+        .onChange(of: worktreePath) { _, _ in
+            selectedDirectoryPath = nil
+            expandedDirectoryPaths.removeAll()
+            refreshWorkspaceFiles()
         }
         .onDisappear {
             diagnosticsTask?.cancel()
@@ -277,63 +318,6 @@ public struct CodeEditorPaneView: View {
             .padding(.vertical, 4)
         }
         .background(Color(.secondarySystemBackground))
-    }
-
-    // MARK: - File Browser
-
-    private var fileBrowserSidebar: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("Files")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button {
-                    refreshWorkspaceFiles()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.caption)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Refresh Worktree Files")
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color(.secondarySystemBackground))
-
-            Divider()
-
-            if workspaceFiles.isEmpty {
-                Text("No readable files")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List(workspaceFiles, id: \.self) { filePath in
-                    Button {
-                        openFile(atPath: filePath)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "doc.text")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Text(relativeDisplayPath(for: filePath))
-                                .font(.caption.monospaced())
-                                .lineLimit(1)
-                                .truncationMode(.head)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .listRowBackground(
-                        filePath == activeTab?.filePath
-                            ? Color.accentColor.opacity(0.12)
-                            : Color.clear
-                    )
-                }
-                .listStyle(.plain)
-            }
-        }
-        .background(Color(.systemBackground))
     }
 
     // MARK: - Editor Canvas
@@ -574,14 +558,202 @@ public struct CodeEditorPaneView: View {
     // MARK: - File Operations & Diagnostics
 
     private func refreshWorkspaceFiles() {
-        workspaceFiles = WorktreeFileScanner.listFiles(inside: worktreePath)
+        let badges = gitStatusProvider?() ?? [:]
+        fileTreeNodes = WorktreeFileTreeEngine.buildTree(
+            inside: worktreePath,
+            gitStatusByRelativePath: badges
+        )
+        if let selected = selectedDirectoryPath,
+           WorktreeFileTreeEngine.resolveSafePath(selected, insideRoot: worktreePath) == nil
+        {
+            selectedDirectoryPath = nil
+        }
+    }
+
+    private func handleCreateFile(named rawName: String, inDirectory directoryPath: String?) {
+        guard !isReadOnly else { return }
+        do {
+            let newPath = try WorktreeFileTreeEngine.createFile(
+                named: rawName,
+                inDirectory: directoryPath,
+                worktreeRoot: worktreePath
+            )
+            refreshWorkspaceFiles()
+            expandedDirectoryPaths.formUnion(
+                WorktreeFileTreeEngine.ancestorDirectoryPaths(
+                    for: newPath,
+                    insideRoot: worktreePath,
+                    nodes: fileTreeNodes
+                )
+            )
+            openFile(atPath: newPath)
+            statusMessage = "Created \(URL(fileURLWithPath: newPath).lastPathComponent)"
+            notifyFilesMutated([newPath])
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func handleCreateFolder(named rawName: String, inDirectory directoryPath: String?) {
+        guard !isReadOnly else { return }
+        do {
+            let newPath = try WorktreeFileTreeEngine.createFolder(
+                named: rawName,
+                inDirectory: directoryPath,
+                worktreeRoot: worktreePath
+            )
+            refreshWorkspaceFiles()
+            expandedDirectoryPaths.formUnion(
+                WorktreeFileTreeEngine.ancestorDirectoryPaths(
+                    for: newPath,
+                    insideRoot: worktreePath,
+                    nodes: fileTreeNodes
+                )
+            )
+            expandedDirectoryPaths.insert(newPath)
+            selectedDirectoryPath = newPath
+            errorMessage = nil
+            statusMessage = "Created folder \(URL(fileURLWithPath: newPath).lastPathComponent)"
+            notifyFilesMutated([newPath])
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func handleRenameItem(atPath rawPath: String, toNewName rawNewName: String) {
+        guard !isReadOnly else { return }
+        do {
+            let newPath = try WorktreeFileTreeEngine.renameItem(
+                atPath: rawPath,
+                toNewName: rawNewName,
+                worktreeRoot: worktreePath
+            )
+            guard newPath != rawPath else { return }
+            remapOpenTabsAndSelection(movedFrom: rawPath, to: newPath)
+            refreshWorkspaceFiles()
+            expandedDirectoryPaths.formUnion(
+                WorktreeFileTreeEngine.ancestorDirectoryPaths(
+                    for: newPath,
+                    insideRoot: worktreePath,
+                    nodes: fileTreeNodes
+                )
+            )
+            errorMessage = nil
+            statusMessage = "Renamed to \(URL(fileURLWithPath: newPath).lastPathComponent)"
+            notifyFilesMutated([rawPath, newPath])
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func handleMoveItem(fromPath rawSource: String, toDirectory rawDestinationDir: String) {
+        guard !isReadOnly else { return }
+        do {
+            let newPath = try WorktreeFileTreeEngine.moveItem(
+                fromPath: rawSource,
+                toDirectory: rawDestinationDir,
+                worktreeRoot: worktreePath
+            )
+            guard newPath != rawSource else { return }
+            remapOpenTabsAndSelection(movedFrom: rawSource, to: newPath)
+            refreshWorkspaceFiles()
+            expandedDirectoryPaths.formUnion(
+                WorktreeFileTreeEngine.ancestorDirectoryPaths(
+                    for: newPath,
+                    insideRoot: worktreePath,
+                    nodes: fileTreeNodes
+                )
+            )
+            if let safeDest = WorktreeFileTreeEngine.resolveSafePath(rawDestinationDir, insideRoot: worktreePath) {
+                expandedDirectoryPaths.insert(safeDest)
+            }
+            errorMessage = nil
+            statusMessage = "Moved \(URL(fileURLWithPath: newPath).lastPathComponent)"
+            notifyFilesMutated([rawSource, newPath])
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func handleDeleteItem(atPath rawPath: String) {
+        guard !isReadOnly else { return }
+        do {
+            try WorktreeFileTreeEngine.deleteItem(atPath: rawPath, worktreeRoot: worktreePath)
+            let affectedTabIDs = tabs
+                .filter { WorktreeFileTreeEngine.remapOpenTabPath($0.filePath, movedFrom: rawPath, to: rawPath) != nil }
+                .map(\.id)
+            for tabID in affectedTabIDs {
+                closeTab(tabID)
+            }
+            if let selected = selectedDirectoryPath,
+               WorktreeFileTreeEngine.remapOpenTabPath(selected, movedFrom: rawPath, to: rawPath) != nil
+            {
+                selectedDirectoryPath = nil
+            }
+            expandedDirectoryPaths = expandedDirectoryPaths.filter {
+                WorktreeFileTreeEngine.remapOpenTabPath($0, movedFrom: rawPath, to: rawPath) == nil
+            }
+            refreshWorkspaceFiles()
+            errorMessage = nil
+            statusMessage = "Deleted \(URL(fileURLWithPath: rawPath).lastPathComponent)"
+            notifyFilesMutated([rawPath])
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func remapOpenTabsAndSelection(movedFrom oldPath: String, to newPath: String) {
+        tabs = tabs.map { tab in
+            guard let remapped = WorktreeFileTreeEngine.remapOpenTabPath(
+                tab.filePath,
+                movedFrom: oldPath,
+                to: newPath
+            ) else {
+                return tab
+            }
+            return EditorTabModel(
+                id: tab.id,
+                filePath: remapped,
+                displayName: URL(fileURLWithPath: remapped).lastPathComponent,
+                isDirty: tab.isDirty,
+                cursorLine: tab.cursorLine
+            )
+        }
+        if let selected = selectedDirectoryPath,
+           let remappedDir = WorktreeFileTreeEngine.remapOpenTabPath(selected, movedFrom: oldPath, to: newPath)
+        {
+            selectedDirectoryPath = remappedDir
+        }
+        expandedDirectoryPaths = Set(
+            expandedDirectoryPaths.map { path in
+                WorktreeFileTreeEngine.remapOpenTabPath(path, movedFrom: oldPath, to: newPath) ?? path
+            }
+        )
+        if let active = activeTab {
+            runDiagnosticsNow(filePath: active.filePath, content: buffers[active.id] ?? "")
+        }
+    }
+
+    private func notifyFilesMutated(_ paths: [String]) {
+        guard let onWorkspaceFilesMutated else { return }
+        Task { @MainActor in
+            await onWorkspaceFilesMutated(paths)
+        }
     }
 
     private func openFile(atPath rawPath: String, jumpToLine: Int? = nil) {
-        guard let safePath = WorktreeFileScanner.resolveSafePath(rawPath, insideRoot: worktreePath) else {
+        guard let safePath = WorktreeFileTreeEngine.resolveSafePath(rawPath, insideRoot: worktreePath) else {
             errorMessage = "Blocked opening file outside worktree sandbox: \(rawPath)"
             return
         }
+
+        expandedDirectoryPaths.formUnion(
+            WorktreeFileTreeEngine.ancestorDirectoryPaths(
+                for: safePath,
+                insideRoot: worktreePath,
+                nodes: fileTreeNodes
+            )
+        )
 
         if let existing = tabs.first(where: { $0.filePath == safePath }) {
             selectTab(existing)
@@ -666,7 +838,7 @@ public struct CodeEditorPaneView: View {
 
     private func saveActiveTab() async {
         guard !isReadOnly, let tab = activeTab else { return }
-        guard let safePath = WorktreeFileScanner.resolveSafePath(tab.filePath, insideRoot: worktreePath) else {
+        guard let safePath = WorktreeFileTreeEngine.resolveSafePath(tab.filePath, insideRoot: worktreePath) else {
             errorMessage = "Blocked saving outside worktree sandbox."
             return
         }
@@ -680,6 +852,7 @@ public struct CodeEditorPaneView: View {
             markTabDirty(tab.id, isDirty: false)
             errorMessage = nil
             statusMessage = "Saved \(tab.displayName)"
+            refreshWorkspaceFiles()
             runDiagnosticsNow(filePath: safePath, content: content)
         } catch {
             errorMessage = "Save failed: \(error.localizedDescription)"
@@ -735,7 +908,7 @@ public struct CodeEditorPaneView: View {
         if filePath.hasPrefix(rootPrefix) {
             return String(filePath.dropFirst(rootPrefix.count))
         }
-        if let canonicalRoot = WorktreeFileScanner.canonicalPath(for: worktreePath) {
+        if let canonicalRoot = WorktreeFileTreeEngine.canonicalPath(for: worktreePath) {
             let canonicalPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
             if filePath.hasPrefix(canonicalPrefix) {
                 return String(filePath.dropFirst(canonicalPrefix.count))
@@ -774,79 +947,6 @@ private extension EditorDiagnosticSeverity {
         case .warning: .orange
         case .info: .blue
         }
-    }
-}
-
-// MARK: - Sandbox-Safe Worktree File Scanner
-
-private enum WorktreeFileScanner {
-    static func canonicalPath(for path: String) -> String? {
-        guard let cString = realpath(path, nil) else { return nil }
-        defer { free(cString) }
-        return String(cString: cString)
-    }
-
-    static func resolveSafePath(_ rawPath: String, insideRoot rootPath: String) -> String? {
-        guard let canonicalRoot = canonicalPath(for: rootPath),
-              let canonicalTarget = canonicalPath(for: rawPath)
-        else {
-            return nil
-        }
-        if canonicalTarget == canonicalRoot {
-            return canonicalTarget
-        }
-        let prefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
-        return canonicalTarget.hasPrefix(prefix) ? canonicalTarget : nil
-    }
-
-    static func listFiles(inside rootPath: String, limit: Int = 500) -> [String] {
-        guard let canonicalRoot = canonicalPath(for: rootPath) else { return [] }
-        let fileManager = FileManager.default
-        var results: [String] = []
-        var queue: [String] = [canonicalRoot]
-        var visitedDirs = Set<String>([canonicalRoot])
-
-        while !queue.isEmpty && results.count < limit {
-            let dir = queue.removeFirst()
-            guard let entries = try? fileManager.contentsOfDirectory(atPath: dir) else { continue }
-            for entry in entries.sorted() {
-                if results.count >= limit { break }
-                if entry == "node_modules" || entry == ".bun" { continue }
-                if entry == "objects" && URL(fileURLWithPath: dir).lastPathComponent == ".git" {
-                    continue
-                }
-                if entry == ".git" { continue }
-
-                let childPath = (dir as NSString).appendingPathComponent(entry)
-                var linkStat = stat()
-                guard lstat(childPath, &linkStat) == 0 else { continue }
-                let fileType = linkStat.st_mode & S_IFMT
-
-                if fileType == S_IFLNK {
-                    guard let resolved = resolveSafePath(childPath, insideRoot: canonicalRoot) else {
-                        continue
-                    }
-                    var targetStat = stat()
-                    guard stat(resolved, &targetStat) == 0 else { continue }
-                    let targetType = targetStat.st_mode & S_IFMT
-                    if targetType == S_IFDIR {
-                        if visitedDirs.insert(resolved).inserted {
-                            queue.append(resolved)
-                        }
-                    } else if targetType == S_IFREG {
-                        results.append(resolved)
-                    }
-                } else if fileType == S_IFDIR {
-                    if visitedDirs.insert(childPath).inserted {
-                        queue.append(childPath)
-                    }
-                } else if fileType == S_IFREG {
-                    results.append(childPath)
-                }
-            }
-        }
-
-        return results
     }
 }
 
