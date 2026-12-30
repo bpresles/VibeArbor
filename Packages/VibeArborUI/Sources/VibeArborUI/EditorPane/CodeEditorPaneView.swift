@@ -11,6 +11,102 @@ public enum VibeArborEditorNotifications {
     public static let organizeImports = Notification.Name("VibeArborEditorOrganizeImports")
 }
 
+/// Snapshot of a `CodeEditorPaneView`'s open tabs, buffers, and UI state preserved across workspace switches.
+public struct EditorPaneSavedState: Sendable {
+    public var worktreePath: String
+    public var tabs: [EditorTabModel]
+    public var activeTabID: UUID?
+    public var buffers: [UUID: String]
+    public var bufferVersions: [UUID: Int]
+    public var showFileBrowser: Bool
+    public var showDiagnosticsPanel: Bool
+    public var markdownViewModeRawValue: String
+    public var expandedDirectoryPaths: Set<String>
+    public var selectedDirectoryPath: String?
+    public var showFindBar: Bool
+    public var showReplaceRow: Bool
+    public var findQuery: String
+    public var replaceQuery: String
+    public var findCaseSensitive: Bool
+
+    public init(
+        worktreePath: String,
+        tabs: [EditorTabModel],
+        activeTabID: UUID?,
+        buffers: [UUID: String],
+        bufferVersions: [UUID: Int],
+        showFileBrowser: Bool,
+        showDiagnosticsPanel: Bool,
+        markdownViewModeRawValue: String,
+        expandedDirectoryPaths: Set<String>,
+        selectedDirectoryPath: String?,
+        showFindBar: Bool,
+        showReplaceRow: Bool,
+        findQuery: String,
+        replaceQuery: String,
+        findCaseSensitive: Bool
+    ) {
+        self.worktreePath = worktreePath
+        self.tabs = tabs
+        self.activeTabID = activeTabID
+        self.buffers = buffers
+        self.bufferVersions = bufferVersions
+        self.showFileBrowser = showFileBrowser
+        self.showDiagnosticsPanel = showDiagnosticsPanel
+        self.markdownViewModeRawValue = markdownViewModeRawValue
+        self.expandedDirectoryPaths = expandedDirectoryPaths
+        self.selectedDirectoryPath = selectedDirectoryPath
+        self.showFindBar = showFindBar
+        self.showReplaceRow = showReplaceRow
+        self.findQuery = findQuery
+        self.replaceQuery = replaceQuery
+        self.findCaseSensitive = findCaseSensitive
+    }
+}
+
+/// Retains `CodeEditorPaneView` tabs, unsaved buffers, and UI flags per pane across workspace switches.
+@MainActor
+public final class EditorPaneStateStore {
+    private var states: [UUID: EditorPaneSavedState] = [:]
+    private var activeRegisteredIDs: Set<UUID> = []
+    private var prunedIDs: Set<UUID> = []
+
+    public init() {}
+
+    public func state(for paneID: UUID) -> EditorPaneSavedState? {
+        states[paneID]
+    }
+
+    public func register(_ paneID: UUID) {
+        prunedIDs.remove(paneID)
+        activeRegisteredIDs.insert(paneID)
+    }
+
+    public func save(_ state: EditorPaneSavedState, for paneID: UUID) {
+        prunedIDs.remove(paneID)
+        states[paneID] = state
+    }
+
+    public func saveIfNotPruned(_ state: EditorPaneSavedState, for paneID: UUID) {
+        guard !prunedIDs.contains(paneID) else { return }
+        states[paneID] = state
+    }
+
+    public func prune(keeping activeIDs: Set<UUID>) {
+        let removed = Set(states.keys).union(activeRegisteredIDs).subtracting(activeIDs)
+        prunedIDs.formUnion(removed)
+        activeRegisteredIDs.formIntersection(activeIDs)
+        states = states.filter { activeIDs.contains($0.key) }
+    }
+
+    public func removeAll() {
+        prunedIDs.formUnion(states.keys)
+        prunedIDs.formUnion(activeRegisteredIDs)
+        activeRegisteredIDs.removeAll()
+        states.removeAll()
+    }
+}
+
 /// Lightweight native `UITextView`-backed code editor pane with line-number gutter,
 /// live syntax highlighting, worktree file browser, multi-tab management, completions,
 /// global workspace search, and TypeScript/JS/JSON/Biome/ESLint diagnostics.
@@ -28,7 +124,22 @@ public struct CodeEditorPaneView: View {
         case replace
     }
 
+    private struct PersistedUIFlagsKey: Equatable {
+        let showFileBrowser: Bool
+        let showDiagnosticsPanel: Bool
+        let markdownViewModeRawValue: String
+        let expandedDirectoryPaths: Set<String>
+        let selectedDirectoryPath: String?
+        let showFindBar: Bool
+        let showReplaceRow: Bool
+        let findQuery: String
+        let replaceQuery: String
+        let findCaseSensitive: Bool
+    }
+
     @Environment(\.colorScheme) private var colorScheme
+    private let paneID: UUID?
+    private let stateStore: EditorPaneStateStore?
     private let worktreePath: String
     private let initialFilePath: String?
     private let isReadOnly: Bool
@@ -91,6 +202,8 @@ public struct CodeEditorPaneView: View {
     @State private var completionVersion: Int = 0
 
     public init(
+        paneID: UUID? = nil,
+        stateStore: EditorPaneStateStore? = nil,
         worktreePath: String,
         initialFilePath: String? = nil,
         isReadOnly: Bool = false,
@@ -106,6 +219,8 @@ public struct CodeEditorPaneView: View {
         onSaveFile: (@MainActor (_ filePath: String, _ content: String) async throws -> Void)? = nil,
         onRequestFocus: (@MainActor () -> Void)? = nil
     ) {
+        self.paneID = paneID
+        self.stateStore = stateStore
         self.worktreePath = worktreePath
         self.initialFilePath = initialFilePath
         self.isReadOnly = isReadOnly
@@ -127,6 +242,43 @@ public struct CodeEditorPaneView: View {
         self.onWorkspaceFilesMutated = onWorkspaceFilesMutated
         self.onSaveFile = onSaveFile
         self.onRequestFocus = onRequestFocus
+
+        if let paneID,
+           let saved = stateStore?.state(for: paneID),
+           saved.worktreePath == worktreePath
+        {
+            self._tabs = State(initialValue: saved.tabs)
+            self._activeTabID = State(initialValue: saved.activeTabID)
+            self._buffers = State(initialValue: saved.buffers)
+            self._bufferVersions = State(initialValue: saved.bufferVersions)
+            self._showFileBrowser = State(initialValue: saved.showFileBrowser)
+            self._showDiagnosticsPanel = State(initialValue: saved.showDiagnosticsPanel)
+            self._markdownViewMode = State(
+                initialValue: MarkdownViewMode(rawValue: saved.markdownViewModeRawValue) ?? .code
+            )
+            self._expandedDirectoryPaths = State(initialValue: saved.expandedDirectoryPaths)
+            self._selectedDirectoryPath = State(initialValue: saved.selectedDirectoryPath)
+            self._showFindBar = State(initialValue: saved.showFindBar)
+            self._showReplaceRow = State(initialValue: saved.showReplaceRow)
+            self._findQuery = State(initialValue: saved.findQuery)
+            self._replaceQuery = State(initialValue: saved.replaceQuery)
+            self._findCaseSensitive = State(initialValue: saved.findCaseSensitive)
+        }
+    }
+
+    private var persistedUIFlagsKey: PersistedUIFlagsKey {
+        PersistedUIFlagsKey(
+            showFileBrowser: showFileBrowser,
+            showDiagnosticsPanel: showDiagnosticsPanel,
+            markdownViewModeRawValue: markdownViewMode.rawValue,
+            expandedDirectoryPaths: expandedDirectoryPaths,
+            selectedDirectoryPath: selectedDirectoryPath,
+            showFindBar: showFindBar,
+            showReplaceRow: showReplaceRow,
+            findQuery: findQuery,
+            replaceQuery: replaceQuery,
+            findCaseSensitive: findCaseSensitive
+        )
     }
 
     public var body: some View {
@@ -207,19 +359,39 @@ public struct CodeEditorPaneView: View {
         }
         .background(Color(.systemBackground))
         .background {
-            editorKeyboardShortcutsView
+            if isFocused {
+                editorKeyboardShortcutsView
+            }
         }
         .onAppear {
+            if let paneID {
+                stateStore?.register(paneID)
+            }
             refreshWorkspaceFiles()
             if tabs.isEmpty, let initialFilePath {
                 openFile(atPath: initialFilePath)
+            } else if let active = activeTab {
+                runDiagnosticsNow(filePath: active.filePath, content: buffers[active.id] ?? "")
+                if showFindBar && !findQuery.isEmpty {
+                    recomputeFindMatches(selectNearest: false)
+                }
+                if active.cursorLine > 1 && jumpRequest == nil && currentCursorUTF16Offset == 0 {
+                    jumpRequest = EditorJumpRequest(line: active.cursorLine, column: 1)
+                }
             }
         }
-        .onChange(of: worktreePath) { _, _ in
+        .onChange(of: worktreePath) { oldPath, newPath in
+            guard oldPath != newPath else { return }
+            tabs = []
+            activeTabID = nil
+            buffers = [:]
+            bufferVersions = [:]
             selectedDirectoryPath = nil
             expandedDirectoryPaths.removeAll()
+            closeFindBar()
             dismissCompletions()
             refreshWorkspaceFiles()
+            persistState()
         }
         .onChange(of: isReadOnly) { _, newValue in
             if newValue {
@@ -251,8 +423,13 @@ public struct CodeEditorPaneView: View {
             } else if showFindBar {
                 recomputeFindMatches(selectNearest: true)
             }
+            persistState()
+        }
+        .onChange(of: persistedUIFlagsKey) { _, _ in
+            persistState()
         }
         .onDisappear {
+            persistStateIfNotPruned()
             diagnosticsTask?.cancel()
             tier2DiagnosticsTask?.cancel()
             completionTask?.cancel()
@@ -290,6 +467,7 @@ public struct CodeEditorPaneView: View {
                 let nextVersion = (bufferVersions[tab.id] ?? 0) + 1
                 bufferVersions[tab.id] = nextVersion
                 markTabDirty(tab.id, isDirty: true)
+                persistState()
                 if showFindBar {
                     recomputeFindMatches(selectNearest: false)
                 }
@@ -1452,6 +1630,37 @@ public struct CodeEditorPaneView: View {
         if let active = activeTab {
             runDiagnosticsNow(filePath: active.filePath, content: buffers[active.id] ?? "")
         }
+        persistState()
+    }
+
+    private func currentSavedState() -> EditorPaneSavedState {
+        EditorPaneSavedState(
+            worktreePath: worktreePath,
+            tabs: tabs,
+            activeTabID: activeTabID,
+            buffers: buffers,
+            bufferVersions: bufferVersions,
+            showFileBrowser: showFileBrowser,
+            showDiagnosticsPanel: showDiagnosticsPanel,
+            markdownViewModeRawValue: markdownViewMode.rawValue,
+            expandedDirectoryPaths: expandedDirectoryPaths,
+            selectedDirectoryPath: selectedDirectoryPath,
+            showFindBar: showFindBar,
+            showReplaceRow: showReplaceRow,
+            findQuery: findQuery,
+            replaceQuery: replaceQuery,
+            findCaseSensitive: findCaseSensitive
+        )
+    }
+
+    private func persistState() {
+        guard let paneID, let stateStore else { return }
+        stateStore.save(currentSavedState(), for: paneID)
+    }
+
+    private func persistStateIfNotPruned() {
+        guard let paneID, let stateStore else { return }
+        stateStore.saveIfNotPruned(currentSavedState(), for: paneID)
     }
 
     private func notifyFilesMutated(_ paths: [String]) {
@@ -1505,6 +1714,7 @@ public struct CodeEditorPaneView: View {
         if let jumpToLine {
             jumpRequest = EditorJumpRequest(line: jumpToLine, column: 1)
         }
+        persistState()
     }
 
     private func selectTab(_ tab: EditorTabModel) {
@@ -1512,6 +1722,7 @@ public struct CodeEditorPaneView: View {
         dismissCompletions()
         let content = buffers[tab.id] ?? ""
         runDiagnosticsNow(filePath: tab.filePath, content: content)
+        persistState()
     }
 
     private func closeTab(_ tabID: UUID) {
@@ -1529,6 +1740,7 @@ public struct CodeEditorPaneView: View {
                 diagnostics = []
             }
         }
+        persistState()
     }
 
     private func markTabDirty(_ tabID: UUID, isDirty: Bool) {
@@ -1555,6 +1767,7 @@ public struct CodeEditorPaneView: View {
             isDirty: existing.isDirty,
             cursorLine: line
         )
+        persistState()
     }
 
     private func showStatusMessage(_ message: String) {
@@ -1615,6 +1828,7 @@ public struct CodeEditorPaneView: View {
             }
             if (bufferVersions[tab.id] ?? 0) == savedVersion {
                 markTabDirty(tab.id, isDirty: false)
+                persistState()
             }
             errorMessage = nil
             showStatusMessage("Saved \(tab.displayName)")
@@ -1757,6 +1971,7 @@ public struct CodeEditorPaneView: View {
         let nextVersion = (bufferVersions[tab.id] ?? 0) + 1
         bufferVersions[tab.id] = nextVersion
         markTabDirty(tab.id, isDirty: true)
+        persistState()
         findReplaceRequest = EditorRangeReplaceRequest(
             rangeToReplace: EditorTextRange(location: 0, length: (previousContent as NSString).length),
             replacementText: formatted,
@@ -1876,6 +2091,7 @@ public struct CodeEditorPaneView: View {
         let nextVersion = (bufferVersions[tab.id] ?? 0) + 1
         bufferVersions[tab.id] = nextVersion
         markTabDirty(tab.id, isDirty: true)
+        persistState()
         scheduleDiagnostics(
             for: tab.id,
             filePath: tab.filePath,
@@ -1914,6 +2130,7 @@ public struct CodeEditorPaneView: View {
         let nextVersion = (bufferVersions[tab.id] ?? 0) + 1
         bufferVersions[tab.id] = nextVersion
         markTabDirty(tab.id, isDirty: true)
+        persistState()
         scheduleDiagnostics(
             for: tab.id,
             filePath: tab.filePath,

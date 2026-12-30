@@ -10,9 +10,118 @@ import UIKit
 import AppKit
 #endif
 
+/// Snapshot of an `EnhancedBrowserPaneView`'s URL, LAN toggle, and Mini-DevTools state across workspace switches.
+public struct BrowserPaneSavedState: Sendable {
+    public var workspaceID: UUID
+    public var lastRequestedURLString: String
+    public var urlInput: String
+    public var activeURL: URL
+    public var allowLAN: Bool
+    public var isDevToolsExpanded: Bool
+    public var selectedDevToolsTabRawValue: String
+    public var consoleFilterRawValue: String
+    public var selectedViewportRawValue: String
+
+    public init(
+        workspaceID: UUID,
+        lastRequestedURLString: String,
+        urlInput: String,
+        activeURL: URL,
+        allowLAN: Bool,
+        isDevToolsExpanded: Bool,
+        selectedDevToolsTabRawValue: String,
+        consoleFilterRawValue: String,
+        selectedViewportRawValue: String
+    ) {
+        self.workspaceID = workspaceID
+        self.lastRequestedURLString = lastRequestedURLString
+        self.urlInput = urlInput
+        self.activeURL = activeURL
+        self.allowLAN = allowLAN
+        self.isDevToolsExpanded = isDevToolsExpanded
+        self.selectedDevToolsTabRawValue = selectedDevToolsTabRawValue
+        self.consoleFilterRawValue = consoleFilterRawValue
+        self.selectedViewportRawValue = selectedViewportRawValue
+    }
+}
+
+/// Composite key uniquely identifying a browser pane within a specific workspace.
+public struct BrowserPaneStateKey: Hashable, Sendable {
+    public let paneID: UUID
+    public let workspaceID: UUID
+
+    public init(paneID: UUID, workspaceID: UUID) {
+        self.paneID = paneID
+        self.workspaceID = workspaceID
+    }
+}
+
+/// Retains `EnhancedBrowserPaneView` state per pane and workspace across workspace switches.
+@MainActor
+public final class BrowserPaneStateStore {
+    private var states: [BrowserPaneStateKey: BrowserPaneSavedState] = [:]
+    private var activeRegisteredKeys: Set<BrowserPaneStateKey> = []
+    private var prunedKeys: Set<BrowserPaneStateKey> = []
+
+    public init() {}
+
+    public func state(for paneID: UUID, workspaceID: UUID) -> BrowserPaneSavedState? {
+        states[BrowserPaneStateKey(paneID: paneID, workspaceID: workspaceID)]
+    }
+
+    public func state(for key: BrowserPaneStateKey) -> BrowserPaneSavedState? {
+        states[key]
+    }
+
+    public func register(paneID: UUID, workspaceID: UUID) {
+        let key = BrowserPaneStateKey(paneID: paneID, workspaceID: workspaceID)
+        prunedKeys.remove(key)
+        activeRegisteredKeys.insert(key)
+    }
+
+    public func save(_ state: BrowserPaneSavedState, for paneID: UUID) {
+        let key = BrowserPaneStateKey(paneID: paneID, workspaceID: state.workspaceID)
+        prunedKeys.remove(key)
+        states[key] = state
+    }
+
+    public func saveIfNotPruned(_ state: BrowserPaneSavedState, for paneID: UUID) {
+        let key = BrowserPaneStateKey(paneID: paneID, workspaceID: state.workspaceID)
+        guard !prunedKeys.contains(key) else { return }
+        states[key] = state
+    }
+
+    public func prune(keeping activeKeys: Set<BrowserPaneStateKey>) {
+        let removed = Set(states.keys).union(activeRegisteredKeys).subtracting(activeKeys)
+        prunedKeys.formUnion(removed)
+        activeRegisteredKeys.formIntersection(activeKeys)
+        states = states.filter { activeKeys.contains($0.key) }
+    }
+
+    public func removeAll() {
+        prunedKeys.formUnion(states.keys)
+        prunedKeys.formUnion(activeRegisteredKeys)
+        activeRegisteredKeys.removeAll()
+        states.removeAll()
+    }
+}
+
 /// Enhanced IDE Browser pane featuring URL policy enforcement, detected-port switcher,
 /// LAN 0.0.0.0 exposure toggle, and a collapsible Mini-DevTools drawer (Console, Network, Viewports).
 public struct EnhancedBrowserPaneView: View {
+    private struct PersistedUIStateKey: Equatable {
+        let allowLAN: Bool
+        let isDevToolsExpanded: Bool
+        let selectedDevToolsTabRawValue: String
+        let consoleFilterRawValue: String
+        let selectedViewportRawValue: String
+    }
+
+    private enum BrowserFocusField: Hashable {
+        case urlInput
+        case jsEval
+    }
+
     public enum DevToolsTab: String, CaseIterable, Identifiable {
         case console = "Console"
         case network = "Network"
@@ -48,7 +157,9 @@ public struct EnhancedBrowserPaneView: View {
     private let title: String
     private let requestedURLString: String
     private let detectedPorts: [PortConfig]
+    private let isFocused: Bool
     private let browserBridge: BrowserBridge
+    private let stateStore: BrowserPaneStateStore?
     private let onAllowLANChanged: @MainActor (Bool) -> Void
     private let devServerStatus: DevServerStatus?
     private let onToggleDevServerLAN: (@Sendable (Bool) -> Void)?
@@ -57,6 +168,7 @@ public struct EnhancedBrowserPaneView: View {
 
     @State private var urlInput: String
     @State private var activeURL: URL
+    @State private var currentLoadedURL: URL?
     @State private var navigationRequestID: Int = 0
     @State private var reloadToken: Int = 0
     @State private var allowLAN: Bool
@@ -75,6 +187,7 @@ public struct EnhancedBrowserPaneView: View {
     @State private var expandedNetworkEntryIDs: Set<UUID> = []
     @State private var selectedViewport: ResponsiveViewportPreset = .auto
     @State private var navigationHandle = WebViewNavigationHandle()
+    @FocusState private var focusedField: BrowserFocusField?
 
     public init(
         paneID: UUID = UUID(),
@@ -83,7 +196,9 @@ public struct EnhancedBrowserPaneView: View {
         initialURLString: String = "http://127.0.0.1:3000",
         detectedPorts: [PortConfig] = [],
         allowLAN: Bool = false,
+        isFocused: Bool = true,
         browserBridge: BrowserBridge,
+        stateStore: BrowserPaneStateStore? = nil,
         onAllowLANChanged: @escaping @MainActor (Bool) -> Void = { _ in },
         devServerStatus: DevServerStatus? = nil,
         onToggleDevServerLAN: (@Sendable (Bool) -> Void)? = nil,
@@ -95,7 +210,9 @@ public struct EnhancedBrowserPaneView: View {
         self.title = title
         self.requestedURLString = initialURLString
         self.detectedPorts = detectedPorts
+        self.isFocused = isFocused
         self.browserBridge = browserBridge
+        self.stateStore = stateStore
         self.onAllowLANChanged = onAllowLANChanged
         self.devServerStatus = devServerStatus
         self.onToggleDevServerLAN = onToggleDevServerLAN
@@ -104,10 +221,46 @@ public struct EnhancedBrowserPaneView: View {
 
         let resolvedInitial = (try? BrowserURLPolicy.validateAndNormalize(initialURLString))
             ?? URL(string: "about:blank")!
-        self._urlInput = State(initialValue: resolvedInitial.absoluteString)
-        self._activeURL = State(initialValue: resolvedInitial)
-        let initialAllowLAN = allowLAN || (devServerStatus?.running == true && devServerStatus?.allowLAN == true)
-        self._allowLAN = State(initialValue: initialAllowLAN)
+        let defaultAllowLAN = allowLAN || (devServerStatus?.running == true && devServerStatus?.allowLAN == true)
+
+        if let saved = stateStore?.state(for: paneID, workspaceID: workspaceID) {
+            let resolvedAllowLAN = saved.allowLAN || (devServerStatus?.running == true && devServerStatus?.allowLAN == true)
+            self._allowLAN = State(initialValue: resolvedAllowLAN)
+            self._isDevToolsExpanded = State(initialValue: saved.isDevToolsExpanded)
+            self._selectedDevToolsTab = State(
+                initialValue: DevToolsTab(rawValue: saved.selectedDevToolsTabRawValue) ?? .console
+            )
+            self._consoleFilter = State(
+                initialValue: ConsoleFilter(rawValue: saved.consoleFilterRawValue) ?? .all
+            )
+            self._selectedViewport = State(
+                initialValue: ResponsiveViewportPreset(rawValue: saved.selectedViewportRawValue) ?? .auto
+            )
+            if saved.lastRequestedURLString == initialURLString {
+                self._urlInput = State(initialValue: saved.urlInput)
+                self._activeURL = State(initialValue: saved.activeURL)
+                self._currentLoadedURL = State(initialValue: saved.activeURL)
+            } else {
+                self._urlInput = State(initialValue: resolvedInitial.absoluteString)
+                self._activeURL = State(initialValue: resolvedInitial)
+                self._currentLoadedURL = State(initialValue: resolvedInitial)
+            }
+        } else {
+            self._urlInput = State(initialValue: resolvedInitial.absoluteString)
+            self._activeURL = State(initialValue: resolvedInitial)
+            self._currentLoadedURL = State(initialValue: resolvedInitial)
+            self._allowLAN = State(initialValue: defaultAllowLAN)
+        }
+    }
+
+    private var persistedUIStateKey: PersistedUIStateKey {
+        PersistedUIStateKey(
+            allowLAN: allowLAN,
+            isDevToolsExpanded: isDevToolsExpanded,
+            selectedDevToolsTabRawValue: selectedDevToolsTab.rawValue,
+            consoleFilterRawValue: consoleFilter.rawValue,
+            selectedViewportRawValue: selectedViewport.rawValue
+        )
     }
 
     public var body: some View {
@@ -132,12 +285,26 @@ public struct EnhancedBrowserPaneView: View {
             }
         }
         .background(Self.primaryBackground)
+        .onAppear {
+            stateStore?.register(paneID: paneID, workspaceID: workspaceID)
+            let saved = stateStore?.state(for: paneID, workspaceID: workspaceID)
+            if saved == nil || saved?.lastRequestedURLString != requestedURLString {
+                persistState()
+            }
+        }
+        .onChange(of: isFocused) { _, newValue in
+            if !newValue {
+                focusedField = nil
+            }
+        }
         .onChange(of: requestedURLString) { _, newValue in
             guard let validated = try? BrowserURLPolicy.validateAndNormalize(newValue) else { return }
             urlInput = validated.absoluteString
             activeURL = validated
+            currentLoadedURL = validated
             statusErrorMessage = nil
             navigationRequestID += 1
+            persistState()
         }
         .onChange(of: devServerStatus?.allowLAN) { _, newAllowLAN in
             guard let newAllowLAN, newAllowLAN != allowLAN else { return }
@@ -145,6 +312,12 @@ public struct EnhancedBrowserPaneView: View {
             currentLANAddress = LocalNetworkAddressResolver.currentIPv4Address()
             try? browserBridge.setAllowLAN(workspaceID: workspaceID, paneID: paneID, allowLAN: newAllowLAN)
             onAllowLANChanged(newAllowLAN)
+        }
+        .onChange(of: persistedUIStateKey) { _, _ in
+            persistState()
+        }
+        .onDisappear {
+            persistStateIfNotPruned()
         }
     }
 
@@ -222,6 +395,7 @@ public struct EnhancedBrowserPaneView: View {
                 .textInputAutocapitalization(.never)
                 .keyboardType(.URL)
                 #endif
+                .focused($focusedField, equals: .urlInput)
                 .onSubmit {
                     navigateToInputURL()
                 }
@@ -474,6 +648,10 @@ public struct EnhancedBrowserPaneView: View {
                 isLoading = loading
                 if let currentURL {
                     urlInput = currentURL.absoluteString
+                    if currentLoadedURL != currentURL {
+                        currentLoadedURL = currentURL
+                        persistStateIfNotPruned()
+                    }
                 }
             },
             onNavigationError: { message in
@@ -645,6 +823,7 @@ public struct EnhancedBrowserPaneView: View {
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
                     #endif
+                    .focused($focusedField, equals: .jsEval)
                     .onSubmit {
                         runInteractiveEval()
                     }
@@ -799,10 +978,36 @@ public struct EnhancedBrowserPaneView: View {
             statusErrorMessage = nil
             urlInput = validated.absoluteString
             activeURL = validated
+            currentLoadedURL = validated
             navigationRequestID &+= 1
+            persistState()
         } catch {
             statusErrorMessage = error.localizedDescription
         }
+    }
+
+    private func currentSavedState() -> BrowserPaneSavedState {
+        BrowserPaneSavedState(
+            workspaceID: workspaceID,
+            lastRequestedURLString: requestedURLString,
+            urlInput: urlInput,
+            activeURL: currentLoadedURL ?? activeURL,
+            allowLAN: allowLAN,
+            isDevToolsExpanded: isDevToolsExpanded,
+            selectedDevToolsTabRawValue: selectedDevToolsTab.rawValue,
+            consoleFilterRawValue: consoleFilter.rawValue,
+            selectedViewportRawValue: selectedViewport.rawValue
+        )
+    }
+
+    private func persistState() {
+        guard let stateStore else { return }
+        stateStore.save(currentSavedState(), for: paneID)
+    }
+
+    private func persistStateIfNotPruned() {
+        guard let stateStore else { return }
+        stateStore.saveIfNotPruned(currentSavedState(), for: paneID)
     }
 
     private func runInteractiveEval() {

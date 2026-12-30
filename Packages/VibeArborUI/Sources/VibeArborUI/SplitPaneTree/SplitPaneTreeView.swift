@@ -79,36 +79,71 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                 sidebarWidthFraction: layout.sidebar.widthFraction,
                 dividerThickness: Self.sidebarResizeDividerThickness
             )
-            HStack(spacing: 0) {
-                if widths.showMain {
-                    mainArea(availableWidth: widths.mainWidth)
-                        .frame(width: widths.mainWidth)
-                        .frame(maxHeight: .infinity)
+            let totalH = max(1, geometry.size.height)
+            let sidebarFraction = layout.sidebar.widthFraction ?? SplitPaneTreeEngine.defaultSidebarWidthFraction
+            let effectiveMainWidth = widths.showMain
+                ? widths.mainWidth
+                : max(320, geometry.size.width * (1 - sidebarFraction))
+            let effectiveSidebarWidth = widths.showSidebar
+                ? widths.sidebarWidth
+                : max(320, geometry.size.width * sidebarFraction)
+
+            ZStack(alignment: .topLeading) {
+                mainArea(availableWidth: effectiveMainWidth, isAreaVisible: widths.showMain)
+                    .frame(width: max(1, effectiveMainWidth), height: totalH)
+                    .position(x: max(1, effectiveMainWidth) / 2, y: totalH / 2)
+                    .opacity(widths.showMain ? 1 : 0)
+                    .allowsHitTesting(widths.showMain)
+                    .accessibilityHidden(!widths.showMain)
+                    .zIndex(widths.showMain ? 1 : 0)
+
+                if widths.showSidebar || !layout.sidebar.tabs.isEmpty {
+                    let sidebarX = (widths.showMain && widths.showSidebar
+                        ? widths.mainWidth + Self.sidebarResizeDividerThickness
+                        : 0) + max(1, effectiveSidebarWidth) / 2
+                    sidebarArea(isAreaVisible: widths.showSidebar)
+                        .frame(width: max(1, effectiveSidebarWidth), height: totalH)
+                        .position(x: sidebarX, y: totalH / 2)
+                        .opacity(widths.showSidebar ? 1 : 0)
+                        .allowsHitTesting(widths.showSidebar)
+                        .accessibilityHidden(!widths.showSidebar)
+                        .zIndex(widths.showSidebar ? 2 : 0)
                 }
 
-                if widths.showSidebar {
-                    if widths.showMain {
-                        RightSidebarResizeHandle(
-                            availableWidth: max(1, geometry.size.width - Self.sidebarResizeDividerThickness),
-                            currentSidebarWidth: widths.sidebarWidth,
-                            onPreviewFraction: { fraction in
-                                layout = SplitPaneTreeEngine.resizeSidebar(in: layout, widthFraction: fraction)
-                            },
-                            onCommitFraction: { fraction in
-                                layout = SplitPaneTreeEngine.resizeSidebar(in: layout, widthFraction: fraction)
-                                onSidebarWidthFractionChanged?(fraction)
-                            }
-                        )
-                    }
-                    sidebarArea
-                        .frame(width: widths.sidebarWidth)
-                        .frame(maxHeight: .infinity)
+                if widths.showMain && widths.showSidebar {
+                    RightSidebarResizeHandle(
+                        availableWidth: max(1, geometry.size.width - Self.sidebarResizeDividerThickness),
+                        currentSidebarWidth: widths.sidebarWidth,
+                        onPreviewFraction: { fraction in
+                            layout = SplitPaneTreeEngine.resizeSidebar(in: layout, widthFraction: fraction)
+                        },
+                        onCommitFraction: { fraction in
+                            layout = SplitPaneTreeEngine.resizeSidebar(in: layout, widthFraction: fraction)
+                            onSidebarWidthFractionChanged?(fraction)
+                        }
+                    )
+                    .frame(width: Self.sidebarResizeDividerThickness, height: totalH)
+                    .position(
+                        x: widths.mainWidth + Self.sidebarResizeDividerThickness / 2,
+                        y: totalH / 2
+                    )
+                    .zIndex(3)
                 }
             }
         }
         .background(Color(.systemBackground))
         .onAppear {
             ensureValidFocus()
+        }
+        .onChange(of: layout.sidebar.open) { _, isOpen in
+            if !isOpen {
+                shiftFocusToMainIfNeeded()
+            }
+        }
+        .onChange(of: layout.sidebar.fullScreen) { _, isFullScreen in
+            if isFullScreen {
+                shiftFocusToSidebarIfNeeded()
+            }
         }
     }
 
@@ -131,49 +166,61 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         return tab.panes.first?.id
     }
 
-    private func mainArea(availableWidth: CGFloat) -> some View {
-        VStack(spacing: 0) {
+    private func mainArea(availableWidth: CGFloat, isAreaVisible: Bool) -> some View {
+        let resolvedActiveID = activeMainTab?.id
+        return VStack(spacing: 0) {
             mainToolbar(availableWidth: availableWidth)
             Divider()
             mainTabsStrip
             Divider()
 
-            if let tab = activeMainTab {
-                SplitTabCanvasView(
-                    tab: tab,
-                    focusedPaneID: $focusedPaneID,
-                    allowedPaneKinds: mainAllowedPaneKinds,
-                    sameZonePanes: layout.tabs.flatMap(\.panes),
-                    onFocusPane: { paneID in
-                        focusPane(paneID)
-                    },
-                    onResizeSplit: { path, ratio in
-                        layout = SplitPaneTreeEngine.resizeSplitAtPath(
-                            in: layout,
-                            tabID: tab.id,
-                            path: path,
-                            ratio: ratio
+            if !layout.tabs.isEmpty {
+                ZStack {
+                    ForEach(layout.tabs) { tab in
+                        let isActiveTab = isAreaVisible && (tab.id == resolvedActiveID)
+                        SplitTabCanvasView(
+                            tab: tab,
+                            isTabActive: isActiveTab,
+                            focusedPaneID: $focusedPaneID,
+                            allowedPaneKinds: mainAllowedPaneKinds,
+                            sameZonePanes: layout.tabs.flatMap(\.panes),
+                            onFocusPane: { paneID in
+                                focusPane(paneID)
+                            },
+                            onResizeSplit: { path, ratio in
+                                layout = SplitPaneTreeEngine.resizeSplitAtPath(
+                                    in: layout,
+                                    tabID: tab.id,
+                                    path: path,
+                                    ratio: ratio
+                                )
+                            },
+                            onSplitPane: { paneID, direction, kind in
+                                let newPane = onCreatePane(kind)
+                                layout = SplitPaneTreeEngine.split(
+                                    in: layout,
+                                    paneID: paneID,
+                                    direction: direction,
+                                    newPane: newPane
+                                )
+                                focusedPaneID = newPane.id
+                            },
+                            onSwapPanes: { paneA, paneB in
+                                layout = SplitPaneTreeEngine.swap(in: layout, paneA: paneA, paneB: paneB)
+                            },
+                            onClosePane: { paneID in
+                                closePane(paneID)
+                            },
+                            paneContent: paneContent
                         )
-                    },
-                    onSplitPane: { paneID, direction, kind in
-                        let newPane = onCreatePane(kind)
-                        layout = SplitPaneTreeEngine.split(
-                            in: layout,
-                            paneID: paneID,
-                            direction: direction,
-                            newPane: newPane
-                        )
-                        focusedPaneID = newPane.id
-                    },
-                    onSwapPanes: { paneA, paneB in
-                        layout = SplitPaneTreeEngine.swap(in: layout, paneA: paneA, paneB: paneB)
-                    },
-                    onClosePane: { paneID in
-                        closePane(paneID)
-                    },
-                    paneContent: paneContent
-                )
-                .padding(6)
+                        .padding(6)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .opacity(isActiveTab ? 1 : 0)
+                        .allowsHitTesting(isActiveTab)
+                        .accessibilityHidden(!isActiveTab)
+                        .zIndex(isActiveTab ? 1 : 0)
+                    }
+                }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 emptyWorkspacePlaceholder(inSidebar: false)
@@ -239,11 +286,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                         }
 
                         Button {
-                            layout = SplitPaneTreeEngine.setSidebar(
-                                in: layout,
-                                open: true,
-                                fullScreen: !layout.sidebar.fullScreen
-                            )
+                            toggleFullscreenSidebar()
                         } label: {
                             Label(
                                 layout.sidebar.fullScreen ? "Exit Fullscreen Sidebar" : "Fullscreen Sidebar",
@@ -344,11 +387,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                         accessibilityLabel: "Toggle Fullscreen Sidebar",
                         help: "Toggle Fullscreen Sidebar"
                     ) {
-                        layout = SplitPaneTreeEngine.setSidebar(
-                            in: layout,
-                            open: true,
-                            fullScreen: !layout.sidebar.fullScreen
-                        )
+                        toggleFullscreenSidebar()
                     }
                 }
             }
@@ -410,7 +449,11 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                     accessibilityLabel: "Toggle Right Sidebar",
                     help: "Toggle Right Sidebar"
                 ) {
-                    layout = SplitPaneTreeEngine.setSidebar(in: layout, open: !layout.sidebar.open)
+                    let nextOpen = !layout.sidebar.open
+                    layout = SplitPaneTreeEngine.setSidebar(in: layout, open: nextOpen)
+                    if !nextOpen {
+                        shiftFocusToMainIfNeeded()
+                    }
                 }
             }
         }
@@ -519,47 +562,59 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         return layout.sidebar.tabs.first
     }
 
-    private var sidebarArea: some View {
-        VStack(spacing: 0) {
+    private func sidebarArea(isAreaVisible: Bool) -> some View {
+        let resolvedActiveSidebarID = activeSidebarTab?.id
+        return VStack(spacing: 0) {
             sidebarTabBar
             Divider()
 
-            if let tab = activeSidebarTab {
-                SplitTabCanvasView(
-                    tab: tab,
-                    focusedPaneID: $focusedPaneID,
-                    allowedPaneKinds: sidebarAllowedPaneKinds,
-                    sameZonePanes: layout.sidebar.tabs.flatMap(\.panes),
-                    onFocusPane: { paneID in
-                        focusPane(paneID)
-                    },
-                    onResizeSplit: { path, ratio in
-                        layout = SplitPaneTreeEngine.resizeSplitAtPath(
-                            in: layout,
-                            tabID: tab.id,
-                            path: path,
-                            ratio: ratio
+            if !layout.sidebar.tabs.isEmpty {
+                ZStack {
+                    ForEach(layout.sidebar.tabs) { tab in
+                        let isActiveTab = isAreaVisible && (tab.id == resolvedActiveSidebarID)
+                        SplitTabCanvasView(
+                            tab: tab,
+                            isTabActive: isActiveTab,
+                            focusedPaneID: $focusedPaneID,
+                            allowedPaneKinds: sidebarAllowedPaneKinds,
+                            sameZonePanes: layout.sidebar.tabs.flatMap(\.panes),
+                            onFocusPane: { paneID in
+                                focusPane(paneID)
+                            },
+                            onResizeSplit: { path, ratio in
+                                layout = SplitPaneTreeEngine.resizeSplitAtPath(
+                                    in: layout,
+                                    tabID: tab.id,
+                                    path: path,
+                                    ratio: ratio
+                                )
+                            },
+                            onSplitPane: { paneID, direction, kind in
+                                let newPane = onCreatePane(kind)
+                                layout = SplitPaneTreeEngine.split(
+                                    in: layout,
+                                    paneID: paneID,
+                                    direction: direction,
+                                    newPane: newPane
+                                )
+                                focusedPaneID = newPane.id
+                            },
+                            onSwapPanes: { paneA, paneB in
+                                layout = SplitPaneTreeEngine.swap(in: layout, paneA: paneA, paneB: paneB)
+                            },
+                            onClosePane: { paneID in
+                                closePane(paneID)
+                            },
+                            paneContent: paneContent
                         )
-                    },
-                    onSplitPane: { paneID, direction, kind in
-                        let newPane = onCreatePane(kind)
-                        layout = SplitPaneTreeEngine.split(
-                            in: layout,
-                            paneID: paneID,
-                            direction: direction,
-                            newPane: newPane
-                        )
-                        focusedPaneID = newPane.id
-                    },
-                    onSwapPanes: { paneA, paneB in
-                        layout = SplitPaneTreeEngine.swap(in: layout, paneA: paneA, paneB: paneB)
-                    },
-                    onClosePane: { paneID in
-                        closePane(paneID)
-                    },
-                    paneContent: paneContent
-                )
-                .padding(6)
+                        .padding(6)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .opacity(isActiveTab ? 1 : 0)
+                        .allowsHitTesting(isActiveTab)
+                        .accessibilityHidden(!isActiveTab)
+                        .zIndex(isActiveTab ? 1 : 0)
+                    }
+                }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 emptyWorkspacePlaceholder(inSidebar: true)
@@ -640,11 +695,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                     accessibilityLabel: layout.sidebar.fullScreen ? "Exit Fullscreen Sidebar" : "Fullscreen Sidebar",
                     help: layout.sidebar.fullScreen ? "Exit Fullscreen Sidebar" : "Fullscreen Sidebar"
                 ) {
-                    layout = SplitPaneTreeEngine.setSidebar(
-                        in: layout,
-                        open: true,
-                        fullScreen: !layout.sidebar.fullScreen
-                    )
+                    toggleFullscreenSidebar()
                 }
 
                 PaneIconButton(
@@ -653,6 +704,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                     help: "Hide Sidebar"
                 ) {
                     layout = SplitPaneTreeEngine.setSidebar(in: layout, open: false, fullScreen: false)
+                    shiftFocusToMainIfNeeded()
                 }
             }
         }
@@ -756,9 +808,45 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
 
     private func ensureValidFocus() {
         if let focusedPaneID, SplitPaneTreeEngine.findPane(in: layout, paneID: focusedPaneID) != nil {
+            if !layout.sidebar.open {
+                shiftFocusToMainIfNeeded()
+            }
             return
         }
         focusedPaneID = activeMainTab?.panes.first?.id ?? activeSidebarTab?.panes.first?.id
+    }
+
+    private func toggleFullscreenSidebar() {
+        let nextFullScreen = !layout.sidebar.fullScreen
+        layout = SplitPaneTreeEngine.setSidebar(
+            in: layout,
+            open: true,
+            fullScreen: nextFullScreen
+        )
+        if nextFullScreen {
+            shiftFocusToSidebarIfNeeded()
+        }
+    }
+
+    private func shiftFocusToMainIfNeeded() {
+        guard let focusedPaneID,
+              layout.sidebar.tabs.contains(where: { $0.panes.contains(where: { $0.id == focusedPaneID }) })
+        else {
+            return
+        }
+        self.focusedPaneID = activeMainTab?.panes.first?.id
+    }
+
+    private func shiftFocusToSidebarIfNeeded() {
+        guard let targetSidebarPaneID = activeSidebarTab?.panes.first?.id else {
+            return
+        }
+        if let focusedPaneID,
+           layout.sidebar.tabs.contains(where: { $0.panes.contains(where: { $0.id == focusedPaneID }) })
+        {
+            return
+        }
+        self.focusedPaneID = targetSidebarPaneID
     }
 }
 
@@ -768,6 +856,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
 /// or closing a sibling pane preserves existing pane view identities (e.g., running terminals / TUIs).
 private struct SplitTabCanvasView<PaneContent: View>: View {
     let tab: WorkspaceTabState
+    let isTabActive: Bool
     @Binding var focusedPaneID: UUID?
     let allowedPaneKinds: [PaneKind]
     let sameZonePanes: [PaneDescriptor]
@@ -817,7 +906,7 @@ private struct SplitTabCanvasView<PaneContent: View>: View {
     }
 
     private func paneCard(for descriptor: PaneDescriptor) -> some View {
-        let isFocused = (focusedPaneID == descriptor.id)
+        let isFocused = isTabActive && (focusedPaneID == descriptor.id)
 
         return VStack(spacing: 0) {
             paneHeader(for: descriptor, isFocused: isFocused)

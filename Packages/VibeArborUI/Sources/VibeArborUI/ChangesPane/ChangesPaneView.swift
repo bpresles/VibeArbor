@@ -2,10 +2,92 @@ import Foundation
 import SwiftUI
 import VibeArborContracts
 
+/// Snapshot of a `ChangesPaneView`'s git status, diffs, filter/collapse state, commit message, and PR banner.
+public struct ChangesPaneSavedState: Sendable {
+    public var workspacePath: String
+    public var status: GitRepoStatus?
+    public var diffs: [GitDiffEntry]
+    public var selectedFilePath: String?
+    public var collapsedFilePaths: Set<String>
+    public var commitMessage: String
+    public var createdPullRequest: ForgePullRequest?
+
+    public init(
+        workspacePath: String,
+        status: GitRepoStatus?,
+        diffs: [GitDiffEntry],
+        selectedFilePath: String?,
+        collapsedFilePaths: Set<String>,
+        commitMessage: String,
+        createdPullRequest: ForgePullRequest?
+    ) {
+        self.workspacePath = workspacePath
+        self.status = status
+        self.diffs = diffs
+        self.selectedFilePath = selectedFilePath
+        self.collapsedFilePaths = collapsedFilePaths
+        self.commitMessage = commitMessage
+        self.createdPullRequest = createdPullRequest
+    }
+}
+
+/// Retains `ChangesPaneView` state per pane across workspace switches.
+@MainActor
+public final class ChangesPaneStateStore {
+    private var states: [UUID: ChangesPaneSavedState] = [:]
+    private var activeRegisteredIDs: Set<UUID> = []
+    private var prunedIDs: Set<UUID> = []
+
+    public init() {}
+
+    public func state(for paneID: UUID) -> ChangesPaneSavedState? {
+        states[paneID]
+    }
+
+    public func register(_ paneID: UUID) {
+        prunedIDs.remove(paneID)
+        activeRegisteredIDs.insert(paneID)
+    }
+
+    public func save(_ state: ChangesPaneSavedState, for paneID: UUID) {
+        prunedIDs.remove(paneID)
+        states[paneID] = state
+    }
+
+    public func saveIfNotPruned(_ state: ChangesPaneSavedState, for paneID: UUID) {
+        guard !prunedIDs.contains(paneID) else { return }
+        states[paneID] = state
+    }
+
+    public func prune(keeping activeIDs: Set<UUID>) {
+        let removed = Set(states.keys).union(activeRegisteredIDs).subtracting(activeIDs)
+        prunedIDs.formUnion(removed)
+        activeRegisteredIDs.formIntersection(activeIDs)
+        states = states.filter { activeIDs.contains($0.key) }
+    }
+
+    public func removeAll() {
+        prunedIDs.formUnion(states.keys)
+        prunedIDs.formUnion(activeRegisteredIDs)
+        activeRegisteredIDs.removeAll()
+        states.removeAll()
+    }
+}
+
 /// Working-tree Git status, colored unified diff viewer, staging/commit/push actions,
 /// and Pull/Merge Request creation sheet (strictly excluding graphical inter-worktree merge UI).
 public struct ChangesPaneView: View {
+    private struct PersistedUIStateKey: Equatable {
+        let selectedFilePath: String?
+        let collapsedFilePaths: Set<String>
+        let commitMessage: String
+        let createdPullRequest: ForgePullRequest?
+    }
+
+    private let paneID: UUID?
+    private let stateStore: ChangesPaneStateStore?
     private let isReadOnly: Bool
+    private let isFocused: Bool
     private let defaultBaseBranch: String
     private let workspacePath: String
     private let refreshTrigger: Int
@@ -33,9 +115,13 @@ public struct ChangesPaneView: View {
     @State private var prBaseBranch: String = ""
     @State private var isCreatingPR: Bool = false
     @State private var prSheetError: String?
+    @FocusState private var isCommitFieldFocused: Bool
 
     public init(
+        paneID: UUID? = nil,
+        stateStore: ChangesPaneStateStore? = nil,
         isReadOnly: Bool = false,
+        isFocused: Bool = true,
         defaultBaseBranch: String = "main",
         workspacePath: String = "",
         refreshTrigger: Int = 0,
@@ -45,7 +131,10 @@ public struct ChangesPaneView: View {
         onPush: @escaping @Sendable () async -> String?,
         onCreatePR: @escaping @Sendable (_ title: String, _ body: String, _ baseBranch: String) async -> Result<ForgePullRequest, Error>
     ) {
+        self.paneID = paneID
+        self.stateStore = stateStore
         self.isReadOnly = isReadOnly
+        self.isFocused = isFocused
         self.defaultBaseBranch = defaultBaseBranch
         self.workspacePath = workspacePath
         self.refreshTrigger = refreshTrigger
@@ -55,6 +144,27 @@ public struct ChangesPaneView: View {
         self.onPush = onPush
         self.onCreatePR = onCreatePR
         self._prBaseBranch = State(initialValue: defaultBaseBranch)
+
+        if let paneID,
+           let saved = stateStore?.state(for: paneID),
+           saved.workspacePath == workspacePath
+        {
+            self._status = State(initialValue: saved.status)
+            self._diffs = State(initialValue: saved.diffs)
+            self._selectedFilePath = State(initialValue: saved.selectedFilePath)
+            self._collapsedFilePaths = State(initialValue: saved.collapsedFilePaths)
+            self._commitMessage = State(initialValue: saved.commitMessage)
+            self._createdPullRequest = State(initialValue: saved.createdPullRequest)
+        }
+    }
+
+    private var persistedUIStateKey: PersistedUIStateKey {
+        PersistedUIStateKey(
+            selectedFilePath: selectedFilePath,
+            collapsedFilePaths: collapsedFilePaths,
+            commitMessage: commitMessage,
+            createdPullRequest: createdPullRequest
+        )
     }
 
     public var body: some View {
@@ -117,15 +227,34 @@ public struct ChangesPaneView: View {
             commitAndGitActionBar
         }
         .background(Color(.systemBackground))
+        .onAppear {
+            if let paneID {
+                stateStore?.register(paneID)
+            }
+        }
         .task {
             await performRefresh()
         }
-        .onChange(of: workspacePath) { _, _ in
+        .onChange(of: isFocused) { _, newValue in
+            if !newValue {
+                isCommitFieldFocused = false
+            }
+        }
+        .onChange(of: workspacePath) { oldPath, newPath in
+            guard oldPath != newPath else { return }
+            selectedFilePath = nil
             collapsedFilePaths.removeAll()
+            persistState()
             Task { await performRefresh() }
         }
         .onChange(of: refreshTrigger) { _, _ in
             Task { await performRefresh() }
+        }
+        .onChange(of: persistedUIStateKey) { _, _ in
+            persistState()
+        }
+        .onDisappear {
+            persistStateIfNotPruned()
         }
         .sheet(isPresented: $showCreatePRSheet) {
             createPRSheet
@@ -499,6 +628,7 @@ public struct ChangesPaneView: View {
     private var commitMessageField: some View {
         TextField("Commit message...", text: $commitMessage)
             .textFieldStyle(.roundedBorder)
+            .focused($isCommitFieldFocused)
             .disabled(isReadOnly || isBusy)
     }
 
@@ -682,6 +812,29 @@ public struct ChangesPaneView: View {
             errorBanner = nil
         }
         isBusy = false
+        persistStateIfNotPruned()
+    }
+
+    private func currentSavedState() -> ChangesPaneSavedState {
+        ChangesPaneSavedState(
+            workspacePath: workspacePath,
+            status: status,
+            diffs: diffs,
+            selectedFilePath: selectedFilePath,
+            collapsedFilePaths: collapsedFilePaths,
+            commitMessage: commitMessage,
+            createdPullRequest: createdPullRequest
+        )
+    }
+
+    private func persistState() {
+        guard let paneID, let stateStore else { return }
+        stateStore.save(currentSavedState(), for: paneID)
+    }
+
+    private func persistStateIfNotPruned() {
+        guard let paneID, let stateStore else { return }
+        stateStore.saveIfNotPruned(currentSavedState(), for: paneID)
     }
 
     private func performStageAll() async {

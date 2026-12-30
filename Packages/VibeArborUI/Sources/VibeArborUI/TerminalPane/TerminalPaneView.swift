@@ -112,12 +112,14 @@ public struct TerminalPaneView: View {
     private let tuiBridge: TerminalTUIBridge?
     private let fontChoice: TerminalFontChoice
     private let fontSize: CGFloat
+    private let isFocused: Bool
     private let initialCommand: String?
     private let sessionKey: String?
     private let sessionStore: TerminalSessionStore?
     private let onInitialCommandConsumed: @MainActor () -> Void
     private let onCwdChanged: @MainActor (String) -> Void
     private let onOpenURL: @MainActor (URL) -> Void
+    private let onRequestFocus: (@MainActor () -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var currentCwd: String
@@ -133,12 +135,14 @@ public struct TerminalPaneView: View {
         tuiBridge: TerminalTUIBridge? = nil,
         fontChoice: TerminalFontChoice = .hackNerdFont,
         fontSize: CGFloat = 13.5,
+        isFocused: Bool = true,
         initialCommand: String? = nil,
         sessionKey: String? = nil,
         sessionStore: TerminalSessionStore? = nil,
         onInitialCommandConsumed: @escaping @MainActor () -> Void = {},
         onCwdChanged: @escaping @MainActor (String) -> Void = { _ in },
-        onOpenURL: @escaping @MainActor (URL) -> Void = { _ in }
+        onOpenURL: @escaping @MainActor (URL) -> Void = { _ in },
+        onRequestFocus: (@MainActor () -> Void)? = nil
     ) {
         self.title = title
         self.initialCwd = initialCwd
@@ -146,12 +150,14 @@ public struct TerminalPaneView: View {
         self.tuiBridge = tuiBridge
         self.fontChoice = fontChoice
         self.fontSize = fontSize
+        self.isFocused = isFocused
         self.initialCommand = initialCommand
         self.sessionKey = sessionKey
         self.sessionStore = sessionStore
         self.onInitialCommandConsumed = onInitialCommandConsumed
         self.onCwdChanged = onCwdChanged
         self.onOpenURL = onOpenURL
+        self.onRequestFocus = onRequestFocus
         self._currentCwd = State(initialValue: initialCwd)
     }
 
@@ -167,6 +173,7 @@ public struct TerminalPaneView: View {
                 colorScheme: colorScheme,
                 fontChoice: fontChoice,
                 fontSize: fontSize,
+                isFocused: isFocused,
                 initialCommand: initialCommand,
                 sessionKey: sessionKey,
                 sessionStore: sessionStore,
@@ -190,7 +197,8 @@ public struct TerminalPaneView: View {
                         dedicatedTUIExited = exited
                     }
                 },
-                onOpenURL: onOpenURL
+                onOpenURL: onOpenURL,
+                onRequestFocus: onRequestFocus
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(colorScheme == .dark ? SwiftUI.Color(red: 0.04, green: 0.05, blue: 0.07) : SwiftUI.Color.white)
@@ -386,6 +394,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
     let colorScheme: ColorScheme
     let fontChoice: TerminalFontChoice
     let fontSize: CGFloat
+    let isFocused: Bool
     let initialCommand: String?
     let sessionKey: String?
     let sessionStore: TerminalSessionStore?
@@ -395,22 +404,31 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
     let onTUIPassthroughChanged: @MainActor (Bool) -> Void
     let onDedicatedTUIExitedChanged: @MainActor (Bool) -> Void
     let onOpenURL: @MainActor (URL) -> Void
+    let onRequestFocus: (@MainActor () -> Void)?
 
     @MainActor
     final class RepresentableHolder {
         weak var session: CachedTerminalSession?
         var fallbackSession: CachedTerminalSession?
         let hasSessionStore: Bool
+        var lastIsFocused: Bool = true
+        var onRequestFocus: (@MainActor () -> Void)?
 
-        init(hasSessionStore: Bool) {
+        init(hasSessionStore: Bool, lastIsFocused: Bool = true, onRequestFocus: (@MainActor () -> Void)? = nil) {
             self.hasSessionStore = hasSessionStore
+            self.lastIsFocused = lastIsFocused
+            self.onRequestFocus = onRequestFocus
         }
     }
 
     typealias Coordinator = RepresentableHolder
 
     func makeCoordinator() -> RepresentableHolder {
-        RepresentableHolder(hasSessionStore: sessionStore != nil && sessionKey != nil)
+        RepresentableHolder(
+            hasSessionStore: sessionStore != nil && sessionKey != nil,
+            lastIsFocused: isFocused,
+            onRequestFocus: onRequestFocus
+        )
     }
 
     static func resolveTerminalFont(choice: TerminalFontChoice, size: CGFloat) -> UIFont {
@@ -487,6 +505,10 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         let termView = session.terminalView
         let coord = session.coordinator
         termView.terminalDelegate = coord
+        context.coordinator.onRequestFocus = onRequestFocus
+        termView.onBecomeFirstResponder = { [weak holder = context.coordinator] in
+            holder?.onRequestFocus?()
+        }
         coord.onInitialCommandConsumed = onInitialCommandConsumed
         coord.onCwdChanged = onCwdChanged
         coord.onControlStateChanged = onControlStateChanged
@@ -497,6 +519,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         coord.applyFontIfNeeded(choice: fontChoice, size: fontSize, to: termView)
         coord.applyTheme(colorScheme: colorScheme, to: termView)
         Self.embedTerminalView(termView, into: container)
+        context.coordinator.lastIsFocused = isFocused
 
         controller.terminalView = termView
         controller.coordinator = coord
@@ -516,6 +539,10 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         }
         let termView = session.terminalView
         let coord = session.coordinator
+        context.coordinator.onRequestFocus = onRequestFocus
+        termView.onBecomeFirstResponder = { [weak holder = context.coordinator] in
+            holder?.onRequestFocus?()
+        }
         coord.onInitialCommandConsumed = onInitialCommandConsumed
         coord.onCwdChanged = onCwdChanged
         coord.onControlStateChanged = onControlStateChanged
@@ -528,6 +555,10 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         coord.applyFontIfNeeded(choice: fontChoice, size: fontSize, to: termView)
         coord.applyTheme(colorScheme: colorScheme, to: termView)
         coord.updateCwdIfNeeded(initialCwd, on: termView)
+        if context.coordinator.lastIsFocused && !isFocused && termView.isFirstResponder {
+            termView.resignFirstResponder()
+        }
+        context.coordinator.lastIsFocused = isFocused
     }
 
     static func dismantleUIView(_ uiView: TerminalContainerView, coordinator: RepresentableHolder) {
@@ -1476,6 +1507,19 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
 }
 
 fileprivate final class TerminalHostView: TerminalView {
+    var onBecomeFirstResponder: (@MainActor () -> Void)?
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted, let onBecomeFirstResponder {
+            Task { @MainActor [weak self] in
+                guard let self, self.isFirstResponder, self.window != nil else { return }
+                onBecomeFirstResponder()
+            }
+        }
+        return accepted
+    }
+
     var inlinePredictionType: UITextInlinePredictionType {
         get { .no }
         set {}

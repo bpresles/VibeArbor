@@ -134,6 +134,9 @@ struct RootIDEView: View {
     @State private var ompStatsURL: URL?
     @State private var terminalBridgeRegistry = TerminalPaneBridgeRegistry()
     @State private var terminalSessionStore = TerminalSessionStore()
+    @State private var editorPaneStateStore = EditorPaneStateStore()
+    @State private var changesPaneStateStore = ChangesPaneStateStore()
+    @State private var browserPaneStateStore = BrowserPaneStateStore()
     @State private var entitlementExpiryTask: Task<Void, Never>?
     @State private var llmProviders: [LLMProviderConfig] = []
     @State private var webSearchStore: WebSearchConfigStore
@@ -625,6 +628,9 @@ struct RootIDEView: View {
             ompStatsServer = nil
             ompStatsURL = nil
             terminalSessionStore.disposeAll()
+            editorPaneStateStore.removeAll()
+            changesPaneStateStore.removeAll()
+            browserPaneStateStore.removeAll()
         }
         .onChange(of: selectedWorkspacePath) { _, newPath in
             activateWorkspace(path: newPath)
@@ -1347,6 +1353,12 @@ struct RootIDEView: View {
 
     @ViewBuilder
     private func splitPaneContent(for descriptor: PaneDescriptor, isFocused: Bool) -> some View {
+        let paneFocused = isFocused && !isModalOverlayActive
+        let requestFocus: @MainActor () -> Void = {
+            if focusedPaneID != descriptor.id {
+                focusedPaneID = descriptor.id
+            }
+        }
         switch descriptor.kind {
         case .terminal:
             gatedTerminalPaneView(
@@ -1354,29 +1366,32 @@ struct RootIDEView: View {
                 paneID: descriptor.id,
                 sessionKey: "terminal-\(descriptor.id.uuidString)",
                 tuiBridge: makeShellOmpTUIBridge(),
+                isFocused: paneFocused,
                 initialCommand: pendingInitialCommandByPaneID[descriptor.id],
                 onInitialCommandConsumed: {
                     pendingInitialCommandByPaneID.removeValue(forKey: descriptor.id)
-                }
+                },
+                onRequestFocus: requestFocus
             )
             .id("terminal-\(descriptor.id.uuidString)")
 
         case .omp:
-            gatedOmpTUIPaneView(paneID: descriptor.id)
+            gatedOmpTUIPaneView(
+                paneID: descriptor.id,
+                isFocused: paneFocused,
+                onRequestFocus: requestFocus
+            )
 
         case .editor:
             makeCodeEditorPaneView(
+                paneID: descriptor.id,
                 initialFilePath: descriptor.filePath,
-                isFocused: isFocused && !isModalOverlayActive,
-                onRequestFocus: {
-                    if focusedPaneID != descriptor.id {
-                        focusedPaneID = descriptor.id
-                    }
-                }
+                isFocused: paneFocused,
+                onRequestFocus: requestFocus
             )
 
         case .changes:
-            makeChangesPaneView()
+            makeChangesPaneView(paneID: descriptor.id, isFocused: paneFocused)
 
         case .browser:
             EnhancedBrowserPaneView(
@@ -1386,7 +1401,9 @@ struct RootIDEView: View {
                 initialURLString: descriptor.urlString ?? currentLoopbackURL?.absoluteString ?? defaultDetectedPreviewURLString,
                 detectedPorts: combinedDetectedPorts,
                 allowLAN: descriptor.allowLAN,
+                isFocused: paneFocused,
                 browserBridge: browserBridge,
+                stateStore: browserPaneStateStore,
                 devServerStatus: activeDevServerStatus,
                 onToggleDevServerLAN: { allowLAN in
                     Task { @MainActor in
@@ -1409,11 +1426,17 @@ struct RootIDEView: View {
     }
 
     @ViewBuilder
-    private func gatedOmpTUIPaneView(paneID: UUID) -> some View {
+    private func gatedOmpTUIPaneView(
+        paneID: UUID,
+        isFocused: Bool,
+        onRequestFocus: (@MainActor () -> Void)? = nil
+    ) -> some View {
         gatedTerminalPaneView(
             title: "Oh My Pi · \(selectedWorkspaceTitle)",
             sessionKey: "omp-\(paneID.uuidString)-\(selectedWorkspacePath)",
-            tuiBridge: makeDedicatedOmpTUIBridge()
+            tuiBridge: makeDedicatedOmpTUIBridge(),
+            isFocused: isFocused,
+            onRequestFocus: onRequestFocus
         )
         .id("omp-tui-\(paneID.uuidString)-\(selectedWorkspacePath)")
     }
@@ -1424,8 +1447,10 @@ struct RootIDEView: View {
         paneID: UUID? = nil,
         sessionKey: String? = nil,
         tuiBridge: TerminalTUIBridge? = nil,
+        isFocused: Bool = true,
         initialCommand: String? = nil,
-        onInitialCommandConsumed: @escaping @MainActor () -> Void = {}
+        onInitialCommandConsumed: @escaping @MainActor () -> Void = {},
+        onRequestFocus: (@MainActor () -> Void)? = nil
     ) -> some View {
         let isDedicatedTUI = tuiBridge?.isDedicatedTUI == true
         let resolvedBridge: (any ShellRuntimeBridge)? = if isDedicatedTUI {
@@ -1446,6 +1471,7 @@ struct RootIDEView: View {
                         tuiBridge: tuiBridge,
                         fontChoice: preferencesStore.terminalFont,
                         fontSize: CGFloat(preferencesStore.terminalFontSize),
+                        isFocused: isFocused,
                         initialCommand: initialCommand,
                         sessionKey: sessionKey,
                         sessionStore: terminalSessionStore,
@@ -1455,7 +1481,8 @@ struct RootIDEView: View {
                         },
                         onOpenURL: { url in
                             pendingTerminalLinkURL = url
-                        }
+                        },
+                        onRequestFocus: onRequestFocus
                     )
                 } else {
                     ProgressView("Initializing VibeArbor Shell…")
@@ -1510,25 +1537,39 @@ struct RootIDEView: View {
         let currentPanes = SplitPaneTreeEngine.allPanes(in: workspaceLayout)
         var activeIDs = Set(currentPanes.map(\.id))
         var activeSessionKeys = Set<String>()
+        var activeBrowserKeys = Set<BrowserPaneStateKey>()
         for pane in currentPanes {
             switch pane.kind {
             case .terminal:
                 activeSessionKeys.insert("terminal-\(pane.id.uuidString)")
             case .omp:
                 activeSessionKeys.insert("omp-\(pane.id.uuidString)-\(selectedWorkspacePath)")
+            case .browser:
+                activeBrowserKeys.insert(BrowserPaneStateKey(paneID: pane.id, workspaceID: activeWorkspaceID))
             default:
                 break
             }
         }
         for (path, savedLayout) in layoutsByWorkspacePath where path != selectedWorkspacePath {
             let savedPanes = SplitPaneTreeEngine.allPanes(in: savedLayout)
+            let savedWorkspaceID = workspaceIDsByPath[path] ?? savedLayout.workspaceID
             activeIDs.formUnion(savedPanes.map(\.id))
-            for pane in savedPanes where pane.kind == .terminal {
-                activeSessionKeys.insert("terminal-\(pane.id.uuidString)")
+            for pane in savedPanes {
+                switch pane.kind {
+                case .terminal:
+                    activeSessionKeys.insert("terminal-\(pane.id.uuidString)")
+                case .browser:
+                    activeBrowserKeys.insert(BrowserPaneStateKey(paneID: pane.id, workspaceID: savedWorkspaceID))
+                default:
+                    break
+                }
             }
         }
         terminalBridgeRegistry.prune(keeping: activeIDs)
         terminalSessionStore.prune(keeping: activeSessionKeys)
+        editorPaneStateStore.prune(keeping: activeIDs)
+        changesPaneStateStore.prune(keeping: activeIDs)
+        browserPaneStateStore.prune(keeping: activeBrowserKeys)
         pendingInitialCommandByPaneID = pendingInitialCommandByPaneID.filter { activeIDs.contains($0.key) }
     }
 
@@ -1676,6 +1717,7 @@ struct RootIDEView: View {
     }
 
     private func makeCodeEditorPaneView(
+        paneID: UUID,
         initialFilePath: String?,
         isFocused: Bool,
         onRequestFocus: @escaping @MainActor () -> Void
@@ -1683,6 +1725,8 @@ struct RootIDEView: View {
         let workspacePath = selectedWorkspacePath
         let gitService = nativeGit
         return CodeEditorPaneView(
+            paneID: paneID,
+            stateStore: editorPaneStateStore,
             worktreePath: workspacePath,
             initialFilePath: initialFilePath,
             isReadOnly: entitlementGate.isReadOnly,
@@ -1764,9 +1808,12 @@ struct RootIDEView: View {
         return false
     }
 
-    private func makeChangesPaneView() -> ChangesPaneView {
+    private func makeChangesPaneView(paneID: UUID, isFocused: Bool) -> ChangesPaneView {
         ChangesPaneView(
+            paneID: paneID,
+            stateStore: changesPaneStateStore,
             isReadOnly: entitlementGate.isReadOnly,
+            isFocused: isFocused,
             defaultBaseBranch: "main",
             workspacePath: selectedWorkspacePath,
             refreshTrigger: changesRefreshToken,
