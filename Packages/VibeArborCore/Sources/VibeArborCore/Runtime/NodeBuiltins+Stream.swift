@@ -30,6 +30,7 @@ extension NodeBuiltins {
             this._error = undefined;
             this._locked = false;
             this._pulling = false;
+            this._pullAgain = false;
             this._underlyingSource = underlyingSource;
             this._strategy = strategy || { highWaterMark: 1 };
 
@@ -83,21 +84,33 @@ extension NodeBuiltins {
         Object.defineProperty(ReadableStream.prototype, "locked", {
             get: function() { return this._locked; }
         });
-        ReadableStream.prototype._pullIfNeeded = function() {
+        ReadableStream.prototype._pullIfNeeded = function(force) {
             var self = this;
-            if (self._closed || self._errored || self._pulling) return;
+            if (self._closed || self._errored) return;
+            if (self._pulling) {
+                if (force || self._controller.desiredSize > 0) self._pullAgain = true;
+                return;
+            }
             if (self._queue.length > 0) return;
+            if (!force && self._controller.desiredSize <= 0) return;
             if (typeof self._underlyingSource.pull === "function") {
                 self._pulling = true;
+                self._pullAgain = false;
                 try {
                     Promise.resolve(self._underlyingSource.pull(self._controller)).then(function() {
                         self._pulling = false;
+                        if (self._pullAgain || self._waiters.length > 0) {
+                            self._pullAgain = false;
+                            self._pullIfNeeded(self._waiters.length > 0);
+                        }
                     }, function(err) {
                         self._pulling = false;
+                        self._pullAgain = false;
                         self._controller.error(err);
                     });
                 } catch (err) {
                     self._pulling = false;
+                    self._pullAgain = false;
                     self._controller.error(err);
                 }
             }
@@ -111,13 +124,13 @@ extension NodeBuiltins {
                     if (stream._errored) return Promise.reject(stream._error);
                     if (stream._queue.length > 0) {
                         var val = stream._queue.shift();
-                        stream._pullIfNeeded();
+                        stream._pullIfNeeded(false);
                         return Promise.resolve({ value: val, done: false });
                     }
                     if (stream._closed) {
                         return Promise.resolve({ value: undefined, done: true });
                     }
-                    stream._pullIfNeeded();
+                    stream._pullIfNeeded(true);
                     if (stream._queue.length > 0) {
                         return Promise.resolve({ value: stream._queue.shift(), done: false });
                     }
@@ -144,9 +157,75 @@ extension NodeBuiltins {
                 this._waiters.shift().resolve({ value: undefined, done: true });
             }
             if (typeof this._underlyingSource.cancel === "function") {
-                return Promise.resolve(this._underlyingSource.cancel(reason));
+                try {
+                    return Promise.resolve(this._underlyingSource.cancel(reason));
+                } catch (err) {
+                    return Promise.reject(err);
+                }
             }
             return Promise.resolve();
+        };
+        ReadableStream.prototype.tee = function() {
+            var stream = this;
+            var reader = stream.getReader();
+            var reading = false;
+            var canceled1 = false;
+            var canceled2 = false;
+            var reason1;
+            var reason2;
+            var ctrl1, ctrl2;
+            var cancelResolve;
+            var cancelPromise = new Promise(function(res) { cancelResolve = res; });
+
+            function pullAlgorithm() {
+                if (reading) return Promise.resolve();
+                reading = true;
+                return reader.read().then(function(res) {
+                    reading = false;
+                    if (res.done) {
+                        if (!canceled1) try { ctrl1.close(); } catch (_) {}
+                        if (!canceled2) try { ctrl2.close(); } catch (_) {}
+                        cancelResolve();
+                        return;
+                    }
+                    var chunk = res.value;
+                    if (!canceled1) ctrl1.enqueue(chunk);
+                    if (!canceled2) ctrl2.enqueue(chunk);
+                }, function(err) {
+                    reading = false;
+                    if (!canceled1) ctrl1.error(err);
+                    if (!canceled2) ctrl2.error(err);
+                    cancelResolve();
+                });
+            }
+
+            var branch1 = new ReadableStream({
+                start: function(c) { ctrl1 = c; },
+                pull: pullAlgorithm,
+                cancel: function(reason) {
+                    canceled1 = true;
+                    reason1 = reason;
+                    if (canceled2) {
+                        return Promise.resolve(reader.cancel([reason1, reason2])).then(function() { cancelResolve(); });
+                    }
+                    return cancelPromise;
+                }
+            }, { highWaterMark: 0 });
+
+            var branch2 = new ReadableStream({
+                start: function(c) { ctrl2 = c; },
+                pull: pullAlgorithm,
+                cancel: function(reason) {
+                    canceled2 = true;
+                    reason2 = reason;
+                    if (canceled1) {
+                        return Promise.resolve(reader.cancel([reason1, reason2])).then(function() { cancelResolve(); });
+                    }
+                    return cancelPromise;
+                }
+            }, { highWaterMark: 0 });
+
+            return [branch1, branch2];
         };
         ReadableStream.prototype.pipeTo = function(writable) {
             var reader = this.getReader();

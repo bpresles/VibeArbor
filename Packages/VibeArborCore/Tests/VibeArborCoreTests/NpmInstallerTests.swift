@@ -4,7 +4,7 @@ import Testing
 import VibeArborContracts
 @testable import VibeArborCore
 
-@Suite("NpmInstaller & BunShimResolver M8.1", .serialized)
+@Suite("NpmInstaller & BunShimResolver M8.1", .serialized, .jsRuntimeGate)
 struct NpmInstallerTests {
 
     // MARK: - BunShimResolver M8 Helpers

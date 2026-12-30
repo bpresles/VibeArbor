@@ -14,10 +14,15 @@ final class ModuleLoader {
         }
     }
 
+    private enum MockEntry {
+        case factory(JSValue)
+        case resolved(JSValue)
+    }
+
     private unowned let session: JSSession
     private let compiler: any JSModuleCompiling
     private var moduleCache: [String: JSValue] = [:]
-    private var moduleMocks: [String: JSValue] = [:]
+    private var moduleMocks: [String: MockEntry] = [:]
     private var fallbackModules: [String: JSValue] = [:]
     private var resolutionCache: [String: String] = [:]
     private var loadStack: [LoadFrame] = []
@@ -47,24 +52,43 @@ final class ModuleLoader {
     }
 
     func registerModuleMock(specifier: String, fromFile: String, factory: JSValue?) {
-        let key = mockKey(for: specifier, fromFile: fromFile)
+        let keys = mockKeys(for: specifier, fromFile: fromFile)
+        let mockValue: JSValue?
         if let factory, !factory.isUndefined {
-            moduleMocks[key] = factory
+            mockValue = factory
         } else if let ctx = session.context, let nullVal = JSValue(nullIn: ctx) {
             // `vi.mock("./mod")` without factory -> auto-mock sentinel
-            moduleMocks[key] = nullVal
+            mockValue = nullVal
+        } else {
+            mockValue = nil
         }
-        moduleCache.removeValue(forKey: key)
-        if key != specifier {
-            moduleCache.removeValue(forKey: specifier)
+        if let mockValue {
+            for key in keys {
+                moduleMocks[key] = .factory(mockValue)
+            }
         }
+        for key in keys {
+            moduleCache.removeValue(forKey: key)
+        }
+        moduleCache.removeValue(forKey: specifier)
+    }
+
+    func registerResolvedModuleMock(specifier: String, fromFile: String, exports: JSValue) {
+        let keys = mockKeys(for: specifier, fromFile: fromFile)
+        for key in keys {
+            moduleMocks[key] = .resolved(exports)
+            moduleCache.removeValue(forKey: key)
+        }
+        moduleCache.removeValue(forKey: specifier)
     }
 
     func unregisterModuleMock(specifier: String, fromFile: String) {
-        let key = mockKey(for: specifier, fromFile: fromFile)
-        moduleMocks.removeValue(forKey: key)
+        let keys = mockKeys(for: specifier, fromFile: fromFile)
+        for key in keys {
+            moduleMocks.removeValue(forKey: key)
+            moduleCache.removeValue(forKey: key)
+        }
         moduleMocks.removeValue(forKey: specifier)
-        moduleCache.removeValue(forKey: key)
         moduleCache.removeValue(forKey: specifier)
     }
 
@@ -317,9 +341,13 @@ final class ModuleLoader {
 
         let savedCached = moduleCache.removeValue(forKey: canonicalPath)
         let savedMock = moduleMocks.removeValue(forKey: canonicalPath)
+        let savedBareMock = (canonicalPath != specifier) ? moduleMocks.removeValue(forKey: specifier) : nil
         let actual = loadModule(atCanonicalPath: canonicalPath, isRequireContext: false)
         if let savedMock {
             moduleMocks[canonicalPath] = savedMock
+        }
+        if let savedBareMock {
+            moduleMocks[specifier] = savedBareMock
         }
         if let savedCached {
             moduleCache[canonicalPath] = savedCached
@@ -419,6 +447,60 @@ final class ModuleLoader {
         // Register BEFORE executing body so circular dependencies observe `module.exports` and live getters.
         moduleCache[canonicalPath] = moduleObj
 
+        let assetSuffix: String?
+        let rawPathWithoutSuffix: String
+        if canonicalPath.hasSuffix("?url") {
+            assetSuffix = "?url"
+            rawPathWithoutSuffix = String(canonicalPath.dropLast(4))
+        } else if canonicalPath.hasSuffix("?raw") {
+            assetSuffix = "?raw"
+            rawPathWithoutSuffix = String(canonicalPath.dropLast(4))
+        } else if canonicalPath.hasSuffix("?inline") {
+            assetSuffix = "?inline"
+            rawPathWithoutSuffix = String(canonicalPath.dropLast(7))
+        } else {
+            assetSuffix = nil
+            rawPathWithoutSuffix = canonicalPath
+        }
+
+        if let assetSuffix {
+            guard case let .success(safeAssetPath) = session.sandbox.resolvePath(rawPathWithoutSuffix, relativeTo: session.cwd) else {
+                moduleCache.removeValue(forKey: canonicalPath)
+                session.throwJSError("EACCES: asset path escapes sandbox '\(rawPathWithoutSuffix)'", code: "EACCES")
+                return JSValue(undefinedIn: ctx)
+            }
+            exportsObj.setObject(true, forKeyedSubscript: "__esModule" as NSString)
+            switch assetSuffix {
+            case "?url":
+                let normCwd = (try? SandboxPolicy.normalize(session.cwd)) ?? session.cwd
+                let cwdPrefix = normCwd.hasSuffix("/") ? normCwd : normCwd + "/"
+                let urlStr = safeAssetPath.hasPrefix(cwdPrefix)
+                    ? "/" + String(safeAssetPath.dropFirst(cwdPrefix.count))
+                    : safeAssetPath
+                exportsObj.setObject(urlStr, forKeyedSubscript: "default" as NSString)
+            case "?raw":
+                guard let rawText = try? String(contentsOfFile: safeAssetPath, encoding: .utf8) else {
+                    moduleCache.removeValue(forKey: canonicalPath)
+                    session.throwJSError("Error: Cannot read asset '\(safeAssetPath)'", code: "ENOENT")
+                    return JSValue(undefinedIn: ctx)
+                }
+                exportsObj.setObject(rawText, forKeyedSubscript: "default" as NSString)
+            case "?inline":
+                guard let data = try? Data(contentsOf: URL(fileURLWithPath: safeAssetPath)) else {
+                    moduleCache.removeValue(forKey: canonicalPath)
+                    session.throwJSError("Error: Cannot read asset '\(safeAssetPath)'", code: "ENOENT")
+                    return JSValue(undefinedIn: ctx)
+                }
+                let mime = Self.inferAssetMimeType(forPath: safeAssetPath)
+                let dataURI = "data:\(mime);base64,\(data.base64EncodedString())"
+                exportsObj.setObject(dataURI, forKeyedSubscript: "default" as NSString)
+            default:
+                break
+            }
+            moduleObj.setObject(true, forKeyedSubscript: "loaded" as NSString)
+            return Self.unwrapModuleExportsIfPresent(exportsObj, isRequireContext: isRequireContext)
+        }
+
         guard let source = try? String(contentsOfFile: canonicalPath, encoding: .utf8) else {
             moduleCache.removeValue(forKey: canonicalPath)
             session.throwJSError("Error: Cannot read module '\(canonicalPath)'", code: "ENOENT")
@@ -455,7 +537,7 @@ final class ModuleLoader {
             source: source,
             sandboxRoot: session.sandbox.resolvedRoot
         )
-        let effectiveHasTLA = isESMFile && compiled.hasTopLevelAwait
+        let effectiveHasTLA = (isESMFile || (session.testRunnerBridge != nil && !isRequireContext)) && compiled.hasTopLevelAwait
 
         if effectiveHasTLA {
             moduleObj.setObject(true, forKeyedSubscript: "_hasTLA" as NSString)
@@ -601,6 +683,20 @@ final class ModuleLoader {
         return exports
     }
 
+    static func inferAssetMimeType(forPath path: String) -> String {
+        switch URL(fileURLWithPath: path).pathExtension.lowercased() {
+        case "json": return "application/json"
+        case "svg": return "image/svg+xml"
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "webp": return "image/webp"
+        case "css": return "text/css"
+        case "txt": return "text/plain"
+        case "wasm": return "application/wasm"
+        default: return "application/octet-stream"
+        }
+    }
+
     static func isTypeScriptFilename(_ filename: String) -> Bool {
         let lower = filename.lowercased()
         return lower.hasSuffix(".ts") || lower.hasSuffix(".tsx") || lower.hasSuffix(".mts") || lower.hasSuffix(".cts")
@@ -632,7 +728,7 @@ final class ModuleLoader {
     }
 
     private func evaluateMockFactory(
-        _ factory: JSValue,
+        _ entry: MockEntry,
         specifier: String,
         fromFile: String,
         cacheKey: String,
@@ -642,18 +738,74 @@ final class ModuleLoader {
             return cached.objectForKeyedSubscript("exports")
         }
         let result: JSValue
-        if factory.isNull || factory.isUndefined {
-            if let actual = importActual(specifier: specifier, fromFile: fromFile),
-               let autoMocked = ctx.objectForKeyedSubscript("__vaAutoMockObject")?.call(withArguments: [actual])
-            {
-                result = autoMocked
+        switch entry {
+        case .resolved(let resolvedExports):
+            result = resolvedExports
+        case .factory(let factory):
+            if factory.isNull || factory.isUndefined {
+                if let actual = importActual(specifier: specifier, fromFile: fromFile),
+                   let autoMocked = ctx.objectForKeyedSubscript("__vaAutoMockObject")?.call(withArguments: [actual])
+                {
+                    result = autoMocked
+                } else {
+                    result = JSValue(newObjectIn: ctx) ?? factory
+                }
+            } else if ctx.evaluateScript("(function(v){ return typeof v === 'function'; })")?.call(withArguments: [factory])?.toBool() == true {
+                let syncActualBlock: @convention(block) () -> JSValue = { [weak self] in
+                    guard let self, let currentCtx = self.session.context else { return JSValue() }
+                    return self.importActual(specifier: specifier, fromFile: fromFile) ?? JSValue(undefinedIn: currentCtx)
+                }
+                let importOriginalFn = ctx.evaluateScript("""
+                (function(syncActual) {
+                    return function importOriginal() {
+                        return Promise.resolve().then(syncActual);
+                    };
+                })
+                """)?.call(withArguments: [JSValue(object: syncActualBlock, in: ctx) as Any])
+
+                let rawResult: JSValue = factory.call(withArguments: importOriginalFn.map { [$0 as Any] } ?? [])
+                    ?? JSValue(undefinedIn: ctx)
+                if ctx.exception != nil {
+                    return rawResult
+                }
+                let isThenable = ctx.evaluateScript("(function(v){ return Boolean(v && (typeof v === 'object' || typeof v === 'function') && typeof v.then === 'function'); })")?
+                    .call(withArguments: [rawResult as Any])?.toBool() == true
+                if isThenable,
+                   let box = ctx.evaluateScript("""
+                   (function(p) {
+                       var box = { settled: false, ok: false, value: undefined, error: undefined };
+                       Promise.resolve(p).then(
+                           function(v) { box.settled = true; box.ok = true; box.value = v; },
+                           function(e) { box.settled = true; box.ok = false; box.error = e; }
+                       );
+                       return box;
+                   })
+                   """)?.call(withArguments: [rawResult as Any])
+                {
+                    var ticks = 0
+                    while box.objectForKeyedSubscript("settled")?.toBool() != true && ticks < 64 {
+                        _ = ctx.evaluateScript("void 0")
+                        ticks += 1
+                    }
+                    if box.objectForKeyedSubscript("settled")?.toBool() == true {
+                        if box.objectForKeyedSubscript("ok")?.toBool() == true {
+                            result = box.objectForKeyedSubscript("value") ?? JSValue(undefinedIn: ctx)
+                        } else {
+                            let errMsg = box.objectForKeyedSubscript("error")?.toString()
+                                ?? "Async mock factory rejected for '\(specifier)'"
+                            session.throwJS(errMsg)
+                            return JSValue(undefinedIn: ctx)
+                        }
+                    } else {
+                        session.throwJS("Async mock factory for '\(specifier)' did not settle within 64 microtask ticks")
+                        return JSValue(undefinedIn: ctx)
+                    }
+                } else {
+                    result = rawResult
+                }
             } else {
-                result = JSValue(newObjectIn: ctx) ?? factory
+                result = factory
             }
-        } else if ctx.evaluateScript("(function(v){ return typeof v === 'function'; })")?.call(withArguments: [factory])?.toBool() == true {
-            result = factory.call(withArguments: []) ?? JSValue(undefinedIn: ctx)
-        } else {
-            result = factory
         }
         if let moduleObj = JSValue(newObjectIn: ctx) {
             moduleObj.setObject(result, forKeyedSubscript: "exports" as NSString)
@@ -684,7 +836,9 @@ final class ModuleLoader {
             return nil
         }
         if compiler is NoOpJSModuleCompiler {
-            return (output.code, FallbackScriptTransformer.hasTopLevelAwait(source))
+            let hasTLA = FallbackScriptTransformer.hasTopLevelAwait(source)
+                || (shouldHoistMocks && output.code.contains("globalThis.__vaFlushAsyncMocks"))
+            return (output.code, hasTLA)
         }
         var hasTLA = false
         if let exportsJSON = output.exportsJSON,
@@ -732,9 +886,22 @@ final class ModuleLoader {
         meta.setObject("file://" + filename, forKeyedSubscript: "url" as NSString)
         meta.setObject(session.env, forKeyedSubscript: "env" as NSString)
         meta.setObject(dirname, forKeyedSubscript: "dir" as NSString)
+        meta.setObject(dirname, forKeyedSubscript: "dirname" as NSString)
         meta.setObject(filename, forKeyedSubscript: "path" as NSString)
+        meta.setObject(filename, forKeyedSubscript: "filename" as NSString)
         meta.setObject((filename as NSString).lastPathComponent, forKeyedSubscript: "file" as NSString)
         meta.setObject(isMain, forKeyedSubscript: "main" as NSString)
+        let resolveBlock: @convention(block) (String) -> String = { [weak self] specifier in
+            guard let self else { return specifier }
+            do {
+                let resolved = try self.resolveSpecifier(specifier, fromFile: filename, isRequireContext: false)
+                return resolved.hasPrefix("/") ? "file://" + resolved : resolved
+            } catch {
+                self.session.throwJS(error.localizedDescription)
+                return ""
+            }
+        }
+        meta.setObject(resolveBlock, forKeyedSubscript: "resolve" as NSString)
         return meta
     }
 
@@ -753,14 +920,26 @@ final class ModuleLoader {
         return dyn ?? JSValue(undefinedIn: ctx) ?? JSValue()
     }
 
-    private func mockKey(for specifier: String, fromFile: String) -> String {
+    private func mockKeys(for specifier: String, fromFile: String) -> [String] {
         if NodeBuiltins.builtinSpecifiers.contains(specifier) || specifier == "bun:test" || specifier == "vitest" || specifier == "@jest/globals" {
-            return specifier
+            return [specifier]
         }
-        if let resolved = try? resolveSpecifier(specifier, fromFile: fromFile, isRequireContext: true) {
-            return resolved
+        var keys: [String] = []
+        let isBare = !specifier.hasPrefix(".") && !specifier.hasPrefix("/")
+        if isBare {
+            keys.append(specifier)
         }
-        return specifier
+        if let resolvedReq = try? resolveSpecifier(specifier, fromFile: fromFile, isRequireContext: true),
+           !keys.contains(resolvedReq)
+        {
+            keys.append(resolvedReq)
+        }
+        if let resolvedEsm = try? resolveSpecifier(specifier, fromFile: fromFile, isRequireContext: false),
+           !keys.contains(resolvedEsm)
+        {
+            keys.append(resolvedEsm)
+        }
+        return keys.isEmpty ? [specifier] : keys
     }
 
     // MARK: - Module Resolution (FFI + Pure-Swift Fallback)
@@ -792,10 +971,26 @@ final class ModuleLoader {
             throw err
         }
 
-        let effectiveSpecifier = applyTestAlias(specifier)
+        let assetSuffix: String
+        let strippedSpecifier: String
+        if specifier.hasSuffix("?url") {
+            assetSuffix = "?url"
+            strippedSpecifier = String(specifier.dropLast(4))
+        } else if specifier.hasSuffix("?raw") {
+            assetSuffix = "?raw"
+            strippedSpecifier = String(specifier.dropLast(4))
+        } else if specifier.hasSuffix("?inline") {
+            assetSuffix = "?inline"
+            strippedSpecifier = String(specifier.dropLast(7))
+        } else {
+            assetSuffix = ""
+            strippedSpecifier = specifier
+        }
+
+        let effectiveSpecifier = applyTestAlias(strippedSpecifier)
         let conditions = resolveConditionsList(isRequireContext: isRequireContext)
         let fromDir = (safeFrom as NSString).deletingLastPathComponent
-        let cacheKey = "\(isRequireContext ? "req" : "imp")|\(fromDir)|\(conditions.joined(separator: ","))|\(effectiveSpecifier)"
+        let cacheKey = "\(isRequireContext ? "req" : "imp")|\(fromDir)|\(conditions.joined(separator: ","))|\(effectiveSpecifier)\(assetSuffix)"
         if let cached = resolutionCache[cacheKey] {
             return cached
         }
@@ -803,7 +998,7 @@ final class ModuleLoader {
         let tsconfigPath = findNearestTsconfig(fromFile: safeFrom)
         let options = JSResolveOptions(
             conditions: conditions,
-            mainFields: ["module", "main"],
+            mainFields: isRequireContext ? ["main", "module"] : ["module", "main"],
             extensions: Self.probeExtensions,
             tsconfigPath: tsconfigPath,
             aliases: session.testAliases
@@ -812,8 +1007,9 @@ final class ModuleLoader {
         if let ffiResolved = compiler.resolve(specifier: effectiveSpecifier, fromFile: safeFrom, options: options) {
             switch session.sandbox.resolvePath(ffiResolved, relativeTo: session.cwd) {
             case let .success(safe):
-                resolutionCache[cacheKey] = safe
-                return safe
+                let result = safe + assetSuffix
+                resolutionCache[cacheKey] = result
+                return result
             case let .failure(err):
                 throw err
             }
@@ -830,8 +1026,9 @@ final class ModuleLoader {
 
         switch session.sandbox.resolvePath(fallback, relativeTo: session.cwd) {
         case let .success(safe):
-            resolutionCache[cacheKey] = safe
-            return safe
+            let result = safe + assetSuffix
+            resolutionCache[cacheKey] = result
+            return result
         case let .failure(err):
             throw err
         }
@@ -2029,12 +2226,15 @@ enum FallbackScriptTransformer {
         if needToESM {
             header.append("""
             function __toESM(mod) {
-              if (mod && mod.__esModule) return mod;
+              if (mod && mod.__esModule && Object.prototype.hasOwnProperty.call(mod, "default")) return mod;
               const ns = { __esModule: true, default: mod };
               if (mod && (typeof mod === "object" || typeof mod === "function")) {
+                if (!Object.prototype.hasOwnProperty.call(ns, "__vaCjsTarget")) {
+                  Object.defineProperty(ns, "__vaCjsTarget", { value: mod });
+                }
                 for (const k of Object.keys(mod)) {
-                  if (k !== "default" && !Object.prototype.hasOwnProperty.call(ns, k)) {
-                    Object.defineProperty(ns, k, { enumerable: true, get: () => mod[k] });
+                  if (k !== "default" && k !== "__esModule" && !Object.prototype.hasOwnProperty.call(ns, k)) {
+                    Object.defineProperty(ns, k, { enumerable: true, configurable: true, get: () => mod[k], set: (v) => { mod[k] = v; } });
                   }
                 }
               }
@@ -2048,7 +2248,7 @@ enum FallbackScriptTransformer {
               if (!fromMod || (typeof fromMod !== "object" && typeof fromMod !== "function")) return;
               for (const k of Object.keys(fromMod)) {
                 if (k !== "default" && k !== "__esModule" && !Object.prototype.hasOwnProperty.call(toExports, k)) {
-                  Object.defineProperty(toExports, k, { enumerable: true, get: () => fromMod[k] });
+                  Object.defineProperty(toExports, k, { enumerable: true, configurable: true, get: () => fromMod[k] });
                 }
               }
             }
@@ -2065,7 +2265,7 @@ enum FallbackScriptTransformer {
                 resolvedExpr = rawExpr
             }
             let keyLit = jsonStringLiteral(exported) ?? "\"\""
-            header.append("Object.defineProperty(exports, \(keyLit), { enumerable: true, get: () => \(resolvedExpr) });")
+            header.append("Object.defineProperty(exports, \(keyLit), { enumerable: true, configurable: true, get: () => \(resolvedExpr) });")
         }
 
         header.append(contentsOf: importStmts)

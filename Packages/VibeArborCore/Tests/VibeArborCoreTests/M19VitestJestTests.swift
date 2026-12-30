@@ -4,7 +4,7 @@ import Testing
 import VibeArborContracts
 @testable import VibeArborCore
 
-@Suite("M19 Vitest v5.1 & Jest v30.5 Parallel Unit Test Runner")
+@Suite("M19 Vitest v5.1 & Jest v30.5 Parallel Unit Test Runner", .jsRuntimeGate)
 struct M19VitestJestTests {
     private func makeTempDirectory(prefix: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
@@ -1070,4 +1070,426 @@ struct M19VitestJestTests {
         #expect(vitestCfg.environment == "node")
         #expect(vitestCfg.alias["@app"]?.hasSuffix("/src") == true)
     }
+
+    @Test("Supports spyOn ESM/CJS/builtin namespaces, new bun:test matchers, expect.extend, and live streaming without duplication")
+    func spyOnNamespacesMatchersAndLiveStreaming() async throws {
+        let root = try makeTempDirectory(prefix: "m19-spy-matchers-stream")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try "export function greet(name) { return 'hi ' + name; }\n".write(
+            to: root.appendingPathComponent("esm-mod.mjs"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "exports.calc = function(x) { return x * 2; };\n".write(
+            to: root.appendingPathComponent("cjs-mod.cjs"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "hello".write(to: root.appendingPathComponent("sample.txt"), atomically: true, encoding: .utf8)
+
+        try #"""
+        import { describe, expect, mock, spyOn, test } from "bun:test";
+        import * as esmMod from "./esm-mod.mjs";
+        import * as cjsMod from "./cjs-mod.cjs";
+        import * as fsPromises from "node:fs/promises";
+
+        expect.extend({
+          toBeDivisibleBy(received, divisor) {
+            const pass = received % divisor === 0;
+            return {
+              pass,
+              message: () => `expected ${received} ${this.isNot ? "not " : ""}to be divisible by ${divisor}`,
+            };
+          },
+        });
+
+        describe("spyOn & matchers", () => {
+          test("spies on ESM, CJS, and node:fs/promises namespaces and restores cleanly", async () => {
+            const s1 = spyOn(esmMod, "greet").mockReturnValue("mocked-esm");
+            expect(esmMod.greet("a")).toBe("mocked-esm");
+            expect(s1).toHaveBeenNthCalledWith(1, "a");
+            expect(s1).toHaveReturned();
+            expect(s1).toHaveReturnedTimes(1);
+            expect(s1).toHaveReturnedWith("mocked-esm");
+            expect(s1).toHaveLastReturnedWith("mocked-esm");
+            expect(s1).toHaveNthReturnedWith(1, "mocked-esm");
+
+            const s2 = spyOn(cjsMod, "calc").mockReturnValue(99);
+            expect(cjsMod.calc(3)).toBe(99);
+
+            const s3 = spyOn(fsPromises, "readFile").mockResolvedValue("stub-content");
+            expect(await fsPromises.readFile("./sample.txt", "utf8")).toBe("stub-content");
+
+            mock.restore();
+            expect(esmMod.greet("b")).toBe("hi b");
+            expect(cjsMod.calc(3)).toBe(6);
+            expect(await fsPromises.readFile("./sample.txt", "utf8")).toBe("hello");
+          });
+
+          test("supports extended bun:test matchers and expect.assertions", () => {
+            expect.assertions(19);
+            expect("hello world").toStartWith("hello");
+            expect("hello world").toEndWith("world");
+            expect("hello world").toInclude("lo wo");
+            expect("ababab").toIncludeRepeated("ab", 3);
+            expect("foo bar baz").toIncludeMultiple(["foo", "baz"]);
+            expect(2).toBeOneOf([1, 2, 3]);
+            expect("").toBeEmpty();
+            expect("abc").toBeString();
+            expect([1, 2]).toBeArrayOfSize(2);
+            expect(true).toBeTrue();
+            expect(false).toBeFalse();
+            expect(42).toBePositive();
+            expect(5).toBeWithin(1, 10);
+            expect({ a: 1, b: 2 }).toContainKey("a");
+            expect({ a: 1, b: 2 }).toContainKeys(["a", "b"]);
+            expect({ a: 1, b: 2 }).toContainEntry(["b", 2]);
+            expect([1, 2, 3]).toIncludeSameMembers([3, 1, 2]);
+            expect(10).toSatisfy((n) => n > 5);
+            expect(12).toBeDivisibleBy(4);
+          });
+
+          test("asymmetric closeTo and not matchers", () => {
+            expect({ val: 1.001, msg: "alpha", list: [1, 2] }).toEqual({
+              val: expect.closeTo(1.0, 2),
+              msg: expect.not.stringContaining("beta"),
+              list: expect.not.arrayContaining([9]),
+            });
+          });
+        });
+        """#.write(to: root.appendingPathComponent("parity.test.ts"), atomically: true, encoding: .utf8)
+
+        let runtime = VibeArborJSRuntime()
+        let env = ["VIBEARBOR_SANDBOX_ROOT": root.path]
+
+        // 1. bun test streaming
+        let bunChunks = LockedStringBuffer()
+        let bunRes = await runtime.executeAsync(
+            argv: ["bun", "test", "parity.test.ts"],
+            cwd: root.path,
+            env: env,
+            onStreamOutput: { chunk in bunChunks.append(chunk) }
+        )
+        let bunStreamed = bunChunks.joined()
+        #expect(bunRes.exitCode == 0, "bun streamed:\n\(bunStreamed)\nstderr:\(bunRes.stderr)")
+        #expect(bunRes.stdout.isEmpty)
+        #expect(bunStreamed.contains("bun test"))
+        #expect(bunStreamed.contains("3 pass"))
+        #expect(bunStreamed.contains("expect() calls"))
+
+        // 2. vitest streaming
+        let vitestChunks = LockedStringBuffer()
+        let vitestRes = await runtime.executeAsync(
+            argv: ["vitest", "run", "parity.test.ts"],
+            cwd: root.path,
+            env: env,
+            onStreamOutput: { chunk in vitestChunks.append(chunk) }
+        )
+        let vitestStreamed = vitestChunks.joined()
+        #expect(vitestRes.exitCode == 0, "vitest streamed:\n\(vitestStreamed)")
+        #expect(vitestRes.stdout.isEmpty)
+        #expect(vitestStreamed.contains("RUN  v5.1.0"))
+        #expect(vitestStreamed.contains("Test Files"))
+
+        // 3. jest streaming
+        let jestChunks = LockedStringBuffer()
+        let jestRes = await runtime.executeAsync(
+            argv: ["jest", "parity.test.ts"],
+            cwd: root.path,
+            env: env,
+            onStreamOutput: { chunk in jestChunks.append(chunk) }
+        )
+        let jestStreamed = jestChunks.joined()
+        #expect(jestRes.exitCode == 0, "jest streamed:\n\(jestStreamed)")
+        #expect(jestRes.stdout.isEmpty)
+        #expect(jestStreamed.contains("PASS"))
+        #expect(jestStreamed.contains("Test Suites:"))
+    }
+
+    @Test("Step 4: vi.stubGlobal hardening, toMatchFileSnapshot, rootDir/testRegex/env/domURL, DOM Storage & Location, and Vite plugin mocks")
+    func testStep4VitestJestConfigDOMAndFileSnapshots() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VibeArborStep4Test-\(UUID().uuidString)")
+        let srcDir = root.appendingPathComponent("src")
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 1. Jest config with rootDir, testRegex, <rootDir> setupFilesAfterEnv, env, testEnvironmentOptions.url
+        try #"""
+        module.exports = {
+          rootDir: "src",
+          testRegex: ".*\\.spec\\.ts$",
+          setupFilesAfterEnv: ["<rootDir>/setup.ts"],
+          testEnvironment: "jsdom",
+          testEnvironmentOptions: {
+            url: "https://app.example.test:8443/dashboard?tab=1#top"
+          },
+          env: {
+            STEP4_CFG_FLAG: "enabled"
+          }
+        };
+        """#.write(to: root.appendingPathComponent("jest.config.js"), atomically: true, encoding: .utf8)
+
+        try #"""
+        globalThis.__setupRan = true;
+        """#.write(to: srcDir.appendingPathComponent("setup.ts"), atomically: true, encoding: .utf8)
+
+        // Ignored non-matching file outside testRegex / rootDir
+        try #"""
+        throw new Error("Should not be discovered when rootDir=src and testRegex matches .spec.ts");
+        """#.write(to: root.appendingPathComponent("ignored.test.ts"), atomically: true, encoding: .utf8)
+
+        try #"""
+        import { describe, test, expect, vi } from "vitest";
+
+        describe("step4 parity", () => {
+          test("vi.stubGlobal works on Web globals and restores cleanly", () => {
+            const origURL = globalThis.URL;
+            const origFetch = globalThis.fetch;
+            vi.stubGlobal("fetch", () => "mocked-fetch");
+            vi.stubGlobal("URL", function FakeURL() { return { mocked: true }; });
+            expect(globalThis.fetch()).toBe("mocked-fetch");
+            expect(new globalThis.URL()).toEqual({ mocked: true });
+            vi.unstubAllGlobals();
+            expect(globalThis.fetch).toBe(origFetch);
+            expect(globalThis.URL).toBe(origURL);
+          });
+
+          test("projectConfig env, DOM localStorage/sessionStorage, and domURL location/history", () => {
+            expect(globalThis.__setupRan).toBe(true);
+            expect(process.env.STEP4_CFG_FLAG).toBe("enabled");
+
+            localStorage.setItem("theme", "dark");
+            expect(localStorage.length).toBe(1);
+            expect(localStorage.key(0)).toBe("theme");
+            expect(localStorage.getItem("theme")).toBe("dark");
+            localStorage.removeItem("theme");
+            expect(localStorage.getItem("theme")).toBeNull();
+            sessionStorage.setItem("s", "1");
+            sessionStorage.clear();
+            expect(sessionStorage.length).toBe(0);
+
+            expect(window.location.href).toBe("https://app.example.test:8443/dashboard?tab=1#top");
+            expect(window.location.pathname).toBe("/dashboard");
+            expect(document.URL).toBe("https://app.example.test:8443/dashboard?tab=1#top");
+            history.pushState({ page: 2 }, "", "/settings?view=pro");
+            expect(window.location.pathname).toBe("/settings");
+            expect(window.location.search).toBe("?view=pro");
+          });
+
+          test("toMatchFileSnapshot creates, matches, fails mismatch, and updates", async () => {
+            await expect("alpha\nbeta\n").toMatchFileSnapshot("snapshots/sample.txt");
+            await expect("alpha\nbeta\n").toMatchFileSnapshot("snapshots/sample.txt");
+            await expect(Promise.resolve("alpha\nbeta\n")).resolves.toMatchFileSnapshot("snapshots/sample.txt");
+          });
+        });
+        """#.write(to: srcDir.appendingPathComponent("app.spec.ts"), atomically: true, encoding: .utf8)
+
+        let runtime = VibeArborJSRuntime()
+        let env = ["VIBEARBOR_SANDBOX_ROOT": root.path]
+
+        // Run Jest discovery + execution
+        let jestRes = await runtime.executeAsync(argv: ["jest"], cwd: root.path, env: env)
+        #expect(jestRes.exitCode == 0, "stdout:\n\(jestRes.stdout)\nstderr:\n\(jestRes.stderr)")
+        #expect(jestRes.stdout.contains("3 pass"), "stdout:\n\(jestRes.stdout)")
+
+        // Snapshot file was written cleanly
+        let snapFile = srcDir.appendingPathComponent("snapshots/sample.txt")
+        #expect((try? String(contentsOf: snapFile, encoding: .utf8)) == "alpha\nbeta\n")
+
+        // Mismatch fails when content changes without -u
+        try "changed\n".write(to: snapFile, atomically: true, encoding: .utf8)
+        let mismatchRes = await runtime.executeAsync(argv: ["jest"], cwd: root.path, env: env)
+        #expect(mismatchRes.exitCode == 1)
+        #expect(mismatchRes.stderr.contains("File snapshot mismatch") || mismatchRes.stdout.contains("File snapshot mismatch"))
+
+        // -u updates the file snapshot cleanly
+        let updateRes = await runtime.executeAsync(argv: ["jest", "-u"], cwd: root.path, env: env)
+        #expect(updateRes.exitCode == 0, "stdout:\n\(updateRes.stdout)\nstderr:\n\(updateRes.stderr)")
+        #expect((try? String(contentsOf: snapFile, encoding: .utf8)) == "alpha\nbeta\n")
+
+        // 2. Vitest config importing extra Vite plugins
+        let vitestDir = root.appendingPathComponent("vitest-plugins")
+        try FileManager.default.createDirectory(at: vitestDir, withIntermediateDirectories: true)
+        try #"""
+        import { defineConfig } from "vitest/config";
+        import svgr from "vite-plugin-svgr";
+        import vue from "@vitejs/plugin-vue";
+        import tsconfigPaths from "vite-tsconfig-paths";
+        import { VitePWA } from "vite-plugin-pwa";
+        import dts from "vite-plugin-dts";
+
+        export default defineConfig({
+          plugins: [svgr(), vue(), tsconfigPaths(), VitePWA(), dts()],
+          test: {
+            globals: true,
+            env: { VITEST_PLUGIN_CFG: "ok" }
+          }
+        });
+        """#.write(to: vitestDir.appendingPathComponent("vitest.config.ts"), atomically: true, encoding: .utf8)
+        let cfgRes = TestConfigLoader.loadConfig(
+            cwd: vitestDir.path,
+            explicitConfigPath: nil,
+            env: [:],
+            sandbox: SandboxPolicy(sandboxRoot: root.path),
+            urlSession: .shared,
+            moduleCompiler: NoOpJSModuleCompiler(),
+            invokedTool: "vitest"
+        )
+        switch cfgRes {
+        case let .success(cfg):
+            #expect(cfg.globals == true)
+            #expect(cfg.env["VITEST_PLUGIN_CFG"] == "ok")
+        case let .failure(err):
+            Issue.record("Unexpected vitest.config.ts load failure: \(err)")
+        }
+    }
+
+    @Test("Wave C: async vi.mock(importOriginal), bare dual-entry ESM/CJS mock interception, DOM EventTarget/PopStateEvent/value setter/details.open")
+    func testWaveCMocksDualEntryAndDOMPrimitives() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VibeArborWaveCTest-\(UUID().uuidString)")
+        let dualPkgDir = root.appendingPathComponent("node_modules/dual-mock-pkg")
+        let fakeViteDir = root.appendingPathComponent("node_modules/vite")
+        try FileManager.default.createDirectory(at: dualPkgDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: fakeViteDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Dual ESM/CJS package on disk (`require` -> cjs.cjs, `import` -> esm.mjs)
+        try #"""
+        {
+          "name": "dual-mock-pkg",
+          "version": "1.0.0",
+          "exports": {
+            ".": {
+              "import": "./esm.mjs",
+              "require": "./cjs.cjs"
+            }
+          }
+        }
+        """#.write(to: dualPkgDir.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+        try "export const flavor = 'actual-esm';\n".write(to: dualPkgDir.appendingPathComponent("esm.mjs"), atomically: true, encoding: .utf8)
+        try "exports.flavor = 'actual-cjs';\n".write(to: dualPkgDir.appendingPathComponent("cjs.cjs"), atomically: true, encoding: .utf8)
+
+        // Installed `vite` package on disk that throws if ever actually loaded (e.g. rollup native)
+        try #"""
+        { "name": "vite", "version": "8.0.0", "exports": { ".": { "import": "./esm.mjs", "require": "./cjs.cjs" } } }
+        """#.write(to: fakeViteDir.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+        try "throw new Error('Actual vite ESM should have been intercepted by mock');\n".write(to: fakeViteDir.appendingPathComponent("esm.mjs"), atomically: true, encoding: .utf8)
+        try "throw new Error('Actual vite CJS should have been intercepted by mock');\n".write(to: fakeViteDir.appendingPathComponent("cjs.cjs"), atomically: true, encoding: .utf8)
+
+        // vite.config.ts importing from `vite` even though `node_modules/vite` exists on disk
+        try #"""
+        import { defineConfig } from "vite";
+        export default defineConfig({
+          test: {
+            globals: true,
+            environment: "jsdom"
+          }
+        });
+        """#.write(to: root.appendingPathComponent("vite.config.ts"), atomically: true, encoding: .utf8)
+
+        try #"""
+        export const originalValue = 42;
+        export const keepMe = "kept";
+        """#.write(to: root.appendingPathComponent("target.js"), atomically: true, encoding: .utf8)
+
+        try #"""
+        module.exports = function orig() { return "orig"; };
+        """#.write(to: root.appendingPathComponent("fn-export.cjs"), atomically: true, encoding: .utf8)
+
+        try #"""
+        import { describe, test, expect, vi } from "vitest";
+        import { originalValue, keepMe } from "./target.js";
+        import fnExport from "./fn-export.cjs";
+        import { flavor } from "dual-mock-pkg";
+
+        vi.mock("./target.js", async (importOriginal) => {
+          const actual = await importOriginal();
+          return { ...actual, originalValue: 99, added: true };
+        });
+
+        vi.mock("./fn-export.cjs", async () => {
+          return () => "resolved-fn";
+        });
+
+        vi.mock("dual-mock-pkg", () => ({ flavor: "mocked-bare" }));
+
+        describe("wave c", () => {
+          test("async importOriginal unwraps Promise exports and preserves function-valued exports", () => {
+            expect(originalValue).toBe(99);
+            expect(keepMe).toBe("kept");
+            expect(typeof fnExport).toBe("function");
+            expect(fnExport()).toBe("resolved-fn");
+          });
+
+          test("bare specifier mock intercepts dual-entry ESM/CJS package", () => {
+            expect(flavor).toBe("mocked-bare");
+          });
+
+          test("window EventTarget, location setter, PopStateEvent, input/textarea/select value setters, and details.open work", () => {
+            window.location = "http://localhost/updated?tab=1";
+            expect(window.location.pathname).toBe("/updated");
+            expect(location.search).toBe("?tab=1");
+
+            const seen = [];
+            const handler = (ev) => seen.push({ type: ev.type, state: ev.state ?? null });
+            window.addEventListener("popstate", handler);
+            window.dispatchEvent(new PopStateEvent("popstate", { state: { page: 2 } }));
+            window.dispatchEvent(new Event("popstate"));
+            window.removeEventListener("popstate", handler);
+            window.dispatchEvent(new Event("popstate"));
+            expect(seen).toEqual([
+              { type: "popstate", state: { page: 2 } },
+              { type: "popstate", state: null },
+            ]);
+
+            const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+            const taSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+            const selSetter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+            expect(typeof inputSetter).toBe("function");
+            expect(typeof taSetter).toBe("function");
+            expect(typeof selSetter).toBe("function");
+
+            const sel = document.createElement("select");
+            const optA = document.createElement("option");
+            optA.value = "a";
+            const optB = document.createElement("option");
+            optB.value = "b";
+            sel.appendChild(optA);
+            sel.appendChild(optB);
+            selSetter.call(sel, "b");
+            expect(sel.value).toBe("b");
+
+            const details = document.createElement("details");
+            const summary = document.createElement("summary");
+            summary.textContent = "Toggle";
+            details.appendChild(summary);
+            document.body.appendChild(details);
+            expect(details.open).toBe(false);
+            details.open = true;
+            expect(details.hasAttribute("open")).toBe(true);
+            summary.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+            expect(details.open).toBe(false);
+          });
+        });
+        """#.write(to: root.appendingPathComponent("wavec.test.js"), atomically: true, encoding: .utf8)
+
+        let runtime = VibeArborJSRuntime()
+        let res = await runtime.executeAsync(
+            argv: ["vitest", "run", "wavec.test.js"],
+            cwd: root.path,
+            env: ["VIBEARBOR_SANDBOX_ROOT": root.path]
+        )
+        #expect(res.exitCode == 0, "stdout:\n\(res.stdout)\nstderr:\n\(res.stderr)")
+        #expect(res.stdout.contains("3 pass"), "stdout:\n\(res.stdout)")
+    }
+}
+
+private final class LockedStringBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var chunks: [String] = []
+    func append(_ s: String) { lock.withLock { chunks.append(s) } }
+    func joined() -> String { lock.withLock { chunks.joined() } }
 }

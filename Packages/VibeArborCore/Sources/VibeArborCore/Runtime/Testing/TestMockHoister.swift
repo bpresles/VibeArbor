@@ -172,12 +172,15 @@ public enum TestMockHoister {
         if needToESM {
             output.append("""
             function __toESM(mod) {
-              if (mod && mod.__esModule) return mod;
+              if (mod && mod.__esModule && Object.prototype.hasOwnProperty.call(mod, "default")) return mod;
               const ns = { __esModule: true, default: mod };
               if (mod && (typeof mod === "object" || typeof mod === "function")) {
+                if (!Object.prototype.hasOwnProperty.call(ns, "__vaCjsTarget")) {
+                  Object.defineProperty(ns, "__vaCjsTarget", { value: mod });
+                }
                 for (const k of Object.keys(mod)) {
-                  if (k !== "default" && !Object.prototype.hasOwnProperty.call(ns, k)) {
-                    Object.defineProperty(ns, k, { enumerable: true, get: () => mod[k] });
+                  if (k !== "default" && k !== "__esModule" && !Object.prototype.hasOwnProperty.call(ns, k)) {
+                    Object.defineProperty(ns, k, { enumerable: true, configurable: true, get: () => mod[k], set: (v) => { mod[k] = v; } });
                   }
                 }
               }
@@ -191,7 +194,7 @@ public enum TestMockHoister {
               if (!fromMod || (typeof fromMod !== "object" && typeof fromMod !== "function")) return;
               for (const k of Object.keys(fromMod)) {
                 if (k !== "default" && k !== "__esModule" && !Object.prototype.hasOwnProperty.call(toExports, k)) {
-                  Object.defineProperty(toExports, k, { enumerable: true, get: () => fromMod[k] });
+                  Object.defineProperty(toExports, k, { enumerable: true, configurable: true, get: () => fromMod[k] });
                 }
               }
             }
@@ -200,6 +203,9 @@ public enum TestMockHoister {
 
         output.append(contentsOf: loweredHoistedDecls)
         output.append(contentsOf: loweredHoistedMocks)
+        if loweredHoistedMocks.contains(where: { Self.isAsyncMockFactory($0) }) {
+            output.append("if (typeof globalThis.__vaFlushAsyncMocks === \"function\") await globalThis.__vaFlushAsyncMocks();")
+        }
 
         if hasExports {
             output.append("Object.defineProperty(exports, \"__esModule\", { value: true });")
@@ -212,7 +218,7 @@ public enum TestMockHoister {
                 resolvedExpr = rawExpr
             }
             let keyLit = FallbackScriptTransformer.jsonStringLiteral(exported) ?? "\"\""
-            output.append("Object.defineProperty(exports, \(keyLit), { enumerable: true, get: () => \(resolvedExpr) });")
+            output.append("Object.defineProperty(exports, \(keyLit), { enumerable: true, configurable: true, get: () => \(resolvedExpr) });")
         }
 
         output.append(contentsOf: importStmts)
@@ -653,5 +659,68 @@ public enum TestMockHoister {
             }
         }
         return locals
+    }
+
+    /// Inspects only the top-level 2nd argument of a `vi.mock(...)` / `jest.mock(...)` call
+    /// so sync factories returning objects with `async` methods do not falsely trigger TLA.
+    private static func isAsyncMockFactory(_ stmt: String) -> Bool {
+        let chars = Array(stmt)
+        guard let openParen = chars.firstIndex(of: "(") else { return false }
+        let prefix = String(chars[..<openParen]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard prefix.hasSuffix("vi.mock") || prefix.hasSuffix("jest.mock") else { return false }
+
+        var i = openParen + 1
+        var parenDepth = 0
+        var braceDepth = 0
+        var bracketDepth = 0
+        var quote: Character? = nil
+        var escaped = false
+        var commaIndex: Int? = nil
+
+        while i < chars.count {
+            let ch = chars[i]
+            if let q = quote {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == q {
+                    quote = nil
+                }
+                i += 1
+                continue
+            }
+            if ch == "\"" || ch == "'" || ch == "`" {
+                quote = ch
+                i += 1
+                continue
+            }
+            if ch == "(" { parenDepth += 1 }
+            else if ch == ")" {
+                if parenDepth == 0 && braceDepth == 0 && bracketDepth == 0 {
+                    break
+                }
+                if parenDepth > 0 { parenDepth -= 1 }
+            }
+            else if ch == "{" { braceDepth += 1 }
+            else if ch == "}" && braceDepth > 0 { braceDepth -= 1 }
+            else if ch == "[" { bracketDepth += 1 }
+            else if ch == "]" && bracketDepth > 0 { bracketDepth -= 1 }
+            else if ch == "," && parenDepth == 0 && braceDepth == 0 && bracketDepth == 0 {
+                commaIndex = i
+                break
+            }
+            i += 1
+        }
+
+        guard let comma = commaIndex else { return false }
+        var rest = String(chars[(comma + 1)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        while rest.hasPrefix("(") {
+            rest = String(rest.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard rest.hasPrefix("async") else { return false }
+        let afterAsync = rest.dropFirst(5)
+        guard let next = afterAsync.first else { return false }
+        return next.isWhitespace || next == "(" || next.isLetter || next == "_" || next == "$"
     }
 }

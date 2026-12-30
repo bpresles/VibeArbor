@@ -346,6 +346,7 @@ private final class ServeDispatchWaiter: @unchecked Sendable {
 final class JSSession: @unchecked Sendable {
     static let processExitSentinelPrefix = "__VA_PROCESS_EXIT__:"
     private static let serveRequestTimeoutSeconds: TimeInterval = 30.0
+    static let vmTeardownLock = NSLock()
 
     let eventLoop: JSEventLoop
     private(set) var context: JSContext!
@@ -458,6 +459,9 @@ final class JSSession: @unchecked Sendable {
                 let maybeCtx = virtualMachine.map { JSContext(virtualMachine: $0) } ?? JSContext()
                 guard let ctx = maybeCtx else {
                     return false
+                }
+                if ProcessInfo.processInfo.environment["VIBEARBOR_IOS_STRICT_JSC"] == "1" {
+                    _ = ctx.evaluateScript("try { if (!delete globalThis.WebAssembly) globalThis.WebAssembly = undefined; } catch (_) { globalThis.WebAssembly = undefined; }")
                 }
                 self.context = ctx
                 self.installCoreBindings()
@@ -590,7 +594,9 @@ final class JSSession: @unchecked Sendable {
                 self.testRunnerBridge = nil
                 self.workerPortSendHandler = nil
                 self.context?.exceptionHandler = nil
-                self.context = nil
+                Self.vmTeardownLock.withLock {
+                    self.context = nil
+                }
                 return ids
             }
         } ?? []

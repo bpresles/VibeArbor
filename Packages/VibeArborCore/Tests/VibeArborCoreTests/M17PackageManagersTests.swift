@@ -4,7 +4,7 @@ import Testing
 import VibeArborContracts
 @testable import VibeArborCore
 
-@Suite("M17 Package Managers (npm v12, pnpm v12, FileMaterializer, Lockfiles & Env Security)", .serialized)
+@Suite("M17 Package Managers (npm v12, pnpm v12, FileMaterializer, Lockfiles & Env Security)", .serialized, .jsRuntimeGate)
 struct M17PackageManagersTests {
 
     // MARK: - 1. PackageManagerDetector Precedence
@@ -1293,6 +1293,156 @@ struct M17PackageManagersTests {
         let pnpmData = try PnpmLockfileCodec.serialize(pnpmDoc)
         let reparsedPnpm = try PnpmLockfileCodec.parse(data: pnpmData)
         #expect(reparsedPnpm == pnpmDoc)
+    }
+
+    @Test("npm/pnpm/bun skip optionalDependencies duplicated in dependencies, pnpm reuses root peer version, and npm/pnpm stream live without duplication")
+    func optionalInDependenciesPeerReuseAndLiveStreaming() async throws {
+        let root = makeTempDirectory(prefix: "m17-compat-fixes")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let storeDir = root.appendingPathComponent("store", isDirectory: true)
+        let npmProj = root.appendingPathComponent("npm-proj", isDirectory: true)
+        let pnpmProj = root.appendingPathComponent("pnpm-proj", isDirectory: true)
+        try FileManager.default.createDirectory(at: npmProj, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: pnpmProj, withIntermediateDirectories: true)
+
+        let ts6Tar = Data("ts-6.0.3".utf8)
+        let pluginTar = Data("ts-plugin-1.0.0".utf8)
+        let wrapperTar = Data("ts-wrapper-1.0.0".utf8)
+
+        let session = makeMockSession { request in
+            let url = try #require(request.url)
+            switch url.absoluteString {
+            case "https://registry.npmjs.org/typescript":
+                return Self.jsonResponse(url: url, statusCode: 200, json: [
+                    "name": "typescript",
+                    "dist-tags": ["latest": "7.1.2"],
+                    "versions": [
+                        "6.0.3": [
+                            "version": "6.0.3",
+                            "dist": ["tarball": "https://registry.npmjs.org/typescript/-/typescript-6.0.3.tgz", "integrity": self.sha512SRI(of: ts6Tar)],
+                        ],
+                        "7.1.2": [
+                            "version": "7.1.2",
+                            "dist": ["tarball": "https://registry.npmjs.org/typescript/-/typescript-7.1.2.tgz", "integrity": self.sha512SRI(of: Data("ts-7.1.2".utf8))],
+                        ],
+                    ],
+                ])
+            case "https://registry.npmjs.org/ts-plugin":
+                return Self.jsonResponse(url: url, statusCode: 200, json: [
+                    "name": "ts-plugin",
+                    "dist-tags": ["latest": "1.0.0"],
+                    "versions": [
+                        "1.0.0": [
+                            "version": "1.0.0",
+                            "peerDependencies": ["typescript": ">=5.0.0"],
+                            "dist": ["tarball": "https://registry.npmjs.org/ts-plugin/-/ts-plugin-1.0.0.tgz", "integrity": self.sha512SRI(of: pluginTar)],
+                        ],
+                    ],
+                ])
+            case "https://registry.npmjs.org/ts-wrapper":
+                return Self.jsonResponse(url: url, statusCode: 200, json: [
+                    "name": "ts-wrapper",
+                    "dist-tags": ["latest": "1.0.0"],
+                    "versions": [
+                        "1.0.0": [
+                            // Registry duplicates optionalDependencies inside dependencies (real npm registry quirk)
+                            "version": "1.0.0",
+                            "dependencies": ["@typescript/typescript-android-arm64": "1.0.0"],
+                            "optionalDependencies": ["@typescript/typescript-android-arm64": "1.0.0"],
+                            "dist": ["tarball": "https://registry.npmjs.org/ts-wrapper/-/ts-wrapper-1.0.0.tgz", "integrity": self.sha512SRI(of: wrapperTar)],
+                        ],
+                    ],
+                ])
+            case "https://registry.npmjs.org/@typescript/typescript-android-arm64":
+                return Self.jsonResponse(url: url, statusCode: 200, json: [
+                    "name": "@typescript/typescript-android-arm64",
+                    "dist-tags": ["latest": "1.0.0"],
+                    "versions": [
+                        "1.0.0": [
+                            "version": "1.0.0",
+                            "os": ["android"],
+                            "cpu": ["arm64"],
+                            "dist": ["tarball": "https://registry.npmjs.org/@typescript/typescript-android-arm64/-/android-1.0.0.tgz"],
+                        ],
+                    ],
+                ])
+            case "https://registry.npmjs.org/typescript/-/typescript-6.0.3.tgz":
+                return Self.dataResponse(url: url, data: ts6Tar)
+            case "https://registry.npmjs.org/ts-plugin/-/ts-plugin-1.0.0.tgz":
+                return Self.dataResponse(url: url, data: pluginTar)
+            case "https://registry.npmjs.org/ts-wrapper/-/ts-wrapper-1.0.0.tgz":
+                return Self.dataResponse(url: url, data: wrapperTar)
+            default:
+                Issue.record("Unexpected URL: \(url.absoluteString)")
+                return Self.dataResponse(url: url, statusCode: 404, data: Data())
+            }
+        }
+
+        let extractor = MockArchiveExtractor { tgzPath, destDir, _ in
+            let dest = URL(fileURLWithPath: destDir, isDirectory: true)
+            try? FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
+            let bytes = (try? Data(contentsOf: URL(fileURLWithPath: tgzPath))) ?? Data()
+            let label = String(data: bytes, encoding: .utf8) ?? ""
+            if label == "ts-6.0.3" {
+                try? #"{"name":"typescript","version":"6.0.3"}"#.write(to: dest.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+            } else if label == "ts-plugin-1.0.0" {
+                try? #"{"name":"ts-plugin","version":"1.0.0"}"#.write(to: dest.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+            } else {
+                try? #"{"name":"ts-wrapper","version":"1.0.0"}"#.write(to: dest.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+            }
+            return ArchiveExtractResult(status: "ok", extractedFileCount: 1, extractedBytes: 32)
+        }
+
+        // 1. npm streaming + optional-in-dependencies skipped
+        try #"{"name":"npm-opt","version":"1.0.0","dependencies":{"ts-wrapper":"^1.0.0"}}"#.write(
+            to: npmProj.appendingPathComponent("package.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let runtime = VibeArborJSRuntime(archiveExtractor: extractor, urlSession: session)
+        let npmStream = LockedBox<String>("")
+        let npmRes = await runtime.executeAsync(
+            argv: ["npm", "install"],
+            cwd: npmProj.path,
+            env: [
+                "VIBEARBOR_SANDBOX_ROOT": npmProj.path,
+                "VIBEARBOR_SHARED_PKG_STORE_DIR": storeDir.path,
+            ],
+            onStreamOutput: { chunk in
+                npmStream.set(npmStream.get() + chunk)
+            }
+        )
+        #expect(npmRes.exitCode == 0, "stderr: \(npmRes.stderr)")
+        #expect(npmRes.stdout.isEmpty)
+        #expect(npmStream.get().contains("vulnerabilities"))
+        #expect(!FileManager.default.fileExists(atPath: npmProj.appendingPathComponent("node_modules/@typescript/typescript-android-arm64").path))
+
+        // 2. pnpm streaming + peer dependency reuses root typescript@6.0.3 instead of upgrading to 7.1.2
+        try #"{"name":"pnpm-peer","version":"1.0.0","dependencies":{"typescript":"~6.0.3","ts-plugin":"^1.0.0","ts-wrapper":"^1.0.0"}}"#.write(
+            to: pnpmProj.appendingPathComponent("package.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let pnpmStream = LockedBox<String>("")
+        let pnpmRes = await runtime.executeAsync(
+            argv: ["pnpm", "install"],
+            cwd: pnpmProj.path,
+            env: [
+                "VIBEARBOR_SANDBOX_ROOT": pnpmProj.path,
+                "VIBEARBOR_SHARED_PKG_STORE_DIR": storeDir.path,
+            ],
+            onStreamOutput: { chunk in
+                pnpmStream.set(pnpmStream.get() + chunk)
+            }
+        )
+        #expect(pnpmRes.exitCode == 0, "stderr: \(pnpmRes.stderr)")
+        #expect(pnpmRes.stdout.isEmpty)
+        #expect(pnpmStream.get().contains("Done in"))
+        #expect(pnpmStream.get().contains("pnpm v12.31.0"))
+        let pnpmLock = try String(contentsOf: pnpmProj.appendingPathComponent("pnpm-lock.yaml"), encoding: .utf8)
+        #expect(pnpmLock.contains("6.0.3"))
+        #expect(!pnpmLock.contains("7.1.2"))
     }
 
     // MARK: - Helpers

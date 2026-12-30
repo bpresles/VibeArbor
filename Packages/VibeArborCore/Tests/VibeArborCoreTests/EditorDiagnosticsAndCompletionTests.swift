@@ -3,7 +3,7 @@ import Testing
 import VibeArborContracts
 @testable import VibeArborCore
 
-@Suite("Editor Diagnostics & Multi-Language Completion Tests")
+@Suite("Editor Diagnostics & Multi-Language Completion Tests", .jsRuntimeGate)
 struct EditorDiagnosticsAndCompletionTests {
     // MARK: - Mock JSModuleCompiling
 

@@ -3,7 +3,7 @@ import Testing
 import VibeArborContracts
 @testable import VibeArborCore
 
-@Suite("M8.4 TypeScriptCheckerRunner, Bun.serve E2E & Unsupported Tool Scope", .serialized)
+@Suite("M8.4 TypeScriptCheckerRunner, Bun.serve E2E & Unsupported Tool Scope", .serialized, .jsRuntimeGate)
 struct M84RuntimeTests {
 
     private func makeTempDirectory(prefix: String) throws -> URL {

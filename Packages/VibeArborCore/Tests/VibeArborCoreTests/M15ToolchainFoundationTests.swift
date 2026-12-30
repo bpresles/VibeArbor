@@ -18,7 +18,7 @@ private final class M15RecordedInvocations: @unchecked Sendable {
     }
 }
 
-@Suite("M15 Toolchain Foundation & Shell Routing (All 12 Delegated Tools Graduated)")
+@Suite("M15 Toolchain Foundation & Shell Routing (All 12 Delegated Tools Graduated)", .jsRuntimeGate)
 struct M15ToolchainFoundationTests {
     private static let twelveNewCommands: [String] = [
         "npm", "pnpm", "pnpx",

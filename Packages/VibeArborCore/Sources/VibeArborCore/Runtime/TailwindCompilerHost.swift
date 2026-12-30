@@ -122,23 +122,19 @@ public final class TailwindCompilerHost: @unchecked Sendable {
         eventLoop.performSync {
             autoreleasepool {
                 self.v4Cache = nil
-                if let ctx = self.v4Context {
-                    ctx.exceptionHandler = nil
-                    let ref = ctx.jsGlobalContextRef
-                    self.v4Context = nil
-                    if let ref {
-                        JSGarbageCollect(ref)
-                    }
+                if let ref = self.v4Context?.jsGlobalContextRef {
+                    self.v4Context?.exceptionHandler = nil
+                    JSGarbageCollect(ref)
                 }
-                if let ctx = self.v3Context {
-                    ctx.exceptionHandler = nil
-                    let ref = ctx.jsGlobalContextRef
-                    self.v3Context = nil
-                    if let ref {
-                        JSGarbageCollect(ref)
-                    }
+                if let ref = self.v3Context?.jsGlobalContextRef {
+                    self.v3Context?.exceptionHandler = nil
+                    JSGarbageCollect(ref)
                 }
                 self.eventLoop.setActiveContext(nil)
+                JSSession.vmTeardownLock.withLock {
+                    self.v4Context = nil
+                    self.v3Context = nil
+                }
             }
         }
     }

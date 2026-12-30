@@ -3,7 +3,7 @@ import Testing
 import VibeArborContracts
 @testable import VibeArborCore
 
-@Suite("VibeArborCore M2-B Runtime & WASI")
+@Suite("VibeArborCore M2-B Runtime & WASI", .jsRuntimeGate)
 struct VibeArborCoreM2RuntimeTests {
     // MARK: - BunShimResolver
 

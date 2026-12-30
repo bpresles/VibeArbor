@@ -123,6 +123,83 @@ public final class SnapshotStore: @unchecked Sendable {
         }
     }
 
+    /// Matches or updates a raw file snapshot (`toMatchFileSnapshot(filePath)`).
+    public func matchFileSnapshot(
+        testFile: String,
+        relativeFilePath: String,
+        actualContent: String,
+        updateSnapshots: Bool
+    ) -> SnapshotMatchOutcome {
+        let safeTestPath: String
+        switch sandbox.resolvePath(testFile, relativeTo: cwd) {
+        case let .success(p):
+            safeTestPath = p
+        case let .failure(err):
+            recordSummary(.error(err.localizedDescription))
+            return .error(err.localizedDescription)
+        }
+
+        let testDir = (safeTestPath as NSString).deletingLastPathComponent
+        let targetPath: String
+        switch sandbox.resolvePath(relativeFilePath, relativeTo: testDir) {
+        case let .success(p):
+            targetPath = p
+        case let .failure(err):
+            recordSummary(.error(err.localizedDescription))
+            return .error(err.localizedDescription)
+        }
+
+        let lock = lockForFile(targetPath)
+        return lock.withLock {
+            let fm = FileManager.default
+            let exists = fm.fileExists(atPath: targetPath)
+            if exists {
+                let existing: String
+                do {
+                    existing = try String(contentsOfFile: targetPath, encoding: .utf8)
+                } catch {
+                    let msg = "Failed to read file snapshot '\(targetPath)': \(error.localizedDescription)"
+                    recordSummary(.error(msg))
+                    return .error(msg)
+                }
+                if existing == actualContent {
+                    recordSummary(.matched)
+                    return .matched
+                }
+                if !updateSnapshots {
+                    let outcome = SnapshotMatchOutcome.mismatched(expected: existing, actual: actualContent)
+                    recordSummary(outcome)
+                    return outcome
+                }
+            }
+
+            // Re-verify sandbox containment before creating parent directories or writing.
+            guard case let .success(verifiedPath) = sandbox.resolvePath(targetPath, relativeTo: cwd) else {
+                let msg = "sandbox error: file snapshot write path '\(targetPath)' escapes sandbox root"
+                recordSummary(.error(msg))
+                return .error(msg)
+            }
+            let dir = (verifiedPath as NSString).deletingLastPathComponent
+            guard case .success = sandbox.resolvePath(dir, relativeTo: cwd) else {
+                let msg = "sandbox error: file snapshot directory '\(dir)' escapes sandbox root"
+                recordSummary(.error(msg))
+                return .error(msg)
+            }
+
+            do {
+                try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+                try Data(actualContent.utf8).write(to: URL(fileURLWithPath: verifiedPath), options: .atomic)
+                let outcome: SnapshotMatchOutcome = exists ? .updated : .created
+                recordSummary(outcome)
+                return outcome
+            } catch {
+                let msg = "Failed to write file snapshot '\(verifiedPath)': \(error.localizedDescription)"
+                recordSummary(.error(msg))
+                return .error(msg)
+            }
+        }
+    }
+
     /// Matches or updates an inline snapshot (`toMatchInlineSnapshot(...)`).
     public func matchInlineSnapshot(
         testFile: String,

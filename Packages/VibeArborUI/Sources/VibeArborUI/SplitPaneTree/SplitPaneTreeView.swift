@@ -133,7 +133,9 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
 
     private func mainArea(availableWidth: CGFloat) -> some View {
         VStack(spacing: 0) {
-            mainTabBar(availableWidth: availableWidth)
+            mainToolbar(availableWidth: availableWidth)
+            Divider()
+            mainTabsStrip
             Divider()
 
             if let tab = activeMainTab {
@@ -179,71 +181,26 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         }
     }
 
-    private func mainTabBar(availableWidth: CGFloat) -> some View {
-        let isCompactToolbar = availableWidth < 520
+    private func mainToolbar(availableWidth: CGFloat) -> some View {
+        let isCompactToolbar = availableWidth < 360
         let hasMultipleMainPanes = (activeMainTab?.panes.count ?? 0) > 1
         let quickOpenKinds = Self.quickOpenSidebarKinds.filter { sidebarAllowedPaneKinds.contains($0) }
         let canRunBunInstall = onRunBunInstall != nil && (hasPackageManifest || !packageScripts.isEmpty)
         let hasPlayMenuActions = canRunBunInstall || !packageScripts.isEmpty
         let isPlayDisabled = isRunScriptDisabled || !hasPlayMenuActions || mainTargetPaneID == nil
 
-        return HStack(spacing: 8) {
-            if !isLeftSidebarOpen, let onToggleLeftSidebar {
-                PaneIconButton(
-                    systemImage: "sidebar.left",
-                    accessibilityLabel: "Show Projects Sidebar",
-                    help: "Show Projects Sidebar (⌃⌘S)",
-                    action: onToggleLeftSidebar
-                )
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(layout.tabs) { tab in
-                        let isSelected = tab.id == activeMainTab?.id
-                        Button {
-                            selectMainTab(tab)
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: tab.panes.first?.kind.symbolName ?? "square.split.2x1")
-                                    .font(.caption)
-                                Text(tab.title)
-                                    .font(.caption.weight(isSelected ? .semibold : .regular))
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(
-                                RoundedRectangle(cornerRadius: 7)
-                                    .fill(isSelected ? Color.accentColor.opacity(0.16) : Color(.tertiarySystemBackground))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7)
-                                    .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: 1)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    Menu {
-                        ForEach(mainAllowedPaneKinds, id: \.self) { kind in
-                            Button {
-                                addNewTab(kind: kind, inSidebar: false)
-                            } label: {
-                                Label(kind.displayName, systemImage: kind.symbolName)
-                            }
-                        }
-                    } label: {
-                        PaneIconMenuLabel(systemImage: "plus")
-                    }
-                    .menuIndicator(.hidden)
-                    .accessibilityLabel("New Main Tab")
-                    .help("New Main Tab")
-                }
-            }
-            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-
+        return HStack(spacing: 6) {
+            // Left-aligned pane layout controls
             HStack(spacing: 6) {
+                if !isLeftSidebarOpen, let onToggleLeftSidebar {
+                    PaneIconButton(
+                        systemImage: "sidebar.left",
+                        accessibilityLabel: "Show Projects Sidebar",
+                        help: "Show Projects Sidebar (⌃⌘S)",
+                        action: onToggleLeftSidebar
+                    )
+                }
+
                 if isCompactToolbar {
                     Menu {
                         Menu {
@@ -281,6 +238,21 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                             .disabled(activeMainTab == nil)
                         }
 
+                        Button {
+                            layout = SplitPaneTreeEngine.setSidebar(
+                                in: layout,
+                                open: true,
+                                fullScreen: !layout.sidebar.fullScreen
+                            )
+                        } label: {
+                            Label(
+                                layout.sidebar.fullScreen ? "Exit Fullscreen Sidebar" : "Fullscreen Sidebar",
+                                systemImage: layout.sidebar.fullScreen
+                                    ? "arrow.down.right.and.arrow.up.left"
+                                    : "arrow.up.left.and.arrow.down.right"
+                            )
+                        }
+
                         if !quickOpenKinds.isEmpty {
                             Divider()
                             ForEach(quickOpenKinds, id: \.self) { kind in
@@ -308,38 +280,12 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                             }
                             .disabled(isPlayDisabled)
                         }
-
-                        Divider()
-
-                        Button {
-                            layout = SplitPaneTreeEngine.setSidebar(
-                                in: layout,
-                                open: true,
-                                fullScreen: !layout.sidebar.fullScreen
-                            )
-                        } label: {
-                            Label(
-                                layout.sidebar.fullScreen ? "Exit Fullscreen Sidebar" : "Fullscreen Sidebar",
-                                systemImage: layout.sidebar.fullScreen
-                                    ? "arrow.down.right.and.arrow.up.left"
-                                    : "arrow.up.left.and.arrow.down.right"
-                            )
-                        }
                     } label: {
                         PaneIconMenuLabel(systemImage: "ellipsis.circle")
                     }
                     .menuIndicator(.hidden)
                     .accessibilityLabel("Workspace Actions")
                     .help("Workspace Actions")
-
-                    PaneIconButton(
-                        systemImage: layout.sidebar.open ? "sidebar.right" : "sidebar.trailing",
-                        variant: layout.sidebar.open ? .active : .standard,
-                        accessibilityLabel: "Toggle Right Sidebar",
-                        help: "Toggle Right Sidebar"
-                    ) {
-                        layout = SplitPaneTreeEngine.setSidebar(in: layout, open: !layout.sidebar.open)
-                    }
                 } else {
                     Menu {
                         ForEach(mainAllowedPaneKinds, id: \.self) { kind in
@@ -390,11 +336,29 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                         }
                     }
 
-                    if !quickOpenKinds.isEmpty {
-                        Divider()
-                            .frame(height: 18)
-                            .padding(.horizontal, 2)
+                    PaneIconButton(
+                        systemImage: layout.sidebar.fullScreen
+                            ? "arrow.down.right.and.arrow.up.left"
+                            : "arrow.up.left.and.arrow.down.right",
+                        variant: layout.sidebar.fullScreen ? .active : .standard,
+                        accessibilityLabel: "Toggle Fullscreen Sidebar",
+                        help: "Toggle Fullscreen Sidebar"
+                    ) {
+                        layout = SplitPaneTreeEngine.setSidebar(
+                            in: layout,
+                            open: true,
+                            fullScreen: !layout.sidebar.fullScreen
+                        )
+                    }
+                }
+            }
 
+            Spacer(minLength: 8)
+
+            // Right-aligned quick-open, script runner, and sidebar toggle controls
+            HStack(spacing: 6) {
+                if !isCompactToolbar {
+                    if !quickOpenKinds.isEmpty {
                         ForEach(quickOpenKinds, id: \.self) { kind in
                             if kind == .browser {
                                 PaneIconButton(
@@ -438,36 +402,72 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                     Divider()
                         .frame(height: 18)
                         .padding(.horizontal, 2)
+                }
 
-                    PaneIconButton(
-                        systemImage: layout.sidebar.open ? "sidebar.right" : "sidebar.trailing",
-                        variant: layout.sidebar.open ? .active : .standard,
-                        accessibilityLabel: "Toggle Right Sidebar",
-                        help: "Toggle Right Sidebar"
-                    ) {
-                        layout = SplitPaneTreeEngine.setSidebar(in: layout, open: !layout.sidebar.open)
-                    }
-
-                    PaneIconButton(
-                        systemImage: layout.sidebar.fullScreen
-                            ? "arrow.down.right.and.arrow.up.left"
-                            : "arrow.up.left.and.arrow.down.right",
-                        variant: layout.sidebar.fullScreen ? .active : .standard,
-                        accessibilityLabel: "Toggle Fullscreen Sidebar",
-                        help: "Toggle Fullscreen Sidebar"
-                    ) {
-                        layout = SplitPaneTreeEngine.setSidebar(
-                            in: layout,
-                            open: true,
-                            fullScreen: !layout.sidebar.fullScreen
-                        )
-                    }
+                PaneIconButton(
+                    systemImage: layout.sidebar.open ? "sidebar.right" : "sidebar.trailing",
+                    variant: layout.sidebar.open ? .active : .standard,
+                    accessibilityLabel: "Toggle Right Sidebar",
+                    help: "Toggle Right Sidebar"
+                ) {
+                    layout = SplitPaneTreeEngine.setSidebar(in: layout, open: !layout.sidebar.open)
                 }
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(Color(.secondarySystemBackground))
+    }
+
+    private var mainTabsStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(layout.tabs) { tab in
+                    let isSelected = tab.id == activeMainTab?.id
+                    Button {
+                        selectMainTab(tab)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: tab.panes.first?.kind.symbolName ?? "square.split.2x1")
+                                .font(.caption)
+                            Text(tab.title)
+                                .font(.caption.weight(isSelected ? .semibold : .regular))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7)
+                                .fill(isSelected ? Color.accentColor.opacity(0.16) : Color(.tertiarySystemBackground))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7)
+                                .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Menu {
+                    ForEach(mainAllowedPaneKinds, id: \.self) { kind in
+                        Button {
+                            addNewTab(kind: kind, inSidebar: false)
+                        } label: {
+                            Label(kind.displayName, systemImage: kind.symbolName)
+                        }
+                    }
+                } label: {
+                    PaneIconMenuLabel(systemImage: "plus")
+                }
+                .menuIndicator(.hidden)
+                .accessibilityLabel("New Main Tab")
+                .help("New Main Tab")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Color(.secondarySystemBackground).opacity(0.75))
     }
 
     @ViewBuilder

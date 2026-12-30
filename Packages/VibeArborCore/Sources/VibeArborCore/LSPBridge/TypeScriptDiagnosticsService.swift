@@ -18,14 +18,24 @@ public struct TypeScriptDiagnosticsService: Sendable {
 
     /// Measures once at runtime how many header lines `JavaScriptCore`'s `new Function` wrapper prepends.
     private static let jsFunctionLineOffset: Int = {
-        guard let ctx = JSContext() else { return 0 }
-        var reportedLine = 0
-        ctx.exceptionHandler = { _, exc in
-            reportedLine = Int(exc?.objectForKeyedSubscript("line")?.toInt32() ?? 0)
+        var maybeCtx: JSContext? = JSContext()
+        guard maybeCtx != nil else { return 0 }
+        defer {
+            JSSession.vmTeardownLock.withLock {
+                maybeCtx = nil
+            }
         }
-        ctx.setObject("/*1*/\n/*2*/\nconst =;", forKeyedSubscript: "__vaProbe" as NSString)
-        _ = ctx.evaluateScript("new Function(__vaProbe);")
-        return reportedLine >= 3 ? (reportedLine - 3) : 0
+        return autoreleasepool {
+            guard let ctx = maybeCtx else { return 0 }
+            var reportedLine = 0
+            ctx.exceptionHandler = { _, exc in
+                reportedLine = Int(exc?.objectForKeyedSubscript("line")?.toInt32() ?? 0)
+            }
+            ctx.setObject("/*1*/\n/*2*/\nconst =;", forKeyedSubscript: "__vaProbe" as NSString)
+            _ = ctx.evaluateScript("new Function(__vaProbe);")
+            ctx.exceptionHandler = nil
+            return reportedLine >= 3 ? (reportedLine - 3) : 0
+        }
     }()
 
     public init(moduleCompiler: (any JSModuleCompiling)? = nil) {
@@ -515,27 +525,37 @@ public struct TypeScriptDiagnosticsService: Sendable {
         isJSXFile: Bool
     ) -> [EditorDiagnostic] {
         let strippedJS = LinePreservingTypeScriptStripper.strip(content)
-        guard let context = JSContext() else { return [] }
-
-        var syntaxError: (line: Int, column: Int, message: String)?
-        context.exceptionHandler = { _, exception in
-            let message = exception?.toString() ?? "SyntaxError"
-            let rawLine = Int(exception?.objectForKeyedSubscript("line")?.toInt32() ?? 0)
-            let rawCol = Int(exception?.objectForKeyedSubscript("column")?.toInt32() ?? 1)
-            let lineCount = max(1, content.split(separator: "\n", omittingEmptySubsequences: false).count)
-
-            let adjustedLine: Int
-            if rawLine > Self.jsFunctionLineOffset {
-                adjustedLine = min(lineCount, rawLine - Self.jsFunctionLineOffset)
-            } else {
-                adjustedLine = max(1, min(lineCount, rawLine))
+        var maybeContext: JSContext? = JSContext()
+        guard maybeContext != nil else { return [] }
+        defer {
+            JSSession.vmTeardownLock.withLock {
+                maybeContext = nil
             }
-            syntaxError = (adjustedLine, max(1, rawCol), message)
         }
+        let syntaxError: (line: Int, column: Int, message: String)? = autoreleasepool {
+            guard let context = maybeContext else { return nil }
+            var captured: (line: Int, column: Int, message: String)?
+            context.exceptionHandler = { _, exception in
+                let message = exception?.toString() ?? "SyntaxError"
+                let rawLine = Int(exception?.objectForKeyedSubscript("line")?.toInt32() ?? 0)
+                let rawCol = Int(exception?.objectForKeyedSubscript("column")?.toInt32() ?? 1)
+                let lineCount = max(1, content.split(separator: "\n", omittingEmptySubsequences: false).count)
 
-        context.setObject(strippedJS, forKeyedSubscript: "__vaSource" as NSString)
-        // Strictly parse with `new Function(__vaSource)` — never invoke the returned function.
-        _ = context.evaluateScript("new Function(__vaSource);")
+                let adjustedLine: Int
+                if rawLine > Self.jsFunctionLineOffset {
+                    adjustedLine = min(lineCount, rawLine - Self.jsFunctionLineOffset)
+                } else {
+                    adjustedLine = max(1, min(lineCount, rawLine))
+                }
+                captured = (adjustedLine, max(1, rawCol), message)
+            }
+
+            context.setObject(strippedJS, forKeyedSubscript: "__vaSource" as NSString)
+            // Strictly parse with `new Function(__vaSource)` — never invoke the returned function.
+            _ = context.evaluateScript("new Function(__vaSource);")
+            context.exceptionHandler = nil
+            return captured
+        }
 
         guard let syntaxError else { return [] }
 

@@ -3,7 +3,7 @@ import Testing
 import VibeArborContracts
 @testable import VibeArborCore
 
-@Suite("M8.2 Multi-File JS/TS Runtime, Event Loop & Test Runner", .serialized)
+@Suite("M8.2 Multi-File JS/TS Runtime, Event Loop & Test Runner", .serialized, .jsRuntimeGate)
 struct M82RuntimeTests {
     // MARK: - Multi-File ESM/CJS, Live Bindings, JSON, Circular Deps, tsconfig paths
 

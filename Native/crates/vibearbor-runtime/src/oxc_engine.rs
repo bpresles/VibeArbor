@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use oxc_allocator::{Allocator, CloneIn};
 use oxc_ast::ast::*;
 use oxc_ast_visit::{walk_mut, VisitMut};
-use oxc_codegen::{Codegen, CodegenOptions, IndentChar};
+use oxc_codegen::{Codegen, CodegenOptions, CommentOptions, IndentChar};
 use oxc_diagnostics::{OxcDiagnostic, Severity};
 use oxc_parser::Parser;
 use oxc_resolver::{
@@ -16,7 +16,10 @@ use oxc_resolver::{
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{SourceType, Span, SPAN};
 use oxc_str::JSStr;
-use oxc_transformer::{JsxOptions, JsxRuntime, Module, TransformOptions, Transformer, TypeScriptOptions};
+use oxc_transformer::{
+    DecoratorOptions, JsxOptions, JsxRuntime, Module, TransformOptions, Transformer,
+    TypeScriptOptions,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -232,6 +235,11 @@ fn run_transform(
         only_remove_type_imports: false,
         ..TypeScriptOptions::default()
     };
+    tx_options.decorator = DecoratorOptions {
+        legacy: true,
+        emit_decorator_metadata: true,
+        ..DecoratorOptions::default()
+    };
     tx_options.jsx = JsxOptions {
         runtime: JsxRuntime::Automatic,
         development: false,
@@ -262,12 +270,18 @@ fn run_transform(
 
     if to_cjs {
         convert_esm_to_cjs(&allocator, &mut program);
+        program.comments.clear();
     }
 
     let codegen_options = CodegenOptions {
         source_map_path: Some(PathBuf::from(filename)),
         indent_char: IndentChar::Space,
         indent_width: 2,
+        comments: if to_cjs {
+            CommentOptions::disabled()
+        } else {
+            CommentOptions::default()
+        },
         ..CodegenOptions::default()
     };
     let generated = Codegen::new()
@@ -836,21 +850,11 @@ impl<'a, 's> VisitMut<'a> for CjsReferenceRewriter<'a, 's> {
                     return;
                 }
             }
-            Expression::StaticMemberExpression(mem) => {
-                if matches!(&mem.object, Expression::ImportMeta(_)) && mem.property.name == "url" {
-                    self.saw_import_meta = true;
-                    *it = parse_replacement_expr(
-                        self.allocator,
-                        "(typeof __filename !== \"undefined\" ? \"file://\" + __filename : \"\")",
-                    );
-                    return;
-                }
-            }
             Expression::ImportMeta(_) => {
                 self.saw_import_meta = true;
                 *it = parse_replacement_expr(
                     self.allocator,
-                    "({ url: typeof __filename !== \"undefined\" ? \"file://\" + __filename : \"\" })",
+                    "(typeof __vaImportMeta !== \"undefined\" ? __vaImportMeta : { url: typeof __filename !== \"undefined\" ? \"file://\" + __filename : \"\", dirname: typeof __dirname !== \"undefined\" ? __dirname : \"\", dir: typeof __dirname !== \"undefined\" ? __dirname : \"\", filename: typeof __filename !== \"undefined\" ? __filename : \"\", path: typeof __filename !== \"undefined\" ? __filename : \"\" })",
                 );
                 return;
             }
@@ -1178,12 +1182,15 @@ pub(crate) fn convert_esm_to_cjs_opts<'a>(
         program.body.extend(parse_statements(
             allocator,
             "function __toESM(mod) {\n\
-             \x20 if (mod && mod.__esModule) return mod;\n\
+             \x20 if (mod && mod.__esModule && Object.prototype.hasOwnProperty.call(mod, \"default\")) return mod;\n\
              \x20 const ns = { __esModule: true, default: mod };\n\
              \x20 if (mod && (typeof mod === \"object\" || typeof mod === \"function\")) {\n\
+             \x20   if (!Object.prototype.hasOwnProperty.call(ns, \"__vaCjsTarget\")) {\n\
+             \x20     Object.defineProperty(ns, \"__vaCjsTarget\", { value: mod });\n\
+             \x20   }\n\
              \x20   for (const k of Object.keys(mod)) {\n\
-             \x20     if (k !== \"default\" && !Object.prototype.hasOwnProperty.call(ns, k)) {\n\
-             \x20       Object.defineProperty(ns, k, { enumerable: true, get: () => mod[k] });\n\
+             \x20     if (k !== \"default\" && k !== \"__esModule\" && !Object.prototype.hasOwnProperty.call(ns, k)) {\n\
+             \x20       Object.defineProperty(ns, k, { enumerable: true, configurable: true, get: () => mod[k], set: (v) => { mod[k] = v; } });\n\
              \x20     }\n\
              \x20   }\n\
              \x20 }\n\
@@ -1199,7 +1206,7 @@ pub(crate) fn convert_esm_to_cjs_opts<'a>(
              \x20 if (!fromMod || (typeof fromMod !== \"object\" && typeof fromMod !== \"function\")) return;\n\
              \x20 for (const k of Object.keys(fromMod)) {\n\
              \x20   if (k !== \"default\" && k !== \"__esModule\" && !Object.prototype.hasOwnProperty.call(toExports, k)) {\n\
-             \x20     Object.defineProperty(toExports, k, { enumerable: true, get: () => fromMod[k] });\n\
+             \x20     Object.defineProperty(toExports, k, { enumerable: true, configurable: true, get: () => fromMod[k] });\n\
              \x20   }\n\
              \x20 }\n\
              }",
@@ -1218,7 +1225,7 @@ pub(crate) fn convert_esm_to_cjs_opts<'a>(
         program.body.extend(parse_statements(
             allocator,
             &format!(
-                "Object.defineProperty(exports, {key_lit}, {{ enumerable: true, get: () => {getter_expr} }});"
+                "Object.defineProperty(exports, {key_lit}, {{ enumerable: true, configurable: true, get: () => {getter_expr} }});"
             ),
         ));
     }
@@ -1874,5 +1881,117 @@ mod tests {
             "export async function run() { await using res = getResource(); return res; }",
             "async_fn_using.mjs"
         ));
+    }
+
+    #[test]
+    fn worker_cjs_emits_configurable_exports_and_to_esm_target() {
+        let out = transform_module(
+            "import * as ns from './cjs';\nexport * from './star';\nexport const val = ns.foo;\n",
+            "mod.ts",
+            "worker_cjs",
+            None,
+        );
+        assert_eq!(out.exit_code, 0, "transform failed: {:?}", out.error);
+        let code = out.code.expect("expected code");
+        assert!(
+            code.contains("Object.defineProperty(exports, \"val\", { enumerable: true, configurable: true, get:")
+                || code.contains("Object.defineProperty(exports, \"val\", {\n  enumerable: true,\n  configurable: true,"),
+            "expected configurable: true on export getter: {code}"
+        );
+        assert!(
+            code.contains("Object.defineProperty(toExports, k, { enumerable: true, configurable: true, get:")
+                || code.contains("Object.defineProperty(toExports, k, {\n        enumerable: true,\n        configurable: true,"),
+            "expected configurable: true inside __exportStar: {code}"
+        );
+        assert!(
+            code.contains("Object.defineProperty(ns, \"__vaCjsTarget\", { value: mod })")
+                || code.contains("Object.defineProperty(ns, \"__vaCjsTarget\", {\n      value: mod\n    })")
+                || (code.contains("__vaCjsTarget") && code.contains("value: mod")),
+            "expected __vaCjsTarget in __toESM: {code}"
+        );
+        assert!(
+            code.contains("configurable: true, get: () => mod[k], set: (v) => { mod[k] = v; }")
+                || (code.contains("configurable: true") && code.contains("set: (v)") && code.contains("mod[k] = v")),
+            "expected configurable + setter in __toESM: {code}"
+        );
+    }
+
+    #[test]
+    fn worker_cjs_rewrites_import_meta_properties_via_va_import_meta() {
+        let out = transform_module(
+            "export const info = {\n  url: import.meta.url,\n  dirname: import.meta.dirname,\n  dir: import.meta.dir,\n  filename: import.meta.filename,\n};\n",
+            "meta.ts",
+            "worker_cjs",
+            None,
+        );
+        assert_eq!(out.exit_code, 0, "transform failed: {:?}", out.error);
+        let code = out.code.expect("expected code");
+        assert!(!code.contains("import.meta"), "import.meta leaked: {code}");
+        assert!(code.contains("__vaImportMeta"), "expected __vaImportMeta in {code}");
+        assert!(code.contains(".dirname"), "expected .dirname access in {code}");
+        assert!(code.contains(".dir"), "expected .dir access in {code}");
+        assert!(code.contains(".filename"), "expected .filename access in {code}");
+        assert!(code.contains(".url"), "expected .url access in {code}");
+    }
+
+    #[test]
+    fn worker_cjs_to_esm_handles_esmodule_without_default_and_trailing_comments() {
+        let out = transform_module(
+            "import tslib from './tslib';\nconst noop = (any) => any;\nexport { noop };\n//# sourceMappingURL=noop.mjs.map\n// normal comment\n",
+            "noop.mjs",
+            "worker_cjs",
+            None,
+        );
+        assert_eq!(out.exit_code, 0, "transform failed: {:?}", out.error);
+        let code = out.code.expect("expected code");
+        assert!(
+            code.contains("Object.prototype.hasOwnProperty.call(mod, \"default\")"),
+            "expected __esModule without default check in __toESM: {code}"
+        );
+        assert!(
+            !code.contains("sourceMappingURL"),
+            "stale comments must not be emitted in worker_cjs: {code}"
+        );
+        assert!(
+            !code.contains("normal comment"),
+            "stale normal comments must not be emitted in worker_cjs: {code}"
+        );
+        let allocator = Allocator::default();
+        let reparse = Parser::new(&allocator, &code, SourceType::cjs()).parse();
+        assert!(
+            reparse.diagnostics.is_empty(),
+            "generated code must parse cleanly without SyntaxError: {:?}\n{code}",
+            reparse.diagnostics
+        );
+    }
+
+    #[test]
+    fn worker_cjs_supports_legacy_decorators_and_metadata() {
+        let src = r#"
+function Injectable(): ClassDecorator {
+    return () => {};
+}
+function Inject(_token: string): ParameterDecorator {
+    return () => {};
+}
+class DepService {}
+@Injectable()
+export class ExampleController {
+    constructor(@Inject("DEP") private readonly dep: DepService) {}
+}
+"#;
+        let out = transform_module(src, "example.controller.ts", "worker_cjs", None);
+        assert_eq!(out.exit_code, 0, "transform failed: {:?}", out.error);
+        let code = out.code.expect("expected code");
+        assert!(!code.contains("@Injectable"), "decorator syntax leaked: {code}");
+        assert!(!code.contains("@Inject"), "parameter decorator leaked: {code}");
+        assert!(code.contains("design:paramtypes"), "expected emitDecoratorMetadata output: {code}");
+        let allocator = Allocator::default();
+        let reparse = Parser::new(&allocator, &code, SourceType::cjs()).parse();
+        assert!(
+            reparse.diagnostics.is_empty(),
+            "generated decorator code must parse cleanly: {:?}\n{code}",
+            reparse.diagnostics
+        );
     }
 }

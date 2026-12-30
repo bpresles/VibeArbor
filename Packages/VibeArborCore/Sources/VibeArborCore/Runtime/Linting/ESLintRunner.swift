@@ -31,6 +31,7 @@ public final class ESLintRunner: @unchecked Sendable {
         let configMtime: Date?
         let tsconfigMtime: Date?
         let isProjectMode: Bool
+        let globalIgnores: [String]
         let session: JSSession
     }
 
@@ -168,7 +169,8 @@ public final class ESLintRunner: @unchecked Sendable {
         sandbox: SandboxPolicy,
         moduleCompiler: any JSModuleCompiling = NoOpJSModuleCompiler(),
         availableMemoryBytes: UInt64? = TypeScriptCheckerRunner.defaultAvailableMemoryBytes(),
-        runner: ESLintRunner = .shared
+        runner: ESLintRunner = .shared,
+        onStreamOutput: (@Sendable (String) -> Void)? = nil
     ) -> JSExecutionResult {
         _ = env
         if args.isEmpty || args.first == "--version" || args.first == "-v" {
@@ -288,14 +290,42 @@ public final class ESLintRunner: @unchecked Sendable {
             resolvedConfigPath = findFlatConfig(from: safeCwd, sandbox: sandbox)
         }
 
+        let configGlobalIgnores: [String]
+        if noIgnore {
+            configGlobalIgnores = []
+        } else {
+            switch runner.loadGlobalIgnores(
+                cwd: safeCwd,
+                sandbox: sandbox,
+                configPath: resolvedConfigPath,
+                moduleCompiler: moduleCompiler,
+                availableMemoryBytes: availableMemoryBytes
+            ) {
+            case let .success(ignores):
+                configGlobalIgnores = ignores
+            case let .failure(err):
+                return JSExecutionResult(exitCode: 1, stdout: "", stderr: "eslint: \(err.localizedDescription)\n")
+            }
+        }
+        let effectiveIgnorePatterns = noIgnore ? [] : (configGlobalIgnores + ignorePatterns)
+
         let targets = rawTargets.isEmpty ? ["."] : rawTargets
+        var hasDirectoryTarget = false
+        for target in targets {
+            if case let .success(safeTarget) = sandbox.resolvePath(target, relativeTo: safeCwd) {
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: safeTarget, isDirectory: &isDir), isDir.boolValue {
+                    hasDirectoryTarget = true
+                }
+            }
+        }
         var filePaths: [String] = []
         for target in targets {
             switch collectTargetFiles(
                 rawTarget: target,
                 cwd: safeCwd,
                 sandbox: sandbox,
-                ignorePatterns: noIgnore ? [] : ignorePatterns
+                ignorePatterns: effectiveIgnorePatterns
             ) {
             case let .success(files):
                 filePaths.append(contentsOf: files)
@@ -308,8 +338,17 @@ public final class ESLintRunner: @unchecked Sendable {
         var fileReports: [ESLintFileReport] = []
         var totalErrors = 0
         var totalWarnings = 0
+        var lastProgressTime: CFAbsoluteTime = 0
 
-        for filePath in filePaths {
+        for (index, filePath) in filePaths.enumerated() {
+            if let onStreamOutput {
+                let now = CFAbsoluteTimeGetCurrent()
+                if index == 0 || index == filePaths.count - 1 || (now - lastProgressTime) >= 0.04 {
+                    lastProgressTime = now
+                    let relPath = relativeDisplayPath(filePath, root: safeCwd)
+                    onStreamOutput("\r\u{1B}[2K\u{1B}[2mESLint: \(index + 1)/\(filePaths.count) \(relPath)\u{1B}[0m")
+                }
+            }
             guard let source = try? String(contentsOfFile: filePath, encoding: .utf8) else {
                 continue
             }
@@ -325,22 +364,38 @@ public final class ESLintRunner: @unchecked Sendable {
                 availableMemoryBytes: availableMemoryBytes
             )
             if let err = res.error, !err.isEmpty {
+                if let onStreamOutput {
+                    onStreamOutput("\r\u{1B}[2K")
+                }
                 return JSExecutionResult(exitCode: 1, stdout: "", stderr: "eslint: \(err)\n")
             }
 
             if fix && !fixDryRun && res.changed {
                 if filePath.lowercased().contains("/.git/") {
+                    if let onStreamOutput {
+                        onStreamOutput("\r\u{1B}[2K")
+                    }
                     return JSExecutionResult(exitCode: 1, stdout: "", stderr: "EACCES: refusing to write inside .git directory\n")
                 }
                 do {
                     try res.output.write(toFile: filePath, atomically: true, encoding: .utf8)
                 } catch {
+                    if let onStreamOutput {
+                        onStreamOutput("\r\u{1B}[2K")
+                    }
                     return JSExecutionResult(exitCode: 1, stdout: "", stderr: "eslint: failed to write '\(filePath)': \(error.localizedDescription)\n")
                 }
             }
 
             var filteredDiagnostics: [EditorDiagnostic] = []
             for diag in res.diagnostics {
+                if hasDirectoryTarget && diag.severity == .warning
+                    && (diag.message.contains("File ignored because of a matching ignore pattern")
+                        || diag.message.contains("No matching configuration found")
+                        || diag.message.contains("File ignored by default"))
+                {
+                    continue
+                }
                 if quiet && diag.severity != .error {
                     continue
                 }
@@ -363,14 +418,26 @@ public final class ESLintRunner: @unchecked Sendable {
             )
         }
 
+        if let onStreamOutput {
+            onStreamOutput("\r\u{1B}[2K")
+        }
+
+        let useColor = (onStreamOutput != nil)
         let formattedOutput = formatReport(
             reports: fileReports,
             format: format,
-            rootDir: safeCwd
+            rootDir: safeCwd,
+            useColor: useColor
         )
 
         let exceededMaxWarnings = maxWarnings.map { totalWarnings > $0 } ?? false
         let exitCode: Int32 = (totalErrors > 0 || exceededMaxWarnings) ? 1 : 0
+        if let onStreamOutput {
+            if !formattedOutput.isEmpty {
+                onStreamOutput(formattedOutput)
+            }
+            return JSExecutionResult(exitCode: exitCode, stdout: "", stderr: "")
+        }
         return JSExecutionResult(exitCode: exitCode, stdout: formattedOutput, stderr: "")
     }
 
@@ -518,12 +585,37 @@ public final class ESLintRunner: @unchecked Sendable {
         }
     }
 
+    private func loadGlobalIgnores(
+        cwd: String,
+        sandbox: SandboxPolicy,
+        configPath: String?,
+        moduleCompiler: any JSModuleCompiling,
+        availableMemoryBytes: UInt64?
+    ) -> Result<[String], ESLintError> {
+        if let available = availableMemoryBytes, available < TypeScriptCheckerRunner.minimumAvailableMemoryBytes {
+            return .success([])
+        }
+        return lock.withLock {
+            switch ensureSessionLocked(
+                cwd: cwd,
+                sandbox: sandbox,
+                configPath: configPath,
+                moduleCompiler: moduleCompiler
+            ) {
+            case let .success(info):
+                return .success(info.globalIgnores)
+            case let .failure(err):
+                return .failure(err)
+            }
+        }
+    }
+
     private func ensureSessionLocked(
         cwd: String,
         sandbox: SandboxPolicy,
         configPath: String?,
         moduleCompiler: any JSModuleCompiling
-    ) -> Result<(session: JSSession, isProjectMode: Bool), ESLintError> {
+    ) -> Result<(session: JSSession, isProjectMode: Bool, globalIgnores: [String]), ESLintError> {
         let configDir = configPath.map { ($0 as NSString).deletingLastPathComponent }
         let linterCwd = configDir ?? cwd
         let tsconfigPath = (linterCwd as NSString).appendingPathComponent("tsconfig.json")
@@ -540,7 +632,7 @@ public final class ESLintRunner: @unchecked Sendable {
            existing.tsconfigMtime == tsconfigMtime,
            existing.isProjectMode == desiredProjectMode
         {
-            return .success((existing.session, existing.isProjectMode))
+            return .success((existing.session, existing.isProjectMode, existing.globalIgnores))
         }
 
         cached?.session.closeAll()
@@ -566,7 +658,7 @@ public final class ESLintRunner: @unchecked Sendable {
             )
         }
 
-        let setupResult = session.eventLoop.performSync { () -> Result<Bool, ESLintError> in
+        let setupResult = session.eventLoop.performSync { () -> Result<(usingProject: Bool, globalIgnores: [String]), ESLintError> in
             guard let ctx = session.context else {
                 return .failure(.runtimeUnavailable("ESLint JSContext closed."))
             }
@@ -597,6 +689,93 @@ public final class ESLintRunner: @unchecked Sendable {
                 })();
                 """), !jsMod.isNull, !jsMod.isUndefined {
                     loader.registerFallbackModule(specifier: "@eslint/js", exports: jsMod)
+                }
+
+                // Bridge `eslint-plugin-prettier` -> `synckit` synchronously into PrettierRunner.shared.
+                let prettierBridge: @convention(block) (String, String, String, Bool, String) -> JSValue = {
+                    [weak weakCtx = ctx] source, filepath, onDiskFilepath, usePrettierrc, overridesJSON in
+                    guard let ctx = weakCtx else { return JSValue() }
+                    var overrides: [String: Any] = [:]
+                    if let data = overridesJSON.data(using: .utf8),
+                       let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                    {
+                        overrides = parsed
+                    }
+                    let outcome = PrettierRunner.shared.formatForESLint(
+                        source: source,
+                        filepath: filepath,
+                        onDiskFilepath: onDiskFilepath,
+                        usePrettierrc: usePrettierrc,
+                        overrides: overrides,
+                        cwd: linterCwd,
+                        sandbox: sandbox,
+                        moduleCompiler: moduleCompiler
+                    )
+                    let res = JSValue(newObjectIn: ctx)
+                    res?.setObject(outcome.ignored, forKeyedSubscript: "ignored" as NSString)
+                    if let formatted = outcome.formatted {
+                        res?.setObject(formatted, forKeyedSubscript: "formatted" as NSString)
+                    }
+                    if let syntaxErr = outcome.syntaxError {
+                        res?.setObject(syntaxErr, forKeyedSubscript: "syntaxError" as NSString)
+                    }
+                    if let err = outcome.error {
+                        res?.setObject(err, forKeyedSubscript: "error" as NSString)
+                    }
+                    return res ?? JSValue(undefinedIn: ctx)
+                }
+                ctx.setObject(prettierBridge, forKeyedSubscript: "__vaEslintPrettierFormat" as NSString)
+                if let synckitMod = ctx.evaluateScript("""
+                (function() {
+                    function createSyncFn(workerPath) {
+                        var wp = String(workerPath || "");
+                        if (wp.indexOf("eslint-plugin-prettier") !== -1) {
+                            return function(source, options) {
+                                var opts = (options && typeof options === "object") ? options : {};
+                                var filepath = typeof opts.filepath === "string" ? opts.filepath : "";
+                                var onDiskFilepath = typeof opts.onDiskFilepath === "string" ? opts.onDiskFilepath : filepath;
+                                var usePrettierrc = opts.usePrettierrc !== false;
+                                var cleanOpts = {};
+                                var keys = Object.keys(opts);
+                                for (var i = 0; i < keys.length; i++) {
+                                    var k = keys[i];
+                                    if (k === "onDiskFilepath" || k === "parserMeta" || k === "parserPath" || k === "usePrettierrc") continue;
+                                    var v = opts[k];
+                                    if (v !== undefined && typeof v !== "function") {
+                                        cleanOpts[k] = v;
+                                    }
+                                }
+                                var res = globalThis.__vaEslintPrettierFormat(
+                                    String(source),
+                                    filepath,
+                                    onDiskFilepath,
+                                    Boolean(usePrettierrc),
+                                    JSON.stringify(cleanOpts)
+                                );
+                                if (!res) throw new Error("Prettier formatting failed (empty bridge response)");
+                                if (res.ignored) return undefined;
+                                if (res.syntaxError) throw new SyntaxError(String(res.syntaxError));
+                                if (res.error) throw new Error(String(res.error));
+                                return res.formatted;
+                            };
+                        }
+                        throw new Error("synckit.createSyncFn requires SharedArrayBuffer worker threads (unsupported in iOS JSContext)");
+                    }
+                    function runAsWorker() {}
+                    var mod = {
+                        __esModule: true,
+                        createSyncFn: createSyncFn,
+                        runAsWorker: runAsWorker
+                    };
+                    mod.default = mod;
+                    return mod;
+                })();
+                """), !synckitMod.isNull, !synckitMod.isUndefined {
+                    loader.registerModuleMock(
+                        specifier: "synckit",
+                        fromFile: configPath ?? (linterCwd as NSString).appendingPathComponent("index.js"),
+                        factory: synckitMod
+                    )
                 }
             }
 
@@ -666,21 +845,42 @@ public final class ESLintRunner: @unchecked Sendable {
                 }
             }
 
-            return .success(desiredProjectMode && linterCtorLoaded)
+            let extractedIgnores: [String] = (ctx.evaluateScript("""
+            (function() {
+                var cfg = globalThis.__vaEslintState && globalThis.__vaEslintState.config;
+                if (!Array.isArray(cfg)) return [];
+                var out = [];
+                for (var i = 0; i < cfg.length; i++) {
+                    var item = cfg[i];
+                    if (!item || typeof item !== "object" || !Array.isArray(item.ignores)) continue;
+                    var keys = Object.keys(item);
+                    var isGlobal = keys.length > 0 && keys.every(function(k) { return k === "ignores" || k === "name"; });
+                    if (isGlobal) {
+                        for (var j = 0; j < item.ignores.length; j++) {
+                            if (typeof item.ignores[j] === "string") out.push(item.ignores[j]);
+                        }
+                    }
+                }
+                return out;
+            })();
+            """)?.toArray() as? [String]) ?? []
+
+            return .success((usingProject: desiredProjectMode && linterCtorLoaded, globalIgnores: extractedIgnores))
         }
 
         switch setupResult {
-        case let .success(usingProjectMode):
+        case let .success(info):
             cached = CachedWorkspaceSession(
                 sandboxRoot: sandbox.resolvedRoot,
                 linterCwd: linterCwd,
                 configPath: configPath,
                 configMtime: configMtime,
                 tsconfigMtime: tsconfigMtime,
-                isProjectMode: usingProjectMode,
+                isProjectMode: info.usingProject,
+                globalIgnores: info.globalIgnores,
                 session: session
             )
-            return .success((session, usingProjectMode))
+            return .success((session, info.usingProject, info.globalIgnores))
         case let .failure(err):
             session.closeAll()
             return .failure(err)
@@ -771,12 +971,18 @@ public final class ESLintRunner: @unchecked Sendable {
                 continue
             }
             var subIsDir: ObjCBool = false
-            guard fm.fileExists(atPath: safeFile, isDirectory: &subIsDir), !subIsDir.boolValue else {
+            guard fm.fileExists(atPath: safeFile, isDirectory: &subIsDir) else {
+                continue
+            }
+            let relFromCwd = relativeDisplayPath(safeFile, root: cwd)
+            if subIsDir.boolValue {
+                if matchesIgnorePatterns(relFromCwd, patterns: ignorePatterns) {
+                    enumerator.skipDescendants()
+                }
                 continue
             }
             let ext = URL(fileURLWithPath: safeFile).pathExtension.lowercased()
             guard supportedExtensions.contains(ext) else { continue }
-            let relFromCwd = relativeDisplayPath(safeFile, root: cwd)
             if matchesIgnorePatterns(relFromCwd, patterns: ignorePatterns) {
                 continue
             }
@@ -786,21 +992,80 @@ public final class ESLintRunner: @unchecked Sendable {
     }
 
     private static func matchesIgnorePatterns(_ relPath: String, patterns: [String]) -> Bool {
-        let fileName = (relPath as NSString).lastPathComponent
+        var ignored = false
         for raw in patterns {
-            let p = raw.trimmingCharacters(in: .whitespaces)
+            var p = raw.trimmingCharacters(in: .whitespaces)
             if p.isEmpty { continue }
-            if relPath == p || relPath.hasPrefix(p + "/") || relPath.contains("/" + p + "/") {
-                return true
+            let negated = p.hasPrefix("!")
+            if negated {
+                p = String(p.dropFirst())
             }
-            if p.hasPrefix("*."), fileName.hasSuffix(String(p.dropFirst(1))) {
-                return true
-            }
-            if fileName == p {
-                return true
+            if p.hasPrefix("./") { p = String(p.dropFirst(2)) }
+            if p.hasPrefix("/") { p = String(p.dropFirst()) }
+            if p.hasSuffix("/") { p = String(p.dropLast()) }
+            if p.isEmpty { continue }
+
+            let matched = globMatches(relPath: relPath, pattern: p)
+            if matched {
+                ignored = !negated
             }
         }
-        return false
+        return ignored
+    }
+
+    private static func globMatches(relPath: String, pattern: String) -> Bool {
+        let fileName = (relPath as NSString).lastPathComponent
+        if !pattern.contains("*") && !pattern.contains("?") {
+            return relPath == pattern
+                || relPath.hasPrefix(pattern + "/")
+                || relPath.contains("/" + pattern + "/")
+                || fileName == pattern
+        }
+        if pattern.hasPrefix("*.") && !pattern.contains("/") {
+            return fileName.hasSuffix(String(pattern.dropFirst(1)))
+        }
+        // Convert glob to regex
+        var regex = "^"
+        let chars = Array(pattern)
+        var i = 0
+        while i < chars.count {
+            let c = chars[i]
+            if c == "*" {
+                if i + 1 < chars.count && chars[i + 1] == "*" {
+                    if i + 2 < chars.count && chars[i + 2] == "/" {
+                        regex += "(?:.+/)?"
+                        i += 3
+                        continue
+                    } else if i > 0 && chars[i - 1] == "/" {
+                        // handled via previous `/` or allow zero+ trailing
+                        regex += ".*"
+                        i += 2
+                        continue
+                    } else {
+                        regex += ".*"
+                        i += 2
+                        continue
+                    }
+                } else {
+                    regex += "[^/]*"
+                    i += 1
+                    continue
+                }
+            } else if c == "?" {
+                regex += "[^/]"
+            } else if "\\^$.|+()[]{}".contains(c) {
+                regex += "\\" + String(c)
+            } else {
+                regex += String(c)
+            }
+            i += 1
+        }
+        regex += "(?:/.*)?$"
+        guard let re = try? NSRegularExpression(pattern: regex, options: []) else {
+            return false
+        }
+        let range = NSRange(relPath.startIndex..., in: relPath)
+        return re.firstMatch(in: relPath, options: [], range: range) != nil
     }
 
     private static func relativeDisplayPath(_ path: String, root: String) -> String {
@@ -814,7 +1079,8 @@ public final class ESLintRunner: @unchecked Sendable {
     private static func formatReport(
         reports: [ESLintFileReport],
         format: String,
-        rootDir: String
+        rootDir: String,
+        useColor: Bool = false
     ) -> String {
         switch format {
         case "json":
@@ -860,10 +1126,27 @@ public final class ESLintRunner: @unchecked Sendable {
             var totalErrors = 0
             var totalWarnings = 0
             for report in reports where !report.diagnostics.isEmpty {
-                lines.append(relativeDisplayPath(report.filePath, root: rootDir))
+                let rel = relativeDisplayPath(report.filePath, root: rootDir)
+                if useColor {
+                    lines.append("")
+                    lines.append("\u{1B}[4m\(rel)\u{1B}[24m")
+                } else {
+                    lines.append(rel)
+                }
                 for diag in report.diagnostics {
-                    let sev = diag.severity == .error ? "error" : "warning"
-                    lines.append("  \(diag.line):\(diag.column)  \(sev)  \(diag.message)")
+                    let sevLabel = diag.severity == .error ? "error" : "warning"
+                    if useColor {
+                        let sevColored = diag.severity == .error ? "\u{1B}[31merror\u{1B}[39m" : "\u{1B}[33mwarning\u{1B}[39m"
+                        let loc = "\u{1B}[2m\(diag.line):\(diag.column)\u{1B}[22m"
+                        if let ruleId = extractRuleID(from: diag.message) {
+                            let baseMsg = diag.message.replacingOccurrences(of: " [\(ruleId)]", with: "")
+                            lines.append("  \(loc)  \(sevColored)  \(baseMsg)  \u{1B}[2m\(ruleId)\u{1B}[22m")
+                        } else {
+                            lines.append("  \(loc)  \(sevColored)  \(diag.message)")
+                        }
+                    } else {
+                        lines.append("  \(diag.line):\(diag.column)  \(sevLabel)  \(diag.message)")
+                    }
                 }
                 totalErrors += report.errorCount
                 totalWarnings += report.warningCount
@@ -871,7 +1154,13 @@ public final class ESLintRunner: @unchecked Sendable {
             let total = totalErrors + totalWarnings
             if total > 0 {
                 lines.append("")
-                lines.append("✖ \(total) problem\(total == 1 ? "" : "s") (\(totalErrors) error\(totalErrors == 1 ? "" : "s"), \(totalWarnings) warning\(totalWarnings == 1 ? "" : "s"))")
+                let summary = "✖ \(total) problem\(total == 1 ? "" : "s") (\(totalErrors) error\(totalErrors == 1 ? "" : "s"), \(totalWarnings) warning\(totalWarnings == 1 ? "" : "s"))"
+                if useColor {
+                    let color = totalErrors > 0 ? "\u{1B}[31m\u{1B}[1m" : "\u{1B}[33m\u{1B}[1m"
+                    lines.append("\(color)\(summary)\u{1B}[22m\u{1B}[39m")
+                } else {
+                    lines.append(summary)
+                }
             }
             return lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n"
         }

@@ -10,7 +10,8 @@ public enum BiomeRunner: Sendable {
         cwd: String,
         sandbox: SandboxPolicy,
         engine: any BiomeEngineProviding,
-        gitChangedFiles: (@Sendable (_ stagedOnly: Bool, _ cwd: String) -> [String])? = nil
+        gitChangedFiles: (@Sendable (_ stagedOnly: Bool, _ cwd: String) -> [String])? = nil,
+        onStreamOutput: (@Sendable (String) -> Void)? = nil
     ) -> JSExecutionResult {
         if args.isEmpty || args.first == "--version" || args.first == "-v" {
             return JSExecutionResult(exitCode: 0, stdout: versionBanner, stderr: "")
@@ -139,11 +140,16 @@ public enum BiomeRunner: Sendable {
             }
             if resolvedTargets.isEmpty {
                 let emptyResult = BiomeCheckProjectResult()
-                let out = formatOutput(result: emptyResult, mode: subcommand, reporter: reporter)
+                let out = formatOutput(result: emptyResult, mode: subcommand, reporter: reporter, cwd: safeCwd, elapsedMs: 0, useColor: onStreamOutput != nil)
+                if let onStreamOutput {
+                    onStreamOutput(out)
+                    return JSExecutionResult(exitCode: 0, stdout: "", stderr: "")
+                }
                 return JSExecutionResult(exitCode: 0, stdout: out, stderr: "")
             }
         }
 
+        let startNs = DispatchTime.now().uptimeNanoseconds
         let options = BiomeCheckProjectOptions(
             mode: subcommand,
             paths: resolvedTargets.isEmpty ? nil : resolvedTargets,
@@ -154,11 +160,20 @@ public enum BiomeRunner: Sendable {
         )
 
         let projectResult = engine.checkProject(rootDir: safeCwd, options: options)
+        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
         if let error = projectResult.error, !error.isEmpty {
             return JSExecutionResult(exitCode: 1, stdout: "", stderr: "biome: \(error)\n")
         }
 
-        let stdout = formatOutput(result: projectResult, mode: subcommand, reporter: reporter)
+        let useColor = (onStreamOutput != nil)
+        let stdout = formatOutput(
+            result: projectResult,
+            mode: subcommand,
+            reporter: reporter,
+            cwd: safeCwd,
+            elapsedMs: elapsedMs,
+            useColor: useColor
+        )
         let hasFailure: Bool = {
             if projectResult.errorCount > 0 {
                 return true
@@ -169,6 +184,12 @@ public enum BiomeRunner: Sendable {
             return false
         }()
 
+        if let onStreamOutput {
+            if !stdout.isEmpty {
+                onStreamOutput(stdout)
+            }
+            return JSExecutionResult(exitCode: hasFailure ? 1 : 0, stdout: "", stderr: "")
+        }
         return JSExecutionResult(exitCode: hasFailure ? 1 : 0, stdout: stdout, stderr: "")
     }
 
@@ -231,7 +252,10 @@ public enum BiomeRunner: Sendable {
     private static func formatOutput(
         result: BiomeCheckProjectResult,
         mode: String,
-        reporter: String
+        reporter: String,
+        cwd: String = "",
+        elapsedMs: Double = 0,
+        useColor: Bool = false
     ) -> String {
         switch reporter {
         case "json":
@@ -253,6 +277,37 @@ public enum BiomeRunner: Sendable {
             lines.append("Checked \(result.checkedFiles) file(s). Errors: \(result.errorCount), Warnings: \(result.warningCount).")
             return lines.joined(separator: "\n") + "\n"
         default:
+            if useColor {
+                var lines: [String] = []
+                let cwdPrefix = cwd.hasSuffix("/") ? cwd : (cwd.isEmpty ? "" : cwd + "/")
+                for diag in result.diagnostics {
+                    let rawFile = diag.filePath ?? "<buffer>"
+                    let relFile = !cwdPrefix.isEmpty && rawFile.hasPrefix(cwdPrefix)
+                        ? String(rawFile.dropFirst(cwdPrefix.count))
+                        : rawFile
+                    let sevBadge: String
+                    if diag.severity == "error" {
+                        sevBadge = "\u{1B}[31m×\u{1B}[0m"
+                    } else if diag.severity == "warning" {
+                        sevBadge = "\u{1B}[33m!\u{1B}[0m"
+                    } else {
+                        sevBadge = "\u{1B}[34mi\u{1B}[0m"
+                    }
+                    lines.append("\u{1B}[1m\(relFile):\(diag.line):\(diag.column)\u{1B}[0m \u{1B}[36m\(diag.rule)\u{1B}[0m \(sevBadge) \(diag.message)")
+                }
+                if mode == "format" && result.changedFiles > 0 {
+                    lines.append("\u{1B}[32mFormatted \(result.changedFiles) file\(result.changedFiles == 1 ? "" : "s"):\u{1B}[0m \(result.changedPaths.joined(separator: ", "))")
+                }
+                let elapsedInt = Int(max(0, elapsedMs.rounded()))
+                lines.append("Checked \u{1B}[1m\(result.checkedFiles)\u{1B}[0m file\(result.checkedFiles == 1 ? "" : "s") in \(elapsedInt)ms. Fixed \u{1B}[1m\(result.changedFiles)\u{1B}[0m file\(result.changedFiles == 1 ? "" : "s").")
+                if result.errorCount > 0 {
+                    lines.append("\u{1B}[31mFound \(result.errorCount) error\(result.errorCount == 1 ? "" : "s").\u{1B}[0m")
+                }
+                if result.warningCount > 0 {
+                    lines.append("\u{1B}[33mFound \(result.warningCount) warning\(result.warningCount == 1 ? "" : "s").\u{1B}[0m")
+                }
+                return lines.joined(separator: "\n") + "\n"
+            }
             var lines: [String] = []
             for diag in result.diagnostics {
                 let file = diag.filePath ?? "<buffer>"

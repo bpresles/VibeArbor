@@ -3,7 +3,7 @@ import Testing
 import VibeArborContracts
 @testable import VibeArborCore
 
-@Suite("M8.3 Tailwind Compiler Host, PackageScriptParser, dev-server CLI & OmpVfsBridge Mutation Debounce", .serialized)
+@Suite("M8.3 Tailwind Compiler Host, PackageScriptParser, dev-server CLI & OmpVfsBridge Mutation Debounce", .serialized, .jsRuntimeGate)
 struct M83DevRuntimeTests {
 
     // MARK: - Helpers

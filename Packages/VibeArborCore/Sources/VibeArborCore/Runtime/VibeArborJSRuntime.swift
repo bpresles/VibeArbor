@@ -101,14 +101,18 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
 
         let cancelFlag = JSCancelFlag()
         let parsed = await withTaskCancellationHandler {
-            await Task.detached(priority: .userInitiated) {
-                self.parseCommand(
-                    argv: argv,
-                    cwd: cwd,
-                    env: env,
-                    cancelCheck: { cancelFlag.isCancelled }
-                )
-            }.value
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let resolved = self.parseCommand(
+                        argv: argv,
+                        cwd: cwd,
+                        env: env,
+                        cancelCheck: { cancelFlag.isCancelled },
+                        onStreamOutput: onStreamOutput
+                    )
+                    continuation.resume(returning: resolved)
+                }
+            }
         } onCancel: {
             cancelFlag.cancel()
         }
@@ -117,7 +121,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         case let .syncResult(result):
             return result
         case let .scriptPlan(plan, sandboxRoot):
-            return await executePlanAsync(plan, sandboxRoot: sandboxRoot)
+            return await executePlanAsync(plan, sandboxRoot: sandboxRoot, onStreamOutput: onStreamOutput)
         case let .packageCommand(subcommand, args, effectiveCwd):
             if env["VIBEARBOR_OFFLINE_SHIM_ONLY"] == "1" && (subcommand == "install" || subcommand == "i") {
                 let sandboxRoot = env["VIBEARBOR_SANDBOX_ROOT"].flatMap { $0.isEmpty ? nil : $0 } ?? effectiveCwd
@@ -153,7 +157,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         args: [String],
         cwd: String,
         env: [String: String],
-        sandbox: SandboxPolicy
+        sandbox: SandboxPolicy,
+        onStreamOutput: (@Sendable (String) -> Void)? = nil
     ) -> JSExecutionResult {
         switch tool {
         case "biome":
@@ -191,7 +196,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                 cwd: cwd,
                 sandbox: sandbox,
                 engine: biomeEngine,
-                gitChangedFiles: gitChangedFiles
+                gitChangedFiles: gitChangedFiles,
+                onStreamOutput: onStreamOutput
             )
         case "eslint":
             return ESLintRunner.run(
@@ -199,7 +205,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                 cwd: cwd,
                 env: env,
                 sandbox: sandbox,
-                moduleCompiler: moduleCompiler
+                moduleCompiler: moduleCompiler,
+                onStreamOutput: onStreamOutput
             )
         case "prettier":
             return PrettierRunner.run(
@@ -207,7 +214,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                 cwd: cwd,
                 stdin: env["__VIBEARBOR_STDIN"],
                 sandbox: sandbox,
-                moduleCompiler: moduleCompiler
+                moduleCompiler: moduleCompiler,
+                onStreamOutput: onStreamOutput
             )
         default:
             return JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(tool): unsupported tool\n")
@@ -225,7 +233,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         argv: [String],
         cwd: String,
         env: [String: String],
-        cancelCheck: (@Sendable () -> Bool)?
+        cancelCheck: (@Sendable () -> Bool)?,
+        onStreamOutput: (@Sendable (String) -> Void)? = nil
     ) -> ParsedExecution {
         var effectiveCwd = cwd.isEmpty ? FileManager.default.currentDirectoryPath : cwd
         let sandboxRoot = env["VIBEARBOR_SANDBOX_ROOT"].flatMap { $0.isEmpty ? nil : $0 } ?? effectiveCwd
@@ -255,7 +264,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                     args: args,
                     cwd: effectiveCwd,
                     env: env,
-                    sandbox: sandbox
+                    sandbox: sandbox,
+                    onStreamOutput: onStreamOutput
                 )
             )
         }
@@ -269,7 +279,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                     cwd: effectiveCwd,
                     env: env,
                     sandbox: sandbox,
-                    cancelCheck: cancelCheck
+                    cancelCheck: cancelCheck,
+                    onStreamOutput: onStreamOutput
                 )
             )
         }
@@ -292,16 +303,16 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         }
 
         if invokedTool == "npm" {
-            return parseNpmCommand(args: args, cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
+            return parseNpmCommand(args: args, cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck, onStreamOutput: onStreamOutput)
         }
         if invokedTool == "pnpm" {
-            return parsePnpmCommand(args: args, cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
+            return parsePnpmCommand(args: args, cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck, onStreamOutput: onStreamOutput)
         }
         if invokedTool == "pnpx" {
-            return parsePnpxCommand(args: args, cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
+            return parsePnpxCommand(args: args, cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck, onStreamOutput: onStreamOutput)
         }
         if invokedTool == "npx" {
-            return parseNpxCommand(args: args, cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
+            return parseNpxCommand(args: args, cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck, onStreamOutput: onStreamOutput)
         }
 
         if invokedTool == "node" {
@@ -472,7 +483,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                     sandbox: sandbox,
                     urlSession: urlSession,
                     moduleCompiler: moduleCompiler,
-                    cancelCheck: cancelCheck
+                    cancelCheck: cancelCheck,
+                    onStreamOutput: onStreamOutput
                 )
             )
         case "vitest", "jest":
@@ -484,7 +496,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                     cwd: effectiveCwd,
                     env: env,
                     sandbox: sandbox,
-                    cancelCheck: cancelCheck
+                    cancelCheck: cancelCheck,
+                    onStreamOutput: onStreamOutput
                 )
             )
         case "install", "i", "add", "remove", "rm":
@@ -514,11 +527,11 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                 )
             )
         case "npm":
-            return parseNpmCommand(args: Array(args.dropFirst()), cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
+            return parseNpmCommand(args: Array(args.dropFirst()), cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck, onStreamOutput: onStreamOutput)
         case "pnpm":
-            return parsePnpmCommand(args: Array(args.dropFirst()), cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
+            return parsePnpmCommand(args: Array(args.dropFirst()), cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck, onStreamOutput: onStreamOutput)
         case "pnpx":
-            return parsePnpxCommand(args: Array(args.dropFirst()), cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
+            return parsePnpxCommand(args: Array(args.dropFirst()), cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck, onStreamOutput: onStreamOutput)
         case "eslint", "biome", "prettier":
             return .syncResult(
                 executeLintOrFormatTool(
@@ -526,7 +539,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                     args: Array(args.dropFirst()),
                     cwd: effectiveCwd,
                     env: env,
-                    sandbox: sandbox
+                    sandbox: sandbox,
+                    onStreamOutput: onStreamOutput
                 )
             )
         case "rollup", "rolldown":
@@ -616,7 +630,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         cwd: String,
         env: [String: String],
         sandbox: SandboxPolicy,
-        cancelCheck: (@Sendable () -> Bool)?
+        cancelCheck: (@Sendable () -> Bool)?,
+        onStreamOutput: (@Sendable (String) -> Void)? = nil
     ) -> JSExecutionResult {
         if let first = args.first, first == "--version" || first == "-v" {
             let banner = tool == "jest" ? "30.5.2-vibearbor-jsc\n" : "vitest/5.1.0-vibearbor-jsc\n"
@@ -631,11 +646,16 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             urlSession: urlSession,
             moduleCompiler: moduleCompiler,
             invokedTool: tool,
-            cancelCheck: cancelCheck
+            cancelCheck: cancelCheck,
+            onStreamOutput: onStreamOutput
         )
     }
 
-    private func executePlanAsync(_ plan: PackageScriptPlan, sandboxRoot: String) async -> JSExecutionResult {
+    private func executePlanAsync(
+        _ plan: PackageScriptPlan,
+        sandboxRoot: String,
+        onStreamOutput: (@Sendable (String) -> Void)? = nil
+    ) async -> JSExecutionResult {
         var stdout = ""
         var stderr = ""
         let sandbox = SandboxPolicy(sandboxRoot: sandboxRoot)
@@ -647,12 +667,26 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                     let result = await onStartDevServer(request)
                     guard result.started else {
                         let msg = result.errorMessage ?? "Failed to start VibeArbor Dev Server."
-                        stderr += "\(msg)\n"
+                        if let onStreamOutput {
+                            onStreamOutput("\(msg)\n")
+                        } else {
+                            stderr += "\(msg)\n"
+                        }
                         return JSExecutionResult(exitCode: 1, stdout: stdout, stderr: stderr)
                     }
-                    stdout += Self.formatDevServerReadyOutput(result: result, requestedPort: request.port)
+                    let readyText = Self.formatDevServerReadyOutput(result: result, requestedPort: request.port)
+                    if let onStreamOutput {
+                        onStreamOutput(readyText)
+                    } else {
+                        stdout += readyText
+                    }
                 } else {
-                    stdout += "Use VibeArbor Dev Server (Preview pane) to run Vite dev/HMR server on iPadOS.\n"
+                    let msg = "Use VibeArbor Dev Server (Preview pane) to run Vite dev/HMR server on iPadOS.\n"
+                    if let onStreamOutput {
+                        onStreamOutput(msg)
+                    } else {
+                        stdout += msg
+                    }
                 }
 
             case let .jsRuntime(stepArgv, stepCwd, stepEnv):
@@ -660,32 +694,62 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                 if mergedEnv["VIBEARBOR_SANDBOX_ROOT"] == nil {
                     mergedEnv["VIBEARBOR_SANDBOX_ROOT"] = sandboxRoot
                 }
-                let res = await executeAsync(argv: stepArgv, cwd: stepCwd, env: mergedEnv)
-                stdout += res.stdout
-                stderr += res.stderr
+                if let onStreamOutput {
+                    onStreamOutput("\u{1B}[2m$ \(stepArgv.joined(separator: " "))\u{1B}[0m\n")
+                }
+                let res = await executeAsync(
+                    argv: stepArgv,
+                    cwd: stepCwd,
+                    env: mergedEnv,
+                    onStreamOutput: onStreamOutput
+                )
+                if let onStreamOutput {
+                    if !res.stdout.isEmpty { onStreamOutput(res.stdout) }
+                    if !res.stderr.isEmpty { onStreamOutput(res.stderr) }
+                } else {
+                    stdout += res.stdout
+                    stderr += res.stderr
+                }
                 if res.exitCode != 0 {
                     return JSExecutionResult(exitCode: res.exitCode, stdout: stdout, stderr: stderr)
                 }
 
             case let .shellCommand(command, stepCwd, stepEnv):
+                if let onStreamOutput {
+                    onStreamOutput("\u{1B}[2m$ \(command)\u{1B}[0m\n")
+                }
                 let res: JSExecutionResult
                 if let onShellStep {
                     res = await onShellStep(command, stepCwd, stepEnv)
                 } else {
                     res = Self.runFallbackShellStep(command: command, cwd: stepCwd, sandbox: sandbox)
                 }
-                stdout += res.stdout
-                stderr += res.stderr
+                if let onStreamOutput {
+                    if !res.stdout.isEmpty { onStreamOutput(res.stdout) }
+                    if !res.stderr.isEmpty { onStreamOutput(res.stderr) }
+                } else {
+                    stdout += res.stdout
+                    stderr += res.stderr
+                }
                 if res.exitCode != 0 {
                     return JSExecutionResult(exitCode: res.exitCode, stdout: stdout, stderr: stderr)
                 }
 
             case let .warningOutput(warnOut, warnErr):
-                stdout += warnOut
-                stderr += warnErr
+                if let onStreamOutput {
+                    if !warnOut.isEmpty { onStreamOutput(warnOut) }
+                    if !warnErr.isEmpty { onStreamOutput(warnErr) }
+                } else {
+                    stdout += warnOut
+                    stderr += warnErr
+                }
 
             case let .unsupportedTool(_, message):
-                stderr += "\(message)\n"
+                if let onStreamOutput {
+                    onStreamOutput("\(message)\n")
+                } else {
+                    stderr += "\(message)\n"
+                }
                 return JSExecutionResult(exitCode: 1, stdout: stdout, stderr: stderr)
             }
         }
@@ -907,7 +971,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         cwd: String,
         env: [String: String],
         sandbox: SandboxPolicy,
-        cancelCheck: (@Sendable () -> Bool)?
+        cancelCheck: (@Sendable () -> Bool)?,
+        onStreamOutput: (@Sendable (String) -> Void)? = nil
     ) -> ParsedExecution {
         var effectiveCwd = cwd
         var rest: [String] = []
@@ -995,7 +1060,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                     sandbox: sandbox,
                     urlSession: urlSession,
                     moduleCompiler: moduleCompiler,
-                    cancelCheck: cancelCheck
+                    cancelCheck: cancelCheck,
+                    onStreamOutput: onStreamOutput
                 )
             )
 
@@ -1006,7 +1072,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             return parsePackageScriptByName("build", extraArgs: subArgs, cwd: effectiveCwd, env: env, sandbox: sandbox)
 
         case "exec", "x":
-            return parseExecCommand(toolLabel: "npm exec", args: subArgs, cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
+            return parseExecCommand(toolLabel: "npm exec", args: subArgs, cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck, onStreamOutput: onStreamOutput)
 
         case "init":
             return .syncResult(runNpmInit(args: subArgs, cwd: effectiveCwd, sandbox: sandbox))
@@ -1024,7 +1090,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         cwd: String,
         env: [String: String],
         sandbox: SandboxPolicy,
-        cancelCheck: (@Sendable () -> Bool)?
+        cancelCheck: (@Sendable () -> Bool)?,
+        onStreamOutput: (@Sendable (String) -> Void)? = nil
     ) -> ParsedExecution {
         guard let first = rawArgs.first else {
             return .syncResult(JSExecutionResult(exitCode: 0, stdout: "12.2.3-vibearbor-jsc\n", stderr: ""))
@@ -1043,7 +1110,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             }
             filtered.append(tok)
         }
-        return parseExecCommand(toolLabel: "npx", args: filtered, cwd: cwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
+        return parseExecCommand(toolLabel: "npx", args: filtered, cwd: cwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck, onStreamOutput: onStreamOutput)
     }
 
     private func parsePnpmCommand(
@@ -1051,7 +1118,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         cwd: String,
         env: [String: String],
         sandbox: SandboxPolicy,
-        cancelCheck: (@Sendable () -> Bool)?
+        cancelCheck: (@Sendable () -> Bool)?,
+        onStreamOutput: (@Sendable (String) -> Void)? = nil
     ) -> ParsedExecution {
         var effectiveCwd = cwd
         var filterArg: String?
@@ -1194,7 +1262,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                     sandbox: sandbox,
                     urlSession: urlSession,
                     moduleCompiler: moduleCompiler,
-                    cancelCheck: cancelCheck
+                    cancelCheck: cancelCheck,
+                    onStreamOutput: onStreamOutput
                 )
             )
 
@@ -1205,7 +1274,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             return parsePackageScriptByName("build", extraArgs: subArgs, cwd: effectiveCwd, env: env, sandbox: sandbox)
 
         case "exec", "dlx":
-            return parseExecCommand(toolLabel: "pnpm \(sub)", args: subArgs, cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
+            return parseExecCommand(toolLabel: "pnpm \(sub)", args: subArgs, cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck, onStreamOutput: onStreamOutput)
 
         default:
             if case let .success(scripts) = PackageScriptParser.loadPackageScripts(at: effectiveCwd),
@@ -1222,7 +1291,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         cwd: String,
         env: [String: String],
         sandbox: SandboxPolicy,
-        cancelCheck: (@Sendable () -> Bool)?
+        cancelCheck: (@Sendable () -> Bool)?,
+        onStreamOutput: (@Sendable (String) -> Void)? = nil
     ) -> ParsedExecution {
         guard let first = rawArgs.first else {
             return .syncResult(JSExecutionResult(exitCode: 0, stdout: "12.31.0-vibearbor-jsc\n", stderr: ""))
@@ -1230,7 +1300,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         if first == "-v" || first == "--version" {
             return .syncResult(JSExecutionResult(exitCode: 0, stdout: "12.31.0-vibearbor-jsc\n", stderr: ""))
         }
-        return parseExecCommand(toolLabel: "pnpx", args: rawArgs, cwd: cwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
+        return parseExecCommand(toolLabel: "pnpx", args: rawArgs, cwd: cwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck, onStreamOutput: onStreamOutput)
     }
 
     private func validateMultiPMDirectoryFlags(
@@ -1420,7 +1490,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         cwd: String,
         env: [String: String],
         sandbox: SandboxPolicy,
-        cancelCheck: (@Sendable () -> Bool)?
+        cancelCheck: (@Sendable () -> Bool)?,
+        onStreamOutput: (@Sendable (String) -> Void)? = nil
     ) -> ParsedExecution {
         var remaining = args
         if remaining.first == "--" {
@@ -1435,7 +1506,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
 
         // 0. Route built-in native/JSC linters & formatters directly so native wrappers (e.g. @biomejs/biome) don't fail
         if Self.lintAndFormatTools.contains(lowerCmd) {
-            return parseCommand(argv: [lowerCmd] + cmdArgs, cwd: cwd, env: env, cancelCheck: cancelCheck)
+            return parseCommand(argv: [lowerCmd] + cmdArgs, cwd: cwd, env: env, cancelCheck: cancelCheck, onStreamOutput: onStreamOutput)
         }
 
         // 1. Walk up from cwd to sandbox.resolvedRoot looking for node_modules/.bin/<cmd> or .vibearbor-bins.json
@@ -1460,7 +1531,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         switch lowerCmd {
         case "bun", "node", "npm", "pnpm", "pnpx", "tsc", "vite", "vitest",
              "jest", "eslint", "biome", "prettier", "rollup", "rolldown":
-            return parseCommand(argv: [lowerCmd] + cmdArgs, cwd: cwd, env: env, cancelCheck: cancelCheck)
+            return parseCommand(argv: [lowerCmd] + cmdArgs, cwd: cwd, env: env, cancelCheck: cancelCheck, onStreamOutput: onStreamOutput)
         case "remotion", "ffmpeg", "playwright", "docker":
             return .syncResult(JSExecutionResult(
                 exitCode: 1,
@@ -2215,8 +2286,17 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         }
 
         let jsSource = FallbackScriptTransformer.transformToWorkerCJS(source: source, filename: resolved)
+        var maybeCtx: JSContext? = JSContext()
+        guard maybeCtx != nil else {
+            return JSExecutionResult(exitCode: 1, stdout: "", stderr: "error: failed to create JSContext\n")
+        }
+        defer {
+            JSSession.vmTeardownLock.withLock {
+                maybeCtx = nil
+            }
+        }
         return autoreleasepool {
-            guard let ctx = JSContext() else {
+            guard let ctx = maybeCtx else {
                 return JSExecutionResult(exitCode: 1, stdout: "", stderr: "error: failed to create JSContext\n")
             }
             var syntaxError: String?
@@ -2227,6 +2307,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             }
             ctx.setObject(jsSource, forKeyedSubscript: "__vaCheckSource" as NSString)
             _ = ctx.evaluateScript("new Function('exports', 'require', 'module', '__filename', '__dirname', __vaCheckSource);")
+            ctx.exceptionHandler = nil
 
             if let syntaxError {
                 return JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(syntaxError)\n")

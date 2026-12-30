@@ -127,7 +127,8 @@ public enum TypeScriptCheckerRunner: Sendable {
         env: [String: String],
         sandbox: SandboxPolicy
     ) -> JSExecutionResult {
-        guard let ctx = JSContext() else {
+        var maybeCtx: JSContext? = JSContext()
+        guard maybeCtx != nil else {
             return JSExecutionResult(exitCode: 1, stdout: "", stderr: "error: failed to create disposable JSContext for tsc\n")
         }
         let injectedGlobalKeys = [
@@ -158,6 +159,15 @@ public enum TypeScriptCheckerRunner: Sendable {
             "__vaTscEnv",
             "__vaTscArgs",
         ]
+        defer {
+            JSSession.vmTeardownLock.withLock {
+                maybeCtx = nil
+            }
+        }
+        return autoreleasepool {
+        guard let ctx = maybeCtx else {
+            return JSExecutionResult(exitCode: 1, stdout: "", stderr: "error: failed to create disposable JSContext for tsc\n")
+        }
         defer {
             for key in injectedGlobalKeys {
                 ctx.globalObject?.deleteProperty(key)
@@ -686,6 +696,7 @@ public enum TypeScriptCheckerRunner: Sendable {
             return JSExecutionResult(exitCode: code, stdout: "", stderr: state.stdout)
         }
         return JSExecutionResult(exitCode: code, stdout: state.stdout, stderr: state.stderr)
+        }
     }
 
     private static let bootstrapJS = #"""

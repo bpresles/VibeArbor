@@ -654,7 +654,7 @@ public final class NpmInstaller: Sendable {
         }
     }
 
-    private static func formatElapsed(_ seconds: TimeInterval) -> String {
+    static func formatElapsed(_ seconds: TimeInterval) -> String {
         let clamped = max(0, seconds)
         let ms = clamped * 1000.0
         if ms < 1000.0 {
@@ -2939,8 +2939,10 @@ private actor InstallSessionState {
             shimTarget: nil
         )
 
+        let optDepKeys = Set((chosen.optionalDependencies ?? [:]).keys)
         var children: [(installName: String, spec: String, baseRelativeDir: String, isOptional: Bool)] = []
         for (depName, depSpec) in (chosen.dependencies ?? [:]).sorted(by: { $0.key < $1.key }) {
+            if optDepKeys.contains(depName) { continue }
             children.append((depName, depSpec, targetInstallRel, isOptional))
         }
         for (peerName, peerSpec) in (chosen.peerDependencies ?? [:]).sorted(by: { $0.key < $1.key }) {

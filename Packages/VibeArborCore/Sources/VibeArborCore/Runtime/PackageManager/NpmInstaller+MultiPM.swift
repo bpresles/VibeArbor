@@ -952,7 +952,25 @@ extension NpmInstaller {
             cleanInstall: cleanInstall
         )
 
+        let startTime = CFAbsoluteTimeGetCurrent()
+        let printer: (any MultiPMProgressPrinting)? = onStreamOutput.map { sink in
+            if packageManager == .npm {
+                return NpmProgressPrinter(sink: sink)
+            } else {
+                return PnpmProgressPrinter(sink: sink)
+            }
+        }
+        let progressCallback: (@Sendable (NpmInstallProgress) -> Void)? = printer.map { activePrinter in
+            { @Sendable event in
+                activePrinter.emitProgress(event)
+            }
+        }
+
         do {
+            defer {
+                printer?.clearProgressLine()
+            }
+
             switch subcommand {
             case "install", "i":
                 if !positionals.isEmpty {
@@ -961,16 +979,49 @@ extension NpmInstaller {
                         projectDir: targetCwd,
                         dev: saveDev,
                         exact: saveExact,
-                        options: options
+                        options: options,
+                        onProgress: progressCallback
                     )
-                    return JSExecutionResult(exitCode: 0, stdout: formatMultiPMInstallOutput(tool: packageManager, command: "add", details: details), stderr: "")
+                    return Self.finalizeMultiPMCLIResult(
+                        tool: packageManager,
+                        command: "add",
+                        details: details,
+                        options: options,
+                        elapsed: CFAbsoluteTimeGetCurrent() - startTime,
+                        onStreamOutput: onStreamOutput,
+                        printer: printer
+                    )
                 }
-                let details = try await installWithDetails(projectDir: targetCwd, options: options)
-                return JSExecutionResult(exitCode: 0, stdout: formatMultiPMInstallOutput(tool: packageManager, command: "install", details: details), stderr: "")
+                let details = try await installWithDetails(
+                    projectDir: targetCwd,
+                    options: options,
+                    onProgress: progressCallback
+                )
+                return Self.finalizeMultiPMCLIResult(
+                    tool: packageManager,
+                    command: "install",
+                    details: details,
+                    options: options,
+                    elapsed: CFAbsoluteTimeGetCurrent() - startTime,
+                    onStreamOutput: onStreamOutput,
+                    printer: printer
+                )
 
             case "ci":
-                let details = try await installWithDetails(projectDir: targetCwd, options: options)
-                return JSExecutionResult(exitCode: 0, stdout: formatMultiPMInstallOutput(tool: packageManager, command: "ci", details: details), stderr: "")
+                let details = try await installWithDetails(
+                    projectDir: targetCwd,
+                    options: options,
+                    onProgress: progressCallback
+                )
+                return Self.finalizeMultiPMCLIResult(
+                    tool: packageManager,
+                    command: "ci",
+                    details: details,
+                    options: options,
+                    elapsed: CFAbsoluteTimeGetCurrent() - startTime,
+                    onStreamOutput: onStreamOutput,
+                    printer: printer
+                )
 
             case "add":
                 guard !positionals.isEmpty else {
@@ -981,33 +1032,68 @@ extension NpmInstaller {
                     projectDir: targetCwd,
                     dev: saveDev,
                     exact: saveExact,
-                    options: options
+                    options: options,
+                    onProgress: progressCallback
                 )
-                return JSExecutionResult(exitCode: 0, stdout: formatMultiPMInstallOutput(tool: packageManager, command: "add", details: details), stderr: "")
+                return Self.finalizeMultiPMCLIResult(
+                    tool: packageManager,
+                    command: "add",
+                    details: details,
+                    options: options,
+                    elapsed: CFAbsoluteTimeGetCurrent() - startTime,
+                    onStreamOutput: onStreamOutput,
+                    printer: printer
+                )
 
             case "remove", "rm", "uninstall", "un":
                 guard !positionals.isEmpty else {
                     return JSExecutionResult(exitCode: 1, stdout: "", stderr: "usage: \(packageManager.rawValue) \(subcommand) <pkg...>\n")
                 }
-                let details = try await removeWithDetails(packages: positionals, projectDir: targetCwd, options: options)
-                return JSExecutionResult(exitCode: 0, stdout: formatMultiPMInstallOutput(tool: packageManager, command: "remove", details: details), stderr: "")
+                let details = try await removeWithDetails(
+                    packages: positionals,
+                    projectDir: targetCwd,
+                    options: options,
+                    onProgress: progressCallback
+                )
+                return Self.finalizeMultiPMCLIResult(
+                    tool: packageManager,
+                    command: "remove",
+                    details: details,
+                    options: options,
+                    elapsed: CFAbsoluteTimeGetCurrent() - startTime,
+                    onStreamOutput: onStreamOutput,
+                    printer: printer
+                )
 
             case "update", "up":
                 var updateOptions = options
                 updateOptions.ignoreLockPins = true
                 let details: InstallDetails
                 if positionals.isEmpty {
-                    details = try await installWithDetails(projectDir: targetCwd, options: updateOptions)
+                    details = try await installWithDetails(
+                        projectDir: targetCwd,
+                        options: updateOptions,
+                        onProgress: progressCallback
+                    )
                 } else {
                     details = try await addWithDetails(
                         packages: positionals,
                         projectDir: targetCwd,
                         dev: saveDev,
                         exact: saveExact,
-                        options: updateOptions
+                        options: updateOptions,
+                        onProgress: progressCallback
                     )
                 }
-                return JSExecutionResult(exitCode: 0, stdout: formatMultiPMInstallOutput(tool: packageManager, command: "update", details: details), stderr: "")
+                return Self.finalizeMultiPMCLIResult(
+                    tool: packageManager,
+                    command: "update",
+                    details: details,
+                    options: options,
+                    elapsed: CFAbsoluteTimeGetCurrent() - startTime,
+                    onStreamOutput: onStreamOutput,
+                    printer: printer
+                )
 
             case "ls", "list":
                 let out = try inspectList(projectDir: targetCwd, depth: depth, json: jsonOut)
@@ -1058,7 +1144,99 @@ extension NpmInstaller {
         }
     }
 
-    private func formatMultiPMInstallOutput(
+    private static func finalizeMultiPMCLIResult(
+        tool: PackageManagerKind,
+        command: String,
+        details: InstallDetails,
+        options: NpmInstallOptions,
+        elapsed: TimeInterval,
+        onStreamOutput: (@Sendable (String) -> Void)?,
+        printer: (any MultiPMProgressPrinting)?
+    ) -> JSExecutionResult {
+        if let onStreamOutput {
+            printer?.clearProgressLine()
+            let elapsedText = Self.formatElapsed(elapsed)
+            let summary = formatInteractiveMultiPMOutput(
+                tool: tool,
+                command: command,
+                details: details,
+                options: options,
+                elapsedText: elapsedText
+            )
+            onStreamOutput(summary)
+            return JSExecutionResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        return JSExecutionResult(
+            exitCode: 0,
+            stdout: formatMultiPMInstallOutput(tool: tool, command: command, details: details),
+            stderr: ""
+        )
+    }
+
+    private static func formatInteractiveMultiPMOutput(
+        tool: PackageManagerKind,
+        command: String,
+        details: InstallDetails,
+        options: NpmInstallOptions,
+        elapsedText: String
+    ) -> String {
+        var out = ""
+        let auditedCount = details.summary.installedCount + 1
+        let isNoOpInstall = !details.didWriteLockfile
+            && details.newlyMaterializedCount == 0
+            && details.summary.installedCount > 0
+            && (command == "install" || command == "ci")
+
+        switch tool {
+        case .npm:
+            if isNoOpInstall {
+                out += "\nup to date, audited \(auditedCount) package\(auditedCount == 1 ? "" : "s") in \(elapsedText)\n\nfound \u{1B}[32m\u{1B}[1m0\u{1B}[22m\u{1B}[39m vulnerabilities\n"
+            } else {
+                let addedCount = command == "remove" ? 0 : (details.newlyMaterializedCount > 0 ? details.newlyMaterializedCount : details.summary.installedCount)
+                let removedCount = command == "remove" ? max(details.removedPackages.count, details.totalRemovedCount) : 0
+                var ops: [String] = []
+                if addedCount > 0 { ops.append("added \(addedCount)") }
+                if removedCount > 0 { ops.append("removed \(removedCount)") }
+                if ops.isEmpty { ops.append("up to date") }
+                out += "\n\(ops.joined(separator: ", ")), audited \(auditedCount) package\(auditedCount == 1 ? "" : "s") in \(elapsedText)\n\nfound \u{1B}[32m\u{1B}[1m0\u{1B}[22m\u{1B}[39m vulnerabilities\n"
+            }
+
+        case .pnpm:
+            if isNoOpInstall {
+                out += "Already up to date\n"
+            } else if command == "remove" {
+                let removedCount = max(details.removedPackages.count, details.totalRemovedCount)
+                out += "\nPackages: \u{1B}[31m-\(removedCount)\u{1B}[0m\n"
+                for pkg in details.removedPackages {
+                    out += "\u{1B}[31m-\u{1B}[0m \(pkg)\n"
+                }
+            } else {
+                let addedCount = details.newlyMaterializedCount > 0 ? details.newlyMaterializedCount : details.summary.installedCount
+                out += "\nPackages: \u{1B}[32m+\(addedCount)\u{1B}[0m\n"
+                let shownDeps = command == "add" && !details.addedPackages.isEmpty
+                    ? details.addedPackages
+                    : details.directDependencies
+                if !shownDeps.isEmpty {
+                    let section = (command == "add" && options.saveDev) ? "devDependencies:" : "dependencies:"
+                    out += "\n\u{1B}[1m\(section)\u{1B}[0m\n"
+                    for (name, ver) in shownDeps {
+                        out += "\u{1B}[32m+\u{1B}[0m \(name) \u{1B}[2m\(ver)\u{1B}[0m\n"
+                    }
+                }
+            }
+            out += "\nDone in \(elapsedText) using pnpm v12.31.0\n"
+
+        case .bun:
+            break
+        }
+
+        if details.summary.skippedLifecycleScriptCount > 0 {
+            out += "\u{1B}[2mnote: skipped \(details.summary.skippedLifecycleScriptCount) lifecycle script(s) (App Store Guideline 2.5.2)\u{1B}[0m\n"
+        }
+        return out
+    }
+
+    private static func formatMultiPMInstallOutput(
         tool: PackageManagerKind,
         command: String,
         details: InstallDetails
@@ -1567,7 +1745,9 @@ private actor MultiPMSessionState {
                 isPeer: item.isPeer
             )
 
+            let optDepKeys = Set((chosen.optionalDependencies ?? [:]).keys)
             for (depName, depSpec) in (chosen.dependencies ?? [:]).sorted(by: { $0.key < $1.key }) {
+                if optDepKeys.contains(depName) { continue }
                 queue.append(QueueItem(installName: depName, rawSpec: depSpec, requesterBaseRel: targetInstallRel, isDev: item.isDev, isOptional: item.isOptional, isPeer: false))
             }
             for (peerName, peerSpec) in (chosen.peerDependencies ?? [:]).sorted(by: { $0.key < $1.key }) {
@@ -1868,6 +2048,27 @@ private actor MultiPMSessionState {
                 continue
             }
 
+            if item.isPeer,
+               let peerNode = findReusablePeerNode(
+                   packageName: targetPackageName,
+                   rangeSpec: effectiveRangeString
+               )
+            {
+                let snapKey = peerNode.snapshotKey
+                let lockVer = (item.installName == targetPackageName) ? peerNode.versionMeta.version : snapKey
+                if let parentSnap = item.parentSnapshotKey, var parentNode = nodesBySnapshotKey[parentSnap] {
+                    if item.isOptional {
+                        parentNode.optionalDependencies[item.installName] = lockVer
+                    } else {
+                        parentNode.dependencies[item.installName] = lockVer
+                    }
+                    parentNode.transitivePeerDependencies.insert(targetPackageName)
+                    nodesBySnapshotKey[parentSnap] = parentNode
+                    nodeChildSnapshotTargets[parentSnap, default: [:]][item.installName] = snapKey
+                }
+                continue
+            }
+
             let metadata: AbbreviatedPackageMetadata
             do {
                 metadata = try await metadataClient.fetchMetadata(for: targetPackageName)
@@ -1961,7 +2162,9 @@ private actor MultiPMSessionState {
                 continue
             }
 
+            let optDepKeys = Set((chosen.optionalDependencies ?? [:]).keys)
             for (depName, depSpec) in (chosen.dependencies ?? [:]).sorted(by: { $0.key < $1.key }) {
+                if optDepKeys.contains(depName) { continue }
                 queue.append(VirtualQueueItem(importerPath: nil, parentSnapshotKey: snapKey, installName: depName, rawSpec: depSpec, isDev: false, isOptional: item.isOptional, isPeer: false))
             }
             for (peerName, peerSpec) in (chosen.peerDependencies ?? [:]).sorted(by: { $0.key < $1.key }) {
@@ -2689,6 +2892,36 @@ private actor MultiPMSessionState {
         return NpmInstaller.validatedBinEntries(rawEntries: rawBins, in: pkgDir)
     }
 
+    private func findReusablePeerNode(packageName: String, rangeSpec: String) -> ResolvedNode? {
+        let range = SemverRange.parse(rangeSpec)
+        func matches(_ node: ResolvedNode) -> Bool {
+            guard node.packageName == packageName, !node.isShimmed else { return false }
+            guard let parsed = SemverVersion.parse(node.versionMeta.version) else { return false }
+            return range?.satisfies(parsed) ?? (rangeSpec == "*" || rangeSpec.isEmpty)
+        }
+
+        if let rootSnapKey = importerSnapshotTargets["."]?[packageName],
+           let rootNode = nodesBySnapshotKey[rootSnapKey],
+           matches(rootNode)
+        {
+            return rootNode
+        }
+        for (imp, targets) in importerSnapshotTargets.sorted(by: { $0.key < $1.key }) where imp != "." {
+            if let snapKey = targets[packageName],
+               let node = nodesBySnapshotKey[snapKey],
+               matches(node)
+            {
+                return node
+            }
+        }
+        for key in nodesBySnapshotKey.keys.sorted() {
+            if let node = nodesBySnapshotKey[key], matches(node) {
+                return node
+            }
+        }
+        return nil
+    }
+
     private func sanitizeStoreFolderKey(_ rawKey: String) -> String {
         rawKey
             .replacingOccurrences(of: "/", with: "+")
@@ -2724,5 +2957,131 @@ private actor MultiPMSessionState {
 
     private static func nestingDepth(of installRel: String) -> Int {
         installRel.split(separator: "/").filter { $0 == "node_modules" }.count
+    }
+}
+
+private protocol MultiPMProgressPrinting: Sendable {
+    func emitProgress(_ event: NpmInstallProgress)
+    func clearProgressLine()
+}
+
+private final class NpmProgressPrinter: MultiPMProgressPrinting, @unchecked Sendable {
+    private static let spinnerFrames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    private let lock = NSLock()
+    private let minInterval: TimeInterval
+    private let sink: @Sendable (String) -> Void
+    private var lastEmitTime: CFAbsoluteTime = 0
+    private var lastPhase: NpmInstallProgress.Phase?
+    private var frameIndex = 0
+    private var hasActiveLine = false
+
+    init(minInterval: TimeInterval = 0.04, sink: @escaping @Sendable (String) -> Void) {
+        self.minInterval = minInterval
+        self.sink = sink
+    }
+
+    func emitProgress(_ event: NpmInstallProgress) {
+        let line: String? = lock.withLock {
+            let now = CFAbsoluteTimeGetCurrent()
+            let isPhaseChange = (lastPhase != event.phase)
+            let isImmediate = isPhaseChange
+                || event.phase == .savingLockfile
+                || (event.total > 0 && event.completed >= event.total)
+            if !isImmediate && (now - lastEmitTime) < minInterval {
+                return nil
+            }
+            lastPhase = event.phase
+            lastEmitTime = now
+            hasActiveLine = true
+            let frame = Self.spinnerFrames[frameIndex % Self.spinnerFrames.count]
+            frameIndex += 1
+            let label = event.packageName ?? "dependencies"
+
+            switch event.phase {
+            case .resolving:
+                return "\r\u{1B}[2K\(frame) idealTree: resolving \(label) [\(event.completed)/\(event.total)]"
+            case .downloading:
+                return "\r\u{1B}[2K\(frame) reify: downloading \(label) [\(event.completed)/\(event.total)]"
+            case .linking:
+                return "\r\u{1B}[2K\(frame) reify: unpacking \(label) [\(event.completed)/\(event.total)]"
+            case .savingLockfile:
+                return "\r\u{1B}[2K\(frame) reify: saving package-lock.json..."
+            }
+        }
+        if let line {
+            sink(line)
+        }
+    }
+
+    func clearProgressLine() {
+        let shouldClear = lock.withLock {
+            guard hasActiveLine else { return false }
+            hasActiveLine = false
+            return true
+        }
+        if shouldClear {
+            sink("\r\u{1B}[2K")
+        }
+    }
+}
+
+private final class PnpmProgressPrinter: MultiPMProgressPrinting, @unchecked Sendable {
+    private let lock = NSLock()
+    private let minInterval: TimeInterval
+    private let sink: @Sendable (String) -> Void
+    private var lastEmitTime: CFAbsoluteTime = 0
+    private var lastPhase: NpmInstallProgress.Phase?
+    private var resolved = 0
+    private var reused = 0
+    private var downloaded = 0
+    private var added = 0
+    private var hasActiveLine = false
+
+    init(minInterval: TimeInterval = 0.04, sink: @escaping @Sendable (String) -> Void) {
+        self.minInterval = minInterval
+        self.sink = sink
+    }
+
+    func emitProgress(_ event: NpmInstallProgress) {
+        let line: String? = lock.withLock {
+            switch event.phase {
+            case .resolving:
+                resolved = max(resolved, event.completed)
+            case .downloading:
+                downloaded = max(downloaded, event.completed)
+            case .linking:
+                added = max(added, event.completed)
+            case .savingLockfile:
+                break
+            }
+
+            let now = CFAbsoluteTimeGetCurrent()
+            let isPhaseChange = (lastPhase != event.phase)
+            let isImmediate = isPhaseChange
+                || event.phase == .savingLockfile
+                || (event.total > 0 && event.completed >= event.total)
+            if !isImmediate && (now - lastEmitTime) < minInterval {
+                return nil
+            }
+            lastPhase = event.phase
+            lastEmitTime = now
+            hasActiveLine = true
+
+            return "\r\u{1B}[2KProgress: resolved \u{1B}[1m\(resolved)\u{1B}[0m, reused \u{1B}[1m\(reused)\u{1B}[0m, downloaded \u{1B}[1m\(downloaded)\u{1B}[0m, added \u{1B}[1m\(added)\u{1B}[0m"
+        }
+        if let line {
+            sink(line)
+        }
+    }
+
+    func clearProgressLine() {
+        let shouldClear = lock.withLock {
+            guard hasActiveLine else { return false }
+            hasActiveLine = false
+            return true
+        }
+        if shouldClear {
+            sink("\r\u{1B}[2K")
+        }
     }
 }

@@ -77,6 +77,14 @@ final class TestRunner {
             self.session.moduleLoader?.registerModuleMock(specifier: specifier, fromFile: fromFile, factory: factory)
         }
 
+        let registerResolvedMockModule: @convention(block) (String, JSValue) -> Void = { [weak self] specifier, exports in
+            guard let self else { return }
+            let fromFile = self.activeFilePath
+                ?? self.session.moduleLoader?.currentEntrypointPath
+                ?? (self.session.cwd as NSString).appendingPathComponent("index.ts")
+            self.session.moduleLoader?.registerResolvedModuleMock(specifier: specifier, fromFile: fromFile, exports: exports)
+        }
+
         let unregisterMockModule: @convention(block) (String) -> Void = { [weak self] specifier in
             guard let self else { return }
             let fromFile = self.activeFilePath
@@ -174,11 +182,39 @@ final class TestRunner {
             return res ?? JSValue(undefinedIn: ctx)
         }
 
+        let matchFileSnapshotHook: @convention(block) (String, String) -> JSValue = {
+            [weak self] relativeFilePath, actualContent in
+            guard let self, let ctx = self.session.context else { return JSValue() }
+            let testFile = self.activeFilePath
+                ?? self.session.moduleLoader?.currentEntrypointPath
+                ?? (self.session.cwd as NSString).appendingPathComponent("unknown.test.ts")
+            let store = self.snapshotStore ?? SnapshotStore(sandbox: self.session.sandbox, cwd: self.session.cwd)
+            let outcome = store.matchFileSnapshot(
+                testFile: testFile,
+                relativeFilePath: relativeFilePath,
+                actualContent: actualContent,
+                updateSnapshots: self.updateSnapshots
+            )
+            let res = JSValue(newObjectIn: ctx)
+            switch outcome {
+            case .matched, .created, .updated:
+                res?.setObject(true, forKeyedSubscript: "ok" as NSString)
+            case let .mismatched(expected, actual):
+                res?.setObject(false, forKeyedSubscript: "ok" as NSString)
+                res?.setObject("File snapshot mismatch:\nExpected:\n\(expected)\n\nReceived:\n\(actual)", forKeyedSubscript: "error" as NSString)
+            case let .error(msg):
+                res?.setObject(false, forKeyedSubscript: "ok" as NSString)
+                res?.setObject(msg, forKeyedSubscript: "error" as NSString)
+            }
+            return res ?? JSValue(undefinedIn: ctx)
+        }
+
         let setActiveTestName: @convention(block) (String) -> Void = { [weak self] name in
             self?.currentTestFullName = name
         }
 
         context.setObject(registerMockModule, forKeyedSubscript: "__vaRegisterModuleMock" as NSString)
+        context.setObject(registerResolvedMockModule, forKeyedSubscript: "__vaRegisterResolvedModuleMock" as NSString)
         context.setObject(unregisterMockModule, forKeyedSubscript: "__vaUnregisterModuleMock" as NSString)
         context.setObject(resetModules, forKeyedSubscript: "__vaResetModules" as NSString)
         context.setObject(importActualHook, forKeyedSubscript: "__vaImportActual" as NSString)
@@ -186,6 +222,7 @@ final class TestRunner {
         context.setObject(clearMockModules, forKeyedSubscript: "__vaClearModuleMocks" as NSString)
         context.setObject(warnUnsupported, forKeyedSubscript: "__vaTestWarning" as NSString)
         context.setObject(matchSnapshotHook, forKeyedSubscript: "__vaMatchSnapshot" as NSString)
+        context.setObject(matchFileSnapshotHook, forKeyedSubscript: "__vaMatchFileSnapshot" as NSString)
         context.setObject(setActiveTestName, forKeyedSubscript: "__vaSetActiveTestName" as NSString)
 
         session.lastError = nil
@@ -314,7 +351,8 @@ final class TestRunner {
         invokedTool: String = "bun",
         stripTypesEnabled: Bool = true,
         resolveConditions: [String]? = nil,
-        cancelCheck: (@Sendable () -> Bool)? = nil
+        cancelCheck: (@Sendable () -> Bool)? = nil,
+        onStreamOutput: (@Sendable (String) -> Void)? = nil
     ) -> JSExecutionResult {
         let runStartNs = DispatchTime.now().uptimeNanoseconds
 
@@ -339,8 +377,10 @@ final class TestRunner {
             targets: options.targets,
             cwd: cwd,
             sandbox: sandbox,
+            searchBaseDir: projectConfig.rootDir ?? cwd,
             includeGlobs: projectConfig.include,
-            excludeGlobs: projectConfig.exclude
+            excludeGlobs: projectConfig.exclude,
+            testRegexes: projectConfig.testRegex
         ) {
         case let .success(found):
             files = found
@@ -374,11 +414,33 @@ final class TestRunner {
         )
         let allPreloads = options.preloadFiles + projectConfig.setupFiles
 
+        let shouldStream = onStreamOutput != nil && (options.reporter == .default || options.reporter == .verbose || options.reporter == .dot)
+        if shouldStream, let onStreamOutput {
+            let header = TestReporter.renderStreamHeader(tool: invokedTool, cwd: cwd)
+            if !header.isEmpty {
+                onStreamOutput(header)
+            }
+        }
+
+        let onFileCompleted: (@Sendable (TestFileReport) -> Void)?
+        if shouldStream, let onStreamOutput {
+            let reporterKind = options.reporter
+            onFileCompleted = { report in
+                let chunk = TestReporter.renderStreamFile(report, tool: invokedTool, kind: reporterKind, cwd: cwd)
+                if !chunk.isEmpty {
+                    onStreamOutput(chunk)
+                }
+            }
+        } else {
+            onFileCompleted = nil
+        }
+
         let (fileReports, cancelled) = TestWorkerPool.execute(
             files: files,
             workerCount: workerCount,
             bail: options.bail,
-            cancelCheck: cancelCheck
+            cancelCheck: cancelCheck,
+            onFileCompleted: onFileCompleted
         ) { file, workerIndex, virtualMachine in
             executeSingleTestFile(
                 file: file,
@@ -398,6 +460,7 @@ final class TestRunner {
                 invokedTool: invokedTool,
                 stripTypesEnabled: stripTypesEnabled,
                 resolveConditions: resolveConditions,
+                suppressPerCaseOutput: shouldStream,
                 cancelCheck: cancelCheck
             )
         }
@@ -409,6 +472,25 @@ final class TestRunner {
             snapshotSummary: snapshotStore.currentSummary(),
             cancelled: cancelled
         )
+
+        if shouldStream, let onStreamOutput {
+            let summaryChunk = TestReporter.renderStreamSummary(
+                report: runReport,
+                tool: invokedTool,
+                kind: options.reporter
+            )
+            if !summaryChunk.isEmpty {
+                onStreamOutput(summaryChunk)
+            }
+            if cancelled {
+                return JSExecutionResult(exitCode: 130, stdout: "", stderr: "")
+            }
+            return JSExecutionResult(
+                exitCode: runReport.totalFail > 0 ? 1 : 0,
+                stdout: "",
+                stderr: ""
+            )
+        }
 
         var rendered = TestReporter.render(report: runReport, kind: options.reporter, cwd: cwd)
         if cancelled {
@@ -441,13 +523,18 @@ final class TestRunner {
         invokedTool: String,
         stripTypesEnabled: Bool,
         resolveConditions: [String]?,
+        suppressPerCaseOutput: Bool = false,
         cancelCheck: (@Sendable () -> Bool)?
     ) -> TestFileReport {
         let fileStartNs = DispatchTime.now().uptimeNanoseconds
+        var sessionEnv = projectConfig.env
+        for (k, v) in env {
+            sessionEnv[k] = v
+        }
         guard let session = JSSession(
             cwd: cwd,
             argv: [invokedTool, "test", file],
-            env: env,
+            env: sessionEnv,
             sandbox: sandbox,
             urlSession: urlSession,
             moduleCompiler: moduleCompiler,
@@ -511,10 +598,11 @@ final class TestRunner {
         let docblockEnv = TestConfigLoader.parseEnvironmentDocblock(inFileAt: file)
         let effectiveEnv = docblockEnv ?? options.environment ?? projectConfig.environment ?? "node"
         if effectiveEnv == "linkedom" || effectiveEnv == "happy-dom" || effectiveEnv == "jsdom" {
+            let domOptsLiteral = projectConfig.domURL.map { "{ url: \(Self.jsonLiteral($0)) }" } ?? "undefined"
             let domInstalled: String? = session.eventLoop.performSync { () -> String? in
                 guard let ctx = session.context else { return "JSContext missing" }
                 session.lastError = nil
-                _ = ctx.evaluateScript("if (globalThis.__vibearborTestRuntime && typeof globalThis.__vibearborTestRuntime.installDOMEnvironment === 'function') { globalThis.__vibearborTestRuntime.installDOMEnvironment(\(Self.jsonLiteral(effectiveEnv))); }")
+                _ = ctx.evaluateScript("if (globalThis.__vibearborTestRuntime && typeof globalThis.__vibearborTestRuntime.installDOMEnvironment === 'function') { globalThis.__vibearborTestRuntime.installDOMEnvironment(\(Self.jsonLiteral(effectiveEnv)), \(domOptsLiteral)); }")
                 return session.lastError
             } ?? nil
             if let domErr = domInstalled {
@@ -590,6 +678,24 @@ final class TestRunner {
                 workerIndex: workerIndex
             )
         }
+        if let exitCode = session.exitCode, exitCode != 0 {
+            let snap = session.snapshotOutput()
+            let dur = Double(DispatchTime.now().uptimeNanoseconds &- fileStartNs) / 1_000_000.0
+            let msg = snap.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            let errText = msg.isEmpty ? "Module evaluation failed with exit code \(exitCode)" : msg
+            return TestFileReport(
+                filePath: file,
+                passCount: 0,
+                failCount: 1,
+                skipCount: 0,
+                durationMs: dur,
+                stdout: snap.stdout,
+                stderr: snap.stderr,
+                cases: [],
+                fileError: errText,
+                workerIndex: workerIndex
+            )
+        }
 
         let plan = runner.preparePlan(pattern: options.testNamePattern)
         runner.hasSkippedOrFilteredTests = session.eventLoop.performSync {
@@ -612,7 +718,9 @@ final class TestRunner {
             let step = plan[planCursor]
             if step.skipped {
                 fSkip += 1
-                session.appendStdout("○ \(step.label) (skipped)\n")
+                if !suppressPerCaseOutput {
+                    session.appendStdout("○ \(step.label) (skipped)\n")
+                }
                 cases.append(TestCaseReport(name: step.label, status: .skipped))
                 planCursor += 1
                 continue
@@ -675,11 +783,15 @@ final class TestRunner {
 
                     if let effectiveError {
                         fFail += 1
-                        session.appendStderr("✗ \(bStep.label): \(effectiveError)\n")
+                        if !suppressPerCaseOutput {
+                            session.appendStderr("✗ \(bStep.label): \(effectiveError)\n")
+                        }
                         cases.append(TestCaseReport(name: bStep.label, status: .failed, durationMs: item.durationMs, error: effectiveError))
                     } else {
                         fPass += 1
-                        session.appendStdout("✓ \(bStep.label)\n")
+                        if !suppressPerCaseOutput {
+                            session.appendStdout("✓ \(bStep.label)\n")
+                        }
                         cases.append(TestCaseReport(name: bStep.label, status: .passed, durationMs: item.durationMs))
                     }
                 }
@@ -719,21 +831,30 @@ final class TestRunner {
                 if step.kind == "test" {
                     if let effectiveError {
                         fFail += 1
-                        session.appendStderr("✗ \(step.label): \(effectiveError)\n")
+                        if !suppressPerCaseOutput {
+                            session.appendStderr("✗ \(step.label): \(effectiveError)\n")
+                        }
                         cases.append(TestCaseReport(name: step.label, status: .failed, durationMs: stepDurMs, error: effectiveError))
                     } else {
                         fPass += 1
-                        session.appendStdout("✓ \(step.label)\n")
+                        if !suppressPerCaseOutput {
+                            session.appendStdout("✓ \(step.label)\n")
+                        }
                         cases.append(TestCaseReport(name: step.label, status: .passed, durationMs: stepDurMs))
                     }
                 } else if let effectiveError {
                     fFail += 1
-                    session.appendStderr("✗ \(step.label) (\(step.kind)): \(effectiveError)\n")
+                    if !suppressPerCaseOutput {
+                        session.appendStderr("✗ \(step.label) (\(step.kind)): \(effectiveError)\n")
+                    }
                     cases.append(TestCaseReport(name: "\(step.label) (\(step.kind))", status: .failed, durationMs: stepDurMs, error: effectiveError))
                 }
             }
         }
 
+        let expectCount = session.eventLoop.performSync {
+            Int(session.context.objectForKeyedSubscript("__vaGetExpectCallCount")?.call(withArguments: [])?.toInt32() ?? 0)
+        } ?? 0
         let snap = session.snapshotOutput()
         let fileDurMs = Double(DispatchTime.now().uptimeNanoseconds &- fileStartNs) / 1_000_000.0
         return TestFileReport(
@@ -746,7 +867,8 @@ final class TestRunner {
             stderr: snap.stderr,
             cases: cases,
             fileError: nil,
-            workerIndex: workerIndex
+            workerIndex: workerIndex,
+            expectCallCount: expectCount
         )
     }
 
@@ -807,13 +929,16 @@ final class TestRunner {
         targets: [String],
         cwd: String,
         sandbox: SandboxPolicy,
+        searchBaseDir: String? = nil,
         includeGlobs: [String] = [],
-        excludeGlobs: [String] = []
+        excludeGlobs: [String] = [],
+        testRegexes: [String] = []
     ) -> Result<[String], SandboxError> {
         let fm = FileManager.default
+        let effectiveBaseDir = searchBaseDir ?? cwd
         let searchRoots: [String]
         if targets.isEmpty {
-            searchRoots = [cwd]
+            searchRoots = [effectiveBaseDir]
         } else {
             var resolvedRoots: [String] = []
             for target in targets {
@@ -829,6 +954,9 @@ final class TestRunner {
 
         let normalizedCwd = (try? SandboxPolicy.normalize(cwd)) ?? cwd
         let cwdPrefix = normalizedCwd.hasSuffix("/") ? normalizedCwd : normalizedCwd + "/"
+        let normalizedBase = (try? SandboxPolicy.normalize(effectiveBaseDir)) ?? effectiveBaseDir
+        let basePrefix = normalizedBase.hasSuffix("/") ? normalizedBase : normalizedBase + "/"
+        let compiledRegexes = testRegexes.compactMap { try? NSRegularExpression(pattern: $0) }
 
         var collected: [String] = []
         for root in searchRoots {
@@ -855,17 +983,45 @@ final class TestRunner {
                 let relFromCwd = safePath.hasPrefix(cwdPrefix)
                     ? String(safePath.dropFirst(cwdPrefix.count))
                     : rel
+                let relFromBase = safePath.hasPrefix(basePrefix)
+                    ? String(safePath.dropFirst(basePrefix.count))
+                    : relFromCwd
 
                 if !includeGlobs.isEmpty {
-                    if TestConfigLoader.matchesGlobs(relativePath: relFromCwd, include: includeGlobs, exclude: excludeGlobs) {
+                    if TestConfigLoader.matchesGlobs(
+                        relativePath: relFromCwd,
+                        include: includeGlobs,
+                        exclude: excludeGlobs,
+                        additionalPaths: [relFromBase, safePath]
+                    ) {
                         collected.append(safePath)
                     }
                     continue
                 }
 
                 if !excludeGlobs.isEmpty,
-                   !TestConfigLoader.matchesGlobs(relativePath: relFromCwd, include: [], exclude: excludeGlobs)
+                   !TestConfigLoader.matchesGlobs(
+                       relativePath: relFromCwd,
+                       include: [],
+                       exclude: excludeGlobs,
+                       additionalPaths: [relFromBase, safePath]
+                   )
                 {
+                    continue
+                }
+
+                if !compiledRegexes.isEmpty {
+                    let matchedRegex = compiledRegexes.contains { regex in
+                        let relNS = relFromBase as NSString
+                        if regex.firstMatch(in: relFromBase, range: NSRange(location: 0, length: relNS.length)) != nil {
+                            return true
+                        }
+                        let fullNS = safePath as NSString
+                        return regex.firstMatch(in: safePath, range: NSRange(location: 0, length: fullNS.length)) != nil
+                    }
+                    if matchedRegex {
+                        collected.append(safePath)
+                    }
                     continue
                 }
 
@@ -1248,7 +1404,23 @@ final class TestRunner {
     }
 
     // ---- Expect ----
-    function __vaAttachExpectHelpers(fn) {
+    var __vaExpectCallCount = 0;
+    var __vaCurrentTestCtx = null;
+    var __vaCustomMatchers = {};
+
+    function __vaGetExpectCallCount() {
+        return __vaExpectCallCount;
+    }
+
+    function __vaRecordAssertion(boundTestCtx) {
+        __vaExpectCallCount += 1;
+        var ctxObj = boundTestCtx || __vaActiveTestContext || __vaCurrentTestCtx;
+        if (ctxObj) {
+            ctxObj.assertionsCount = (ctxObj.assertionsCount || 0) + 1;
+        }
+    }
+
+    function __vaAttachExpectHelpers(fn, boundTestCtx) {
         fn.any = function(ctor) {
             return __vaAsymmetric("any", function(val) {
                 if (ctor === String) return typeof val === "string" || val instanceof String;
@@ -1290,19 +1462,99 @@ final class TestRunner {
                 return typeof val === "string" && re.test(val);
             }, "StringMatching");
         };
+        fn.closeTo = function(expected, numDigits) {
+            var digits = numDigits !== undefined ? numDigits : 2;
+            var precision = Math.pow(10, -digits) / 2;
+            return __vaAsymmetric("closeTo", function(val) {
+                return typeof val === "number" && Math.abs(val - expected) < precision;
+            }, "CloseTo<" + expected + ">");
+        };
+        fn.not = {
+            objectContaining: function(subset) {
+                return __vaAsymmetric("not.objectContaining", function(val) { return !__vaMatchObject(val, subset); }, "NotObjectContaining");
+            },
+            arrayContaining: function(expectedArr) {
+                return __vaAsymmetric("not.arrayContaining", function(val) {
+                    if (!Array.isArray(val)) return true;
+                    for (var i = 0; i < expectedArr.length; i++) {
+                        var found = false;
+                        for (var j = 0; j < val.length; j++) {
+                            if (__vaDeepEqual(val[j], expectedArr[i], false)) { found = true; break; }
+                        }
+                        if (!found) return true;
+                    }
+                    return false;
+                }, "NotArrayContaining");
+            },
+            stringContaining: function(sub) {
+                return __vaAsymmetric("not.stringContaining", function(val) {
+                    return typeof val !== "string" || val.indexOf(String(sub)) === -1;
+                }, "NotStringContaining");
+            },
+            stringMatching: function(pattern) {
+                var re = pattern instanceof RegExp ? pattern : new RegExp(String(pattern));
+                return __vaAsymmetric("not.stringMatching", function(val) {
+                    return typeof val !== "string" || !re.test(val);
+                }, "NotStringMatching");
+            }
+        };
+        fn.extend = function(matchersObj) {
+            if (matchersObj && typeof matchersObj === "object") {
+                var keys = Object.keys(matchersObj);
+                for (var i = 0; i < keys.length; i++) {
+                    __vaCustomMatchers[keys[i]] = matchersObj[keys[i]];
+                }
+            }
+        };
+        fn.assertions = function(n) {
+            var ctxObj = boundTestCtx || __vaActiveTestContext || __vaCurrentTestCtx;
+            if (ctxObj) {
+                ctxObj.expectedAssertions = Number(n);
+            }
+        };
+        fn.hasAssertions = function() {
+            var ctxObj = boundTestCtx || __vaActiveTestContext || __vaCurrentTestCtx;
+            if (ctxObj) {
+                ctxObj.hasAssertionsRequired = true;
+            }
+        };
+        fn.unreachable = function(msg) {
+            throw new Error(msg !== undefined ? String(msg) : "Reached unreachable code");
+        };
         return fn;
     }
 
-    function __vaCreateExpect(boundTestName) {
+    function __vaObjectValues(obj) {
+        if (obj instanceof Map) return Array.from(obj.values());
+        return Object.keys(obj).map(function(k) { return obj[k]; });
+    }
+
+    function __vaObjectEntries(obj) {
+        if (obj instanceof Map) return Array.from(obj.entries());
+        return Object.keys(obj).map(function(k) { return [k, obj[k]]; });
+    }
+
+    function __vaHasOwnOrMapKey(obj, key) {
+        if (obj === null || typeof obj !== "object") return false;
+        if (obj instanceof Map) return obj.has(key);
+        return Object.prototype.hasOwnProperty.call(obj, key);
+    }
+
+    function __vaGetKeyVal(obj, key) {
+        return obj instanceof Map ? obj.get(key) : obj[key];
+    }
+
+    function __vaCreateExpect(boundTestName, boundTestCtx) {
         function scopedExpect(actual) {
             function makeMatchers(negated, promiseMode) {
                 function check(cond, msg) {
+                    __vaRecordAssertion(boundTestCtx);
                     var ok = negated ? !cond : cond;
                     if (!ok) throw new Error(msg);
                 }
 
                 function buildSync(val) {
-                    return {
+                    var base = {
                         toBe: function(expected) {
                             check(Object.is(val, expected), "Expected " + __vaFormatArg(val) + (negated ? " not" : "") + " to be " + __vaFormatArg(expected));
                         },
@@ -1430,7 +1682,249 @@ final class TestRunner {
                             var last = calls.length > 0 ? calls[calls.length - 1] : undefined;
                             check(calls.length > 0 && __vaDeepEqual(last, expectedArgs, false), "Expected last call to be " + __vaFormatArg(expectedArgs) + ", got " + __vaFormatArg(last));
                         },
+                        toHaveBeenNthCalledWith: function(nth) {
+                            var expectedArgs = Array.prototype.slice.call(arguments, 1);
+                            var calls = val && val.mock ? val.mock.calls : [];
+                            var idx = Number(nth) - 1;
+                            var call = (idx >= 0 && idx < calls.length) ? calls[idx] : undefined;
+                            check(idx >= 0 && idx < calls.length && __vaDeepEqual(call, expectedArgs, false), "Expected call #" + nth + " to be " + __vaFormatArg(expectedArgs) + ", got " + __vaFormatArg(call));
+                        },
+                        toHaveReturned: function() {
+                            var results = val && val.mock ? val.mock.results : [];
+                            var ok = results.some(function(r) { return r && r.type === "return"; });
+                            check(ok, "Expected mock to have returned");
+                        },
+                        toHaveReturnedTimes: function(n) {
+                            var results = val && val.mock ? val.mock.results : [];
+                            var count = results.filter(function(r) { return r && r.type === "return"; }).length;
+                            check(count === n, "Expected mock to have returned " + n + " times, got " + count);
+                        },
+                        toHaveReturnedWith: function(expected) {
+                            var results = val && val.mock ? val.mock.results : [];
+                            var ok = results.some(function(r) { return r && r.type === "return" && __vaDeepEqual(r.value, expected, false); });
+                            check(ok, "Expected mock to have returned with " + __vaFormatArg(expected));
+                        },
+                        toHaveLastReturnedWith: function(expected) {
+                            var results = val && val.mock ? val.mock.results : [];
+                            var last = results.length > 0 ? results[results.length - 1] : null;
+                            check(Boolean(last && last.type === "return" && __vaDeepEqual(last.value, expected, false)), "Expected last return to be " + __vaFormatArg(expected));
+                        },
+                        toHaveNthReturnedWith: function(nth, expected) {
+                            var results = val && val.mock ? val.mock.results : [];
+                            var idx = Number(nth) - 1;
+                            var item = (idx >= 0 && idx < results.length) ? results[idx] : null;
+                            check(Boolean(item && item.type === "return" && __vaDeepEqual(item.value, expected, false)), "Expected return #" + nth + " to be " + __vaFormatArg(expected));
+                        },
+                        toStartWith: function(prefix) {
+                            var p = String(prefix);
+                            check(typeof val === "string" && val.indexOf(p) === 0, "Expected " + __vaFormatArg(val) + " to start with " + __vaFormatArg(p));
+                        },
+                        toEndWith: function(suffix) {
+                            var s = String(suffix);
+                            check(typeof val === "string" && val.slice(val.length - s.length) === s && val.length >= s.length, "Expected " + __vaFormatArg(val) + " to end with " + __vaFormatArg(s));
+                        },
+                        toInclude: function(sub) {
+                            var ok = typeof val === "string" ? val.indexOf(String(sub)) !== -1 : (Array.isArray(val) ? val.indexOf(sub) !== -1 : false);
+                            check(ok, "Expected " + __vaFormatArg(val) + " to include " + __vaFormatArg(sub));
+                        },
+                        toIncludeRepeated: function(sub, times) {
+                            var s = String(sub);
+                            var count = 0;
+                            if (typeof val === "string" && s.length > 0) {
+                                var pos = 0;
+                                while ((pos = val.indexOf(s, pos)) !== -1) {
+                                    count += 1;
+                                    pos += s.length;
+                                }
+                            }
+                            check(typeof val === "string" && count === Number(times), "Expected " + __vaFormatArg(val) + " to include " + __vaFormatArg(s) + " " + times + " times (found " + count + ")");
+                        },
+                        toIncludeMultiple: function(subs) {
+                            var ok = typeof val === "string" && Array.isArray(subs) && subs.every(function(s) { return val.indexOf(String(s)) !== -1; });
+                            check(ok, "Expected " + __vaFormatArg(val) + " to include all of " + __vaFormatArg(subs));
+                        },
+                        toBeOneOf: function(arr) {
+                            var ok = Array.isArray(arr) && arr.some(function(item) { return __vaDeepEqual(val, item, false); });
+                            check(ok, "Expected " + __vaFormatArg(val) + " to be one of " + __vaFormatArg(arr));
+                        },
+                        toBeEmpty: function() {
+                            var ok = false;
+                            if (typeof val === "string" || Array.isArray(val)) ok = val.length === 0;
+                            else if (val instanceof Set || val instanceof Map) ok = val.size === 0;
+                            else if (val !== null && typeof val === "object") ok = Object.keys(val).length === 0;
+                            check(ok, "Expected " + __vaFormatArg(val) + " to be empty");
+                        },
+                        toBeString: function() {
+                            check(typeof val === "string" || val instanceof String, "Expected " + __vaFormatArg(val) + " to be a string");
+                        },
+                        toBeArray: function() {
+                            check(Array.isArray(val), "Expected " + __vaFormatArg(val) + " to be an array");
+                        },
+                        toBeArrayOfSize: function(n) {
+                            check(Array.isArray(val) && val.length === n, "Expected array of size " + n);
+                        },
+                        toBeBoolean: function() {
+                            check(typeof val === "boolean" || val instanceof Boolean, "Expected " + __vaFormatArg(val) + " to be a boolean");
+                        },
+                        toBeTrue: function() {
+                            check(val === true, "Expected " + __vaFormatArg(val) + " to be true");
+                        },
+                        toBeFalse: function() {
+                            check(val === false, "Expected " + __vaFormatArg(val) + " to be false");
+                        },
+                        toBeNumber: function() {
+                            check(typeof val === "number", "Expected " + __vaFormatArg(val) + " to be a number");
+                        },
+                        toBeInteger: function() {
+                            check(typeof val === "number" && Number.isInteger(val), "Expected " + __vaFormatArg(val) + " to be an integer");
+                        },
+                        toBeFinite: function() {
+                            check(typeof val === "number" && Number.isFinite(val), "Expected " + __vaFormatArg(val) + " to be finite");
+                        },
+                        toBePositive: function() {
+                            check(typeof val === "number" && Number.isFinite(val) && val > 0, "Expected " + __vaFormatArg(val) + " to be positive");
+                        },
+                        toBeNegative: function() {
+                            check(typeof val === "number" && Number.isFinite(val) && val < 0, "Expected " + __vaFormatArg(val) + " to be negative");
+                        },
+                        toBeEven: function() {
+                            check(typeof val === "number" && Number.isInteger(val) && val % 2 === 0, "Expected " + __vaFormatArg(val) + " to be even");
+                        },
+                        toBeOdd: function() {
+                            check(typeof val === "number" && Number.isInteger(val) && Math.abs(val % 2) === 1, "Expected " + __vaFormatArg(val) + " to be odd");
+                        },
+                        toBeWithin: function(start, end) {
+                            check(typeof val === "number" && val >= start && val < end, "Expected " + val + " to be within [" + start + ", " + end + ")");
+                        },
+                        toBeFunction: function() {
+                            check(typeof val === "function", "Expected " + __vaFormatArg(val) + " to be a function");
+                        },
+                        toBeObject: function() {
+                            check(val !== null && typeof val === "object" && !Array.isArray(val), "Expected " + __vaFormatArg(val) + " to be an object");
+                        },
+                        toBeEmptyObject: function() {
+                            check(val !== null && typeof val === "object" && !Array.isArray(val) && Object.keys(val).length === 0, "Expected " + __vaFormatArg(val) + " to be an empty object");
+                        },
+                        toBeDate: function() {
+                            check(val instanceof Date, "Expected " + __vaFormatArg(val) + " to be a Date");
+                        },
+                        toBeValidDate: function() {
+                            check(val instanceof Date && !Number.isNaN(val.getTime()), "Expected " + __vaFormatArg(val) + " to be a valid Date");
+                        },
+                        toBeSymbol: function() {
+                            check(typeof val === "symbol", "Expected " + __vaFormatArg(val) + " to be a symbol");
+                        },
+                        toBeNil: function() {
+                            check(val === null || val === undefined, "Expected " + __vaFormatArg(val) + " to be null or undefined");
+                        },
+                        toContainKey: function(key) {
+                            check(__vaHasOwnOrMapKey(val, key), "Expected object to contain key " + __vaFormatArg(key));
+                        },
+                        toContainKeys: function(keys) {
+                            var ok = val !== null && typeof val === "object" && Array.isArray(keys) && keys.every(function(k) { return __vaHasOwnOrMapKey(val, k); });
+                            check(ok, "Expected object to contain keys " + __vaFormatArg(keys));
+                        },
+                        toContainAllKeys: function(keys) {
+                            var actualKeys = val !== null && typeof val === "object" ? (val instanceof Map ? Array.from(val.keys()) : Object.keys(val)) : [];
+                            var ok = val !== null && typeof val === "object" && Array.isArray(keys) && actualKeys.length === keys.length && keys.every(function(k) { return __vaHasOwnOrMapKey(val, k); });
+                            check(ok, "Expected object to contain all keys " + __vaFormatArg(keys));
+                        },
+                        toContainAnyKeys: function(keys) {
+                            var ok = val !== null && typeof val === "object" && Array.isArray(keys) && keys.some(function(k) { return __vaHasOwnOrMapKey(val, k); });
+                            check(ok, "Expected object to contain any key of " + __vaFormatArg(keys));
+                        },
+                        toContainValue: function(expectedVal) {
+                            var vals = val !== null && typeof val === "object" ? __vaObjectValues(val) : [];
+                            var ok = vals.some(function(v) { return __vaDeepEqual(v, expectedVal, false); });
+                            check(ok, "Expected object to contain value " + __vaFormatArg(expectedVal));
+                        },
+                        toContainValues: function(expectedVals) {
+                            var vals = val !== null && typeof val === "object" ? __vaObjectValues(val) : [];
+                            var ok = val !== null && typeof val === "object" && Array.isArray(expectedVals) && expectedVals.every(function(ev) {
+                                return vals.some(function(v) { return __vaDeepEqual(v, ev, false); });
+                            });
+                            check(ok, "Expected object to contain values " + __vaFormatArg(expectedVals));
+                        },
+                        toContainAllValues: function(expectedVals) {
+                            var vals = val !== null && typeof val === "object" ? __vaObjectValues(val) : [];
+                            var ok = false;
+                            if (val !== null && typeof val === "object" && Array.isArray(expectedVals) && vals.length === expectedVals.length) {
+                                var used = [];
+                                ok = expectedVals.every(function(ev) {
+                                    for (var i = 0; i < vals.length; i++) {
+                                        if (!used[i] && __vaDeepEqual(vals[i], ev, false)) { used[i] = true; return true; }
+                                    }
+                                    return false;
+                                });
+                            }
+                            check(ok, "Expected object to contain all values " + __vaFormatArg(expectedVals));
+                        },
+                        toContainAnyValues: function(expectedVals) {
+                            var vals = val !== null && typeof val === "object" ? __vaObjectValues(val) : [];
+                            var ok = val !== null && typeof val === "object" && Array.isArray(expectedVals) && expectedVals.some(function(ev) {
+                                return vals.some(function(v) { return __vaDeepEqual(v, ev, false); });
+                            });
+                            check(ok, "Expected object to contain any value of " + __vaFormatArg(expectedVals));
+                        },
+                        toContainEntry: function(entry) {
+                            var ok = val !== null && typeof val === "object" && Array.isArray(entry) && entry.length >= 2 && __vaHasOwnOrMapKey(val, entry[0]) && __vaDeepEqual(__vaGetKeyVal(val, entry[0]), entry[1], false);
+                            check(ok, "Expected object to contain entry " + __vaFormatArg(entry));
+                        },
+                        toContainEntries: function(entries) {
+                            var ok = val !== null && typeof val === "object" && Array.isArray(entries) && entries.every(function(e) {
+                                return Array.isArray(e) && e.length >= 2 && __vaHasOwnOrMapKey(val, e[0]) && __vaDeepEqual(__vaGetKeyVal(val, e[0]), e[1], false);
+                            });
+                            check(ok, "Expected object to contain entries " + __vaFormatArg(entries));
+                        },
+                        toContainAllEntries: function(entries) {
+                            var actualEntries = val !== null && typeof val === "object" ? __vaObjectEntries(val) : [];
+                            var ok = val !== null && typeof val === "object" && Array.isArray(entries) && actualEntries.length === entries.length && entries.every(function(e) {
+                                return Array.isArray(e) && e.length >= 2 && __vaHasOwnOrMapKey(val, e[0]) && __vaDeepEqual(__vaGetKeyVal(val, e[0]), e[1], false);
+                            });
+                            check(ok, "Expected object to contain all entries " + __vaFormatArg(entries));
+                        },
+                        toContainAnyEntries: function(entries) {
+                            var ok = val !== null && typeof val === "object" && Array.isArray(entries) && entries.some(function(e) {
+                                return Array.isArray(e) && e.length >= 2 && __vaHasOwnOrMapKey(val, e[0]) && __vaDeepEqual(__vaGetKeyVal(val, e[0]), e[1], false);
+                            });
+                            check(ok, "Expected object to contain any entry of " + __vaFormatArg(entries));
+                        },
+                        toIncludeAllMembers: function(members) {
+                            var ok = Array.isArray(val) && Array.isArray(members) && members.every(function(m) {
+                                return val.some(function(item) { return __vaDeepEqual(item, m, false); });
+                            });
+                            check(ok, "Expected " + __vaFormatArg(val) + " to include all members " + __vaFormatArg(members));
+                        },
+                        toIncludeAnyMembers: function(members) {
+                            var ok = Array.isArray(val) && Array.isArray(members) && members.some(function(m) {
+                                return val.some(function(item) { return __vaDeepEqual(item, m, false); });
+                            });
+                            check(ok, "Expected " + __vaFormatArg(val) + " to include any member of " + __vaFormatArg(members));
+                        },
+                        toIncludeSameMembers: function(members) {
+                            var ok = false;
+                            if (Array.isArray(val) && Array.isArray(members) && val.length === members.length) {
+                                var used = [];
+                                ok = members.every(function(m) {
+                                    for (var i = 0; i < val.length; i++) {
+                                        if (!used[i] && __vaDeepEqual(val[i], m, false)) { used[i] = true; return true; }
+                                    }
+                                    return false;
+                                });
+                            }
+                            check(ok, "Expected " + __vaFormatArg(val) + " to include same members as " + __vaFormatArg(members));
+                        },
+                        toSatisfy: function(pred) {
+                            check(typeof pred === "function" && Boolean(pred(val)), "Expected " + __vaFormatArg(val) + " to satisfy predicate");
+                        },
+                        toSatisfyAll: function(pred) {
+                            check(Array.isArray(val) && typeof pred === "function" && val.every(function(item) { return Boolean(pred(item)); }), "Expected all items to satisfy predicate");
+                        },
+                        toSatisfyAny: function(pred) {
+                            check(Array.isArray(val) && typeof pred === "function" && val.some(function(item) { return Boolean(pred(item)); }), "Expected at least one item to satisfy predicate");
+                        },
                         toMatchSnapshot: function(hint) {
+                            __vaRecordAssertion(boundTestCtx);
                             var formatted = __vaPrettyFormat(val);
                             var res = __vaMatchSnapshot(hint ? String(hint) : "", formatted, false, null, boundTestName || null);
                             if (!res || !res.ok) {
@@ -1438,6 +1932,7 @@ final class TestRunner {
                             }
                         },
                         toMatchInlineSnapshot: function(expectedInline) {
+                            __vaRecordAssertion(boundTestCtx);
                             var formatted = __vaPrettyFormat(val);
                             var hasArg = arguments.length >= 1 && expectedInline !== undefined;
                             var res = __vaMatchSnapshot("", formatted, true, hasArg ? String(expectedInline) : null, boundTestName || null);
@@ -1445,7 +1940,22 @@ final class TestRunner {
                                 throw new Error((res && res.error) ? res.error : "Inline snapshot mismatch");
                             }
                         },
+                        toMatchFileSnapshot: function(filePath) {
+                            if (negated) {
+                                return Promise.reject(new Error("toMatchFileSnapshot cannot be used with .not"));
+                            }
+                            var rawContent = (typeof val === "string") ? val : __vaPrettyFormat(val);
+                            var target = String(filePath);
+                            return Promise.resolve().then(function() {
+                                __vaRecordAssertion(boundTestCtx);
+                                var res = __vaMatchFileSnapshot(target, rawContent);
+                                if (!res || !res.ok) {
+                                    throw new Error((res && res.error) ? res.error : "File snapshot mismatch");
+                                }
+                            });
+                        },
                         toThrowErrorMatchingSnapshot: function(hint) {
+                            __vaRecordAssertion(boundTestCtx);
                             var threw = false;
                             var caught;
                             if (promiseMode === "rejects") {
@@ -1465,6 +1975,37 @@ final class TestRunner {
                             }
                         }
                     };
+                    var customNames = Object.keys(__vaCustomMatchers);
+                    for (var ci = 0; ci < customNames.length; ci++) {
+                        (function(mName) {
+                            var customFn = __vaCustomMatchers[mName];
+                            if (typeof customFn !== "function") return;
+                            base[mName] = function() {
+                                __vaRecordAssertion(boundTestCtx);
+                                var args = [val].concat(Array.prototype.slice.call(arguments));
+                                var ctxObj = {
+                                    isNot: negated,
+                                    promise: promiseMode || "",
+                                    equals: function(a, b) { return __vaDeepEqual(a, b, false); },
+                                    utils: {}
+                                };
+                                var out = customFn.apply(ctxObj, args);
+                                if (out && typeof out.then === "function") {
+                                    return out.then(function(r) {
+                                        var pass = Boolean(r && r.pass);
+                                        if (negated ? pass : !pass) {
+                                            throw new Error(r && typeof r.message === "function" ? r.message() : "Matcher '" + mName + "' failed");
+                                        }
+                                    });
+                                }
+                                var pass = Boolean(out && out.pass);
+                                if (negated ? pass : !pass) {
+                                    throw new Error(out && typeof out.message === "function" ? out.message() : "Matcher '" + mName + "' failed");
+                                }
+                            };
+                        })(customNames[ci]);
+                    }
+                    return base;
                 }
 
                 if (!promiseMode) {
@@ -1506,10 +2047,10 @@ final class TestRunner {
             root.rejects.not = makeMatchers(true, "rejects");
             return root;
         }
-        return __vaAttachExpectHelpers(scopedExpect);
+        return __vaAttachExpectHelpers(scopedExpect, boundTestCtx);
     }
 
-    var expect = __vaCreateExpect(null);
+    var expect = __vaCreateExpect(null, null);
 
     // ---- Mocks, Spies, Stubs & Fake Timers (`vi`, `jest`, `mock`) ----
     var __vaAllMocks = [];
@@ -1609,10 +2150,16 @@ final class TestRunner {
         if (!obj || (typeof obj !== "object" && typeof obj !== "function")) {
             throw new TypeError("Cannot spy on primitive or null target");
         }
+        if (obj.__vaCjsTarget && methodName !== "default" && methodName in obj.__vaCjsTarget) {
+            obj = obj.__vaCjsTarget;
+        }
         if (accessType === "get" || accessType === "set") {
             var desc = Object.getOwnPropertyDescriptor(obj, methodName);
             if (!desc || typeof desc[accessType] !== "function") {
                 throw new TypeError("Property '" + String(methodName) + "' does not have a " + accessType + "ter");
+            }
+            if (!desc.configurable) {
+                throw new TypeError("Cannot spy on non-configurable property '" + String(methodName) + "'");
             }
             var origAcc = desc[accessType];
             var spyAcc = __vaCreateMockFn(function() { return origAcc.apply(this, arguments); });
@@ -1640,7 +2187,29 @@ final class TestRunner {
                 delete obj[methodName];
             }
         });
-        obj[methodName] = spy;
+        if (hadOwn && originalDesc && (typeof originalDesc.get === "function" || typeof originalDesc.set === "function")) {
+            if (!originalDesc.configurable) {
+                throw new TypeError("Cannot spy on non-configurable property '" + String(methodName) + "'");
+            }
+            Object.defineProperty(obj, methodName, {
+                value: spy,
+                writable: true,
+                enumerable: originalDesc.enumerable,
+                configurable: true
+            });
+        } else if (hadOwn && originalDesc && !originalDesc.writable) {
+            if (!originalDesc.configurable) {
+                throw new TypeError("Cannot spy on non-writable property '" + String(methodName) + "'");
+            }
+            Object.defineProperty(obj, methodName, {
+                value: spy,
+                writable: true,
+                enumerable: originalDesc.enumerable,
+                configurable: true
+            });
+        } else {
+            obj[methodName] = spy;
+        }
         return spy;
     }
 
@@ -1662,10 +2231,43 @@ final class TestRunner {
         return __vaActiveFakeClock;
     }
 
+    var __vaPendingAsyncMocks = [];
+    globalThis.__vaFlushAsyncMocks = function() {
+        var pending = __vaPendingAsyncMocks.splice(0, __vaPendingAsyncMocks.length);
+        if (pending.length === 0) return Promise.resolve();
+        var chain = Promise.resolve();
+        for (var i = 0; i < pending.length; i++) {
+            (function(entry) {
+                chain = chain.then(function() {
+                    return Promise.resolve(entry.factory(function importOriginal() {
+                        return Promise.resolve().then(function() {
+                            return __vaImportActual(entry.specifier);
+                        });
+                    })).then(function(resolvedExports) {
+                        __vaRegisterResolvedModuleMock(
+                            entry.specifier,
+                            resolvedExports === undefined ? {} : resolvedExports
+                        );
+                    });
+                });
+            })(pending[i]);
+        }
+        return chain;
+    };
+
     var vi = {
         fn: __vaCreateMockFn,
         spyOn: __vaSpyOn,
-        mock: function(specifier, factory) { __vaRegisterModuleMock(String(specifier), factory); return vi; },
+        mock: function(specifier, factory) {
+            var spec = String(specifier);
+            __vaRegisterModuleMock(spec, factory);
+            if (typeof factory === "function" && factory.constructor && factory.constructor.name === "AsyncFunction") {
+                __vaPendingAsyncMocks.push({ specifier: spec, factory: factory });
+            } else if (factory && (typeof factory === "object" || typeof factory === "function") && typeof factory.then === "function") {
+                __vaPendingAsyncMocks.push({ specifier: spec, factory: function() { return factory; } });
+            }
+            return vi;
+        },
         doMock: function(specifier, factory) { __vaRegisterModuleMock(String(specifier), factory); return vi; },
         unmock: function(specifier) { __vaUnregisterModuleMock(String(specifier)); return vi; },
         doUnmock: function(specifier) { __vaUnregisterModuleMock(String(specifier)); return vi; },
@@ -1716,23 +2318,45 @@ final class TestRunner {
         },
         stubGlobal: function(name, value) {
             var key = String(name);
-            if (!__vaStubbedGlobals.has(key)) {
-                __vaStubbedGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+            var prev = Object.getOwnPropertyDescriptor(globalThis, key);
+            if (!prev || prev.configurable) {
+                if (!__vaStubbedGlobals.has(key)) {
+                    __vaStubbedGlobals.set(key, { mode: "descriptor", desc: prev });
+                }
+                Object.defineProperty(globalThis, key, {
+                    value: value,
+                    writable: true,
+                    enumerable: true,
+                    configurable: true
+                });
+            } else if (prev.writable || typeof prev.set === "function") {
+                if (!__vaStubbedGlobals.has(key)) {
+                    __vaStubbedGlobals.set(key, { mode: "value", value: globalThis[key] });
+                }
+                globalThis[key] = value;
+            } else {
+                if (!__vaStubbedGlobals.has(key)) {
+                    __vaStubbedGlobals.set(key, { mode: "descriptor", desc: prev });
+                }
+                Object.defineProperty(globalThis, key, {
+                    value: value,
+                    writable: true,
+                    enumerable: true,
+                    configurable: true
+                });
             }
-            Object.defineProperty(globalThis, key, {
-                value: value,
-                writable: true,
-                enumerable: true,
-                configurable: true
-            });
             return vi;
         },
         unstubAllGlobals: function() {
-            __vaStubbedGlobals.forEach(function(desc, key) {
-                if (desc) {
-                    Object.defineProperty(globalThis, key, desc);
-                } else {
-                    delete globalThis[key];
+            __vaStubbedGlobals.forEach(function(entry, key) {
+                if (!entry || entry.mode === "descriptor") {
+                    if (entry && entry.desc) {
+                        Object.defineProperty(globalThis, key, entry.desc);
+                    } else {
+                        delete globalThis[key];
+                    }
+                } else if (entry.mode === "value") {
+                    globalThis[key] = entry.value;
                 }
             });
             __vaStubbedGlobals.clear();
@@ -1965,12 +2589,20 @@ final class TestRunner {
         }
         var testCtx = {
             task: { name: step.label },
-            expect: __vaCreateExpect(step.label),
+            expect: null,
             onTestFinished: function(fn) {
                 if (typeof fn === "function") testCtx.onFinishedHooks.push(fn);
             },
-            onFinishedHooks: []
+            onFinishedHooks: [],
+            assertionsCount: 0,
+            expectedAssertions: null,
+            hasAssertionsRequired: false
         };
+        testCtx.expect = __vaCreateExpect(step.label, testCtx);
+        var prevCurrentCtx = __vaCurrentTestCtx;
+        if (!step.concurrent) {
+            __vaCurrentTestCtx = testCtx;
+        }
 
         var capturedError = null;
         return runChain(step.beforeEach, 0)
@@ -1993,7 +2625,14 @@ final class TestRunner {
             })
             .then(
                 function() {
-                    if (step.fails) {
+                    if (!step.fails) {
+                        if (testCtx.expectedAssertions !== null && testCtx.assertionsCount !== testCtx.expectedAssertions) {
+                            capturedError = new Error("Expected " + testCtx.expectedAssertions + " assertions, but received " + testCtx.assertionsCount);
+                        } else if (testCtx.hasAssertionsRequired && testCtx.assertionsCount === 0) {
+                            capturedError = new Error("Expected at least one assertion to be called, but received none");
+                        }
+                    }
+                    if (!capturedError && step.fails) {
                         capturedError = new Error("Expected test marked with .fails to fail, but it passed");
                     }
                 },
@@ -2015,6 +2654,9 @@ final class TestRunner {
                 });
             })
             .then(function() {
+                if (__vaCurrentTestCtx === testCtx) {
+                    __vaCurrentTestCtx = prevCurrentCtx;
+                }
                 if (capturedError) throw capturedError;
             });
     }

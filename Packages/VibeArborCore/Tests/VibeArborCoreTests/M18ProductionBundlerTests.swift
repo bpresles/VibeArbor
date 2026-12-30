@@ -72,7 +72,7 @@ private final class RecordingProductionBundler: ProductionBundling, @unchecked S
     }
 }
 
-@Suite("M18 Production Build, Bundling & ViteBuildOrchestrator")
+@Suite("M18 Production Build, Bundling & ViteBuildOrchestrator", .jsRuntimeGate)
 struct M18ProductionBundlerTests {
     private func makeTempDir(prefix: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory

@@ -429,6 +429,44 @@ enum NodeBuiltins {
             return safe
         }
 
+        let mkdtempSync: @convention(block) (String) -> Any = { [weak session] prefix in
+            guard let session else { return NSNull() }
+            let alphabet = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+            for _ in 0..<32 {
+                var suffix = ""
+                suffix.reserveCapacity(6)
+                for _ in 0..<6 {
+                    if let ch = alphabet.randomElement() {
+                        suffix.append(ch)
+                    }
+                }
+                let candidate = prefix + suffix
+                guard let safe = resolveSafe(candidate) else { return NSNull() }
+                if isGitProtected(safe) {
+                    session.throwJS("EACCES: refusing to create directory inside .git")
+                    return NSNull()
+                }
+                let parent = (safe as NSString).deletingLastPathComponent
+                var parentIsDir: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: parent, isDirectory: &parentIsDir), parentIsDir.boolValue else {
+                    session.throwJS("ENOENT: no such file or directory, mkdtemp '\(prefix)'")
+                    return NSNull()
+                }
+                if Darwin.mkdir(safe, 0o700) == 0 {
+                    return safe
+                }
+                let errNo = errno
+                if errNo == EEXIST {
+                    continue
+                }
+                let code = errNo == ENOENT ? "ENOENT" : (errNo == EACCES || errNo == EPERM ? "EACCES" : "EIO")
+                session.throwJS("\(code): mkdtemp failed for '\(prefix)': \(String(cString: strerror(errNo)))")
+                return NSNull()
+            }
+            session.throwJS("EEXIST: file already exists, mkdtemp '\(prefix)'")
+            return NSNull()
+        }
+
         context.setObject(readFileText, forKeyedSubscript: "__vaReadFile" as NSString)
         context.setObject(readFileBytes, forKeyedSubscript: "__vaFSReadBytes" as NSString)
         context.setObject(writeFileBytes, forKeyedSubscript: "__vaFSWriteBytes" as NSString)
@@ -443,6 +481,7 @@ enum NodeBuiltins {
         context.setObject(copyFileSync, forKeyedSubscript: "__vaFSCopy" as NSString)
         context.setObject(renameSync, forKeyedSubscript: "__vaFSRename" as NSString)
         context.setObject(realpathSync, forKeyedSubscript: "__vaFSRealpath" as NSString)
+        context.setObject(mkdtempSync, forKeyedSubscript: "__vaFSMkdtemp" as NSString)
     }
 
     // MARK: - Process & OS Bindings
@@ -1775,6 +1814,28 @@ enum NodeBuiltins {
         realpathSync: function(path) {
             try { return __vaFSRealpath(String(path)); }
             catch (e) { throw __vaAttachFSErrorCode(e, "ENOENT"); }
+        },
+        mkdtempSync: function(prefix, options) {
+            try {
+                var enc = typeof options === "string" ? options : (options && options.encoding);
+                var created = __vaFSMkdtemp(String(prefix));
+                if (enc === "buffer") return Buffer.from(created);
+                return created;
+            } catch (e) { throw __vaAttachFSErrorCode(e, "EIO"); }
+        },
+        mkdtemp: function(prefix, options, cb) {
+            if (typeof options === "function") {
+                cb = options;
+                options = undefined;
+            }
+            queueMicrotask(function() {
+                try {
+                    var res = __vaFSModule.mkdtempSync(prefix, options);
+                    if (typeof cb === "function") cb(null, res);
+                } catch (e) {
+                    if (typeof cb === "function") cb(e);
+                }
+            });
         }
     };
     var __vaFSPromisesModule = {
@@ -1782,6 +1843,7 @@ enum NodeBuiltins {
         writeFile: function(path, data) { return new Promise(function(res, rej) { try { __vaFSModule.writeFileSync(path, data); res(); } catch (e) { rej(e); } }); },
         appendFile: function(path, data) { return new Promise(function(res, rej) { try { __vaFSModule.appendFileSync(path, data); res(); } catch (e) { rej(e); } }); },
         mkdir: function(path, options) { return new Promise(function(res, rej) { try { __vaFSModule.mkdirSync(path, options); res(); } catch (e) { rej(e); } }); },
+        mkdtemp: function(prefix, options) { return new Promise(function(res, rej) { try { res(__vaFSModule.mkdtempSync(prefix, options)); } catch (e) { rej(e); } }); },
         rm: function(path, options) { return new Promise(function(res, rej) { try { __vaFSModule.rmSync(path, options); res(); } catch (e) { rej(e); } }); },
         rmdir: function(path, options) { return new Promise(function(res, rej) { try { __vaFSModule.rmdirSync(path, options); res(); } catch (e) { rej(e); } }); },
         unlink: function(path) { return new Promise(function(res, rej) { try { __vaFSModule.unlinkSync(path); res(); } catch (e) { rej(e); } }); },

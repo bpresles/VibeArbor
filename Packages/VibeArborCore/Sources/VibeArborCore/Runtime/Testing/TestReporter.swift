@@ -50,6 +50,7 @@ public struct TestFileReport: Sendable, Equatable {
     public let cases: [TestCaseReport]
     public let fileError: String?
     public let workerIndex: Int
+    public let expectCallCount: Int
 
     public init(
         filePath: String,
@@ -61,7 +62,8 @@ public struct TestFileReport: Sendable, Equatable {
         stderr: String,
         cases: [TestCaseReport],
         fileError: String? = nil,
-        workerIndex: Int = 0
+        workerIndex: Int = 0,
+        expectCallCount: Int = 0
     ) {
         self.filePath = filePath
         self.passCount = passCount
@@ -73,6 +75,7 @@ public struct TestFileReport: Sendable, Equatable {
         self.cases = cases
         self.fileError = fileError
         self.workerIndex = workerIndex
+        self.expectCallCount = expectCallCount
     }
 }
 
@@ -85,6 +88,7 @@ public struct TestRunReport: Sendable {
     public var totalPass: Int { files.reduce(0) { $0 + $1.passCount } }
     public var totalFail: Int { files.reduce(0) { $0 + $1.failCount } }
     public var totalSkip: Int { files.reduce(0) { $0 + $1.skipCount } }
+    public var totalExpectCalls: Int { files.reduce(0) { $0 + $1.expectCallCount } }
 
     public init(
         files: [TestFileReport],
@@ -120,6 +124,205 @@ public enum TestReporter {
         case .tap:
             return renderTAP(report: report)
         }
+    }
+
+    public static func renderStreamHeader(tool: String, cwd: String) -> String {
+        switch tool.lowercased() {
+        case "bun":
+            return "\u{1B}[1mbun test \u{1B}[0m\u{1B}[2mv1.5.0 (vibearbor)\u{1B}[0m\n"
+        case "vitest":
+            return " RUN  v5.1.0 \(cwd)\n\n"
+        default:
+            return ""
+        }
+    }
+
+    public static func renderStreamFile(
+        _ file: TestFileReport,
+        tool: String,
+        kind: TestReporterKind,
+        cwd: String
+    ) -> String {
+        let rel = relativePath(file.filePath, cwd: cwd)
+        var out = ""
+        if !file.stdout.isEmpty {
+            out += file.stdout
+        }
+        if !file.stderr.isEmpty {
+            out += file.stderr
+        }
+
+        if kind == .dot {
+            for c in file.cases {
+                switch c.status {
+                case .passed: out += "\u{1B}[32m.\u{1B}[0m"
+                case .failed: out += "\u{1B}[31mF\u{1B}[0m"
+                case .skipped: out += "\u{1B}[33m-\u{1B}[0m"
+                }
+            }
+            if file.fileError != nil {
+                out += "\u{1B}[31mE\u{1B}[0m"
+            }
+            return out
+        }
+
+        switch tool.lowercased() {
+        case "vitest":
+            let totalCases = file.cases.count
+            let durInt = Int(file.durationMs.rounded())
+            if file.failCount > 0 || file.fileError != nil {
+                out += " \u{1B}[31m❯\u{1B}[0m \(rel) (\(totalCases) test\(totalCases == 1 ? "" : "s") | \(file.failCount) failed) \(durInt)ms\n"
+                for c in file.cases where c.status == .failed {
+                    out += "   \u{1B}[31m×\u{1B}[0m \(c.name)\n"
+                    if let err = c.error, !err.isEmpty {
+                        out += "     \u{1B}[31m\(err)\u{1B}[0m\n"
+                    }
+                }
+                if let err = file.fileError {
+                    out += "   \u{1B}[31m\(err)\u{1B}[0m\n"
+                }
+            } else {
+                out += " \u{1B}[32m✓\u{1B}[0m \(rel) (\(totalCases) test\(totalCases == 1 ? "" : "s")) \(durInt)ms\n"
+                if kind == .verbose {
+                    for c in file.cases {
+                        let cDur = Int(c.durationMs.rounded())
+                        switch c.status {
+                        case .passed: out += "   \u{1B}[32m✓\u{1B}[0m \(c.name) \u{1B}[2m\(cDur)ms\u{1B}[0m\n"
+                        case .skipped: out += "   \u{1B}[33m-\u{1B}[0m \(c.name) \u{1B}[2m(skipped)\u{1B}[0m\n"
+                        case .failed: break
+                        }
+                    }
+                }
+            }
+        case "jest":
+            if file.failCount > 0 || file.fileError != nil {
+                out += "\u{1B}[41m\u{1B}[30m FAIL \u{1B}[0m \(rel)\n"
+                for c in file.cases where c.status == .failed {
+                    out += "  \u{1B}[31m● \(c.name)\u{1B}[0m\n"
+                    if let err = c.error, !err.isEmpty {
+                        out += "    \(err)\n"
+                    }
+                }
+                if let err = file.fileError {
+                    out += "  \u{1B}[31m\(err)\u{1B}[0m\n"
+                }
+            } else {
+                out += "\u{1B}[42m\u{1B}[30m PASS \u{1B}[0m \(rel)\n"
+                if kind == .verbose {
+                    for c in file.cases {
+                        let cDur = Int(c.durationMs.rounded())
+                        switch c.status {
+                        case .passed: out += "  \u{1B}[32m✓\u{1B}[0m \(c.name) \u{1B}[2m(\(cDur)ms)\u{1B}[0m\n"
+                        case .skipped: out += "  \u{1B}[33m○\u{1B}[0m skipped \(c.name)\n"
+                        case .failed: break
+                        }
+                    }
+                }
+            }
+        default: // bun
+            out += "\n\(rel):\n"
+            for c in file.cases {
+                let durStr = formatDurationMs(c.durationMs)
+                let formattedName: String
+                if let sep = c.name.range(of: " > ", options: .backwards) {
+                    let suitePart = String(c.name[..<sep.lowerBound])
+                    let casePart = String(c.name[sep.upperBound...])
+                    formattedName = "\(suitePart) \u{1B}[2m>\u{1B}[0m \u{1B}[1m\(casePart)\u{1B}[0m"
+                } else {
+                    formattedName = "\u{1B}[1m\(c.name)\u{1B}[0m"
+                }
+                switch c.status {
+                case .passed:
+                    out += "\u{1B}[32m✓\u{1B}[0m \(formattedName) \u{1B}[2m[\(durStr)]\u{1B}[0m\n"
+                case .skipped:
+                    out += "\u{1B}[33m-\u{1B}[0m \(formattedName) \u{1B}[2m(skipped)\u{1B}[0m\n"
+                case .failed:
+                    out += "\u{1B}[31m✗\u{1B}[0m \(formattedName) \u{1B}[2m[\(durStr)]\u{1B}[0m\n"
+                    if let err = c.error, !err.isEmpty {
+                        out += "  \u{1B}[31m\(err)\u{1B}[0m\n"
+                    }
+                }
+            }
+            if let err = file.fileError {
+                out += "\u{1B}[31m✗\u{1B}[0m \(rel): \(err)\n"
+            }
+        }
+        return out
+    }
+
+    public static func renderStreamSummary(
+        report: TestRunReport,
+        tool: String,
+        kind: TestReporterKind
+    ) -> String {
+        var out = ""
+        if kind == .dot {
+            out += "\n"
+        }
+        let elapsed = formatDurationMs(report.totalDurationMs)
+        let totalTests = report.totalPass + report.totalFail + report.totalSkip
+        let passedSuites = report.files.filter { $0.failCount == 0 && $0.fileError == nil }.count
+        let failedSuites = report.files.count - passedSuites
+
+        switch tool.lowercased() {
+        case "vitest":
+            out += "\n Test Files  "
+            if failedSuites > 0 {
+                out += "\u{1B}[31m\(failedSuites) failed\u{1B}[0m | "
+            }
+            out += "\u{1B}[32m\(passedSuites) passed\u{1B}[0m (\(report.files.count))\n"
+            out += "      Tests  "
+            if report.totalFail > 0 {
+                out += "\u{1B}[31m\(report.totalFail) failed\u{1B}[0m | "
+            }
+            if report.totalSkip > 0 {
+                out += "\u{1B}[33m\(report.totalSkip) skipped\u{1B}[0m | "
+            }
+            out += "\u{1B}[32m\(report.totalPass) passed\u{1B}[0m (\(totalTests))\n"
+            out += "   Duration  \(elapsed)\n"
+        case "jest":
+            out += "\nTest Suites: "
+            if failedSuites > 0 {
+                out += "\u{1B}[31m\(failedSuites) failed\u{1B}[0m, "
+            }
+            out += "\u{1B}[32m\(passedSuites) passed\u{1B}[0m, \(report.files.count) total\n"
+            out += "Tests:       "
+            if report.totalFail > 0 {
+                out += "\u{1B}[31m\(report.totalFail) failed\u{1B}[0m, "
+            }
+            if report.totalSkip > 0 {
+                out += "\u{1B}[33m\(report.totalSkip) skipped\u{1B}[0m, "
+            }
+            out += "\u{1B}[32m\(report.totalPass) passed\u{1B}[0m, \(totalTests) total\n"
+            out += "Time:        \(elapsed)\n"
+        default: // bun
+            out += "\n\u{1B}[32m \(report.totalPass) pass\u{1B}[0m\n"
+            if report.totalFail > 0 {
+                out += "\u{1B}[31m \(report.totalFail) fail\u{1B}[0m\n"
+            } else {
+                out += "\u{1B}[2m \(report.totalFail) fail\u{1B}[0m\n"
+            }
+            if report.totalSkip > 0 {
+                out += "\u{1B}[33m \(report.totalSkip) skip\u{1B}[0m\n"
+            }
+            out += " \(report.totalExpectCalls) expect() calls\n"
+            out += "Ran \(totalTests) test\(totalTests == 1 ? "" : "s") across \(report.files.count) file(s). \u{1B}[2m[\u{1B}[1m\(elapsed)\u{1B}[0m\u{1B}[2m]\u{1B}[0m\n"
+        }
+        if let snapLine = formatSnapshotLine(report.snapshotSummary) {
+            out += snapLine
+        }
+        if report.cancelled {
+            out += "Test run cancelled.\n"
+        }
+        return out
+    }
+
+    private static func formatDurationMs(_ ms: Double) -> String {
+        let clamped = max(0, ms)
+        if clamped < 1000.0 {
+            return String(format: "%.2fms", clamped)
+        }
+        return String(format: "%.2fs", clamped / 1000.0)
     }
 
     private static func renderDefault(report: TestRunReport) -> (stdout: String, stderr: String) {

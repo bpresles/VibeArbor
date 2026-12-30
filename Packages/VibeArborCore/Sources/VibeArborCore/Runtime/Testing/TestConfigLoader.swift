@@ -12,6 +12,10 @@ public struct TestProjectConfig: Sendable, Equatable {
     public var alias: [String: String]
     public var environment: String?
     public var testTimeoutMs: Int?
+    public var rootDir: String?
+    public var testRegex: [String]
+    public var env: [String: String]
+    public var domURL: String?
 
     public init(
         configPath: String? = nil,
@@ -21,7 +25,11 @@ public struct TestProjectConfig: Sendable, Equatable {
         exclude: [String] = [],
         alias: [String: String] = [:],
         environment: String? = nil,
-        testTimeoutMs: Int? = nil
+        testTimeoutMs: Int? = nil,
+        rootDir: String? = nil,
+        testRegex: [String] = [],
+        env: [String: String] = [:],
+        domURL: String? = nil
     ) {
         self.configPath = configPath
         self.globals = globals
@@ -31,6 +39,10 @@ public struct TestProjectConfig: Sendable, Equatable {
         self.alias = alias
         self.environment = environment
         self.testTimeoutMs = testTimeoutMs
+        self.rootDir = rootDir
+        self.testRegex = testRegex
+        self.env = env
+        self.domURL = domURL
     }
 }
 
@@ -257,6 +269,10 @@ public enum TestConfigLoader {
                             var pluginFn = function() { return { name: pluginName }; };
                             pluginFn.__esModule = true;
                             pluginFn.default = pluginFn;
+                            pluginFn.VitePWA = pluginFn;
+                            pluginFn.svgr = pluginFn;
+                            pluginFn.tsconfigPaths = pluginFn;
+                            pluginFn.dts = pluginFn;
                             return pluginFn;
                         };
                     };
@@ -266,7 +282,16 @@ public enum TestConfigLoader {
                         session.moduleLoader?.registerModuleMock(specifier: "vite", fromFile: safePath, factory: helper)
                     }
                     if let mockFactoryBuilder = ctx.objectForKeyedSubscript("__vaMakeNoopVitePluginMock") {
-                        for pluginSpecifier in ["@vitejs/plugin-react", "@vitejs/plugin-react-swc", "@tailwindcss/vite"] {
+                        for pluginSpecifier in [
+                            "@vitejs/plugin-react",
+                            "@vitejs/plugin-react-swc",
+                            "@tailwindcss/vite",
+                            "vite-plugin-svgr",
+                            "@vitejs/plugin-vue",
+                            "vite-tsconfig-paths",
+                            "vite-plugin-pwa",
+                            "vite-plugin-dts",
+                        ] {
                             if let factory = mockFactoryBuilder.call(withArguments: [pluginSpecifier]) {
                                 session.moduleLoader?.registerModuleMock(
                                     specifier: pluginSpecifier,
@@ -356,6 +381,20 @@ public enum TestConfigLoader {
     ) -> Result<TestProjectConfig, Error> {
         var config = TestProjectConfig(configPath: configPath)
 
+        // rootDir (Jest `rootDir` or Vitest `test.root`)
+        if let rawRootDir = (dict["rootDir"] as? String) ?? (dict["root"] as? String), !rawRootDir.isEmpty {
+            switch sandbox.resolvePath(rawRootDir, relativeTo: configDir) {
+            case let .success(safeRoot):
+                config.rootDir = safeRoot
+            case let .failure(err):
+                return .failure(err)
+            }
+        }
+        let effectiveRootDir = config.rootDir ?? configDir
+        let expandRootDir: (String) -> String = { raw in
+            raw.replacingOccurrences(of: "<rootDir>", with: effectiveRootDir)
+        }
+
         // globals (Vitest `test.globals` or Jest `globals`)
         if let g = dict["globals"] as? Bool {
             config.globals = g
@@ -368,6 +407,42 @@ public enum TestConfigLoader {
         let rawEnv = (dict["environment"] as? String) ?? (dict["testEnvironment"] as? String)
         if let rawEnv, !rawEnv.isEmpty {
             config.environment = normalizeEnvironmentName(rawEnv)
+        }
+
+        // domURL (`test.environmentOptions.{jsdom,happyDOM}.url` or Jest `testEnvironmentOptions.url`)
+        if let envOpts = dict["environmentOptions"] as? [String: Any] {
+            if let jsdomOpts = envOpts["jsdom"] as? [String: Any],
+               let url = jsdomOpts["url"] as? String, !url.isEmpty
+            {
+                config.domURL = url
+            } else if let happyOpts = (envOpts["happyDOM"] as? [String: Any]) ?? (envOpts["happyDom"] as? [String: Any]),
+                      let url = happyOpts["url"] as? String, !url.isEmpty
+            {
+                config.domURL = url
+            } else if let directUrl = envOpts["url"] as? String, !directUrl.isEmpty {
+                config.domURL = directUrl
+            }
+        } else if let jestEnvOpts = dict["testEnvironmentOptions"] as? [String: Any],
+                  let url = jestEnvOpts["url"] as? String, !url.isEmpty
+        {
+            config.domURL = url
+        }
+
+        // test.env
+        if let rawEnvMap = dict["env"] as? [String: Any] {
+            var parsedEnv: [String: String] = [:]
+            for (k, v) in rawEnvMap {
+                if let str = v as? String {
+                    parsedEnv[k] = str
+                } else if let num = v as? NSNumber {
+                    if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                        parsedEnv[k] = num.boolValue ? "true" : "false"
+                    } else {
+                        parsedEnv[k] = num.stringValue
+                    }
+                }
+            }
+            config.env = parsedEnv
         }
 
         // timeout (`test.testTimeout` or Jest `testTimeout`)
@@ -387,7 +462,8 @@ public enum TestConfigLoader {
         }
         var resolvedSetups: [String] = []
         for rawSetup in rawSetupFiles where !rawSetup.isEmpty {
-            switch sandbox.resolvePath(rawSetup, relativeTo: configDir) {
+            let expandedSetup = expandRootDir(rawSetup)
+            switch sandbox.resolvePath(expandedSetup, relativeTo: effectiveRootDir) {
             case let .success(safe):
                 resolvedSetups.append(safe)
             case let .failure(err):
@@ -396,16 +472,21 @@ public enum TestConfigLoader {
         }
         config.setupFiles = resolvedSetups
 
-        // include / exclude
+        // include / exclude / testRegex
         if let inc = dict["include"] as? [String] {
-            config.include = inc
+            config.include = inc.map(expandRootDir)
         } else if let testMatch = dict["testMatch"] as? [String] {
-            config.include = testMatch
+            config.include = testMatch.map(expandRootDir)
         }
         if let exc = dict["exclude"] as? [String] {
-            config.exclude = exc
+            config.exclude = exc.map(expandRootDir)
         } else if let ignore = dict["testPathIgnorePatterns"] as? [String] {
-            config.exclude = ignore
+            config.exclude = ignore.map(expandRootDir)
+        }
+        if let regexArr = dict["testRegex"] as? [String] {
+            config.testRegex = regexArr.filter { !$0.isEmpty }
+        } else if let singleRegex = dict["testRegex"] as? String, !singleRegex.isEmpty {
+            config.testRegex = [singleRegex]
         }
 
         // alias (`resolve.alias`, `test.alias`, or Jest `moduleNameMapper`)
@@ -438,8 +519,7 @@ public enum TestConfigLoader {
                     .replacingOccurrences(of: "^", with: "")
                     .replacingOccurrences(of: "(.*)$", with: "*")
                     .replacingOccurrences(of: "$", with: "")
-                let cleanTarget = target
-                    .replacingOccurrences(of: "<rootDir>", with: configDir)
+                let cleanTarget = expandRootDir(target)
                     .replacingOccurrences(of: "$1", with: "*")
                 switch resolveAliasTarget(cleanTarget, configDir: configDir, sandbox: sandbox) {
                 case let .success(safe):
@@ -510,10 +590,15 @@ public enum TestConfigLoader {
 
     // MARK: - Glob Matching
 
-    public static func matchesGlobs(relativePath: String, include: [String], exclude: [String]) -> Bool {
-        let normalized = relativePath.replacingOccurrences(of: "\\", with: "/")
+    public static func matchesGlobs(
+        relativePath: String,
+        include: [String],
+        exclude: [String],
+        additionalPaths: [String] = []
+    ) -> Bool {
+        let candidates = ([relativePath] + additionalPaths).map { $0.replacingOccurrences(of: "\\", with: "/") }
         for exc in exclude where !exc.isEmpty {
-            if globMatch(pattern: exc, path: normalized) {
+            if candidates.contains(where: { globMatch(pattern: exc, path: $0) }) {
                 return false
             }
         }
@@ -521,7 +606,7 @@ public enum TestConfigLoader {
             return true
         }
         return include.contains { inc in
-            !inc.isEmpty && globMatch(pattern: inc, path: normalized)
+            !inc.isEmpty && candidates.contains(where: { globMatch(pattern: inc, path: $0) })
         }
     }
 

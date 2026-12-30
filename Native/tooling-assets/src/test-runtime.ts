@@ -86,7 +86,7 @@ function createFakeTimers(targetGlobal: AnyRecord = globalThis) {
   };
 }
 
-function installDOMEnvironment(kind: string = "linkedom") {
+function installDOMEnvironment(kind: string = "linkedom", options?: { url?: string }) {
   const normalizedKind = String(kind || "linkedom").toLowerCase();
   const g = globalThis as AnyRecord;
 
@@ -139,6 +139,16 @@ function installDOMEnvironment(kind: string = "linkedom") {
       constructor(type: string, init: AnyRecord = {}) {
         super(type, init);
         this.detail = init.detail !== undefined ? init.detail : null;
+      }
+    };
+
+  const BasePopStateEvent =
+    dom.PopStateEvent ||
+    class ShimPopStateEvent extends BaseEvent {
+      state: unknown;
+      constructor(type: string, init: AnyRecord = {}) {
+        super(type, init);
+        this.state = init.state !== undefined ? init.state : null;
       }
     };
 
@@ -373,14 +383,365 @@ function installDOMEnvironment(kind: string = "linkedom") {
     platform: "MacIntel",
   };
 
+  class StorageImpl {
+    private store = new Map<string, string>();
+    get length(): number {
+      return this.store.size;
+    }
+    key(index: number): string | null {
+      const idx = Number(index);
+      if (!Number.isFinite(idx) || idx < 0) return null;
+      const keys = Array.from(this.store.keys());
+      return idx < keys.length ? keys[idx] : null;
+    }
+    getItem(key: string): string | null {
+      const k = String(key);
+      return this.store.has(k) ? (this.store.get(k) ?? null) : null;
+    }
+    setItem(key: string, value: string): void {
+      this.store.set(String(key), String(value));
+    }
+    removeItem(key: string): void {
+      this.store.delete(String(key));
+    }
+    clear(): void {
+      this.store.clear();
+    }
+  }
+
+  const localStorageImpl = new StorageImpl();
+  const sessionStorageImpl = new StorageImpl();
+
+  const initialURLRaw =
+    options && typeof options.url === "string" && options.url.trim().length > 0
+      ? options.url.trim()
+      : "http://localhost/";
+  let currentURL: URL;
+  try {
+    currentURL = new URL(initialURLRaw);
+  } catch {
+    currentURL = new URL("http://localhost/");
+  }
+
+  const locationImpl: AnyRecord = {
+    get href() {
+      return currentURL.href;
+    },
+    set href(v: string) {
+      currentURL = new URL(String(v), currentURL.href);
+    },
+    get origin() {
+      return currentURL.origin;
+    },
+    get protocol() {
+      return currentURL.protocol;
+    },
+    set protocol(v: string) {
+      currentURL.protocol = String(v);
+    },
+    get host() {
+      return currentURL.host;
+    },
+    set host(v: string) {
+      currentURL.host = String(v);
+    },
+    get hostname() {
+      return currentURL.hostname;
+    },
+    set hostname(v: string) {
+      currentURL.hostname = String(v);
+    },
+    get port() {
+      return currentURL.port;
+    },
+    set port(v: string) {
+      currentURL.port = String(v);
+    },
+    get pathname() {
+      return currentURL.pathname;
+    },
+    set pathname(v: string) {
+      currentURL.pathname = String(v);
+    },
+    get search() {
+      return currentURL.search;
+    },
+    set search(v: string) {
+      currentURL.search = String(v);
+    },
+    get hash() {
+      return currentURL.hash;
+    },
+    set hash(v: string) {
+      currentURL.hash = String(v);
+    },
+    assign(url: string) {
+      currentURL = new URL(String(url), currentURL.href);
+    },
+    replace(url: string) {
+      currentURL = new URL(String(url), currentURL.href);
+    },
+    reload() {},
+    toString() {
+      return currentURL.href;
+    },
+  };
+
+  const historyImpl: AnyRecord = {
+    length: 1,
+    state: null as unknown,
+    scrollRestoration: "auto",
+    back() {},
+    forward() {},
+    go() {},
+    pushState(state: unknown, _unused: string, url?: string | URL | null) {
+      this.state = state ?? null;
+      if (url !== undefined && url !== null) {
+        currentURL = new URL(String(url), currentURL.href);
+      }
+    },
+    replaceState(state: unknown, _unused: string, url?: string | URL | null) {
+      this.state = state ?? null;
+      if (url !== undefined && url !== null) {
+        currentURL = new URL(String(url), currentURL.href);
+      }
+    },
+  };
+
+  // Ensure reliable window EventTarget behavior for custom Event / CustomEvent / PopStateEvent
+  type ListenerEntry = {
+    listener: AnyRecord | ((ev: any) => void);
+    capture: boolean;
+    once: boolean;
+  };
+  const winListeners = new Map<string, ListenerEntry[]>();
+  const normalizeListenerOpts = (opts: unknown): { capture: boolean; once: boolean } => {
+    if (typeof opts === "boolean") return { capture: opts, once: false };
+    if (opts && typeof opts === "object") {
+      const rec = opts as AnyRecord;
+      return { capture: Boolean(rec.capture), once: Boolean(rec.once) };
+    }
+    return { capture: false, once: false };
+  };
+  const winAddEventListener = (type: string, listener: any, options?: unknown) => {
+    if (!listener || (typeof listener !== "function" && typeof listener.handleEvent !== "function")) return;
+    const t = String(type);
+    const { capture, once } = normalizeListenerOpts(options);
+    const list = winListeners.get(t) ?? [];
+    const exists = list.some((item) => item.listener === listener && item.capture === capture);
+    if (!exists) {
+      list.push({ listener, capture, once });
+      winListeners.set(t, list);
+    }
+  };
+  const winRemoveEventListener = (type: string, listener: any, options?: unknown) => {
+    const t = String(type);
+    const { capture } = normalizeListenerOpts(options);
+    const list = winListeners.get(t);
+    if (!list) return;
+    const next = list.filter((item) => !(item.listener === listener && item.capture === capture));
+    if (next.length > 0) winListeners.set(t, next);
+    else winListeners.delete(t);
+  };
+  const winDispatchEvent = (event: any): boolean => {
+    if (!event || typeof event.type !== "string") return true;
+    try {
+      if (event.target == null) event.target = win;
+      event.currentTarget = win;
+    } catch {}
+    let stoppedImmediate = false;
+    const origStopImm = typeof event.stopImmediatePropagation === "function"
+      ? event.stopImmediatePropagation.bind(event)
+      : null;
+    try {
+      event.stopImmediatePropagation = () => {
+        stoppedImmediate = true;
+        if (origStopImm) origStopImm();
+      };
+    } catch {}
+
+    const snapshot = [...(winListeners.get(event.type) ?? [])];
+    for (const entry of snapshot) {
+      if (stoppedImmediate) break;
+      if (entry.once) {
+        winRemoveEventListener(event.type, entry.listener, entry.capture);
+      }
+      if (typeof entry.listener === "function") {
+        entry.listener.call(win, event);
+      } else if (typeof entry.listener.handleEvent === "function") {
+        entry.listener.handleEvent(event);
+      }
+    }
+    return !event.defaultPrevented;
+  };
+
+  // Ensure input/textarea/select prototypes have configurable `value` getter/setter descriptors
+  // (needed by @testing-library/dom `fireEvent.change` and controlled React components).
+  const fallbackValueMap = new WeakMap<object, string>();
+  const ensureValueDescriptor = (ctor: AnyRecord | undefined, isSelect: boolean) => {
+    const proto = ctor?.prototype;
+    if (!proto) return;
+    const desc = Object.getOwnPropertyDescriptor(proto, "value");
+    if (desc && typeof desc.get === "function" && typeof desc.set === "function" && desc.configurable) {
+      return;
+    }
+    if (desc && !desc.configurable) return;
+    const origGet = desc?.get;
+    const origSet = desc?.set;
+    Object.defineProperty(proto, "value", {
+      configurable: true,
+      enumerable: desc?.enumerable ?? false,
+      get(this: AnyRecord) {
+        if (isSelect) {
+          const opts: AnyRecord[] = Array.from(this.options ?? this.querySelectorAll?.("option") ?? []);
+          const selectedOpt = opts.find((o) => Boolean(o.selected) || o.hasAttribute?.("selected"));
+          if (selectedOpt) {
+            return selectedOpt.value !== undefined ? String(selectedOpt.value) : String(selectedOpt.textContent ?? "");
+          }
+          if (fallbackValueMap.has(this)) {
+            return fallbackValueMap.get(this) ?? "";
+          }
+          if (opts.length > 0 && !this.hasAttribute?.("multiple")) {
+            const first = opts[0];
+            return first.value !== undefined ? String(first.value) : String(first.textContent ?? "");
+          }
+          const orig = origGet ? origGet.call(this) : undefined;
+          return orig !== undefined && orig !== null ? String(orig) : "";
+        }
+        if (origGet) {
+          const v = origGet.call(this);
+          if (v !== undefined && v !== null) return String(v);
+        }
+        return fallbackValueMap.get(this) ?? (this.getAttribute?.("value") ?? "");
+      },
+      set(this: AnyRecord, nextVal: unknown) {
+        const str = nextVal === undefined || nextVal === null ? "" : String(nextVal);
+        fallbackValueMap.set(this, str);
+        if (isSelect) {
+          const opts: AnyRecord[] = Array.from(this.options ?? this.querySelectorAll?.("option") ?? []);
+          for (const opt of opts) {
+            const optVal = opt.value !== undefined ? String(opt.value) : String(opt.textContent ?? "");
+            const match = optVal === str;
+            try { opt.selected = match; } catch {}
+            if (match) opt.setAttribute?.("selected", "");
+            else opt.removeAttribute?.("selected");
+          }
+        }
+        if (origSet) {
+          origSet.call(this, str);
+        } else if (!isSelect && typeof this.setAttribute === "function") {
+          this.setAttribute("value", str);
+        }
+      },
+    });
+  };
+  ensureValueDescriptor(dom.HTMLInputElement, false);
+  ensureValueDescriptor(dom.HTMLTextAreaElement, false);
+  ensureValueDescriptor(dom.HTMLSelectElement, true);
+
+  // Ensure `<details>` elements expose boolean `.open` synced with `open` attribute and toggle on `<summary>` click.
+  const installDetailsOpenDescriptor = (proto: AnyRecord | undefined, gateByTagName: boolean) => {
+    if (!proto) return;
+    const desc = Object.getOwnPropertyDescriptor(proto, "open");
+    if (desc && !desc.configurable) return;
+    if (desc && typeof desc.get === "function" && typeof desc.set === "function") return;
+    Object.defineProperty(proto, "open", {
+      configurable: true,
+      enumerable: false,
+      get(this: AnyRecord) {
+        if (gateByTagName && String(this.tagName || "").toUpperCase() !== "DETAILS") {
+          return undefined;
+        }
+        return Boolean(this.hasAttribute?.("open"));
+      },
+      set(this: AnyRecord, val: unknown) {
+        if (gateByTagName && String(this.tagName || "").toUpperCase() !== "DETAILS") {
+          return;
+        }
+        if (val) this.setAttribute?.("open", "");
+        else this.removeAttribute?.("open");
+      },
+    });
+  };
+  installDetailsOpenDescriptor(dom.HTMLDetailsElement?.prototype, false);
+  installDetailsOpenDescriptor(dom.HTMLElement?.prototype, true);
+
+  if (doc && typeof doc.addEventListener === "function") {
+    doc.addEventListener("click", (ev: AnyRecord) => {
+      if (ev?.defaultPrevented) return;
+      const target = ev?.target as AnyRecord | null;
+      const summary = target?.closest ? target.closest("summary") : (String(target?.tagName || "").toUpperCase() === "SUMMARY" ? target : null);
+      if (summary && summary.parentElement && String(summary.parentElement.tagName || "").toUpperCase() === "DETAILS") {
+        const details = summary.parentElement;
+        details.open = !details.open;
+      }
+    });
+  }
+
   // Ensure window / document cross-links
   try {
     if (doc && !doc.defaultView) doc.defaultView = win;
+    if (doc) {
+      try {
+        const urlDesc = Object.getOwnPropertyDescriptor(doc, "URL");
+        if (!urlDesc || urlDesc.configurable) {
+          Object.defineProperty(doc, "URL", {
+            get() {
+              return currentURL.href;
+            },
+            configurable: true,
+          });
+        }
+      } catch {}
+      try {
+        const locDesc = Object.getOwnPropertyDescriptor(doc, "location");
+        if (!locDesc || locDesc.configurable) {
+          Object.defineProperty(doc, "location", {
+            get() {
+              return locationImpl;
+            },
+            set(v: string) {
+              locationImpl.href = v;
+            },
+            configurable: true,
+          });
+        }
+      } catch {}
+    }
     if (win) {
       if (!win.window) win.window = win;
       if (!win.self) win.self = win;
       if (!win.document) win.document = doc;
       if (!win.navigator) win.navigator = navigatorObj;
+      try { win.addEventListener = winAddEventListener; } catch {}
+      try { win.removeEventListener = winRemoveEventListener; } catch {}
+      try { win.dispatchEvent = winDispatchEvent; } catch {}
+      try { win.Storage = StorageImpl; } catch {}
+      try { win.localStorage = localStorageImpl; } catch {}
+      try { win.sessionStorage = sessionStorageImpl; } catch {}
+      try {
+        const winLocDesc = Object.getOwnPropertyDescriptor(win, "location");
+        if (!winLocDesc || winLocDesc.configurable) {
+          Object.defineProperty(win, "location", {
+            get() {
+              return locationImpl;
+            },
+            set(v: string) {
+              locationImpl.href = v;
+            },
+            configurable: true,
+          });
+        } else if (winLocDesc.writable) {
+          win.location = locationImpl;
+        }
+      } catch {}
+      try {
+        const winHistDesc = Object.getOwnPropertyDescriptor(win, "history");
+        if (!win.history || !winHistDesc || winHistDesc.configurable || winHistDesc.writable) {
+          win.history = historyImpl;
+        }
+      } catch {}
+      if (!win.PopStateEvent) win.PopStateEvent = BasePopStateEvent;
       if (!win.MouseEvent) win.MouseEvent = ShimMouseEvent;
       if (!win.KeyboardEvent) win.KeyboardEvent = ShimKeyboardEvent;
       if (!win.FocusEvent) win.FocusEvent = ShimFocusEvent;
@@ -403,6 +764,13 @@ function installDOMEnvironment(kind: string = "linkedom") {
     self: win,
     document: doc,
     navigator: navigatorObj,
+    Storage: StorageImpl,
+    localStorage: localStorageImpl,
+    sessionStorage: sessionStorageImpl,
+    history: historyImpl,
+    addEventListener: winAddEventListener,
+    removeEventListener: winRemoveEventListener,
+    dispatchEvent: winDispatchEvent,
     HTMLElement: dom.HTMLElement,
     Element: dom.Element,
     Node: dom.Node,
@@ -411,6 +779,7 @@ function installDOMEnvironment(kind: string = "linkedom") {
     Document: dom.Document,
     Event: BaseEvent,
     CustomEvent: BaseCustomEvent,
+    PopStateEvent: BasePopStateEvent,
     UIEvent: dom.UIEvent || ShimUIEvent,
     MouseEvent: dom.MouseEvent || ShimMouseEvent,
     KeyboardEvent: dom.KeyboardEvent || ShimKeyboardEvent,
@@ -458,6 +827,24 @@ function installDOMEnvironment(kind: string = "linkedom") {
     }
   }
 
+  const prevGlobalLocationDesc = Object.getOwnPropertyDescriptor(g, "location");
+  if (!prevGlobalLocationDesc || prevGlobalLocationDesc.configurable) {
+    previousEntries.set("location", { mode: "descriptor", descriptor: prevGlobalLocationDesc });
+    Object.defineProperty(g, "location", {
+      get() {
+        return locationImpl;
+      },
+      set(v: string) {
+        locationImpl.href = v;
+      },
+      enumerable: false,
+      configurable: true,
+    });
+  } else if (prevGlobalLocationDesc.writable || typeof prevGlobalLocationDesc.set === "function") {
+    previousEntries.set("location", { mode: "value", value: g.location });
+    g.location = locationImpl;
+  }
+
   let tornDown = false;
   const handle = {
     requestedKind: normalizedKind,
@@ -467,6 +854,7 @@ function installDOMEnvironment(kind: string = "linkedom") {
     teardown() {
       if (tornDown) return;
       tornDown = true;
+      winListeners.clear();
       for (const [key, saved] of previousEntries.entries()) {
         if (saved.mode === "descriptor") {
           if (saved.descriptor) {

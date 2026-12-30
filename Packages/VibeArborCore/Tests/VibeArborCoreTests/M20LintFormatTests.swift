@@ -111,7 +111,7 @@ private struct MockBiomeEngine: BiomeEngineProviding {
     }
 }
 
-@Suite("M20 Lint & Format (Biome, ESLint, Prettier, Editor & Settings)", .serialized)
+@Suite("M20 Lint & Format (Biome, ESLint, Prettier, Editor & Settings)", .serialized, .jsRuntimeGate)
 struct M20LintFormatTests {
     private func makeTempDirectory(prefix: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
@@ -753,4 +753,188 @@ struct M20LintFormatTests {
         #expect(ignoredRes.exitCode == 0, "stdout: \(ignoredRes.stdout)\nstderr: \(ignoredRes.stderr)")
         #expect(!ignoredRes.stdout.contains("no-var"))
     }
+
+    @Test("ESLint flat-config global ignores skips dist/ cleanly, and eslint/prettier/biome stream live without duplication")
+    func eslintGlobalIgnoresAndLiveStreaming() async throws {
+        let root = try makeTempDirectory(prefix: "m20-ignores-stream")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let srcDir = root.appendingPathComponent("src", isDirectory: true)
+        let distDir = root.appendingPathComponent("dist", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: distDir, withIntermediateDirectories: true)
+
+        try #"""
+        module.exports = [
+          { ignores: ["dist"] },
+          {
+            files: ["src/**/*.js"],
+            languageOptions: { ecmaVersion: 2024, sourceType: "module" },
+            rules: { "no-var": "error" }
+          }
+        ];
+        """#.write(to: root.appendingPathComponent("eslint.config.js"), atomically: true, encoding: .utf8)
+        try "export const ok = 1;\n".write(to: srcDir.appendingPathComponent("index.js"), atomically: true, encoding: .utf8)
+        try "var badInDist = 1;\n".write(to: distDir.appendingPathComponent("bundle.js"), atomically: true, encoding: .utf8)
+
+        let sandbox = SandboxPolicy(sandboxRoot: root.path)
+        let runner = ESLintRunner()
+        let cleanRes = ESLintRunner.run(args: ["."], cwd: root.path, sandbox: sandbox, runner: runner)
+        #expect(cleanRes.exitCode == 0, "stdout: \(cleanRes.stdout)\nstderr: \(cleanRes.stderr)")
+        #expect(cleanRes.stdout.isEmpty)
+        #expect(cleanRes.stderr.isEmpty)
+
+        // Streaming via VibeArborJSRuntime: eslint, prettier, biome
+        let mockBiome = MockBiomeEngine()
+        let runtime = VibeArborJSRuntime(biomeEngine: mockBiome)
+        let env = ["VIBEARBOR_SANDBOX_ROOT": root.path]
+
+        // 1. eslint stream with an error
+        try "var badInSrc = 1;\nexport default badInSrc;\n".write(to: srcDir.appendingPathComponent("bad.js"), atomically: true, encoding: .utf8)
+        let eslintChunks = M20LockedChunks()
+        let eslintStreamRes = await runtime.executeAsync(
+            argv: ["eslint", "."],
+            cwd: root.path,
+            env: env,
+            onStreamOutput: { eslintChunks.append($0) }
+        )
+        let eslintStreamed = eslintChunks.joined()
+        #expect(eslintStreamRes.exitCode == 1)
+        #expect(eslintStreamRes.stdout.isEmpty)
+        #expect(eslintStreamed.contains("ESLint:"))
+        #expect(eslintStreamed.contains("no-var"))
+
+        // 2. prettier --check stream
+        let prettierChunks = M20LockedChunks()
+        let prettierRes = await runtime.executeAsync(
+            argv: ["prettier", "--check", "src/index.js"],
+            cwd: root.path,
+            env: env,
+            onStreamOutput: { prettierChunks.append($0) }
+        )
+        let prettierStreamed = prettierChunks.joined()
+        #expect(prettierRes.exitCode == 0)
+        #expect(prettierRes.stdout.isEmpty)
+        #expect(prettierStreamed.contains("Checking formatting..."))
+        #expect(prettierStreamed.contains("All matched files use Prettier code style."))
+
+        // 3. biome check stream
+        let biomeChunks = M20LockedChunks()
+        let biomeRes = await runtime.executeAsync(
+            argv: ["biome", "check", "src/index.js"],
+            cwd: root.path,
+            env: env,
+            onStreamOutput: { biomeChunks.append($0) }
+        )
+        let biomeStreamed = biomeChunks.joined()
+        #expect(biomeRes.exitCode == 0)
+        #expect(biomeRes.stdout.isEmpty)
+        #expect(biomeStreamed.contains("Checked"))
+        #expect(biomeStreamed.contains("warning"))
+    }
+
+    @Test("Step 4: ESLint synckit prettier bridge honors .prettierrc, .prettierignore, and SyntaxError propagation")
+    func testStep4ESLintSynckitPrettierBridge() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VibeArborStep4Lint-\(UUID().uuidString)")
+        let srcDir = root.appendingPathComponent("src")
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try #"""
+        {
+          "semi": false,
+          "singleQuote": true
+        }
+        """#.write(to: root.appendingPathComponent(".prettierrc"), atomically: true, encoding: .utf8)
+
+        try "src/ignored.js\n".write(to: root.appendingPathComponent(".prettierignore"), atomically: true, encoding: .utf8)
+
+        try #"""
+        const { createSyncFn } = require("synckit");
+        const prettierFormat = createSyncFn("/workspace/node_modules/eslint-plugin-prettier/worker.mjs");
+
+        let unsupportedErr = "";
+        try {
+          createSyncFn("/workspace/node_modules/other-plugin/worker.mjs");
+        } catch (e) {
+          unsupportedErr = e && e.message ? e.message : String(e);
+        }
+
+        const customPrettierPlugin = {
+          rules: {
+            prettier: {
+              meta: { type: "layout", schema: [] },
+              create(context) {
+                return {
+                  Program(node) {
+                    const src = context.sourceCode.getText();
+                    const filename = context.filename;
+                    const formatted = prettierFormat(src, {
+                      filepath: filename,
+                      onDiskFilepath: filename,
+                      usePrettierrc: true,
+                      parserMeta: { name: "mock" }
+                    });
+                    if (formatted !== undefined && formatted !== src) {
+                      context.report({
+                        node,
+                        message: "Prettier formatting mismatch (unsupported=" + (unsupportedErr.indexOf("SharedArrayBuffer") !== -1) + ")"
+                      });
+                    }
+                  }
+                };
+              }
+            }
+          }
+        };
+
+        module.exports = [
+          {
+            files: ["src/**/*.js"],
+            plugins: { prettier: customPrettierPlugin },
+            languageOptions: { ecmaVersion: 2024, sourceType: "module" },
+            rules: { "prettier/prettier": "error" }
+          }
+        ];
+        """#.write(to: root.appendingPathComponent("eslint.config.js"), atomically: true, encoding: .utf8)
+
+        // Formatted per .prettierrc (no semi, singleQuote) -> clean
+        try "export const ok = 'hello'\n".write(to: srcDir.appendingPathComponent("clean.js"), atomically: true, encoding: .utf8)
+        // Ignored by .prettierignore despite double quotes & semicolon -> clean
+        try "export const ignoredFile = \"double\";\n".write(to: srcDir.appendingPathComponent("ignored.js"), atomically: true, encoding: .utf8)
+        // Unformatted per .prettierrc -> flagged
+        try "export const dirty = \"needs-single\";\n".write(to: srcDir.appendingPathComponent("dirty.js"), atomically: true, encoding: .utf8)
+
+        let sandbox = SandboxPolicy(sandboxRoot: root.path)
+        let runner = ESLintRunner()
+
+        let cleanRes = ESLintRunner.run(args: ["src/clean.js", "src/ignored.js"], cwd: root.path, sandbox: sandbox, runner: runner)
+        #expect(cleanRes.exitCode == 0, "stdout: \(cleanRes.stdout)\nstderr: \(cleanRes.stderr)")
+
+        let dirtyRes = ESLintRunner.run(args: ["src/dirty.js"], cwd: root.path, sandbox: sandbox, runner: runner)
+        #expect(dirtyRes.exitCode == 1, "stdout: \(dirtyRes.stdout)\nstderr: \(dirtyRes.stderr)")
+        #expect(dirtyRes.stdout.contains("Prettier formatting mismatch (unsupported=true)"), "stdout: \(dirtyRes.stdout)")
+
+        // Direct SyntaxError propagation check on PrettierRunner.formatForESLint
+        let syntaxOutcome = PrettierRunner.shared.formatForESLint(
+            source: "const broken = (;",
+            filepath: srcDir.appendingPathComponent("broken.js").path,
+            onDiskFilepath: srcDir.appendingPathComponent("broken.js").path,
+            usePrettierrc: true,
+            overrides: [:],
+            cwd: root.path,
+            sandbox: sandbox,
+            moduleCompiler: NoOpJSModuleCompiler()
+        )
+        #expect(syntaxOutcome.syntaxError != nil)
+        #expect(syntaxOutcome.formatted == nil)
+    }
+}
+
+private final class M20LockedChunks: @unchecked Sendable {
+    private let lock = NSLock()
+    private var parts: [String] = []
+    func append(_ s: String) { lock.withLock { parts.append(s) } }
+    func joined() -> String { lock.withLock { parts.joined() } }
 }

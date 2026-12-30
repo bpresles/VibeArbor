@@ -204,9 +204,16 @@ final class WorkerThreadPool: @unchecked Sendable {
             var exitCode: Int32 = 0
             var errorText: String?
 
+            var vm: JSVirtualMachine? = nil
+            defer {
+                JSSession.vmTeardownLock.withLock {
+                    vm = nil
+                }
+            }
             autoreleasepool {
-                let vm = JSVirtualMachine()
-                guard let workerSession = JSSession(
+                vm = JSVirtualMachine()
+                guard let activeVM = vm,
+                      let workerSession = JSSession(
                     cwd: cwd,
                     argv: childArgv,
                     env: finalChildEnv,
@@ -214,7 +221,7 @@ final class WorkerThreadPool: @unchecked Sendable {
                     urlSession: urlSession,
                     moduleCompiler: moduleCompiler,
                     cancelFlag: handle.cancellationFlag,
-                    virtualMachine: vm,
+                    virtualMachine: activeVM,
                     invokedTool: invokedTool,
                     stripTypesEnabled: stripTypesEnabled,
                     resolveConditions: resolveConditions,

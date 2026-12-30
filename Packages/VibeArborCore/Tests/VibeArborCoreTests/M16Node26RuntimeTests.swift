@@ -3,7 +3,7 @@ import JavaScriptCore
 import Testing
 @testable import VibeArborCore
 
-@Suite("M16 Node.js 26 LTS (Lithium) & Complete ESM/CJS Interop")
+@Suite("M16 Node.js 26 LTS (Lithium) & Complete ESM/CJS Interop", .jsRuntimeGate)
 struct M16Node26RuntimeTests {
     private func makeTempDir(prefix: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
@@ -1229,83 +1229,95 @@ struct M16Node26RuntimeTests {
         #expect(res.stdout.contains("STACK_OK"))
 
         // 2. Verify ToolingAssetsLocator.minimalPolyfillFallbackJS in a fresh JSContext
-        let ctx = try #require(JSContext())
-        var ctxErr: String?
-        ctx.exceptionHandler = { _, exc in ctxErr = exc?.toString() }
-        _ = ctx.evaluateScript(ToolingAssetsLocator.minimalPolyfillFallbackJS)
-        #expect(ctxErr == nil, "minimalPolyfillFallbackJS error: \(String(describing: ctxErr))")
-        let fallbackCheck = ctx.evaluateScript("""
-        (function() {
-            var d = {};
-            var prev = Error.prepareStackTrace;
-            Error.prepareStackTrace = function(_, s) { return s; };
-            function caller() {
-                function outer() {
-                    function inner() { Error.captureStackTrace(d, outer); }
-                    inner();
+        var maybeCtx1: JSContext? = JSContext()
+        let fallbackCheck: String? = autoreleasepool {
+            guard let ctx = maybeCtx1 else { return nil }
+            var ctxErr: String?
+            ctx.exceptionHandler = { _, exc in ctxErr = exc?.toString() }
+            _ = ctx.evaluateScript(ToolingAssetsLocator.minimalPolyfillFallbackJS)
+            #expect(ctxErr == nil, "minimalPolyfillFallbackJS error: \(String(describing: ctxErr))")
+            let out = ctx.evaluateScript("""
+            (function() {
+                var d = {};
+                var prev = Error.prepareStackTrace;
+                Error.prepareStackTrace = function(_, s) { return s; };
+                function caller() {
+                    function outer() {
+                        function inner() { Error.captureStackTrace(d, outer); }
+                        inner();
+                    }
+                    outer();
                 }
-                outer();
-            }
-            caller();
-            var captured = d.stack;
-            Error.prepareStackTrace = prev;
-            if (!Array.isArray(captured) || captured.length === 0) return "empty";
-            var cs = captured[0];
-            var methods = [
-                "getFileName", "getScriptNameOrSourceURL", "getFunctionName",
-                "getLineNumber", "getColumnNumber", "getTypeName", "getMethodName",
-                "getThis", "getFunction", "getEvalOrigin", "isToplevel", "isEval",
-                "isNative", "isConstructor", "isAsync", "isPromiseAll",
-                "getPromiseIndex", "toString"
-            ];
-            for (var i = 0; i < methods.length; i++) {
-                if (typeof cs[methods[i]] !== "function") return "missing:" + methods[i];
-            }
-            return "ok:" + cs.getFunctionName();
-        })();
-        """, withSourceURL: URL(fileURLWithPath: "/app/fallback-test.js"))?.toString()
+                caller();
+                var captured = d.stack;
+                Error.prepareStackTrace = prev;
+                if (!Array.isArray(captured) || captured.length === 0) return "empty";
+                var cs = captured[0];
+                var methods = [
+                    "getFileName", "getScriptNameOrSourceURL", "getFunctionName",
+                    "getLineNumber", "getColumnNumber", "getTypeName", "getMethodName",
+                    "getThis", "getFunction", "getEvalOrigin", "isToplevel", "isEval",
+                    "isNative", "isConstructor", "isAsync", "isPromiseAll",
+                    "getPromiseIndex", "toString"
+                ];
+                for (var i = 0; i < methods.length; i++) {
+                    if (typeof cs[methods[i]] !== "function") return "missing:" + methods[i];
+                }
+                return "ok:" + cs.getFunctionName();
+            })();
+            """, withSourceURL: URL(fileURLWithPath: "/app/fallback-test.js"))?.toString()
+            ctx.exceptionHandler = nil
+            return out
+        }
+        JSSession.vmTeardownLock.withLock { maybeCtx1 = nil }
         #expect(fallbackCheck == "ok:caller", "fallbackCheck: \(String(describing: fallbackCheck))")
 
         // 3. Test JSC + V8 frame parsing (file://, @scope, TypeName.methodName, [native code], global/module/eval, V8 at new/async)
-        let ctx2 = try #require(JSContext())
+        var maybeCtx2: JSContext? = JSContext()
         var ctx2Err: String?
-        ctx2.exceptionHandler = { _, exc in ctx2Err = exc?.toString() }
-        _ = ctx2.evaluateScript("""
-        Error.captureStackTrace = function() { throw new Error("force fallback"); };
-        """)
-        _ = ctx2.evaluateScript(ToolingAssetsLocator.minimalPolyfillFallbackJS)
-        let parseCheck = ctx2.evaluateScript("""
-        (function() {
-            var synthetic = [
-                "TypeName.methodName@file:///app/node_modules/@eslint/js/index.js:12:34",
-                "@file:///app/eslint.config.js:55:41",
-                "nativeFn@[native code]",
-                "global code@/app/cli.js:3",
-                "eval code@",
-                "    at async new MyCtor (/app/src/a.ts:9:4)",
-                "    at eval at outer (/app/b.js:1:2), <anonymous>:4:5"
-            ].join("\\n");
-            var Saved = Error;
-            globalThis.Error = function() { return { stack: synthetic }; };
-            globalThis.Error.prepareStackTrace = function(_, s) { return s; };
-            globalThis.Error.stackTraceLimit = 20;
-            var holder = {};
-            Saved.captureStackTrace(holder);
-            var sites = holder.stack;
-            globalThis.Error = Saved;
+        let parseCheck: String = autoreleasepool {
+            guard let ctx2 = maybeCtx2 else { return "" }
+            ctx2.exceptionHandler = { _, exc in ctx2Err = exc?.toString() }
+            _ = ctx2.evaluateScript("""
+            Error.captureStackTrace = function() { throw new Error("force fallback"); };
+            """)
+            _ = ctx2.evaluateScript(ToolingAssetsLocator.minimalPolyfillFallbackJS)
+            let out = ctx2.evaluateScript("""
+            (function() {
+                var synthetic = [
+                    "TypeName.methodName@file:///app/node_modules/@eslint/js/index.js:12:34",
+                    "@file:///app/eslint.config.js:55:41",
+                    "nativeFn@[native code]",
+                    "global code@/app/cli.js:3",
+                    "eval code@",
+                    "    at async new MyCtor (/app/src/a.ts:9:4)",
+                    "    at eval at outer (/app/b.js:1:2), <anonymous>:4:5"
+                ].join("\\n");
+                var Saved = Error;
+                globalThis.Error = function() { return { stack: synthetic }; };
+                globalThis.Error.prepareStackTrace = function(_, s) { return s; };
+                globalThis.Error.stackTraceLimit = 20;
+                var holder = {};
+                Saved.captureStackTrace(holder);
+                var sites = holder.stack;
+                globalThis.Error = Saved;
 
-            return JSON.stringify({
-                count: sites.length,
-                f0: { fn: sites[0].getFunctionName(), type: sites[0].getTypeName(), meth: sites[0].getMethodName(), file: sites[0].getFileName(), line: sites[0].getLineNumber(), col: sites[0].getColumnNumber(), str: sites[0].toString() },
-                f1: { fn: sites[1].getFunctionName(), file: sites[1].getFileName(), top: sites[1].isToplevel(), line: sites[1].getLineNumber(), col: sites[1].getColumnNumber() },
-                f2: { fn: sites[2].getFunctionName(), nat: sites[2].isNative(), file: sites[2].getFileName() },
-                f3: { fn: sites[3].getFunctionName(), top: sites[3].isToplevel(), line: sites[3].getLineNumber(), col: sites[3].getColumnNumber() },
-                f4: { ev: sites[4].isEval(), org: sites[4].getEvalOrigin() },
-                f5: { fn: sites[5].getFunctionName(), asyn: sites[5].isAsync(), ctor: sites[5].isConstructor(), file: sites[5].getFileName(), line: sites[5].getLineNumber(), col: sites[5].getColumnNumber() },
-                f6: { ev: sites[6].isEval(), org: sites[6].getEvalOrigin(), line: sites[6].getLineNumber(), col: sites[6].getColumnNumber() }
-            });
-        })();
-        """)?.toString() ?? ""
+                return JSON.stringify({
+                    count: sites.length,
+                    f0: { fn: sites[0].getFunctionName(), type: sites[0].getTypeName(), meth: sites[0].getMethodName(), file: sites[0].getFileName(), line: sites[0].getLineNumber(), col: sites[0].getColumnNumber(), str: sites[0].toString() },
+                    f1: { fn: sites[1].getFunctionName(), file: sites[1].getFileName(), top: sites[1].isToplevel(), line: sites[1].getLineNumber(), col: sites[1].getColumnNumber() },
+                    f2: { fn: sites[2].getFunctionName(), nat: sites[2].isNative(), file: sites[2].getFileName() },
+                    f3: { fn: sites[3].getFunctionName(), top: sites[3].isToplevel(), line: sites[3].getLineNumber(), col: sites[3].getColumnNumber() },
+                    f4: { ev: sites[4].isEval(), org: sites[4].getEvalOrigin() },
+                    f5: { fn: sites[5].getFunctionName(), asyn: sites[5].isAsync(), ctor: sites[5].isConstructor(), file: sites[5].getFileName(), line: sites[5].getLineNumber(), col: sites[5].getColumnNumber() },
+                    f6: { ev: sites[6].isEval(), org: sites[6].getEvalOrigin(), line: sites[6].getLineNumber(), col: sites[6].getColumnNumber() }
+                });
+            })();
+            """)?.toString() ?? ""
+            ctx2.exceptionHandler = nil
+            return out
+        }
+        JSSession.vmTeardownLock.withLock { maybeCtx2 = nil }
         #expect(ctx2Err == nil, "ctx2Err: \(String(describing: ctx2Err))")
         #expect(parseCheck.contains(#""count":7"#), "parseCheck: \(parseCheck)")
         #expect(parseCheck.contains(#""type":"TypeName""#), "parseCheck: \(parseCheck)")
@@ -1593,5 +1605,252 @@ struct M16Node26RuntimeTests {
         #expect(res.stdout.contains(#""defaultValParam":6"#), "stdout: \(res.stdout)")
         #expect(res.stdout.contains(#""fromCommentLine":5"#), "stdout: \(res.stdout)")
         #expect(res.stdout.contains(#""direct":10"#), "stdout: \(res.stdout)")
+    }
+
+    @Test("URLSearchParams iterables/non-enumerable, Response(ReadableStream) + highWaterMark 0 + clone tee, fs.mkdtemp, import.meta.*, asset queries, and CJS main-first")
+    func webStreamsSearchParamsMkdtempMetaAssetsAndCjsMainFirst() async throws {
+        let dir = try makeTempDir(prefix: "m16-compat-parity")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Dual-entry `esquery`-style package with BOTH `main` (CJS) and `module` (ESM)
+        let pkgDir = dir.appendingPathComponent("node_modules/esquery-like", isDirectory: true)
+        try FileManager.default.createDirectory(at: pkgDir, withIntermediateDirectories: true)
+        try #"{"name":"esquery-like","version":"1.0.0","main":"./dist/cjs.js","module":"./dist/esm.mjs"}"#.write(
+            to: pkgDir.appendingPathComponent("package.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let distDir = pkgDir.appendingPathComponent("dist", isDirectory: true)
+        try FileManager.default.createDirectory(at: distDir, withIntermediateDirectories: true)
+        try "module.exports = { parse: () => 'cjs-parse' };\n".write(
+            to: distDir.appendingPathComponent("cjs.js"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "export default function parse() { return 'esm-default'; }\n".write(
+            to: distDir.appendingPathComponent("esm.mjs"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        // 2. Asset files for ?url / ?raw / ?inline
+        let assetsDir = dir.appendingPathComponent("assets", isDirectory: true)
+        try FileManager.default.createDirectory(at: assetsDir, withIntermediateDirectories: true)
+        try "hello-raw-asset".write(to: assetsDir.appendingPathComponent("note.txt"), atomically: true, encoding: .utf8)
+        try "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".write(
+            to: assetsDir.appendingPathComponent("icon.svg"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let entryFile = dir.appendingPathComponent("entry.mjs")
+        try #"""
+        import rawNote from "./assets/note.txt?raw";
+        import urlIcon from "./assets/icon.svg?url";
+        import inlineIcon from "./assets/icon.svg?inline";
+        import { createRequire } from "node:module";
+        import fs from "node:fs";
+        import os from "node:os";
+
+        const req = createRequire(import.meta.url);
+        const esq = req("esquery-like");
+
+        // URLSearchParams
+        const usp1 = new URLSearchParams("b=2&a=1&a=3");
+        const uspCopy = new URLSearchParams(usp1);
+        const uspMap = new URLSearchParams(new Map([["x", "10"], ["y", "20"]]).entries());
+        const uspKeys = Object.keys(usp1);
+        uspCopy.delete("a", "1");
+        const hasA3 = uspCopy.has("a", "3");
+        const hasA1 = uspCopy.has("a", "1");
+        usp1.sort();
+
+        // ReadableStream highWaterMark: 0 pull count === 2
+        let pulls = 0;
+        let canceledReason = null;
+        const hwm0Stream = new ReadableStream({
+          pull(controller) {
+            pulls++;
+            if (pulls === 1) controller.enqueue(new Uint8Array([65, 66]));
+            else controller.close();
+          },
+          cancel(reason) {
+            canceledReason = reason;
+          }
+        }, { highWaterMark: 0 });
+        const reader = hwm0Stream.getReader();
+        const r1 = await reader.read();
+        const r2 = await reader.read();
+
+        const cancelable = new ReadableStream({
+          cancel(reason) { canceledReason = reason; }
+        });
+        await cancelable.cancel("stop-now");
+
+        // Response(ReadableStream) + clone() tee
+        const textStream = new ReadableStream({
+          start(c) {
+            c.enqueue(new TextEncoder().encode("hello "));
+            c.enqueue("stream");
+            c.close();
+          }
+        });
+        const resp = new Response(textStream, { status: 201 });
+        const cloned = resp.clone();
+        const bodyText1 = await resp.text();
+        const bodyText2 = await cloned.text();
+
+        // fs.mkdtempSync & fs.promises.mkdtemp
+        const tmpBase = os.tmpdir() + "/va-mkdtemp-";
+        const mkSync = fs.mkdtempSync(tmpBase);
+        const mkSyncBuf = fs.mkdtempSync(tmpBase, "buffer");
+        const mkAsync = await fs.promises.mkdtemp(tmpBase);
+
+        console.log(JSON.stringify({
+          cjsParse: esq.parse(),
+          rawNote,
+          urlIcon,
+          inlineStartsSvg: inlineIcon.startsWith("data:image/svg+xml;base64,"),
+          metaDirname: import.meta.dirname,
+          metaDir: import.meta.dir,
+          metaFilename: import.meta.filename,
+          metaUrl: import.meta.url,
+          metaResolve: typeof import.meta.resolve === "function" ? import.meta.resolve("./assets/note.txt") : null,
+          uspKeysLen: uspKeys.length,
+          uspSize: usp1.size,
+          uspSorted: usp1.toString(),
+          uspMapStr: uspMap.toString(),
+          hasA3,
+          hasA1,
+          pulls,
+          r1Val: Array.from(r1.value),
+          r2Done: r2.done,
+          canceledReason,
+          bodyText1,
+          bodyText2,
+          mkSyncExists: fs.existsSync(mkSync),
+          mkSyncBufIsBuffer: Buffer.isBuffer(mkSyncBuf),
+          mkAsyncExists: fs.existsSync(mkAsync),
+        }));
+        """#.write(to: entryFile, atomically: true, encoding: .utf8)
+
+        let runtime = VibeArborJSRuntime()
+        let res = await runtime.executeAsync(
+            argv: ["bun", "entry.mjs"],
+            cwd: dir.path,
+            env: ["VIBEARBOR_SANDBOX_ROOT": dir.path]
+        )
+        #expect(res.exitCode == 0, "stdout: \(res.stdout)\nstderr: \(res.stderr)")
+        #expect(res.stdout.contains(#""cjsParse":"cjs-parse""#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""rawNote":"hello-raw-asset""#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""urlIcon":"/assets/icon.svg""#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""inlineStartsSvg":true"#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""uspKeysLen":0"#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""uspSize":3"#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""uspSorted":"a=1&a=3&b=2""#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""uspMapStr":"x=10&y=20""#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""hasA3":true"#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""hasA1":false"#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""pulls":2"#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""r1Val":[65,66]"#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""r2Done":true"#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""canceledReason":"stop-now""#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""bodyText1":"hello stream""#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""bodyText2":"hello stream""#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""mkSyncExists":true"#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""mkSyncBufIsBuffer":true"#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""mkAsyncExists":true"#), "stdout: \(res.stdout)")
+    }
+
+    @Test("Configurable Web globals, reactive URL setters, and __esModule without default (__toESM)")
+    func testStep4WebGlobalsReactiveURLAndTslibToESM() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VibeArborStep4Web-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        try #"""
+        exports.__esModule = true;
+        exports.__assign = function(t, s) { return Object.assign(t, s); };
+        """#.write(to: dir.appendingPathComponent("tslib-like.cjs"), atomically: true, encoding: .utf8)
+
+        try #"""
+        import tslibDefault, { __assign } from "./tslib-like.cjs";
+
+        const fetchDesc = Object.getOwnPropertyDescriptor(globalThis, "fetch");
+        const urlDesc = Object.getOwnPropertyDescriptor(globalThis, "URL");
+
+        const u = new URL("https://user:pass@example.com:8080/a/b?foo=1#p3");
+        u.hash = "";
+        const afterClearHash = u.href;
+
+        u.search = "?x=1&y=2";
+        const afterSetSearch = u.href;
+        const paramX = u.searchParams.get("x");
+
+        u.searchParams.set("z", "3");
+        const afterParamMut = u.href;
+
+        u.pathname = "/api/v2";
+        u.port = "9090";
+        const afterPathPort = u.href;
+        const originVal = u.origin;
+
+        u.href = "http://other.test:3000/hello?k=v#end";
+        const afterHrefSet = {
+          href: u.href,
+          host: u.host,
+          pathname: u.pathname,
+          search: u.search,
+          hash: u.hash,
+          k: u.searchParams.get("k"),
+        };
+
+        // Verify configurable Web global can be redefined cleanly
+        const origFetch = globalThis.fetch;
+        Object.defineProperty(globalThis, "fetch", { value: () => "stubbed", configurable: true, writable: true });
+        const stubbedFetchResult = globalThis.fetch();
+        Object.defineProperty(globalThis, "fetch", fetchDesc);
+
+        const assigned = __assign({ a: 1 }, { b: 2 });
+        const defaultAssigned = tslibDefault.__assign({ c: 3 }, { d: 4 });
+
+        console.log(JSON.stringify({
+          fetchConfigurable: Boolean(fetchDesc && fetchDesc.configurable),
+          urlConfigurable: Boolean(urlDesc && urlDesc.configurable),
+          afterClearHash,
+          afterSetSearch,
+          paramX,
+          afterParamMut,
+          afterPathPort,
+          originVal,
+          afterHrefSet,
+          stubbedFetchResult,
+          fetchRestored: globalThis.fetch === origFetch,
+          assigned,
+          defaultAssigned,
+        }));
+        """#.write(to: dir.appendingPathComponent("entry.mjs"), atomically: true, encoding: .utf8)
+
+        let runtime = VibeArborJSRuntime()
+        let res = await runtime.executeAsync(
+            argv: ["bun", "entry.mjs"],
+            cwd: dir.path,
+            env: ["VIBEARBOR_SANDBOX_ROOT": dir.path]
+        )
+        #expect(res.exitCode == 0, "stdout: \(res.stdout)\nstderr: \(res.stderr)")
+        #expect(res.stdout.contains(#""fetchConfigurable":true"#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""urlConfigurable":true"#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""afterClearHash":"https://user:pass@example.com:8080/a/b?foo=1""#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""afterSetSearch":"https://user:pass@example.com:8080/a/b?x=1&y=2""#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""paramX":"1""#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""afterParamMut":"https://user:pass@example.com:8080/a/b?x=1&y=2&z=3""#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""afterPathPort":"https://user:pass@example.com:9090/api/v2?x=1&y=2&z=3""#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""originVal":"https://example.com:9090""#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""k":"v""#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""stubbedFetchResult":"stubbed""#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""fetchRestored":true"#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""assigned":{"a":1,"b":2}"#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""defaultAssigned":{"c":3,"d":4}"#), "stdout: \(res.stdout)")
     }
 }

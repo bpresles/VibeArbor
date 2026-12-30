@@ -212,6 +212,8 @@ public enum BunShimResolver {
                 || lowerName.hasPrefix("@parcel/watcher-")
                 || lowerName.hasPrefix("@img/sharp-")
                 || lowerName.hasPrefix("@img/sharp-libvips-")
+                || lowerName.hasPrefix("@typescript/typescript-")
+                || lowerName.hasPrefix("@typescript/native-preview-")
             {
                 return true
             }

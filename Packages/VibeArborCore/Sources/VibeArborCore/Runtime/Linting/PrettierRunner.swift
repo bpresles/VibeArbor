@@ -52,7 +52,8 @@ public final class PrettierRunner: @unchecked Sendable {
         stdin: String? = nil,
         sandbox: SandboxPolicy,
         moduleCompiler: any JSModuleCompiling = NoOpJSModuleCompiler(),
-        runner: PrettierRunner = .shared
+        runner: PrettierRunner = .shared,
+        onStreamOutput: (@Sendable (String) -> Void)? = nil
     ) -> JSExecutionResult {
         if args.isEmpty || args.first == "--version" || args.first == "-v" {
             return JSExecutionResult(exitCode: 0, stdout: versionBanner, stderr: "")
@@ -219,17 +220,27 @@ public final class PrettierRunner: @unchecked Sendable {
         var hadError = false
 
         if checkMode {
-            stdoutLines.append("Checking formatting...")
+            if let onStreamOutput {
+                onStreamOutput("Checking formatting...\n")
+            } else {
+                stdoutLines.append("Checking formatting...")
+            }
         }
 
         for filePath in resolvedFiles {
             guard let source = try? String(contentsOfFile: filePath, encoding: .utf8) else {
-                stderrLines.append("prettier: failed to read '\(filePath)'")
+                let errLine = "prettier: failed to read '\(filePath)'"
+                if let onStreamOutput {
+                    onStreamOutput("\(errLine)\n")
+                } else {
+                    stderrLines.append(errLine)
+                }
                 hadError = true
                 continue
             }
 
             let relPath = relativeDisplayPath(filePath, root: safeCwd)
+            let fileStart = CFAbsoluteTimeGetCurrent()
             let result = runner.format(
                 source: source,
                 filePath: filePath,
@@ -240,6 +251,7 @@ public final class PrettierRunner: @unchecked Sendable {
                 noConfig: noConfig,
                 moduleCompiler: moduleCompiler
             )
+            let elapsedMs = Int(max(0, ((CFAbsoluteTimeGetCurrent() - fileStart) * 1000.0).rounded()))
 
             switch result {
             case let .success(formatted):
@@ -247,50 +259,96 @@ public final class PrettierRunner: @unchecked Sendable {
                 if writeMode {
                     if changed {
                         if filePath.lowercased().contains("/.git/") {
-                            stderrLines.append("prettier: refusing to write inside .git directory: \(relPath)")
+                            let errLine = "prettier: refusing to write inside .git directory: \(relPath)"
+                            if let onStreamOutput {
+                                onStreamOutput("\(errLine)\n")
+                            } else {
+                                stderrLines.append(errLine)
+                            }
                             hadError = true
                             continue
                         }
                         do {
                             try formatted.write(toFile: filePath, atomically: true, encoding: .utf8)
                         } catch {
-                            stderrLines.append("prettier: failed to write '\(relPath)': \(error.localizedDescription)")
+                            let errLine = "prettier: failed to write '\(relPath)': \(error.localizedDescription)"
+                            if let onStreamOutput {
+                                onStreamOutput("\(errLine)\n")
+                            } else {
+                                stderrLines.append(errLine)
+                            }
                             hadError = true
                             continue
                         }
                     }
-                    stdoutLines.append(relPath)
+                    if let onStreamOutput {
+                        if changed {
+                            onStreamOutput("\(relPath) \(elapsedMs)ms\n")
+                        } else {
+                            onStreamOutput("\u{1B}[2m\(relPath) \(elapsedMs)ms (unchanged)\u{1B}[0m\n")
+                        }
+                    } else {
+                        stdoutLines.append(relPath)
+                    }
                 } else if checkMode {
                     if changed {
                         unformattedFiles.append(relPath)
-                        stdoutLines.append("[warn] \(relPath)")
+                        if let onStreamOutput {
+                            onStreamOutput("\u{1B}[33m[warn]\u{1B}[39m \(relPath)\n")
+                        } else {
+                            stdoutLines.append("[warn] \(relPath)")
+                        }
                     }
                 } else if listDifferent {
                     if changed {
                         unformattedFiles.append(relPath)
-                        stdoutLines.append(relPath)
+                        if let onStreamOutput {
+                            onStreamOutput("\(relPath)\n")
+                        } else {
+                            stdoutLines.append(relPath)
+                        }
                     }
                 } else {
-                    stdoutLines.append(formatted)
+                    if let onStreamOutput {
+                        onStreamOutput(formatted)
+                    } else {
+                        stdoutLines.append(formatted)
+                    }
                 }
             case let .failure(err):
                 if ignoreUnknown && err.localizedDescription.contains("No parser") {
                     continue
                 }
-                stderrLines.append("prettier: \(relPath): \(err.localizedDescription)")
+                let errLine = "prettier: \(relPath): \(err.localizedDescription)"
+                if let onStreamOutput {
+                    onStreamOutput("\(errLine)\n")
+                } else {
+                    stderrLines.append(errLine)
+                }
                 hadError = true
             }
         }
 
         if checkMode {
             if unformattedFiles.isEmpty && !hadError {
-                stdoutLines.append("All matched files use Prettier code style.")
+                if let onStreamOutput {
+                    onStreamOutput("All matched files use Prettier code style.\n")
+                } else {
+                    stdoutLines.append("All matched files use Prettier code style.")
+                }
             } else if !unformattedFiles.isEmpty {
-                stderrLines.append("Code style issues found in \(unformattedFiles.count) file(s). Run Prettier with --write to fix.")
+                if let onStreamOutput {
+                    onStreamOutput("\u{1B}[33m[warn]\u{1B}[39m Code style issues found in \(unformattedFiles.count) file\(unformattedFiles.count == 1 ? "" : "s"). Run Prettier with --write to fix.\n")
+                } else {
+                    stderrLines.append("Code style issues found in \(unformattedFiles.count) file(s). Run Prettier with --write to fix.")
+                }
             }
         }
 
         let exitCode: Int32 = (hadError || ((checkMode || listDifferent) && !unformattedFiles.isEmpty)) ? 1 : 0
+        if onStreamOutput != nil {
+            return JSExecutionResult(exitCode: exitCode, stdout: "", stderr: "")
+        }
         let stdout = stdoutLines.isEmpty ? "" : (checkMode || writeMode || listDifferent ? stdoutLines.joined(separator: "\n") + "\n" : stdoutLines.joined())
         let stderr = stderrLines.isEmpty ? "" : stderrLines.joined(separator: "\n") + "\n"
         return JSExecutionResult(exitCode: exitCode, stdout: stdout, stderr: stderr)
@@ -310,9 +368,94 @@ public final class PrettierRunner: @unchecked Sendable {
     ) -> Result<String, PrettierError> {
         let effectiveRoot = workspaceRoot ?? URL(fileURLWithPath: filePath).deletingLastPathComponent().path
         let effectiveSandbox = sandbox ?? SandboxPolicy(sandboxRoot: effectiveRoot)
+        return formatWithDetails(
+            source: source,
+            filePath: filePath,
+            workspaceRoot: effectiveRoot,
+            sandbox: effectiveSandbox,
+            parserOverride: parserOverride,
+            explicitConfigPath: explicitConfigPath,
+            noConfig: noConfig,
+            optionOverrides: [:],
+            moduleCompiler: moduleCompiler
+        ).result
+    }
 
+    func formatForESLint(
+        source: String,
+        filepath: String,
+        onDiskFilepath: String,
+        usePrettierrc: Bool,
+        overrides: [String: Any],
+        cwd: String,
+        sandbox: SandboxPolicy,
+        moduleCompiler: any JSModuleCompiling
+    ) -> (formatted: String?, ignored: Bool, syntaxError: String?, error: String?) {
+        let rawTarget = onDiskFilepath.isEmpty ? filepath : onDiskFilepath
+        let safePath: String
+        switch sandbox.resolvePath(rawTarget, relativeTo: cwd) {
+        case let .success(p):
+            safePath = p
+        case let .failure(err):
+            return (nil, false, nil, err.localizedDescription)
+        }
+
+        switch Self.loadPrettierIgnorePatterns(explicitIgnorePath: nil, cwd: cwd, sandbox: sandbox) {
+        case let .success(patterns):
+            if !patterns.isEmpty {
+                let relPath = Self.relativeDisplayPath(safePath, root: cwd)
+                if Self.isIgnored(relativePath: relPath, patterns: patterns) {
+                    return (nil, true, nil, nil)
+                }
+            }
+        case let .failure(err):
+            return (nil, false, nil, err.localizedDescription)
+        }
+
+        let excludedKeys: Set<String> = ["onDiskFilepath", "parserMeta", "parserPath", "usePrettierrc", "filepath"]
+        var filteredOverrides: [String: Any] = [:]
+        for (k, v) in overrides where !excludedKeys.contains(k) {
+            filteredOverrides[k] = v
+        }
+        let parserOverride = filteredOverrides["parser"] as? String
+
+        let detailed = formatWithDetails(
+            source: source,
+            filePath: safePath,
+            workspaceRoot: cwd,
+            sandbox: sandbox,
+            parserOverride: parserOverride,
+            explicitConfigPath: nil,
+            noConfig: !usePrettierrc,
+            optionOverrides: filteredOverrides,
+            moduleCompiler: moduleCompiler
+        )
+        switch detailed.result {
+        case let .success(formatted):
+            return (formatted, false, nil, nil)
+        case .failure(.unsupportedFileType):
+            return (nil, true, nil, nil)
+        case let .failure(err):
+            if detailed.isSyntaxError {
+                return (nil, false, err.localizedDescription, nil)
+            }
+            return (nil, false, nil, err.localizedDescription)
+        }
+    }
+
+    private func formatWithDetails(
+        source: String,
+        filePath: String,
+        workspaceRoot: String,
+        sandbox: SandboxPolicy,
+        parserOverride: String?,
+        explicitConfigPath: String?,
+        noConfig: Bool,
+        optionOverrides: [String: Any],
+        moduleCompiler: any JSModuleCompiling
+    ) -> (result: Result<String, PrettierError>, isSyntaxError: Bool) {
         guard let parser = parserOverride ?? Self.inferParser(for: filePath) else {
-            return .failure(.unsupportedFileType(filePath))
+            return (.failure(.unsupportedFileType(filePath)), false)
         }
 
         return lock.withLock {
@@ -321,17 +464,17 @@ public final class PrettierRunner: @unchecked Sendable {
                 : Self.findConfigPathAndMtime(
                     for: filePath,
                     explicitConfigPath: explicitConfigPath,
-                    sandbox: effectiveSandbox
+                    sandbox: sandbox
                 )
 
             guard let session = ensureSession(
-                cwd: effectiveRoot,
-                sandbox: effectiveSandbox,
+                cwd: workspaceRoot,
+                sandbox: sandbox,
                 configPath: configMeta.path,
                 configMtime: configMeta.mtime,
                 moduleCompiler: moduleCompiler
             ) else {
-                return .failure(.runtimeUnavailable("Failed to initialize Prettier JavaScriptCore session (missing ToolingRuntime/prettier-standalone.js)."))
+                return (.failure(.runtimeUnavailable("Failed to initialize Prettier JavaScriptCore session (missing ToolingRuntime/prettier-standalone.js).")), false)
             }
 
             var options = noConfig
@@ -339,16 +482,19 @@ public final class PrettierRunner: @unchecked Sendable {
                 : Self.discoverOptions(
                     for: filePath,
                     explicitConfigPath: explicitConfigPath,
-                    sandbox: effectiveSandbox,
+                    sandbox: sandbox,
                     session: session
                 )
+            for (k, v) in optionOverrides {
+                options[k] = v
+            }
             options["parser"] = parser
             options["filepath"] = filePath
 
             guard let optionsData = try? JSONSerialization.data(withJSONObject: options),
                   let optionsJSON = String(data: optionsData, encoding: .utf8)
             else {
-                return .failure(.executionFailed("Failed to serialize Prettier options."))
+                return (.failure(.executionFailed("Failed to serialize Prettier options.")), false)
             }
 
             let invokeResult = session.eventLoop.performSync { () -> Result<Void, PrettierError> in
@@ -359,6 +505,7 @@ public final class PrettierRunner: @unchecked Sendable {
                 ctx.setObject(optionsJSON, forKeyedSubscript: "__vaPrettierOpts" as NSString)
                 ctx.setObject(NSNull(), forKeyedSubscript: "__vaPrettierOut" as NSString)
                 ctx.setObject(NSNull(), forKeyedSubscript: "__vaPrettierErr" as NSString)
+                ctx.setObject(false, forKeyedSubscript: "__vaPrettierIsSyntaxErr" as NSString)
                 ctx.setObject(false, forKeyedSubscript: "__vaPrettierDone" as NSString)
 
                 let script = """
@@ -376,6 +523,9 @@ public final class PrettierRunner: @unchecked Sendable {
                             globalThis.__vaPrettierDone = true;
                         },
                         function(err) {
+                            globalThis.__vaPrettierIsSyntaxErr = Boolean(
+                                (err instanceof SyntaxError) || (err && err.name === "SyntaxError")
+                            );
                             globalThis.__vaPrettierErr = err && err.message ? String(err.message) : String(err);
                             globalThis.__vaPrettierDone = true;
                         }
@@ -388,35 +538,36 @@ public final class PrettierRunner: @unchecked Sendable {
 
             switch invokeResult {
             case .none:
-                return .failure(.runtimeUnavailable("Prettier event loop unavailable."))
+                return (.failure(.runtimeUnavailable("Prettier event loop unavailable.")), false)
             case let .failure(err):
-                return .failure(err)
+                return (.failure(err), false)
             case .success:
                 break
             }
 
             _ = session.drainUntilIdle(timeout: 15.0)
 
-            let readback = session.eventLoop.performSync { () -> Result<String, PrettierError> in
+            let readback = session.eventLoop.performSync { () -> (Result<String, PrettierError>, Bool) in
                 guard let ctx = session.context else {
-                    return .failure(.runtimeUnavailable("Prettier JSContext closed."))
+                    return (.failure(.runtimeUnavailable("Prettier JSContext closed.")), false)
                 }
+                let isSyntax = ctx.objectForKeyedSubscript("__vaPrettierIsSyntaxErr")?.toBool() == true
                 if let errVal = ctx.objectForKeyedSubscript("__vaPrettierErr"),
                    !errVal.isNull, !errVal.isUndefined,
                    let errStr = errVal.toString(), !errStr.isEmpty
                 {
-                    return .failure(.executionFailed(errStr))
+                    return (.failure(.executionFailed(errStr)), isSyntax)
                 }
                 if let outVal = ctx.objectForKeyedSubscript("__vaPrettierOut"),
                    !outVal.isNull, !outVal.isUndefined,
                    let outStr = outVal.toString()
                 {
-                    return .success(outStr)
+                    return (.success(outStr), false)
                 }
-                return .failure(.executionFailed("Prettier formatting did not complete within timeout."))
+                return (.failure(.executionFailed("Prettier formatting did not complete within timeout.")), false)
             }
 
-            return readback ?? .failure(.executionFailed("Failed to read Prettier result."))
+            return readback ?? (.failure(.executionFailed("Failed to read Prettier result.")), false)
         }
     }
 

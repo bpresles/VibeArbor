@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, VisitMut};
-use oxc_codegen::{Codegen, CodegenOptions, IndentChar};
+use oxc_codegen::{Codegen, CodegenOptions, CommentOptions, IndentChar};
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_parser::Parser;
 use oxc_semantic::{Scoping, SemanticBuilder, SymbolFlags, SymbolId};
 use oxc_transformer::{
-    JsxOptions, JsxRuntime, Module, TransformOptions, Transformer, TypeScriptOptions,
+    DecoratorOptions, JsxOptions, JsxRuntime, Module, TransformOptions, Transformer,
+    TypeScriptOptions,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -173,6 +174,11 @@ fn run_hoisted_transform(
         only_remove_type_imports: false,
         ..TypeScriptOptions::default()
     };
+    tx_options.decorator = DecoratorOptions {
+        legacy: true,
+        emit_decorator_metadata: true,
+        ..DecoratorOptions::default()
+    };
     tx_options.jsx = JsxOptions {
         runtime: jsx_runtime,
         development: false,
@@ -197,23 +203,33 @@ fn run_hoisted_transform(
         };
     }
 
-    let metadata = collect_module_metadata(&program);
+    let mut metadata = collect_module_metadata(&program);
+
+    match hoist_and_lower(&allocator, &mut program, to_cjs) {
+        Ok(has_async_mock) => {
+            if has_async_mock {
+                metadata.has_top_level_await = true;
+            }
+        }
+        Err(tdz_err) => {
+            let exports_json = serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".to_string());
+            return TransformOutput {
+                exit_code: 1,
+                code: None,
+                map: None,
+                exports_json: Some(exports_json),
+                error: Some(tdz_err),
+            };
+        }
+    }
     let exports_json = serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".to_string());
 
-    if let Err(tdz_err) = hoist_and_lower(&allocator, &mut program, to_cjs) {
-        return TransformOutput {
-            exit_code: 1,
-            code: None,
-            map: None,
-            exports_json: Some(exports_json),
-            error: Some(tdz_err),
-        };
-    }
-
+    program.comments.clear();
     let codegen_options = CodegenOptions {
         source_map_path: Some(PathBuf::from(filename)),
         indent_char: IndentChar::Space,
         indent_width: 2,
+        comments: CommentOptions::disabled(),
         ..CodegenOptions::default()
     };
     let generated = Codegen::new()
@@ -364,10 +380,46 @@ fn collect_test_runner_import_symbols(program: &Program<'_>) -> HashSet<SymbolId
     set
 }
 
+fn collect_jsx_runtime_import_symbols(program: &Program<'_>) -> HashSet<SymbolId> {
+    let mut set = HashSet::new();
+    for stmt in &program.body {
+        let Statement::ImportDeclaration(decl) = stmt else {
+            continue;
+        };
+        let src = js_str_lossy(decl.source.value);
+        if src != "react/jsx-runtime" && src != "react/jsx-dev-runtime" {
+            continue;
+        }
+        if let Some(specs) = &decl.specifiers {
+            for spec in specs {
+                match spec {
+                    ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                        if let Some(sym_id) = s.local.symbol_id.get() {
+                            set.insert(sym_id);
+                        }
+                    }
+                    ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                        if let Some(sym_id) = s.local.symbol_id.get() {
+                            set.insert(sym_id);
+                        }
+                    }
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                        if let Some(sym_id) = s.local.symbol_id.get() {
+                            set.insert(sym_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    set
+}
+
 struct HoistedCaptureChecker<'s> {
     scoping: &'s Scoping,
     allowed_hoisted: &'s HashSet<SymbolId>,
     test_runner_imports: &'s HashSet<SymbolId>,
+    jsx_runtime_imports: &'s HashSet<SymbolId>,
     tdz_error: Option<String>,
 }
 
@@ -381,6 +433,7 @@ impl<'a, 's> Visit<'a> for HoistedCaptureChecker<'s> {
                 if self.scoping.symbol_scope_id(sym_id) == self.scoping.root_scope_id()
                     && !self.allowed_hoisted.contains(&sym_id)
                     && !self.test_runner_imports.contains(&sym_id)
+                    && !self.jsx_runtime_imports.contains(&sym_id)
                 {
                     let flags = self.scoping.symbol_flags(sym_id);
                     // Top-level `function f() {}` declarations are hoisted in JS;
@@ -427,6 +480,7 @@ fn validate_hoisted_tdz(
     program: &Program<'_>,
     scoping: &Scoping,
     test_runner_imports: &HashSet<SymbolId>,
+    jsx_runtime_imports: &HashSet<SymbolId>,
 ) -> Result<(), String> {
     let mut allowed_hoisted = HashSet::new();
     let mut mock_indices = Vec::new();
@@ -439,6 +493,7 @@ fn validate_hoisted_tdz(
                     scoping,
                     allowed_hoisted: &allowed_hoisted,
                     test_runner_imports,
+                    jsx_runtime_imports,
                     tdz_error: None,
                 };
                 checker.visit_statement(stmt);
@@ -475,6 +530,7 @@ fn validate_hoisted_tdz(
             scoping,
             allowed_hoisted: &allowed_hoisted,
             test_runner_imports,
+            jsx_runtime_imports,
             tdz_error: None,
         };
         checker.visit_statement(stmt);
@@ -486,18 +542,44 @@ fn validate_hoisted_tdz(
     Ok(())
 }
 
+fn contains_async_mock_factory(stmts: &[Statement<'_>]) -> bool {
+    for stmt in stmts {
+        let Statement::ExpressionStatement(expr_stmt) = stmt else {
+            continue;
+        };
+        let inner = unwrap_parens_and_await(&expr_stmt.expression);
+        if !is_test_helper_call(inner, &["mock"]) {
+            continue;
+        }
+        let Expression::CallExpression(call) = inner else {
+            continue;
+        };
+        let Some(factory_expr) = call.arguments.get(1).and_then(|arg| arg.as_expression()) else {
+            continue;
+        };
+        match unwrap_parens(factory_expr) {
+            Expression::FunctionExpression(func) if func.r#async => return true,
+            Expression::ArrowFunctionExpression(arrow) if arrow.r#async => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn hoist_and_lower<'a>(
     allocator: &'a Allocator,
     program: &mut Program<'a>,
     to_cjs: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let scoping = SemanticBuilder::new().build(program).semantic.into_scoping();
     let test_runner_imports = collect_test_runner_import_symbols(program);
-    validate_hoisted_tdz(program, &scoping, &test_runner_imports)?;
+    let jsx_runtime_imports = collect_jsx_runtime_import_symbols(program);
+    validate_hoisted_tdz(program, &scoping, &test_runner_imports, &jsx_runtime_imports)?;
 
     if !to_cjs {
-        // Pure ESM hoisting: hoisted decls -> hoisted mocks -> static imports -> remaining body
+        // Pure ESM hoisting: jsx runtime imports -> hoisted decls -> hoisted mocks -> flush async mocks -> static imports -> remaining body
         let old_body: Vec<Statement<'a>> = program.body.drain(..).collect();
+        let mut jsx_runtime_imports_esm = Vec::new();
         let mut hoisted_decls = Vec::new();
         let mut hoisted_mocks = Vec::new();
         let mut imports = Vec::new();
@@ -506,15 +588,37 @@ fn hoist_and_lower<'a>(
             match classify_statement(&stmt) {
                 StmtKind::HoistedDecl => hoisted_decls.push(stmt),
                 StmtKind::HoistedMock => hoisted_mocks.push(stmt),
-                StmtKind::StaticImport => imports.push(stmt),
+                StmtKind::StaticImport => {
+                    let is_jsx_rt = matches!(
+                        &stmt,
+                        Statement::ImportDeclaration(decl)
+                            if {
+                                let s = js_str_lossy(decl.source.value);
+                                s == "react/jsx-runtime" || s == "react/jsx-dev-runtime"
+                            }
+                    );
+                    if is_jsx_rt {
+                        jsx_runtime_imports_esm.push(stmt);
+                    } else {
+                        imports.push(stmt);
+                    }
+                }
                 StmtKind::Body => body.push(stmt),
             }
         }
+        let has_async_mock = contains_async_mock_factory(&hoisted_mocks);
+        program.body.extend(jsx_runtime_imports_esm);
         program.body.extend(hoisted_decls);
         program.body.extend(hoisted_mocks);
+        if has_async_mock {
+            program.body.extend(parse_statements(
+                allocator,
+                "if (typeof globalThis.__vaFlushAsyncMocks === \"function\") await globalThis.__vaFlushAsyncMocks();",
+            ));
+        }
         program.body.extend(imports);
         program.body.extend(body);
-        return Ok(());
+        return Ok(has_async_mock);
     }
 
     // Combined ESM -> CJS lowering + mock hoisting.
@@ -525,6 +629,7 @@ fn hoist_and_lower<'a>(
     let mut has_exports = false;
 
     let mut export_getters: Vec<(String, ExportGetterSource)> = Vec::new();
+    let mut jsx_runtime_import_stmts: Vec<Statement<'a>> = Vec::new();
     let mut import_stmts: Vec<Statement<'a>> = Vec::new();
     let mut hoisted_decls: Vec<Statement<'a>> = Vec::new();
     let mut hoisted_mocks: Vec<Statement<'a>> = Vec::new();
@@ -537,17 +642,24 @@ fn hoist_and_lower<'a>(
         match stmt {
             Statement::ImportDeclaration(decl) => {
                 let source_str = js_str_lossy(decl.source.value);
+                let is_jsx_runtime =
+                    source_str == "react/jsx-runtime" || source_str == "react/jsx-dev-runtime";
+                let target_imports = if is_jsx_runtime {
+                    &mut jsx_runtime_import_stmts
+                } else {
+                    &mut import_stmts
+                };
                 let source_lit =
                     serde_json::to_string(&source_str).unwrap_or_else(|_| "\"\"".to_string());
                 match &decl.specifiers {
                     None => {
-                        import_stmts.extend(parse_statements(
+                        target_imports.extend(parse_statements(
                             allocator,
                             &format!("require({source_lit});"),
                         ));
                     }
                     Some(specs) if specs.is_empty() => {
-                        import_stmts.extend(parse_statements(
+                        target_imports.extend(parse_statements(
                             allocator,
                             &format!("require({source_lit});"),
                         ));
@@ -556,7 +668,7 @@ fn hoist_and_lower<'a>(
                         let tmp = format!("__vibearbor_imp_{temp_counter}");
                         temp_counter += 1;
                         need_to_esm = true;
-                        import_stmts.extend(parse_statements(
+                        target_imports.extend(parse_statements(
                             allocator,
                             &format!("const {tmp} = __toESM(require({source_lit}));"),
                         ));
@@ -825,12 +937,15 @@ fn hoist_and_lower<'a>(
         program.body.extend(parse_statements(
             allocator,
             "function __toESM(mod) {\n\
-             \x20 if (mod && mod.__esModule) return mod;\n\
+             \x20 if (mod && mod.__esModule && Object.prototype.hasOwnProperty.call(mod, \"default\")) return mod;\n\
              \x20 const ns = { __esModule: true, default: mod };\n\
              \x20 if (mod && (typeof mod === \"object\" || typeof mod === \"function\")) {\n\
+             \x20   if (!Object.prototype.hasOwnProperty.call(ns, \"__vaCjsTarget\")) {\n\
+             \x20     Object.defineProperty(ns, \"__vaCjsTarget\", { value: mod });\n\
+             \x20   }\n\
              \x20   for (const k of Object.keys(mod)) {\n\
-             \x20     if (k !== \"default\" && !Object.prototype.hasOwnProperty.call(ns, k)) {\n\
-             \x20       Object.defineProperty(ns, k, { enumerable: true, get: () => mod[k] });\n\
+             \x20     if (k !== \"default\" && k !== \"__esModule\" && !Object.prototype.hasOwnProperty.call(ns, k)) {\n\
+             \x20       Object.defineProperty(ns, k, { enumerable: true, configurable: true, get: () => mod[k], set: (v) => { mod[k] = v; } });\n\
              \x20     }\n\
              \x20   }\n\
              \x20 }\n\
@@ -846,18 +961,28 @@ fn hoist_and_lower<'a>(
              \x20 if (!fromMod || (typeof fromMod !== \"object\" && typeof fromMod !== \"function\")) return;\n\
              \x20 for (const k of Object.keys(fromMod)) {\n\
              \x20   if (k !== \"default\" && k !== \"__esModule\" && !Object.prototype.hasOwnProperty.call(toExports, k)) {\n\
-             \x20     Object.defineProperty(toExports, k, { enumerable: true, get: () => fromMod[k] });\n\
+             \x20     Object.defineProperty(toExports, k, { enumerable: true, configurable: true, get: () => fromMod[k] });\n\
              \x20   }\n\
              \x20 }\n\
              }",
         ));
     }
 
+    // 0. JSX automatic runtime imports BEFORE hoisted decls/mocks (so hoisted JSX factories don't hit TDZ)
+    program.body.extend(jsx_runtime_import_stmts);
+
     // 1. Hoisted `vi.hoisted(...)` declarations FIRST
     program.body.extend(hoisted_decls);
 
     // 2. Hoisted `vi.mock` / `jest.mock` / `vi.unmock` / `jest.unmock` registrations SECOND
+    let has_async_mock = contains_async_mock_factory(&hoisted_mocks);
     program.body.extend(hoisted_mocks);
+    if has_async_mock {
+        program.body.extend(parse_statements(
+            allocator,
+            "if (typeof globalThis.__vaFlushAsyncMocks === \"function\") await globalThis.__vaFlushAsyncMocks();",
+        ));
+    }
 
     // 3. Export descriptors (if any) + static `require(...)` statements THIRD
     if has_exports {
@@ -871,7 +996,7 @@ fn hoist_and_lower<'a>(
         program.body.extend(parse_statements(
             allocator,
             &format!(
-                "Object.defineProperty(exports, {key_lit}, {{ enumerable: true, get: () => {getter_expr} }});"
+                "Object.defineProperty(exports, {key_lit}, {{ enumerable: true, configurable: true, get: () => {getter_expr} }});"
             ),
         ));
     }
@@ -880,7 +1005,7 @@ fn hoist_and_lower<'a>(
     // 4. Remaining module body FOURTH
     program.body.extend(body_stmts);
 
-    Ok(())
+    Ok(has_async_mock)
 }
 
 // ---------------------------------------------------------------------------
@@ -1037,5 +1162,113 @@ export const msg = greet("world");
         let pos_mock = code.find("vi.mock").unwrap();
         let pos_req = code.find("require(\"./greet\")").unwrap();
         assert!(pos_prefix < pos_mock && pos_mock < pos_req);
+    }
+
+    #[test]
+    fn test_worker_cjs_emits_configurable_to_esm_and_clears_stale_comments() {
+        let src = "import * as ns from './ns';\nconst noop = (any) => any;\nexport { noop };\n//# sourceMappingURL=noop.mjs.map\n// normal comment\n";
+        let out = transform_module_ex(src, "noop.test.mjs", "test_worker_cjs", None);
+        assert_eq!(out.exit_code, 0, "error: {:?}", out.error);
+        let code = out.code.expect("code");
+        assert!(code.contains("__vaCjsTarget"), "expected __vaCjsTarget: {code}");
+        assert!(
+            code.contains("Object.prototype.hasOwnProperty.call(mod, \"default\")"),
+            "expected __esModule without default check: {code}"
+        );
+        assert!(code.contains("configurable: true"), "expected configurable: true: {code}");
+        assert!(code.contains("mod[k] = v"), "expected setter in __toESM: {code}");
+        assert!(!code.contains("sourceMappingURL"), "stale comment leaked: {code}");
+        assert!(!code.contains("normal comment"), "stale comment leaked: {code}");
+        let allocator = Allocator::default();
+        let reparse = Parser::new(&allocator, &code, oxc_span::SourceType::cjs()).parse();
+        assert!(
+            reparse.diagnostics.is_empty(),
+            "generated code must parse cleanly: {:?}\n{code}",
+            reparse.diagnostics
+        );
+    }
+
+    #[test]
+    fn test_worker_cjs_allows_jsx_inside_hoisted_vi_mock_without_tdz() {
+        let src = r#"
+import { vi, describe, test } from "vitest";
+import { Child } from "./Child";
+
+vi.mock("./Child", () => ({
+    Child: () => <div className="mocked">ok</div>,
+}));
+
+describe("jsx mock", () => {
+    test("renders", () => {
+        expect(Child).toBeDefined();
+    });
+});
+"#;
+        let out = transform_module_ex(src, "App.test.tsx", "test_worker_cjs", None);
+        assert_eq!(out.exit_code, 0, "unexpected TDZ/transform failure: {:?}", out.error);
+        let code = out.code.expect("code");
+        let pos_jsx_req = code
+            .find("require(\"react/jsx-runtime\")")
+            .expect("expected react/jsx-runtime require");
+        let pos_mock = code.find("vi.mock").expect("expected vi.mock");
+        let pos_child_req = code
+            .find("require(\"./Child\")")
+            .expect("expected ./Child require");
+        assert!(
+            pos_jsx_req < pos_mock && pos_mock < pos_child_req,
+            "expected jsx-runtime before vi.mock and vi.mock before ./Child:\n{code}"
+        );
+    }
+
+    #[test]
+    fn test_worker_cjs_supports_legacy_decorators_and_metadata() {
+        let src = r#"
+function Injectable(): ClassDecorator {
+    return () => {};
+}
+function Inject(_token: string): ParameterDecorator {
+    return () => {};
+}
+class Dep {}
+@Injectable()
+export class TestController {
+    constructor(@Inject("DEP") private readonly dep: Dep) {}
+}
+"#;
+        let out = transform_module_ex(src, "ctrl.test.ts", "test_worker_cjs", None);
+        assert_eq!(out.exit_code, 0, "error: {:?}", out.error);
+        let code = out.code.expect("code");
+        assert!(!code.contains("@Injectable"), "decorator syntax leaked: {code}");
+        assert!(!code.contains("@Inject"), "param decorator syntax leaked: {code}");
+        assert!(code.contains("design:paramtypes"), "expected metadata emit: {code}");
+    }
+
+    #[test]
+    fn sync_mock_factory_with_nested_async_method_does_not_inject_tla() {
+        let src = r#"
+import { fetchUser } from "./api";
+vi.mock("./api", () => ({
+    fetchUser: async () => ({ id: 1 }),
+}));
+test("sync factory", async () => {
+    expect(await fetchUser()).toEqual({ id: 1 });
+});
+"#;
+        let out = transform_module_ex(src, "sync_nested_async.test.ts", "test_worker_cjs", None);
+        assert_eq!(out.exit_code, 0, "error: {:?}", out.error);
+        let code = out.code.expect("code");
+        let meta: serde_json::Value = serde_json::from_str(
+            out.exports_json.as_deref().expect("exports_json"),
+        )
+        .expect("valid exports_json");
+        assert_eq!(
+            meta["hasTopLevelAwait"],
+            serde_json::Value::Bool(false),
+            "sync factory with nested async method should NOT set hasTopLevelAwait: {meta}"
+        );
+        assert!(
+            !code.contains("__vaFlushAsyncMocks"),
+            "sync factory with nested async method should NOT inject __vaFlushAsyncMocks:\n{code}"
+        );
     }
 }

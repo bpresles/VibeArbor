@@ -60,6 +60,7 @@ public enum TestWorkerPool {
         workerCount: Int,
         bail: Bool,
         cancelCheck: (@Sendable () -> Bool)?,
+        onFileCompleted: (@Sendable (TestFileReport) -> Void)? = nil,
         runFile: @escaping @Sendable (_ filePath: String, _ workerIndex: Int, _ virtualMachine: JSVirtualMachine) -> TestFileReport
     ) -> (reports: [TestFileReport], cancelled: Bool) {
         guard !files.isEmpty else {
@@ -69,7 +70,12 @@ public enum TestWorkerPool {
         let effectiveWorkers = max(1, min(workerCount, files.count))
 
         if effectiveWorkers == 1 {
-            var vm = JSVirtualMachine()!
+            var vm: JSVirtualMachine? = JSVirtualMachine()!
+            defer {
+                JSSession.vmTeardownLock.withLock {
+                    vm = nil
+                }
+            }
             var reports: [TestFileReport] = []
             reports.reserveCapacity(files.count)
             var handled = 0
@@ -81,12 +87,17 @@ public enum TestWorkerPool {
                     break
                 }
                 if handled > 0 && handled % vmRecycleIntervalFiles == 0 {
+                    JSSession.vmTeardownLock.withLock {
+                        vm = nil
+                    }
                     vm = JSVirtualMachine()!
                 }
+                guard let activeVM = vm else { break }
                 let report = autoreleasepool {
-                    runFile(file, 0, vm)
+                    runFile(file, 0, activeVM)
                 }
                 reports.append(report)
+                onFileCompleted?(report)
                 handled += 1
             }
             return (reports, false)
@@ -143,6 +154,7 @@ public enum TestWorkerPool {
         }
 
         let coordinator = SharedCoordinator(files: files, bail: bail)
+        let streamLock = NSLock()
         let group = DispatchGroup()
 
         for workerIndex in 0..<effectiveWorkers {
@@ -153,7 +165,7 @@ public enum TestWorkerPool {
             )
             queue.async {
                 defer { group.leave() }
-                var vm = JSVirtualMachine()!
+                var vm: JSVirtualMachine? = JSVirtualMachine()!
                 var handledInVM = 0
 
                 while let job = coordinator.nextJob(cancelCheck: cancelCheck) {
@@ -162,13 +174,25 @@ public enum TestWorkerPool {
                         break
                     }
                     if handledInVM > 0 && handledInVM % vmRecycleIntervalFiles == 0 {
+                        JSSession.vmTeardownLock.withLock {
+                            vm = nil
+                        }
                         vm = JSVirtualMachine()!
                     }
+                    guard let activeVM = vm else { break }
                     let report = autoreleasepool {
-                        runFile(job.file, workerIndex, vm)
+                        runFile(job.file, workerIndex, activeVM)
                     }
                     coordinator.record(index: job.index, report: report)
+                    if let onFileCompleted {
+                        streamLock.withLock {
+                            onFileCompleted(report)
+                        }
+                    }
                     handledInVM += 1
+                }
+                JSSession.vmTeardownLock.withLock {
+                    vm = nil
                 }
             }
         }

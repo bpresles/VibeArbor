@@ -1,0 +1,1 @@
+../../../../Apps/Shared/BunRuntimeHost/RustBiomeFFIAdapter.swift

@@ -3,7 +3,7 @@ import Testing
 import VibeArborContracts
 @testable import VibeArborCore
 
-@Suite("VibeArborCore M3-C SplitPaneTree & TypeScript Diagnostics")
+@Suite("VibeArborCore M3-C SplitPaneTree & TypeScript Diagnostics", .jsRuntimeGate)
 struct VibeArborCoreM3LayoutAndEditorTests {
     // MARK: - SplitPaneTreeEngine
 

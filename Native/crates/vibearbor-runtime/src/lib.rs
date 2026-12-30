@@ -2851,15 +2851,27 @@ mod tests {
         // Find a consecutive free port pair (base_port, base_port + 1).
         let base_port: u16 = {
             let mut found = None;
-            for _ in 0..20 {
+            for _ in 0..64 {
                 let l1 = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
                 let p = l1.local_addr().unwrap().port();
-                if p < 65000 {
+                if p < 65520 {
                     if let Ok(l2) = std::net::TcpListener::bind(("127.0.0.1", p + 1)) {
                         drop(l2);
                         drop(l1);
                         found = Some(p);
                         break;
+                    }
+                }
+            }
+            if found.is_none() {
+                for p in 49200..49400 {
+                    if let Ok(l1) = std::net::TcpListener::bind(("127.0.0.1", p)) {
+                        if let Ok(l2) = std::net::TcpListener::bind(("127.0.0.1", p + 1)) {
+                            drop(l2);
+                            drop(l1);
+                            found = Some(p);
+                            break;
+                        }
                     }
                 }
             }

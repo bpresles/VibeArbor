@@ -1132,6 +1132,7 @@ final class JSEventLoop: @unchecked Sendable {
         getRandomValues: function(typedArray) { return __vaGetRandomValues(typedArray); }
     };
 
+    (function() {
     function atob(str) { return __vaBase64Decode(String(str)); }
     function btoa(str) { return __vaBase64Encode(String(str)); }
 
@@ -1245,7 +1246,18 @@ final class JSEventLoop: @unchecked Sendable {
     };
 
     function URLSearchParams(init) {
-        this._entries = [];
+        Object.defineProperty(this, "_entries", {
+            value: [],
+            writable: true,
+            configurable: true,
+            enumerable: false
+        });
+        Object.defineProperty(this, "_onChange", {
+            value: null,
+            writable: true,
+            configurable: true,
+            enumerable: false
+        });
         if (typeof init === "string") {
             var q = init.charAt(0) === "?" ? init.slice(1) : init;
             if (q.length > 0) {
@@ -1260,9 +1272,24 @@ final class JSEventLoop: @unchecked Sendable {
                     ]);
                 }
             }
+        } else if (init instanceof URLSearchParams) {
+            for (var p = 0; p < init._entries.length; p++) {
+                this._entries.push([init._entries[p][0], init._entries[p][1]]);
+            }
         } else if (Array.isArray(init)) {
             for (var j = 0; j < init.length; j++) {
-                this._entries.push([String(init[j][0]), String(init[j][1])]);
+                var arrPair = Array.from(init[j]);
+                if (arrPair.length !== 2) throw new TypeError("URLSearchParams requires sequence pairs of length 2");
+                this._entries.push([String(arrPair[0]), String(arrPair[1])]);
+            }
+        } else if (init && typeof init === "object" && typeof init[Symbol.iterator] === "function") {
+            var iter = init[Symbol.iterator]();
+            while (true) {
+                var step = iter.next();
+                if (step.done) break;
+                var pair = Array.from(step.value);
+                if (pair.length !== 2) throw new TypeError("URLSearchParams requires sequence pairs of length 2");
+                this._entries.push([String(pair[0]), String(pair[1])]);
             }
         } else if (init && typeof init === "object") {
             var keys = Object.keys(init);
@@ -1271,13 +1298,23 @@ final class JSEventLoop: @unchecked Sendable {
             }
         }
     }
+    Object.defineProperty(URLSearchParams.prototype, "size", {
+        enumerable: true,
+        configurable: true,
+        get: function() { return this._entries.length; }
+    });
     URLSearchParams.prototype.append = function(name, value) {
         this._entries.push([String(name), String(value)]);
         if (this._onChange) this._onChange();
     };
-    URLSearchParams.prototype.delete = function(name) {
+    URLSearchParams.prototype.delete = function(name, value) {
         var key = String(name);
-        this._entries = this._entries.filter(function(e) { return e[0] !== key; });
+        var hasVal = arguments.length >= 2 && value !== undefined;
+        var valStr = hasVal ? String(value) : "";
+        this._entries = this._entries.filter(function(e) {
+            if (e[0] !== key) return true;
+            return hasVal ? (e[1] !== valStr) : false;
+        });
         if (this._onChange) this._onChange();
     };
     URLSearchParams.prototype.get = function(name) {
@@ -1295,8 +1332,16 @@ final class JSEventLoop: @unchecked Sendable {
         }
         return out;
     };
-    URLSearchParams.prototype.has = function(name) {
-        return this.get(name) !== null;
+    URLSearchParams.prototype.has = function(name, value) {
+        var key = String(name);
+        var hasVal = arguments.length >= 2 && value !== undefined;
+        var valStr = hasVal ? String(value) : "";
+        for (var i = 0; i < this._entries.length; i++) {
+            if (this._entries[i][0] === key) {
+                if (!hasVal || this._entries[i][1] === valStr) return true;
+            }
+        }
+        return false;
     };
     URLSearchParams.prototype.set = function(name, value) {
         var key = String(name);
@@ -1335,34 +1380,205 @@ final class JSEventLoop: @unchecked Sendable {
     URLSearchParams.prototype[Symbol.iterator] = function() { return this.entries(); };
 
     function URL(input, base) {
-        var parsed = __vaParseURL(String(input), base !== undefined ? String(base) : null);
+        var parsed = __vaParseURL(String(input), base !== undefined && base !== null ? String(base) : null);
         if (!parsed) throw new TypeError("Invalid URL: " + input);
-        this.href = parsed.href;
-        this.protocol = parsed.protocol;
-        this.username = parsed.username;
-        this.password = parsed.password;
-        this.hostname = parsed.hostname;
-        this.port = parsed.port;
-        this.host = parsed.host;
-        this.origin = parsed.origin;
-        this.pathname = parsed.pathname;
-        this.search = parsed.search;
-        this.hash = parsed.hash;
-        this.searchParams = new URLSearchParams(parsed.search);
+        Object.defineProperty(this, "_parts", {
+            value: {
+                protocol: parsed.protocol,
+                username: parsed.username,
+                password: parsed.password,
+                hostname: parsed.hostname,
+                port: parsed.port,
+                host: parsed.host,
+                origin: parsed.origin,
+                pathname: parsed.pathname,
+                search: parsed.search,
+                hash: parsed.hash,
+                href: parsed.href
+            },
+            writable: true,
+            configurable: true,
+            enumerable: false
+        });
+        var sp = new URLSearchParams(parsed.search);
+        Object.defineProperty(this, "_searchParams", {
+            value: sp,
+            writable: true,
+            configurable: true,
+            enumerable: false
+        });
         var self = this;
-        this.searchParams._onChange = function() {
-            var serialized = self.searchParams.toString();
-            self.search = serialized ? ("?" + serialized) : "";
-            var auth = "";
-            if (self.username || self.password) {
-                auth = self.username + (self.password ? (":" + self.password) : "") + "@";
-            }
-            var authority = (self.protocol === "http:" || self.protocol === "https:" || self.protocol === "file:" || self.host || auth)
-                ? ("//" + auth + self.host)
-                : "";
-            self.href = self.protocol + authority + self.pathname + self.search + self.hash;
+        sp._onChange = function() {
+            var serialized = sp.toString();
+            self._parts.search = serialized ? ("?" + serialized) : "";
+            self._syncHref();
         };
     }
+    Object.defineProperty(URL.prototype, "_syncHref", {
+        enumerable: false,
+        configurable: true,
+        writable: true,
+        value: function() {
+            var p = this._parts;
+            p.host = p.port ? (p.hostname + ":" + p.port) : p.hostname;
+            if (p.protocol === "http:" || p.protocol === "https:") {
+                p.origin = p.protocol + "//" + p.host;
+            } else {
+                p.origin = "null";
+            }
+            var auth = "";
+            if (p.username || p.password) {
+                auth = p.username + (p.password ? (":" + p.password) : "") + "@";
+            }
+            var authority = (p.protocol === "http:" || p.protocol === "https:" || p.protocol === "file:" || p.host || auth)
+                ? ("//" + auth + p.host)
+                : "";
+            p.href = p.protocol + authority + p.pathname + p.search + p.hash;
+        }
+    });
+    Object.defineProperty(URL.prototype, "_resyncSearchParams", {
+        enumerable: false,
+        configurable: true,
+        writable: true,
+        value: function(rawSearch) {
+            var tmp = new URLSearchParams(rawSearch);
+            this._searchParams._entries = tmp._entries;
+        }
+    });
+    Object.defineProperty(URL.prototype, "href", {
+        enumerable: true,
+        configurable: true,
+        get: function() { return this._parts.href; },
+        set: function(v) {
+            var parsed = __vaParseURL(String(v), null);
+            if (!parsed) throw new TypeError("Invalid URL: " + v);
+            var p = this._parts;
+            p.protocol = parsed.protocol;
+            p.username = parsed.username;
+            p.password = parsed.password;
+            p.hostname = parsed.hostname;
+            p.port = parsed.port;
+            p.host = parsed.host;
+            p.origin = parsed.origin;
+            p.pathname = parsed.pathname;
+            p.search = parsed.search;
+            p.hash = parsed.hash;
+            p.href = parsed.href;
+            this._resyncSearchParams(parsed.search);
+        }
+    });
+    Object.defineProperty(URL.prototype, "protocol", {
+        enumerable: true,
+        configurable: true,
+        get: function() { return this._parts.protocol; },
+        set: function(v) {
+            var s = String(v).toLowerCase();
+            if (!s) return;
+            if (s.charAt(s.length - 1) !== ":") s += ":";
+            this._parts.protocol = s;
+            this._syncHref();
+        }
+    });
+    Object.defineProperty(URL.prototype, "username", {
+        enumerable: true,
+        configurable: true,
+        get: function() { return this._parts.username; },
+        set: function(v) { this._parts.username = String(v); this._syncHref(); }
+    });
+    Object.defineProperty(URL.prototype, "password", {
+        enumerable: true,
+        configurable: true,
+        get: function() { return this._parts.password; },
+        set: function(v) { this._parts.password = String(v); this._syncHref(); }
+    });
+    Object.defineProperty(URL.prototype, "hostname", {
+        enumerable: true,
+        configurable: true,
+        get: function() { return this._parts.hostname; },
+        set: function(v) { this._parts.hostname = String(v).toLowerCase(); this._syncHref(); }
+    });
+    Object.defineProperty(URL.prototype, "port", {
+        enumerable: true,
+        configurable: true,
+        get: function() { return this._parts.port; },
+        set: function(v) {
+            var s = String(v).trim();
+            if (s === "" || /^\\d+$/.test(s)) {
+                this._parts.port = s;
+                this._syncHref();
+            }
+        }
+    });
+    Object.defineProperty(URL.prototype, "host", {
+        enumerable: true,
+        configurable: true,
+        get: function() { return this._parts.host; },
+        set: function(v) {
+            var s = String(v);
+            var idx = s.lastIndexOf(":");
+            if (idx >= 0 && /^\\d*$/.test(s.slice(idx + 1)) && s.indexOf("]") < idx) {
+                this._parts.hostname = s.slice(0, idx).toLowerCase();
+                this._parts.port = s.slice(idx + 1);
+            } else {
+                this._parts.hostname = s.toLowerCase();
+                this._parts.port = "";
+            }
+            this._syncHref();
+        }
+    });
+    Object.defineProperty(URL.prototype, "origin", {
+        enumerable: true,
+        configurable: true,
+        get: function() { return this._parts.origin; }
+    });
+    Object.defineProperty(URL.prototype, "pathname", {
+        enumerable: true,
+        configurable: true,
+        get: function() { return this._parts.pathname; },
+        set: function(v) {
+            var s = String(v);
+            var proto = this._parts.protocol;
+            var needsSlash = proto === "http:" || proto === "https:" || proto === "file:";
+            if (s && s.charAt(0) !== "/" && needsSlash) s = "/" + s;
+            if (!s && needsSlash) s = "/";
+            this._parts.pathname = s;
+            this._syncHref();
+        }
+    });
+    Object.defineProperty(URL.prototype, "search", {
+        enumerable: true,
+        configurable: true,
+        get: function() { return this._parts.search; },
+        set: function(v) {
+            var s = String(v);
+            if (!s || s === "?") {
+                this._parts.search = "";
+            } else {
+                this._parts.search = s.charAt(0) === "?" ? s : ("?" + s);
+            }
+            this._resyncSearchParams(this._parts.search);
+            this._syncHref();
+        }
+    });
+    Object.defineProperty(URL.prototype, "hash", {
+        enumerable: true,
+        configurable: true,
+        get: function() { return this._parts.hash; },
+        set: function(v) {
+            var s = String(v);
+            if (!s || s === "#") {
+                this._parts.hash = "";
+            } else {
+                this._parts.hash = s.charAt(0) === "#" ? s : ("#" + s);
+            }
+            this._syncHref();
+        }
+    });
+    Object.defineProperty(URL.prototype, "searchParams", {
+        enumerable: true,
+        configurable: true,
+        get: function() { return this._searchParams; }
+    });
     URL.prototype.toString = function() { return this.href; };
     URL.prototype.toJSON = function() { return this.href; };
 
@@ -1631,6 +1847,69 @@ final class JSEventLoop: @unchecked Sendable {
         return __vaBodyToBytesWithContentType(body).bytes;
     }
 
+    function __vaIsReadableStream(body) {
+        return Boolean(body && typeof body === "object" && typeof body.getReader === "function");
+    }
+
+    function __vaDrainReadableStream(stream) {
+        var reader;
+        try {
+            reader = stream.getReader();
+        } catch (err) {
+            return Promise.reject(err);
+        }
+        var chunks = [];
+        var totalLen = 0;
+        function pump() {
+            return reader.read().then(function(step) {
+                if (step && step.done) {
+                    try { if (typeof reader.releaseLock === "function") reader.releaseLock(); } catch (_) {}
+                    var combined = new Uint8Array(totalLen);
+                    var offset = 0;
+                    for (var i = 0; i < chunks.length; i++) {
+                        combined.set(chunks[i], offset);
+                        offset += chunks[i].length;
+                    }
+                    return combined;
+                }
+                var val = step ? step.value : undefined;
+                if (val !== undefined && val !== null) {
+                    var bytes;
+                    if (val instanceof Uint8Array) {
+                        bytes = val;
+                    } else if (val instanceof ArrayBuffer) {
+                        bytes = new Uint8Array(val);
+                    } else if (ArrayBuffer.isView(val)) {
+                        bytes = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+                    } else if (typeof val === "string") {
+                        bytes = __vaUTF8Encode(val);
+                    } else {
+                        bytes = __vaUTF8Encode(String(val));
+                    }
+                    if (bytes.length > 0) {
+                        chunks.push(bytes);
+                        totalLen += bytes.length;
+                    }
+                }
+                return pump();
+            }, function(err) {
+                try { if (typeof reader.releaseLock === "function") reader.releaseLock(); } catch (_) {}
+                throw err;
+            });
+        }
+        return pump();
+    }
+
+    function __vaMakeLazyBodyStream(bytes) {
+        if (!bytes || bytes.length === 0 || typeof ReadableStream !== "function") return null;
+        return new ReadableStream({
+            start: function(controller) {
+                controller.enqueue(new Uint8Array(bytes));
+                controller.close();
+            }
+        });
+    }
+
     function Request(input, init) {
         init = init || {};
         if (input instanceof Request) {
@@ -1638,13 +1917,30 @@ final class JSEventLoop: @unchecked Sendable {
             this.method = (init.method || input.method || "GET").toUpperCase();
             this.headers = new Headers(init.headers || input.headers);
             if (init.body !== undefined) {
-                var parsedBody = __vaBodyToBytesWithContentType(init.body);
-                this._bodyBytes = parsedBody.bytes;
-                if (parsedBody.contentType && !this.headers.has("content-type")) {
-                    this.headers.set("content-type", parsedBody.contentType);
+                if (__vaIsReadableStream(init.body)) {
+                    this._bodyStream = init.body;
+                    this._bodyBytes = null;
+                } else {
+                    var parsedBody = __vaBodyToBytesWithContentType(init.body);
+                    this._bodyStream = null;
+                    this._bodyBytes = init.body === null ? null : parsedBody.bytes;
+                    if (parsedBody.contentType && !this.headers.has("content-type")) {
+                        this.headers.set("content-type", parsedBody.contentType);
+                    }
                 }
+            } else if (input._bodyStream) {
+                if (input.bodyUsed) throw new TypeError("Request body is already used");
+                if (typeof input._bodyStream.tee === "function") {
+                    var branches = input._bodyStream.tee();
+                    input._bodyStream = branches[0];
+                    this._bodyStream = branches[1];
+                } else {
+                    this._bodyStream = input._bodyStream;
+                }
+                this._bodyBytes = null;
             } else {
-                this._bodyBytes = input._bodyBytes;
+                this._bodyStream = null;
+                this._bodyBytes = input._bodyBytes ? new Uint8Array(input._bodyBytes) : null;
             }
             this.signal = init.signal || input.signal || null;
             this.redirect = init.redirect || input.redirect || "follow";
@@ -1653,12 +1949,19 @@ final class JSEventLoop: @unchecked Sendable {
             this.method = (init.method || "GET").toUpperCase();
             this.headers = new Headers(init.headers);
             if (init.body !== undefined && init.body !== null) {
-                var parsedInitBody = __vaBodyToBytesWithContentType(init.body);
-                this._bodyBytes = parsedInitBody.bytes;
-                if (parsedInitBody.contentType && !this.headers.has("content-type")) {
-                    this.headers.set("content-type", parsedInitBody.contentType);
+                if (__vaIsReadableStream(init.body)) {
+                    this._bodyStream = init.body;
+                    this._bodyBytes = null;
+                } else {
+                    var parsedInitBody = __vaBodyToBytesWithContentType(init.body);
+                    this._bodyStream = null;
+                    this._bodyBytes = parsedInitBody.bytes;
+                    if (parsedInitBody.contentType && !this.headers.has("content-type")) {
+                        this.headers.set("content-type", parsedInitBody.contentType);
+                    }
                 }
             } else {
+                this._bodyStream = null;
                 this._bodyBytes = null;
             }
             this.signal = init.signal || null;
@@ -1666,26 +1969,42 @@ final class JSEventLoop: @unchecked Sendable {
         }
         this.bodyUsed = false;
     }
-    Request.prototype.text = function() {
+    Object.defineProperty(Request.prototype, "body", {
+        enumerable: true,
+        configurable: true,
+        get: function() {
+            if (this._bodyStream) return this._bodyStream;
+            if (this._bodyBytes && this._bodyBytes.length > 0) {
+                this._bodyStream = __vaMakeLazyBodyStream(this._bodyBytes);
+                return this._bodyStream;
+            }
+            return null;
+        }
+    });
+    Request.prototype._readBodyBytes = function() {
+        if (this._bodyStream) {
+            if (this.bodyUsed) return Promise.reject(new TypeError("Request body is already used"));
+            this.bodyUsed = true;
+            return __vaDrainReadableStream(this._bodyStream);
+        }
         this.bodyUsed = true;
-        return Promise.resolve(this._bodyBytes ? __vaUTF8Decode(this._bodyBytes) : "");
+        return Promise.resolve(this._bodyBytes ? new Uint8Array(this._bodyBytes) : new Uint8Array(0));
+    };
+    Request.prototype.text = function() {
+        return this._readBodyBytes().then(function(bytes) { return __vaUTF8Decode(bytes); });
     };
     Request.prototype.json = function() {
         return this.text().then(function(t) { return JSON.parse(t); });
     };
     Request.prototype.arrayBuffer = function() {
-        this.bodyUsed = true;
-        var bytes = this._bodyBytes || new Uint8Array(0);
-        return Promise.resolve(bytes.slice().buffer);
+        return this._readBodyBytes().then(function(bytes) { return bytes.slice().buffer; });
     };
     Request.prototype.bytes = function() {
-        this.bodyUsed = true;
-        return Promise.resolve(this._bodyBytes ? new Uint8Array(this._bodyBytes) : new Uint8Array(0));
+        return this._readBodyBytes();
     };
     Request.prototype.blob = function() {
-        this.bodyUsed = true;
-        var bytes = this._bodyBytes || new Uint8Array(0);
-        return Promise.resolve(new Blob([bytes], { type: this.headers.get("content-type") || "" }));
+        var ctype = this.headers.get("content-type") || "";
+        return this._readBodyBytes().then(function(bytes) { return new Blob([bytes], { type: ctype }); });
     };
     Request.prototype.formData = function() {
         var ctype = this.headers.get("content-type") || "";
@@ -1699,6 +2018,7 @@ final class JSEventLoop: @unchecked Sendable {
         });
     };
     Request.prototype.clone = function() {
+        if (this.bodyUsed) throw new TypeError("Request body is already used");
         return new Request(this);
     };
 
@@ -1711,30 +2031,57 @@ final class JSEventLoop: @unchecked Sendable {
         this.url = init.url || "";
         this.redirected = Boolean(init.redirected);
         this.bodyUsed = false;
-        var parsedBody = __vaBodyToBytesWithContentType(body);
-        this._bodyBytes = parsedBody.bytes;
-        if (parsedBody.contentType && !this.headers.has("content-type")) {
-            this.headers.set("content-type", parsedBody.contentType);
+        if (__vaIsReadableStream(body)) {
+            this._bodyStream = body;
+            this._bodyBytes = null;
+        } else if (body === null || body === undefined) {
+            this._bodyStream = null;
+            this._bodyBytes = null;
+        } else {
+            var parsedBody = __vaBodyToBytesWithContentType(body);
+            this._bodyStream = null;
+            this._bodyBytes = parsedBody.bytes;
+            if (parsedBody.contentType && !this.headers.has("content-type")) {
+                this.headers.set("content-type", parsedBody.contentType);
+            }
         }
     }
-    Response.prototype.text = function() {
+    Object.defineProperty(Response.prototype, "body", {
+        enumerable: true,
+        configurable: true,
+        get: function() {
+            if (this._bodyStream) return this._bodyStream;
+            if (this._bodyBytes && this._bodyBytes.length > 0) {
+                this._bodyStream = __vaMakeLazyBodyStream(this._bodyBytes);
+                return this._bodyStream;
+            }
+            return null;
+        }
+    });
+    Response.prototype._readBodyBytes = function() {
+        if (this._bodyStream) {
+            if (this.bodyUsed) return Promise.reject(new TypeError("Response body is already used"));
+            this.bodyUsed = true;
+            return __vaDrainReadableStream(this._bodyStream);
+        }
         this.bodyUsed = true;
-        return Promise.resolve(__vaUTF8Decode(this._bodyBytes));
+        return Promise.resolve(this._bodyBytes ? new Uint8Array(this._bodyBytes) : new Uint8Array(0));
+    };
+    Response.prototype.text = function() {
+        return this._readBodyBytes().then(function(bytes) { return __vaUTF8Decode(bytes); });
     };
     Response.prototype.json = function() {
         return this.text().then(function(t) { return JSON.parse(t); });
     };
     Response.prototype.arrayBuffer = function() {
-        this.bodyUsed = true;
-        return Promise.resolve(this._bodyBytes.slice().buffer);
+        return this._readBodyBytes().then(function(bytes) { return bytes.slice().buffer; });
     };
     Response.prototype.bytes = function() {
-        this.bodyUsed = true;
-        return Promise.resolve(new Uint8Array(this._bodyBytes));
+        return this._readBodyBytes();
     };
     Response.prototype.blob = function() {
-        this.bodyUsed = true;
-        return Promise.resolve(new Blob([this._bodyBytes], { type: this.headers.get("content-type") || "" }));
+        var ctype = this.headers.get("content-type") || "";
+        return this._readBodyBytes().then(function(bytes) { return new Blob([bytes], { type: ctype }); });
     };
     Response.prototype.formData = function() {
         var ctype = this.headers.get("content-type") || "";
@@ -1748,7 +2095,20 @@ final class JSEventLoop: @unchecked Sendable {
         });
     };
     Response.prototype.clone = function() {
-        return new Response(new Uint8Array(this._bodyBytes), {
+        if (this.bodyUsed) throw new TypeError("Response body is already used");
+        var clonedBody = null;
+        if (this._bodyStream) {
+            if (typeof this._bodyStream.tee === "function") {
+                var branches = this._bodyStream.tee();
+                this._bodyStream = branches[0];
+                clonedBody = branches[1];
+            } else {
+                clonedBody = this._bodyStream;
+            }
+        } else if (this._bodyBytes) {
+            clonedBody = new Uint8Array(this._bodyBytes);
+        }
+        return new Response(clonedBody, {
             status: this.status,
             statusText: this.statusText,
             headers: this.headers,
@@ -1788,24 +2148,50 @@ final class JSEventLoop: @unchecked Sendable {
         if (req.signal && req.signal.aborted) {
             return Promise.reject(req.signal.reason || new DOMException("The operation was aborted.", "AbortError"));
         }
-        return new Promise(function(resolve, reject) {
-            var wrappedResolve = __vaAlsWrapCallback(resolve);
-            var wrappedReject = __vaAlsWrapCallback(reject);
-            var fetchId = __vaStartFetch(
-                req.url,
-                req.method,
-                req.headers._toPairs(),
-                req._bodyBytes,
-                req.redirect || "follow",
-                wrappedResolve,
-                wrappedReject
-            );
-            if (fetchId >= 0 && req.signal && typeof req.signal.addEventListener === "function") {
-                req.signal.addEventListener("abort", function() {
-                    var msg = (req.signal.reason && req.signal.reason.message) ? req.signal.reason.message : "The operation was aborted.";
-                    __vaAbortFetch(fetchId, msg);
-                });
+        if (!req._bodyStream || req._bodyBytes) {
+            return new Promise(function(resolve, reject) {
+                var wrappedResolve = __vaAlsWrapCallback(resolve);
+                var wrappedReject = __vaAlsWrapCallback(reject);
+                var fetchId = __vaStartFetch(
+                    req.url,
+                    req.method,
+                    req.headers._toPairs(),
+                    req._bodyBytes,
+                    req.redirect || "follow",
+                    wrappedResolve,
+                    wrappedReject
+                );
+                if (fetchId >= 0 && req.signal && typeof req.signal.addEventListener === "function") {
+                    req.signal.addEventListener("abort", function() {
+                        var msg = (req.signal.reason && req.signal.reason.message) ? req.signal.reason.message : "The operation was aborted.";
+                        __vaAbortFetch(fetchId, msg);
+                    });
+                }
+            });
+        }
+        return req._readBodyBytes().then(function(bodyBytes) {
+            if (req.signal && req.signal.aborted) {
+                return Promise.reject(req.signal.reason || new DOMException("The operation was aborted.", "AbortError"));
             }
+            return new Promise(function(resolve, reject) {
+                var wrappedResolve = __vaAlsWrapCallback(resolve);
+                var wrappedReject = __vaAlsWrapCallback(reject);
+                var fetchId = __vaStartFetch(
+                    req.url,
+                    req.method,
+                    req.headers._toPairs(),
+                    bodyBytes,
+                    req.redirect || "follow",
+                    wrappedResolve,
+                    wrappedReject
+                );
+                if (fetchId >= 0 && req.signal && typeof req.signal.addEventListener === "function") {
+                    req.signal.addEventListener("abort", function() {
+                        var msg = (req.signal.reason && req.signal.reason.message) ? req.signal.reason.message : "The operation was aborted.";
+                        __vaAbortFetch(fetchId, msg);
+                    });
+                }
+            });
         });
     }
 
@@ -1846,6 +2232,38 @@ final class JSEventLoop: @unchecked Sendable {
         }
         return cloneInner(value);
     }
+
+    var __vaWebGlobals = {
+        atob: atob,
+        btoa: btoa,
+        TextEncoder: TextEncoder,
+        TextDecoder: TextDecoder,
+        DOMException: DOMException,
+        AbortSignal: AbortSignal,
+        AbortController: AbortController,
+        URLSearchParams: URLSearchParams,
+        URL: URL,
+        Headers: Headers,
+        Blob: Blob,
+        File: File,
+        FormData: FormData,
+        Request: Request,
+        Response: Response,
+        fetch: fetch,
+        structuredClone: structuredClone,
+        __vaMakeFetchResponse: __vaMakeFetchResponse
+    };
+    var __vaGlobalNames = Object.keys(__vaWebGlobals);
+    for (var __gi = 0; __gi < __vaGlobalNames.length; __gi++) {
+        var __gk = __vaGlobalNames[__gi];
+        Object.defineProperty(globalThis, __gk, {
+            value: __vaWebGlobals[__gk],
+            writable: true,
+            enumerable: false,
+            configurable: true
+        });
+    }
+    })();
     """
 }
 
