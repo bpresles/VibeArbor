@@ -2125,7 +2125,11 @@ final class TestRunner {
         };
         mockFn.mockRestore = function() {
             mockFn.mockReset();
-            if (restoreFn) restoreFn();
+            if (restoreFn) {
+                var fn = restoreFn;
+                restoreFn = null;
+                fn();
+            }
             return mockFn;
         };
         mockFn._setRestore = function(fn) { restoreFn = fn; };
@@ -2187,8 +2191,14 @@ final class TestRunner {
         spy._setRestore(function() {
             if (hadOwn && originalDesc) {
                 Object.defineProperty(obj, methodName, originalDesc);
+                if (!originalDesc.get && !originalDesc.set && obj[methodName] !== original) {
+                    try { obj[methodName] = original; } catch (_e) {}
+                }
             } else {
                 delete obj[methodName];
+                if (obj[methodName] !== original) {
+                    try { obj[methodName] = original; } catch (_e) {}
+                }
             }
         });
         if (hadOwn && originalDesc && (typeof originalDesc.get === "function" || typeof originalDesc.set === "function")) {

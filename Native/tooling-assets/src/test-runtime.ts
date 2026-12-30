@@ -2,9 +2,30 @@ import "./jsc-prereqs";
 import * as chai from "chai";
 import { format as rawPrettyFormat, plugins as prettyFormatPlugins } from "pretty-format";
 import FakeTimers from "@sinonjs/fake-timers";
-import { parseHTML } from "linkedom";
+import * as linkedom from "linkedom";
+const { parseHTML } = linkedom;
 
 type AnyRecord = Record<string, any>;
+
+let linkedomNamesRestored = false;
+function restoreLinkedomClassNames() {
+  if (linkedomNamesRestored) return;
+  linkedomNamesRestored = true;
+  for (const [exportName, exported] of Object.entries(linkedom)) {
+    if (typeof exported !== "function") continue;
+    if (exported.name !== exportName) {
+      try {
+        Object.defineProperty(exported, "name", { value: exportName, configurable: true });
+      } catch {}
+    }
+    const protoCtor = (exported as AnyRecord).prototype?.constructor;
+    if (typeof protoCtor === "function" && protoCtor !== exported && protoCtor.name !== exportName) {
+      try {
+        Object.defineProperty(protoCtor, "name", { value: exportName, configurable: true });
+      } catch {}
+    }
+  }
+}
 
 const DEFAULT_PRETTY_PLUGINS = [
   (prettyFormatPlugins as AnyRecord).ReactTestComponent,
@@ -87,6 +108,7 @@ function createFakeTimers(targetGlobal: AnyRecord = globalThis) {
 }
 
 function installDOMEnvironment(kind: string = "linkedom", options?: { url?: string }) {
+  restoreLinkedomClassNames();
   const normalizedKind = String(kind || "linkedom").toLowerCase();
   const g = globalThis as AnyRecord;
 
@@ -104,6 +126,31 @@ function installDOMEnvironment(kind: string = "linkedom", options?: { url?: stri
   ) as AnyRecord;
   const win: AnyRecord = dom.window || dom;
   const doc: AnyRecord = dom.document;
+
+  try {
+    const dsCtor = doc?.body?.dataset?.constructor;
+    if (typeof dsCtor === "function" && dsCtor.name !== "DOMStringMap") {
+      Object.defineProperty(dsCtor, "name", { value: "DOMStringMap", configurable: true });
+    }
+  } catch {}
+
+  type SavedPrototypePatch = {
+    target: object;
+    key: PropertyKey;
+    descriptor: PropertyDescriptor | undefined;
+  };
+  const prototypePatches: SavedPrototypePatch[] = [];
+  const patchProperty = (
+    target: object | undefined | null,
+    key: PropertyKey,
+    descriptor: PropertyDescriptor
+  ) => {
+    if (!target) return;
+    const prev = Object.getOwnPropertyDescriptor(target, key);
+    if (prev && !prev.configurable) return;
+    prototypePatches.push({ target, key, descriptor: prev });
+    Object.defineProperty(target, key, descriptor);
+  };
 
   const BaseEvent =
     dom.Event ||
@@ -588,7 +635,7 @@ function installDOMEnvironment(kind: string = "linkedom", options?: { url?: stri
     if (desc && !desc.configurable) return;
     const origGet = desc?.get;
     const origSet = desc?.set;
-    Object.defineProperty(proto, "value", {
+    patchProperty(proto, "value", {
       configurable: true,
       enumerable: desc?.enumerable ?? false,
       get(this: AnyRecord) {
@@ -645,7 +692,7 @@ function installDOMEnvironment(kind: string = "linkedom", options?: { url?: stri
     const desc = Object.getOwnPropertyDescriptor(proto, "open");
     if (desc && !desc.configurable) return;
     if (desc && typeof desc.get === "function" && typeof desc.set === "function") return;
-    Object.defineProperty(proto, "open", {
+    patchProperty(proto, "open", {
       configurable: true,
       enumerable: false,
       get(this: AnyRecord) {
@@ -666,9 +713,10 @@ function installDOMEnvironment(kind: string = "linkedom", options?: { url?: stri
   installDetailsOpenDescriptor(dom.HTMLDetailsElement?.prototype, false);
   installDetailsOpenDescriptor(dom.HTMLElement?.prototype, true);
 
+  const forwardedLabelClickEvents = new WeakSet<object>();
   if (doc && typeof doc.addEventListener === "function") {
     doc.addEventListener("click", (ev: AnyRecord) => {
-      if (ev?.defaultPrevented) return;
+      if (ev?.defaultPrevented || (ev && forwardedLabelClickEvents.has(ev))) return;
       const target = ev?.target as AnyRecord | null;
       const summary = target?.closest ? target.closest("summary") : (String(target?.tagName || "").toUpperCase() === "SUMMARY" ? target : null);
       if (summary && summary.parentElement && String(summary.parentElement.tagName || "").toUpperCase() === "DETAILS") {
@@ -676,6 +724,663 @@ function installDOMEnvironment(kind: string = "linkedom", options?: { url?: stri
         details.open = !details.open;
       }
     });
+  }
+
+  // 2. Track `document.activeElement` + `focus()` / `blur()` (`focus` / `focusin` / `blur` / `focusout`)
+  let activeElement: AnyRecord | null = null;
+  if (doc) {
+    patchProperty(doc, "activeElement", {
+      configurable: true,
+      enumerable: true,
+      get() {
+        if (activeElement && activeElement.isConnected && activeElement.ownerDocument === doc) {
+          return activeElement;
+        }
+        activeElement = null;
+        return doc.body || null;
+      },
+    });
+  }
+  const focusImpl = function (this: AnyRecord) {
+    if (!this.isConnected || this === activeElement || this.disabled || this.hasAttribute?.("disabled")) return;
+    const prev = doc?.activeElement ?? null;
+    activeElement = this;
+    if (prev && prev !== doc?.body && prev !== this) {
+      prev.dispatchEvent?.(new ShimFocusEvent("blur", { bubbles: false, relatedTarget: this }));
+      prev.dispatchEvent?.(new ShimFocusEvent("focusout", { bubbles: true, relatedTarget: this }));
+    }
+    if (activeElement !== this) return;
+    this.dispatchEvent?.(new ShimFocusEvent("focus", { bubbles: false, relatedTarget: prev }));
+    this.dispatchEvent?.(new ShimFocusEvent("focusin", { bubbles: true, relatedTarget: prev }));
+  };
+  const blurImpl = function (this: AnyRecord) {
+    if (activeElement !== this) return;
+    activeElement = doc?.body || null;
+    this.dispatchEvent?.(new ShimFocusEvent("blur", { bubbles: false }));
+    this.dispatchEvent?.(new ShimFocusEvent("focusout", { bubbles: true }));
+  };
+  for (const proto of [dom.HTMLElement?.prototype, dom.Element?.prototype, dom.SVGElement?.prototype]) {
+    if (!proto) continue;
+    patchProperty(proto, "focus", {
+      value: focusImpl,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    patchProperty(proto, "blur", {
+      value: blurImpl,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+
+  // 3. `Node.DOCUMENT_POSITION_*` constants & spec-accurate LCA `compareDocumentPosition`
+  const DOC_POS_DISCONNECTED = 1;
+  const DOC_POS_PRECEDING = 2;
+  const DOC_POS_FOLLOWING = 4;
+  const DOC_POS_CONTAINS = 8;
+  const DOC_POS_CONTAINED_BY = 16;
+  const DOC_POS_IMPLEMENTATION_SPECIFIC = 32;
+  const docPosConstants: Record<string, number> = {
+    DOCUMENT_POSITION_DISCONNECTED: DOC_POS_DISCONNECTED,
+    DOCUMENT_POSITION_PRECEDING: DOC_POS_PRECEDING,
+    DOCUMENT_POSITION_FOLLOWING: DOC_POS_FOLLOWING,
+    DOCUMENT_POSITION_CONTAINS: DOC_POS_CONTAINS,
+    DOCUMENT_POSITION_CONTAINED_BY: DOC_POS_CONTAINED_BY,
+    DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: DOC_POS_IMPLEMENTATION_SPECIFIC,
+  };
+  for (const target of [dom.Node, dom.Node?.prototype]) {
+    if (!target) continue;
+    for (const [k, val] of Object.entries(docPosConstants)) {
+      patchProperty(target, k, {
+        value: val,
+        writable: false,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+  if (dom.Node?.prototype) {
+    const disconnectedIds = new WeakMap<object, number>();
+    let nextDisconnectedId = 1;
+    const getDisconnectedId = (node: object): number => {
+      let id = disconnectedIds.get(node);
+      if (id === undefined) {
+        id = nextDisconnectedId++;
+        disconnectedIds.set(node, id);
+      }
+      return id;
+    };
+    const buildChain = (node: AnyRecord): AnyRecord[] => {
+      const chain: AnyRecord[] = [];
+      let cur: AnyRecord | null = node;
+      while (cur) {
+        chain.push(cur);
+        cur = cur.nodeType === 2 ? cur.ownerElement : (cur.parentNode || cur.host || null);
+      }
+      chain.reverse();
+      return chain;
+    };
+    patchProperty(dom.Node.prototype, "compareDocumentPosition", {
+      writable: true,
+      enumerable: false,
+      configurable: true,
+      value(this: AnyRecord, other: AnyRecord) {
+        if (this === other) return 0;
+        if (!other || typeof other !== "object" || typeof other.nodeType !== "number") {
+          return DOC_POS_DISCONNECTED | DOC_POS_IMPLEMENTATION_SPECIFIC | DOC_POS_PRECEDING;
+        }
+        const chainA = buildChain(this);
+        const chainB = buildChain(other);
+        if (chainA[0] !== chainB[0]) {
+          const dir = getDisconnectedId(this) < getDisconnectedId(other) ? DOC_POS_FOLLOWING : DOC_POS_PRECEDING;
+          return DOC_POS_DISCONNECTED | DOC_POS_IMPLEMENTATION_SPECIFIC | dir;
+        }
+        const minLen = Math.min(chainA.length, chainB.length);
+        let i = 0;
+        while (i < minLen && chainA[i] === chainB[i]) {
+          i++;
+        }
+        if (i === chainA.length) {
+          return DOC_POS_CONTAINED_BY | DOC_POS_FOLLOWING;
+        }
+        if (i === chainB.length) {
+          return DOC_POS_CONTAINS | DOC_POS_PRECEDING;
+        }
+        const lca = chainA[i - 1];
+        const childA = chainA[i];
+        const childB = chainB[i];
+        if (childA.nodeType === 2 && childB.nodeType === 2) {
+          const attrs = Array.from(lca.attributes || []);
+          const idxA = attrs.indexOf(childA);
+          const idxB = attrs.indexOf(childB);
+          if (idxA >= 0 && idxB >= 0) {
+            return idxA < idxB
+              ? (DOC_POS_IMPLEMENTATION_SPECIFIC | DOC_POS_FOLLOWING)
+              : (DOC_POS_IMPLEMENTATION_SPECIFIC | DOC_POS_PRECEDING);
+          }
+          const dir = getDisconnectedId(childA) < getDisconnectedId(childB) ? DOC_POS_FOLLOWING : DOC_POS_PRECEDING;
+          return DOC_POS_IMPLEMENTATION_SPECIFIC | dir;
+        }
+        if (childA.nodeType === 2 && childB.nodeType !== 2) {
+          return DOC_POS_FOLLOWING;
+        }
+        if (childB.nodeType === 2 && childA.nodeType !== 2) {
+          return DOC_POS_PRECEDING;
+        }
+        const children = lca.childNodes;
+        if (children) {
+          const idxA = children.indexOf(childA);
+          const idxB = children.indexOf(childB);
+          if (idxA >= 0 && idxB >= 0) {
+            return idxA < idxB ? DOC_POS_FOLLOWING : DOC_POS_PRECEDING;
+          }
+        }
+        let cur = childA.nextSibling;
+        while (cur) {
+          if (cur === childB) return DOC_POS_FOLLOWING;
+          cur = cur.nextSibling;
+        }
+        return DOC_POS_PRECEDING;
+      },
+    });
+  }
+
+  // 4. Standard HTML global event handler properties (so React 19 `isEventSupported("input")` returns true)
+  const globalEventHandlerProps = [
+    "oninput",
+    "onchange",
+    "onclick",
+    "onfocus",
+    "onblur",
+    "onkeydown",
+    "onkeyup",
+    "onkeypress",
+    "onmousedown",
+    "onmouseup",
+    "onmousemove",
+    "onpointerdown",
+    "onpointerup",
+    "onsubmit",
+    "onreset",
+    "onselect",
+    "onscroll",
+    "onwheel",
+    "oncontextmenu",
+    "oncopy",
+    "oncut",
+    "onpaste",
+    "ondblclick",
+    "onmouseenter",
+    "onmouseleave",
+    "onmouseover",
+    "onmouseout",
+  ];
+  for (const proto of [dom.Document?.prototype, dom.HTMLElement?.prototype]) {
+    if (!proto) continue;
+    for (const prop of globalEventHandlerProps) {
+      if (!(prop in proto)) {
+        patchProperty(proto, prop, {
+          value: null,
+          writable: true,
+          enumerable: false,
+          configurable: true,
+        });
+      }
+    }
+  }
+
+  // 5. `HTMLInputElement.prototype.checked` / `defaultChecked`, checkbox/radio click toggle, `<label>` click forwarding
+  const dirtyCheckedMap = new WeakMap<object, boolean>();
+  if (dom.HTMLInputElement?.prototype) {
+    patchProperty(dom.HTMLInputElement.prototype, "checked", {
+      configurable: true,
+      enumerable: false,
+      get(this: AnyRecord) {
+        return dirtyCheckedMap.has(this)
+          ? Boolean(dirtyCheckedMap.get(this))
+          : Boolean(this.hasAttribute?.("checked"));
+      },
+      set(this: AnyRecord, value: unknown) {
+        dirtyCheckedMap.set(this, Boolean(value));
+      },
+    });
+    patchProperty(dom.HTMLInputElement.prototype, "defaultChecked", {
+      configurable: true,
+      enumerable: false,
+      get(this: AnyRecord) {
+        return Boolean(this.hasAttribute?.("checked"));
+      },
+      set(this: AnyRecord, value: unknown) {
+        if (value) this.setAttribute?.("checked", "");
+        else this.removeAttribute?.("checked");
+      },
+    });
+  }
+
+  const INTERACTIVE_TAGS = new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA", "SUMMARY"]);
+  const isElementDisabled = (el: AnyRecord | null | undefined): boolean =>
+    Boolean(el && (el.disabled || el.hasAttribute?.("disabled")));
+
+  if (dom.Element?.prototype && typeof dom.Element.prototype.dispatchEvent === "function") {
+    const origDispatchEvent = dom.Element.prototype.dispatchEvent;
+    let inLabelForwarding = false;
+    patchProperty(dom.Element.prototype, "dispatchEvent", {
+      writable: true,
+      enumerable: false,
+      configurable: true,
+      value(this: AnyRecord, event: AnyRecord) {
+        const isClick = event?.type === "click";
+        const tagUpper = String(this.tagName || "").toUpperCase();
+        const isInputClick = isClick && tagUpper === "INPUT" && !isElementDisabled(this);
+        const inputType = isInputClick
+          ? String(this.getAttribute?.("type") || this.type || "text").toLowerCase()
+          : "";
+
+        let restoreInputState: (() => void) | null = null;
+        if (isInputClick && inputType === "checkbox") {
+          const wasDirty = dirtyCheckedMap.has(this);
+          const prevDirty = dirtyCheckedMap.get(this);
+          const prevChecked = Boolean(this.checked);
+          dirtyCheckedMap.set(this, !prevChecked);
+          restoreInputState = () => {
+            if (wasDirty) dirtyCheckedMap.set(this, Boolean(prevDirty));
+            else dirtyCheckedMap.delete(this);
+          };
+        } else if (isInputClick && inputType === "radio") {
+          const thisForm = this.closest?.("form") ?? null;
+          const scope = thisForm || (this.isConnected ? doc : (this.getRootNode?.() ?? null));
+          const radioName = this.getAttribute?.("name");
+          const group: AnyRecord[] = [this];
+          if (radioName && scope && typeof scope.querySelectorAll === "function") {
+            const candidates: AnyRecord[] = Array.from(scope.querySelectorAll('input[type="radio"]'));
+            for (const cand of candidates) {
+              if (
+                cand !== this &&
+                cand.getAttribute?.("name") === radioName &&
+                (cand.closest?.("form") ?? null) === thisForm &&
+                cand.isConnected === this.isConnected
+              ) {
+                group.push(cand);
+              }
+            }
+          }
+          const saved = group.map((el) => ({
+            el,
+            wasDirty: dirtyCheckedMap.has(el),
+            prevDirty: dirtyCheckedMap.get(el),
+          }));
+          for (const el of group) {
+            dirtyCheckedMap.set(el, el === this);
+          }
+          restoreInputState = () => {
+            for (const item of saved) {
+              if (item.wasDirty) dirtyCheckedMap.set(item.el, Boolean(item.prevDirty));
+              else dirtyCheckedMap.delete(item.el);
+            }
+          };
+        }
+
+        const dispatchResult = origDispatchEvent.call(this, event);
+        if (restoreInputState && event?.defaultPrevented) {
+          restoreInputState();
+        }
+
+        if (isClick && !event?.defaultPrevented && !inLabelForwarding) {
+          let label: AnyRecord | null = null;
+          let cur: AnyRecord | null = this;
+          while (cur) {
+            const curTag = String(cur.tagName || "").toUpperCase();
+            if (curTag === "LABEL") {
+              label = cur;
+              break;
+            }
+            if (INTERACTIVE_TAGS.has(curTag)) {
+              break;
+            }
+            cur = cur.parentElement || null;
+          }
+          if (label) {
+            const hasFor = Boolean(label.hasAttribute?.("for"));
+            const forId = hasFor ? label.getAttribute?.("for") : null;
+            let control: AnyRecord | null = null;
+            if (hasFor) {
+              control = forId ? (doc?.getElementById?.(forId) ?? null) : null;
+            } else if (typeof label.querySelectorAll === "function") {
+              const candidates: AnyRecord[] = Array.from(
+                label.querySelectorAll("button, input, select, textarea")
+              );
+              control =
+                candidates.find((cand) => {
+                  const cTag = String(cand.tagName || "").toUpperCase();
+                  return !(cTag === "INPUT" && String(cand.getAttribute?.("type") || "").toLowerCase() === "hidden");
+                }) ?? null;
+            }
+            if (
+              control &&
+              !isElementDisabled(control) &&
+              control !== this &&
+              !control.contains?.(this)
+            ) {
+              inLabelForwarding = true;
+              try {
+                const forwardedEv = new ShimMouseEvent("click", { bubbles: true, cancelable: true });
+                forwardedLabelClickEvents.add(forwardedEv);
+                control.dispatchEvent(forwardedEv);
+              } finally {
+                inLabelForwarding = false;
+              }
+            }
+          }
+        }
+
+        return dispatchResult;
+      },
+    });
+  }
+
+  // 6. HTML5 `innerHTML`/`outerHTML` serialization & `CSSStyleDeclaration` formatting
+  const CSS_LENGTH_ZERO_PROPS = new Set([
+    "top", "right", "bottom", "left",
+    "inset", "inset-block", "inset-block-start", "inset-block-end",
+    "inset-inline", "inset-inline-start", "inset-inline-end",
+    "width", "height", "min-width", "max-width", "min-height", "max-height",
+    "margin", "margin-top", "margin-right", "margin-bottom", "margin-left",
+    "padding", "padding-top", "padding-right", "padding-bottom", "padding-left",
+    "font-size", "letter-spacing", "word-spacing", "text-indent",
+    "border-radius", "border-width",
+    "gap", "row-gap", "column-gap",
+  ]);
+  const sampleStyle = doc?.createElement?.("div")?.style;
+  const styleProto = sampleStyle ? Object.getPrototypeOf(sampleStyle) : null;
+  if (styleProto) {
+    if (typeof styleProto.toString === "function") {
+      patchProperty(styleProto, "toString", {
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        value(this: AnyRecord) {
+          const parts: string[] = [];
+          for (const key of this) {
+            if (typeof key !== "string") continue;
+            const rawVal = typeof this.getPropertyValue === "function" ? this.getPropertyValue(key) : this[key];
+            if (rawVal !== "" && rawVal != null) {
+              const strVal = String(rawVal);
+              const formatted =
+                CSS_LENGTH_ZERO_PROPS.has(key) && strVal.trim() === "0" ? "0px" : strVal;
+              parts.push(`${key}: ${formatted};`);
+            }
+          }
+          return parts.join(" ");
+        },
+      });
+    }
+    if (typeof styleProto.setProperty === "function") {
+      const origSetProperty = styleProto.setProperty;
+      patchProperty(styleProto, "setProperty", {
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        value(this: AnyRecord, name: string, value: unknown) {
+          if (value === "" || value === null || value === undefined) {
+            this.removeProperty(name);
+            return;
+          }
+          origSetProperty.call(this, name, value);
+        },
+      });
+    }
+  }
+
+  const attrInsertionOrder = new WeakMap<object, string[]>();
+  const ensureAttrOrderInit = (el: AnyRecord): string[] => {
+    let order = attrInsertionOrder.get(el);
+    if (!order) {
+      order = Array.from(el.getAttributeNames?.() ?? []);
+      attrInsertionOrder.set(el, order);
+    }
+    return order;
+  };
+  const recordAttrAdded = (el: AnyRecord, name: string) => {
+    const order = ensureAttrOrderInit(el);
+    if (!order.includes(name)) {
+      order.push(name);
+    }
+  };
+  const recordAttrRemoved = (el: AnyRecord, name: string) => {
+    const order = attrInsertionOrder.get(el);
+    if (!order) return;
+    const idx = order.indexOf(name);
+    if (idx >= 0) order.splice(idx, 1);
+  };
+
+  const escapeHtmlAttr = (value: unknown): string =>
+    String(value).replace(/&/g, "&amp;").replace(/\u00a0/g, "&nbsp;").replace(/"/g, "&quot;");
+  const escapeHtmlText = (value: unknown): string =>
+    String(value)
+      .replace(/&/g, "&amp;")
+      .replace(/\u00a0/g, "&nbsp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  const isHtmlDocumentNode = (node: AnyRecord | null | undefined): boolean => {
+    const owner = node?.nodeType === 9 ? node : node?.ownerDocument;
+    return Boolean(owner && doc && (owner === doc || owner.constructor === doc.constructor));
+  };
+
+  if (dom.Attr?.prototype && typeof dom.Attr.prototype.toString === "function") {
+    const origAttrToString = dom.Attr.prototype.toString;
+    patchProperty(dom.Attr.prototype, "toString", {
+      writable: true,
+      enumerable: false,
+      configurable: true,
+      value(this: AnyRecord) {
+        if (!isHtmlDocumentNode(this)) {
+          return origAttrToString.call(this);
+        }
+        return `${this.name}="${escapeHtmlAttr(this.value)}"`;
+      },
+    });
+  }
+
+  const HTML_VOID_ELEMENTS = new Set([
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "keygen", "link", "menuitem", "meta", "param", "source", "track", "wbr",
+  ]);
+  const HTML_RAW_TEXT_ELEMENTS = new Set(["script", "style"]);
+
+  if (dom.Text?.prototype && typeof dom.Text.prototype.toString === "function") {
+    const origTextToString = dom.Text.prototype.toString;
+    patchProperty(dom.Text.prototype, "toString", {
+      writable: true,
+      enumerable: false,
+      configurable: true,
+      value(this: AnyRecord) {
+        if (!isHtmlDocumentNode(this)) {
+          return origTextToString.call(this);
+        }
+        return escapeHtmlText(this.nodeValue ?? this.data ?? "");
+      },
+    });
+  }
+
+  if (dom.Element?.prototype) {
+    const elProto = dom.Element.prototype;
+    const origSetAttribute = elProto.setAttribute;
+    const origSetAttributeNode = elProto.setAttributeNode;
+    const origRemoveAttribute = elProto.removeAttribute;
+    const origRemoveAttributeNode = elProto.removeAttributeNode;
+    const origCloneNode = elProto.cloneNode;
+    const origElementToString = elProto.toString;
+    const classNameDesc = Object.getOwnPropertyDescriptor(elProto, "className");
+
+    if (typeof origSetAttribute === "function") {
+      patchProperty(elProto, "setAttribute", {
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        value(this: AnyRecord, name: string, value: unknown) {
+          recordAttrAdded(this, String(name));
+          return origSetAttribute.call(this, name, value);
+        },
+      });
+    }
+    if (typeof origSetAttributeNode === "function") {
+      patchProperty(elProto, "setAttributeNode", {
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        value(this: AnyRecord, attribute: AnyRecord) {
+          if (attribute?.name) recordAttrAdded(this, String(attribute.name));
+          return origSetAttributeNode.call(this, attribute);
+        },
+      });
+    }
+    if (typeof origRemoveAttribute === "function") {
+      patchProperty(elProto, "removeAttribute", {
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        value(this: AnyRecord, name: string) {
+          recordAttrRemoved(this, String(name));
+          return origRemoveAttribute.call(this, name);
+        },
+      });
+    }
+    if (typeof origRemoveAttributeNode === "function") {
+      patchProperty(elProto, "removeAttributeNode", {
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        value(this: AnyRecord, attribute: AnyRecord) {
+          if (attribute?.name) recordAttrRemoved(this, String(attribute.name));
+          return origRemoveAttributeNode.call(this, attribute);
+        },
+      });
+    }
+    if (classNameDesc && typeof classNameDesc.set === "function") {
+      const origClassNameSet = classNameDesc.set;
+      patchProperty(elProto, "className", {
+        configurable: true,
+        enumerable: classNameDesc.enumerable ?? false,
+        get(this: AnyRecord) {
+          const attr = this.getAttributeNode?.("class");
+          return attr ? String(attr.value) : "";
+        },
+        set(this: AnyRecord, value: unknown) {
+          const strVal = String(value);
+          recordAttrAdded(this, "class");
+          origClassNameSet.call(this, strVal);
+          const attr = this.getAttributeNode?.("class");
+          if (attr && attr.value !== strVal) {
+            attr.value = strVal;
+          }
+        },
+      });
+    }
+    if (dom.SVGElement?.prototype) {
+      const svgClassDesc = Object.getOwnPropertyDescriptor(dom.SVGElement.prototype, "className");
+      if (svgClassDesc && typeof svgClassDesc.get === "function" && typeof svgClassDesc.set === "function") {
+        const origSvgClassSet = svgClassDesc.set;
+        patchProperty(dom.SVGElement.prototype, "className", {
+          configurable: true,
+          enumerable: svgClassDesc.enumerable ?? false,
+          get: svgClassDesc.get,
+          set(this: AnyRecord, value: unknown) {
+            recordAttrAdded(this, "class");
+            origSvgClassSet.call(this, value);
+          },
+        });
+      }
+    }
+    if (typeof origCloneNode === "function") {
+      patchProperty(elProto, "cloneNode", {
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        value(this: AnyRecord, deep: boolean = false) {
+          const cloned = origCloneNode.call(this, deep);
+          const order = attrInsertionOrder.get(this);
+          if (cloned && order) {
+            attrInsertionOrder.set(cloned, order.slice());
+          }
+          return cloned;
+        },
+      });
+    }
+
+    const serializeElementHTML = (el: AnyRecord): string => {
+      const tag = String(el.localName || el.tagName || "");
+      const rawAttrs: AnyRecord[] = Array.from(el.attributes || []);
+      const order = attrInsertionOrder.get(el);
+      let attrs = rawAttrs;
+      if (order && order.length > 0 && rawAttrs.length > 1) {
+        const indexMap = new Map<string, number>();
+        order.forEach((name, idx) => indexMap.set(name, idx));
+        attrs = rawAttrs
+          .map((attr, origIdx) => ({
+            attr,
+            rank: indexMap.has(attr.name) ? (indexMap.get(attr.name) as number) : order.length + origIdx,
+          }))
+          .sort((a, b) => a.rank - b.rank)
+          .map((entry) => entry.attr);
+      }
+      let attrStr = "";
+      for (const attr of attrs) {
+        attrStr += ` ${attr.name}="${escapeHtmlAttr(attr.value)}"`;
+      }
+      const isForeign = "ownerSVGElement" in el || "ownerMathMLElement" in el;
+      const tagLower = tag.toLowerCase();
+      if (!isForeign && HTML_VOID_ELEMENTS.has(tagLower)) {
+        return `<${tag}${attrStr}>`;
+      }
+      if (!isForeign && HTML_RAW_TEXT_ELEMENTS.has(tagLower)) {
+        return `<${tag}${attrStr}>${el.textContent ?? ""}</${tag}>`;
+      }
+      let childrenHtml = "";
+      const children: AnyRecord[] = Array.from(el.childNodes || []);
+      for (const child of children) {
+        const nt = child.nodeType;
+        if (nt === 1) {
+          if (child.toString !== patchedElementToString) {
+            childrenHtml += child.toString();
+          } else {
+            childrenHtml += serializeElementHTML(child);
+          }
+        } else if (nt === 3) {
+          childrenHtml += escapeHtmlText(child.nodeValue ?? child.data ?? "");
+        } else {
+          childrenHtml += String(child);
+        }
+      }
+      return `<${tag}${attrStr}>${childrenHtml}</${tag}>`;
+    };
+
+    const patchedElementToString = function (this: AnyRecord) {
+      if (!isHtmlDocumentNode(this)) {
+        return origElementToString.call(this);
+      }
+      return serializeElementHTML(this);
+    };
+
+    patchProperty(elProto, "toString", {
+      writable: true,
+      enumerable: false,
+      configurable: true,
+      value: patchedElementToString,
+    });
+
+    const textElementProto = dom.HTMLStyleElement?.prototype
+      ? Object.getPrototypeOf(dom.HTMLStyleElement.prototype)
+      : null;
+    if (textElementProto && textElementProto !== elProto && textElementProto !== dom.HTMLElement?.prototype) {
+      patchProperty(textElementProto, "toString", {
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        value: patchedElementToString,
+      });
+    }
   }
 
   // Ensure window / document cross-links
@@ -855,6 +1560,17 @@ function installDOMEnvironment(kind: string = "linkedom", options?: { url?: stri
       if (tornDown) return;
       tornDown = true;
       winListeners.clear();
+      for (let i = prototypePatches.length - 1; i >= 0; i--) {
+        const { target, key, descriptor } = prototypePatches[i];
+        try {
+          if (descriptor) {
+            Object.defineProperty(target, key, descriptor);
+          } else {
+            delete (target as AnyRecord)[key];
+          }
+        } catch {}
+      }
+      prototypePatches.length = 0;
       for (const [key, saved] of previousEntries.entries()) {
         if (saved.mode === "descriptor") {
           if (saved.descriptor) {
