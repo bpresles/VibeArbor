@@ -112,7 +112,7 @@ fn offset_to_line_col(source: &str, offset: usize) -> (usize, usize) {
     (line, column)
 }
 
-fn diagnostics_to_json_and_text(source: &str, diagnostics: &[OxcDiagnostic]) -> (String, String) {
+pub(crate) fn diagnostics_to_json_and_text(source: &str, diagnostics: &[OxcDiagnostic]) -> (String, String) {
     let mut items = Vec::with_capacity(diagnostics.len());
     let mut messages = Vec::with_capacity(diagnostics.len());
 

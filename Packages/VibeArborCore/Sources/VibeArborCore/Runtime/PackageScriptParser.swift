@@ -914,8 +914,7 @@ public enum PackageScriptParser: Sendable {
                     idx += 1
                     continue
                 case "build":
-                    let msg = "Warning: 'vite build' production bundling is not supported in this iPadOS dev runtime; use 'vite' / 'vite dev' for live preview."
-                    return ([.warningOutput(stdout: "", stderr: msg + "\n")], [msg])
+                    return ([.jsRuntime(argv: ["vite"] + args, cwd: cwd, env: serverEnv)], [])
                 default:
                     break
                 }

@@ -3,6 +3,8 @@
 pub mod dep_bundler;
 mod http;
 pub mod oxc_engine;
+#[cfg(feature = "full-tooling")]
+pub mod prod_bundler;
 pub mod tailwind_scan;
 pub mod tar_extract;
 pub mod vite_server;
@@ -18,7 +20,12 @@ use std::ptr;
 pub type VibeArborDynamicRequestCallback =
     Option<unsafe extern "C" fn(cb_ctx: *mut c_void, request_json: *const c_char) -> *mut c_char>;
 
-/// Callback invoked to free buffers returned by `VibeArborDynamicRequestCallback`.
+/// Callback invoked by `vibearbor_runtime_build_bundle` for Rolldown plugin hooks.
+#[cfg(feature = "full-tooling")]
+pub type VibeArborBundlerPluginCallback =
+    Option<unsafe extern "C" fn(cb_ctx: *mut c_void, event_json: *const c_char) -> *mut c_char>;
+
+/// Callback invoked to free buffers returned by `VibeArborDynamicRequestCallback` or `VibeArborBundlerPluginCallback`.
 pub type VibeArborMemoryFreeFn = Option<unsafe extern "C" fn(ptr: *mut c_void)>;
 
 const RUNTIME_VERSION: &[u8] = b"vibearbor-runtime 0.2.0 (oxc + safe-tar + tailwind; M0 ABI)\0";
@@ -696,6 +703,115 @@ pub extern "C" fn vibearbor_runtime_set_watcher_paused(paused: u8) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         http::set_watcher_paused(paused != 0);
     }));
+}
+
+// ---------------------------------------------------------------------------
+// M18 Full-Tooling C ABI Functions (`rolldown 1.6.0` + `oxc_minifier`)
+// ---------------------------------------------------------------------------
+
+/// Runs a production bundle using `rolldown` inside `sandboxRoot`.
+///
+/// # Safety
+/// - `build_config_json` must point to a valid NUL-terminated UTF-8 C string.
+/// - `plugin_cb`, `free_cb`, and `cb_ctx` must remain thread-safe and valid for the duration of the call.
+/// - `out_report_json`, if non-null, must be writable for a `*mut c_char`.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_runtime_build_bundle(
+    build_config_json: *const c_char,
+    plugin_cb: VibeArborBundlerPluginCallback,
+    free_cb: VibeArborMemoryFreeFn,
+    cb_ctx: *mut c_void,
+    out_report_json: *mut *mut c_char,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let write_report = |json: &str| {
+            if !out_report_json.is_null() {
+                // SAFETY: Caller guarantees `out_report_json` is writable when non-null.
+                unsafe {
+                    *out_report_json = into_c_string_ptr(json);
+                }
+            }
+        };
+
+        // SAFETY: Caller guarantees `build_config_json` is a valid NUL-terminated C string when non-null.
+        let cfg = match unsafe { read_required_c_str(build_config_json, "build_config_json") } {
+            Ok(s) => s,
+            Err(err) => {
+                write_report(&prod_bundler::BuildReportJson::error_report(err).to_json_string());
+                return 1;
+            }
+        };
+
+        match prod_bundler::build_bundle(cfg, plugin_cb, free_cb, cb_ctx) {
+            Ok(report) => {
+                let code = report.exit_code;
+                write_report(&report.to_json_string());
+                code
+            }
+            Err(err_report) => {
+                let code = if err_report.exit_code == 0 {
+                    1
+                } else {
+                    err_report.exit_code
+                };
+                write_report(&err_report.to_json_string());
+                code
+            }
+        }
+    }));
+
+    result.unwrap_or_else(|_| {
+        if !out_report_json.is_null() {
+            // SAFETY: Caller guarantees `out_report_json` is writable when non-null.
+            unsafe {
+                *out_report_json = into_c_string_ptr(
+                    &prod_bundler::BuildReportJson::error_report("vibearbor-runtime: internal panic")
+                        .to_json_string(),
+                );
+            }
+        }
+        -99
+    })
+}
+
+/// Minifies a JS/TS/JSX module using `oxc_minifier` + `oxc_codegen`.
+///
+/// # Safety
+/// Non-null pointers must point to valid NUL-terminated UTF-8 C strings.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_runtime_minify_module(
+    source_utf8: *const c_char,
+    filename_utf8: *const c_char,
+    options_json: *const c_char,
+) -> VibeArborTransformResult {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Caller guarantees non-null pointers are valid NUL-terminated C strings.
+        let source = match unsafe { read_required_c_str(source_utf8, "source_utf8") } {
+            Ok(s) => s,
+            Err(err) => return make_transform_error(&err),
+        };
+        let filename = match unsafe { read_required_c_str(filename_utf8, "filename_utf8") } {
+            Ok(s) => s,
+            Err(err) => return make_transform_error(&err),
+        };
+        let options = match unsafe { read_required_c_str(options_json, "options_json") } {
+            Ok(s) => s,
+            Err(err) => return make_transform_error(&err),
+        };
+
+        let out = prod_bundler::minify_module(source, filename, options);
+        VibeArborTransformResult {
+            exit_code: out.exit_code,
+            code_utf8: into_opt_c_string_ptr(out.code),
+            map_utf8: into_opt_c_string_ptr(out.map),
+            exports_json: into_opt_c_string_ptr(out.exports_json),
+            error_utf8: into_opt_c_string_ptr(out.error),
+        }
+    }));
+
+    result.unwrap_or_else(|_| make_transform_error("vibearbor-runtime: internal panic"))
 }
 
 /// Frees a heap-allocated C string returned by `vibearbor_runtime_*` functions.

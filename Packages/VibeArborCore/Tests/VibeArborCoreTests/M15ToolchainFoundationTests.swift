@@ -108,15 +108,15 @@ struct M15ToolchainFoundationTests {
             ("biome", "biome 2.6.12-vibearbor-m15-stub (engine in M20)\n", "M20", "check"),
             ("eslint", "eslint 10.17.0-vibearbor-m15-stub (engine in M20)\n", "M20", "src/"),
             ("prettier", "prettier 3.10.3-vibearbor-m15-stub (engine in M20)\n", "M20", "--check"),
-            ("rollup", "rollup 4.x-vibearbor-m15-stub (bundler in M18)\n", "M18", "-c"),
-            ("rolldown", "rolldown 1.6.0-vibearbor-m15-stub (bundler in M18)\n", "M18", "-c"),
         ]
 
-        // M17 graduated CLIs (`npm`, `pnpm`, `pnpx`) return real M17 version banners
+        // M17 & M18 graduated CLIs (`npm`, `pnpm`, `pnpx`, `rollup`, `rolldown`) return real version banners
         for (tool, expectedVersion) in [
             ("npm", "12.2.3-vibearbor-jsc\n"),
             ("pnpm", "12.31.0-vibearbor-jsc\n"),
             ("pnpx", "12.31.0-vibearbor-jsc\n"),
+            ("rollup", "rollup 4.x-vibearbor (rolldown 1.6.0)\n"),
+            ("rolldown", "rolldown 1.6.0-vibearbor\n"),
         ] {
             let emptyRes = await runtime.executeAsync(argv: [tool], cwd: "/tmp", env: [:])
             #expect(emptyRes.exitCode == 0)
@@ -155,11 +155,18 @@ struct M15ToolchainFoundationTests {
             #expect(!subRes.stderr.contains("command not found"))
         }
 
-        // `bun build`
+        // `bun build`, `rolldown`, and `rollup` graduated in M18 (require ProductionBundling when invoked without full FFI)
         let bunBuildRes = await runtime.executeAsync(argv: ["bun", "build", "src/index.ts"], cwd: "/tmp", env: [:])
         #expect(bunBuildRes.exitCode == 1)
-        #expect(bunBuildRes.stderr.contains("M18"))
+        #expect(bunBuildRes.stderr.contains("VibeArborRuntimeFullFFI"))
         #expect(!bunBuildRes.stderr.contains("unsupported subcommand"))
+
+        for bundlerTool in ["rollup", "rolldown"] {
+            let subRes = await runtime.executeAsync(argv: [bundlerTool, "-i", "src/index.ts"], cwd: "/tmp", env: [:])
+            #expect(subRes.exitCode == 1)
+            #expect(subRes.stderr.contains("VibeArborRuntimeFullFFI"))
+            #expect(!subRes.stderr.contains("unsupported subcommand"))
+        }
     }
 
     // MARK: - 4. Existing Runtime Dispatch Intact
@@ -312,14 +319,14 @@ struct M15ToolchainFoundationTests {
         let runtime = VibeArborJSRuntime()
         let env = ["VIBEARBOR_SANDBOX_ROOT": root.path]
 
-        // 1. `bun --cwd app build` hits M18 stub (exit 1), whereas `bun run build` in app/ runs package.json script (exit 0)
+        // 1. `bun --cwd app build` routes to bun build usage (exit 1 without entry), whereas `bun run build` in app/ runs package.json script (exit 0)
         let bunCwdBuild = await runtime.executeAsync(
             argv: ["bun", "--cwd", "app", "build"],
             cwd: root.path,
             env: env
         )
         #expect(bunCwdBuild.exitCode == 1)
-        #expect(bunCwdBuild.stderr.contains("M18"))
+        #expect(bunCwdBuild.stderr.contains("bun build"))
 
         let bunRunBuild = await runtime.executeAsync(
             argv: ["bun", "run", "build"],
@@ -357,7 +364,7 @@ struct M15ToolchainFoundationTests {
 
         let bunUpperBuild = await runtime.executeAsync(argv: ["bun", "BUILD"], cwd: root.path, env: env)
         #expect(bunUpperBuild.exitCode == 1)
-        #expect(bunUpperBuild.stderr.contains("M18"))
+        #expect(bunUpperBuild.stderr.contains("bun build"))
 
         let bunUpperEslint = await runtime.executeAsync(argv: ["bun", "ESLINT", "--version"], cwd: root.path, env: env)
         #expect(bunUpperEslint.exitCode == 0)

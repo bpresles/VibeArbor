@@ -8,8 +8,8 @@ import VibeArborRuntimeFullFFI
 import VibeArborRuntimeLiteFFI
 #endif
 
-/// In-process Rust (`oxc`, `oxc_resolver`, `tar`/`flate2`, Tailwind scanner, Vite/Bun dev server) FFI adapter for `BunRuntimeWorker`.
-struct RustRuntimeFFIAdapter: JSModuleCompiling, TailwindCandidateScanning, PackageArchiveExtracting, Sendable {
+/// In-process Rust (`oxc`, `oxc_resolver`, `tar`/`flate2`, Tailwind scanner, Vite/Bun dev server, and full-only Rolldown) FFI adapter for `BunRuntimeWorker` and `VibeArborApp`.
+struct RustRuntimeFFIAdapter: JSModuleCompiling, ProductionBundling, TailwindCandidateScanning, PackageArchiveExtracting, Sendable {
     func transform(
         source: String,
         filename: String,
@@ -316,6 +316,136 @@ struct RustRuntimeFFIAdapter: JSModuleCompiling, TailwindCandidateScanning, Pack
         vibearbor_runtime_evict_caches()
     }
 
+    // MARK: - ProductionBundling (M18, VibeArborRuntimeFull only)
+
+    func buildBundle(
+        config: ProductionBuildConfig,
+        pluginHandler: (@Sendable (ProductionBundlerHookEvent) -> ProductionBundlerHookResponse?)?
+    ) -> ProductionBuildReport {
+        #if VIBEARBOR_RUNTIME_FULL
+        guard let configData = try? JSONEncoder().encode(config),
+              let configJSON = String(data: configData, encoding: .utf8)
+        else {
+            return ProductionBuildReport(exitCode: 1, error: "Failed to encode ProductionBuildConfig.")
+        }
+
+        let retainedBox: Unmanaged<BundlerPluginCallbackBox>?
+        let pluginCallback: VibeArborBundlerPluginCallback?
+        let freeCallback: VibeArborMemoryFreeFn?
+        let contextPtr: UnsafeMutableRawPointer?
+
+        if let pluginHandler {
+            let box = BundlerPluginCallbackBox(handler: pluginHandler)
+            let retained = Unmanaged.passRetained(box)
+            retainedBox = retained
+            contextPtr = retained.toOpaque()
+            pluginCallback = { ctx, eventPtr in
+                guard let ctx else { return nil }
+                let box = Unmanaged<BundlerPluginCallbackBox>.fromOpaque(ctx).takeUnretainedValue()
+                let eventJSON = String(cString: eventPtr)
+                guard let data = eventJSON.data(using: .utf8),
+                      let event = try? JSONDecoder().decode(ProductionBundlerHookEvent.self, from: data),
+                      let response = box.handler(event),
+                      let respData = try? JSONEncoder().encode(response),
+                      let respStr = String(data: respData, encoding: .utf8)
+                else {
+                    return nil
+                }
+                return strdup(respStr)
+            }
+            freeCallback = { ptr in
+                Darwin.free(ptr)
+            }
+        } else {
+            retainedBox = nil
+            contextPtr = nil
+            pluginCallback = nil
+            freeCallback = nil
+        }
+
+        defer {
+            retainedBox?.release()
+        }
+
+        var reportPtr: UnsafeMutablePointer<CChar>?
+        let exitCode: Int32 = configJSON.withCString { cfgPtr in
+            vibearbor_runtime_build_bundle(
+                cfgPtr,
+                pluginCallback ?? nil,
+                freeCallback ?? nil,
+                contextPtr,
+                &reportPtr
+            )
+        }
+        defer {
+            vibearbor_runtime_string_free(reportPtr)
+        }
+
+        if let reportPtr {
+            let reportString = String(cString: reportPtr)
+            if let data = reportString.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(ProductionBuildReport.self, from: data)
+            {
+                return decoded
+            }
+            return ProductionBuildReport(exitCode: exitCode == 0 ? 1 : exitCode, error: reportString)
+        }
+
+        return ProductionBuildReport(
+            exitCode: exitCode == 0 ? 1 : exitCode,
+            error: "vibearbor_runtime_build_bundle returned no report."
+        )
+        #else
+        _ = config
+        _ = pluginHandler
+        return ProductionBuildReport(
+            exitCode: 1,
+            error: "Production bundling is unavailable in BunRuntimeWorker (lite FFI); run from VibeArborApp host runtime."
+        )
+        #endif
+    }
+
+    func minifyModule(
+        source: String,
+        filename: String,
+        optionsJSON: String
+    ) -> JSTransformOutput {
+        #if VIBEARBOR_RUNTIME_FULL
+        let raw: VibeArborTransformResult = source.withCString { srcPtr in
+            filename.withCString { filePtr in
+                optionsJSON.withCString { optPtr in
+                    vibearbor_runtime_minify_module(srcPtr, filePtr, optPtr)
+                }
+            }
+        }
+        defer {
+            vibearbor_transform_result_free(raw)
+        }
+
+        let code = raw.code_utf8.map { String(cString: $0) } ?? ""
+        let sourceMap = raw.map_utf8.map { String(cString: $0) }
+        let exportsJSON = raw.exports_json.map { String(cString: $0) }
+        let error = raw.error_utf8.map { String(cString: $0) }
+
+        return JSTransformOutput(
+            exitCode: raw.exit_code,
+            code: code,
+            sourceMap: sourceMap,
+            error: error,
+            exportsJSON: exportsJSON
+        )
+        #else
+        _ = source
+        _ = filename
+        _ = optionsJSON
+        return JSTransformOutput(
+            exitCode: 1,
+            code: "",
+            error: "Module minification is unavailable in BunRuntimeWorker (lite FFI)."
+        )
+        #endif
+    }
+
     // MARK: - Helpers
 
     private static func fallbackStatus(exitCode: Int32) -> String {
@@ -433,4 +563,12 @@ private struct FFIExtractReport: Decodable {
     let totalBytes: UInt64?
     let extractedFileCount: Int?
     let extractedBytes: UInt64?
+}
+
+private final class BundlerPluginCallbackBox: @unchecked Sendable {
+    let handler: @Sendable (ProductionBundlerHookEvent) -> ProductionBundlerHookResponse?
+
+    init(handler: @escaping @Sendable (ProductionBundlerHookEvent) -> ProductionBundlerHookResponse?) {
+        self.handler = handler
+    }
 }

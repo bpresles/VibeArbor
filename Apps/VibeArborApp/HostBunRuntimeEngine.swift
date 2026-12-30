@@ -56,6 +56,9 @@ final class HostBunRuntimeEngine {
         self.jsRuntime = VibeArborJSRuntime(
             moduleCompiler: adapter,
             archiveExtractor: adapter,
+            productionBundler: adapter,
+            candidateScanner: adapter,
+            tailwindAssetsURL: Bundle.main.url(forResource: "BunRuntime", withExtension: nil),
             onServeRequest: { registration in
                 devCoordinator.startBunServe(registration: registration)
             },

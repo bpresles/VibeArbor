@@ -47,8 +47,22 @@ public extension PackageArchiveExtracting {
     }
 }
 
+/// Production JS/TS/JSX/CSS bundler and minifier (backed by `VibeArborRuntimeFullFFI` in `VibeArborApp`).
+public protocol ProductionBundling: Sendable {
+    func buildBundle(
+        config: ProductionBuildConfig,
+        pluginHandler: (@Sendable (ProductionBundlerHookEvent) -> ProductionBundlerHookResponse?)?
+    ) -> ProductionBuildReport
+
+    func minifyModule(
+        source: String,
+        filename: String,
+        optionsJSON: String
+    ) -> JSTransformOutput
+}
+
 /// Safe pure-Swift fallback compiler used on macOS unit tests or when `VibeArborRuntimeFFI` is not linked.
-public struct NoOpJSModuleCompiler: JSModuleCompiling {
+public struct NoOpJSModuleCompiler: JSModuleCompiling, ProductionBundling {
     public init() {}
 
     public func transform(
@@ -87,6 +101,33 @@ public struct NoOpJSModuleCompiler: JSModuleCompiling {
         PrebundleReport(
             exitCode: 1,
             error: "Dependency prebundling requires VibeArborRuntimeFFI."
+        )
+    }
+
+    public func buildBundle(
+        config: ProductionBuildConfig,
+        pluginHandler: (@Sendable (ProductionBundlerHookEvent) -> ProductionBundlerHookResponse?)?
+    ) -> ProductionBuildReport {
+        _ = config
+        _ = pluginHandler
+        return ProductionBuildReport(
+            exitCode: 1,
+            error: "Production bundling requires VibeArborRuntimeFullFFI."
+        )
+    }
+
+    public func minifyModule(
+        source: String,
+        filename: String,
+        optionsJSON: String
+    ) -> JSTransformOutput {
+        _ = source
+        _ = filename
+        _ = optionsJSON
+        return JSTransformOutput(
+            exitCode: 1,
+            code: "",
+            error: "Module minification requires VibeArborRuntimeFullFFI."
         )
     }
 }

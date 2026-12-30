@@ -9,6 +9,7 @@ TARGET_DIR="${NATIVE_DIR}/target-runtime"
 INCLUDE_DIR="${NATIVE_DIR}/include"
 
 export IPHONEOS_DEPLOYMENT_TARGET="26.0"
+export RUSTFLAGS="${RUSTFLAGS:-} -C embed-bitcode=no"
 unset SDKROOT || true
 
 for stale_path in \
@@ -48,6 +49,11 @@ REQUIRED_SYMBOLS=(
   "_vibearbor_runtime_hmr_broadcast_on_port"
   "_vibearbor_runtime_hmr_client_count_on_port"
   "_vibearbor_runtime_notify_files_changed_on_port"
+)
+
+REQUIRED_FULL_ONLY_SYMBOLS=(
+  "_vibearbor_runtime_build_bundle"
+  "_vibearbor_runtime_minify_module"
 )
 
 FORBIDDEN_SYMBOL_REGEX='(^|[^a-zA-Z0-9_])(_fork|_vfork|_execv|_execve|_execvp|_execvP|_execl|_execlp|_execle|_fexecve|_posix_spawn|_posix_spawnp|_popen|_system|_ptrace|_dlopen|_dlsym|MAP_JIT)([^a-zA-Z0-9_]|$)'
@@ -104,10 +110,16 @@ build_variant() {
   cp "${raw_ios_lib}" "${staged_ios_lib}"
   cp "${raw_sim_lib}" "${staged_sim_lib}"
 
+  local umbrella_header="vibearbor_ffi.h"
   cp "${INCLUDE_DIR}/vibearbor_ffi.h" "${headers_stage}/vibearbor_ffi.h"
+  if [[ "${variant}" == "full" ]]; then
+    cp "${INCLUDE_DIR}/vibearbor_ffi_full.h" "${headers_stage}/vibearbor_ffi_full.h"
+    umbrella_header="vibearbor_ffi_full.h"
+  fi
+
   cat > "${headers_stage}/module.modulemap" <<EOF
 module ${module_name} {
-    header "vibearbor_ffi.h"
+    header "${umbrella_header}"
     export *
 }
 EOF
@@ -131,6 +143,12 @@ EOF
     "${xcframework_path}/ios-arm64-simulator/Headers/${module_name}/vibearbor_ffi.h"
     "${xcframework_path}/ios-arm64-simulator/Headers/${module_name}/module.modulemap"
   )
+  if [[ "${variant}" == "full" ]]; then
+    required_paths+=(
+      "${xcframework_path}/ios-arm64/Headers/${module_name}/vibearbor_ffi_full.h"
+      "${xcframework_path}/ios-arm64-simulator/Headers/${module_name}/vibearbor_ffi_full.h"
+    )
+  fi
 
   for path in "${required_paths[@]}"; do
     if [[ ! -e "${path}" ]]; then
@@ -157,6 +175,22 @@ EOF
         exit 1
       fi
     done
+
+    if [[ "${variant}" == "full" ]]; then
+      for sym in "${REQUIRED_FULL_ONLY_SYMBOLS[@]}"; do
+        if ! grep -Eq "(^|[[:space:]])${sym}\$" <<< "${symbols}"; then
+          echo "ERROR: [${variant}] missing full-only exported symbol ${sym} in ${slice_lib}" >&2
+          exit 1
+        fi
+      done
+    else
+      for sym in "${REQUIRED_FULL_ONLY_SYMBOLS[@]}"; do
+        if grep -Eq "(^|[[:space:]])${sym}\$" <<< "${symbols}"; then
+          echo "ERROR: [${variant}] unexpected full-only symbol ${sym} in lite slice ${slice_lib}" >&2
+          exit 1
+        fi
+      done
+    fi
 
     echo "==> [${variant}] Checking App Store Guideline 2.5.2 forbidden symbols in ${slice_lib}"
     local undefined_symbols

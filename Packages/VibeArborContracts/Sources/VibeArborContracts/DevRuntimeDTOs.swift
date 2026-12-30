@@ -259,3 +259,211 @@ public struct InstallSummary: Codable, Sendable, Equatable {
         self.lockfilePath = lockfilePath
     }
 }
+
+// MARK: - Production Build & Bundling (M18)
+
+/// Single entry input item for `ProductionBuildConfig`.
+public struct ProductionBuildInput: Codable, Sendable, Equatable {
+    public let name: String?
+    public let `import`: String
+
+    public init(name: String? = nil, import: String) {
+        self.name = name
+        self.import = `import`
+    }
+}
+
+/// Resolution options passed to the production bundler (`rolldown`).
+public struct ProductionBuildResolveConfig: Codable, Sendable, Equatable {
+    public let alias: [String: String]
+    public let extensions: [String]
+    public let conditions: [String]
+    public let mainFields: [String]
+    public let dedupe: [String]
+    public let tsconfigPath: String?
+
+    public init(
+        alias: [String: String] = [:],
+        extensions: [String] = [],
+        conditions: [String] = [],
+        mainFields: [String] = [],
+        dedupe: [String] = [],
+        tsconfigPath: String? = nil
+    ) {
+        self.alias = alias
+        self.extensions = extensions
+        self.conditions = conditions
+        self.mainFields = mainFields
+        self.dedupe = dedupe
+        self.tsconfigPath = tsconfigPath
+    }
+}
+
+/// Configuration payload passed to `vibearbor_runtime_build_bundle`.
+public struct ProductionBuildConfig: Codable, Sendable, Equatable {
+    public let sandboxRoot: String
+    public let cwd: String
+    public let input: [ProductionBuildInput]
+    public let outDir: String
+    public let format: String
+    public let platform: String
+    public let minify: Bool
+    public let sourcemap: String
+    public let define: [String: String]
+    public let external: [String]
+    public let resolve: ProductionBuildResolveConfig
+    public let splitting: Bool
+    public let entryFileNames: String?
+    public let chunkFileNames: String?
+    public let assetFileNames: String?
+    public let target: String?
+    public let jsxImportSource: String?
+    public let globalName: String?
+
+    public init(
+        sandboxRoot: String,
+        cwd: String,
+        input: [ProductionBuildInput],
+        outDir: String = "dist",
+        format: String = "esm",
+        platform: String = "browser",
+        minify: Bool = true,
+        sourcemap: String = "false",
+        define: [String: String] = [:],
+        external: [String] = [],
+        resolve: ProductionBuildResolveConfig = ProductionBuildResolveConfig(),
+        splitting: Bool = true,
+        entryFileNames: String? = nil,
+        chunkFileNames: String? = nil,
+        assetFileNames: String? = nil,
+        target: String? = nil,
+        jsxImportSource: String? = nil,
+        globalName: String? = nil
+    ) {
+        self.sandboxRoot = sandboxRoot
+        self.cwd = cwd
+        self.input = input
+        self.outDir = outDir
+        self.format = format
+        self.platform = platform
+        self.minify = minify
+        self.sourcemap = sourcemap
+        self.define = define
+        self.external = external
+        self.resolve = resolve
+        self.splitting = splitting
+        self.entryFileNames = entryFileNames
+        self.chunkFileNames = chunkFileNames
+        self.assetFileNames = assetFileNames
+        self.target = target
+        self.jsxImportSource = jsxImportSource
+        self.globalName = globalName
+    }
+}
+
+/// Single emitted chunk or asset recorded in `ProductionBuildReport`.
+public struct ProductionBuildOutputItem: Codable, Sendable, Equatable {
+    public let fileName: String
+    public let kind: String
+    public let isEntry: Bool
+    public let isDynamicEntry: Bool
+    public let imports: [String]
+    public let dynamicImports: [String]
+    public let sizeBytes: Int
+    public let sourceMapFile: String?
+
+    public init(
+        fileName: String,
+        kind: String,
+        isEntry: Bool = false,
+        isDynamicEntry: Bool = false,
+        imports: [String] = [],
+        dynamicImports: [String] = [],
+        sizeBytes: Int = 0,
+        sourceMapFile: String? = nil
+    ) {
+        self.fileName = fileName
+        self.kind = kind
+        self.isEntry = isEntry
+        self.isDynamicEntry = isDynamicEntry
+        self.imports = imports
+        self.dynamicImports = dynamicImports
+        self.sizeBytes = sizeBytes
+        self.sourceMapFile = sourceMapFile
+    }
+}
+
+/// JSON report returned by `vibearbor_runtime_build_bundle`.
+public struct ProductionBuildReport: Codable, Sendable, Equatable {
+    public let exitCode: Int32
+    public let outputs: [ProductionBuildOutputItem]
+    public let warnings: [String]
+    public let error: String?
+
+    public init(
+        exitCode: Int32 = 0,
+        outputs: [ProductionBuildOutputItem] = [],
+        warnings: [String] = [],
+        error: String? = nil
+    ) {
+        self.exitCode = exitCode
+        self.outputs = outputs
+        self.warnings = warnings
+        self.error = error
+    }
+}
+
+/// Hook event payload dispatched from Rolldown (`resolve_id`, `load`, `transform`) to Swift.
+public struct ProductionBundlerHookEvent: Codable, Sendable, Equatable {
+    public let hook: String
+    public let specifier: String?
+    public let importer: String?
+    public let isEntry: Bool?
+    public let id: String?
+    public let rawId: String?
+    public let code: String?
+    public let moduleType: String?
+
+    public init(
+        hook: String,
+        specifier: String? = nil,
+        importer: String? = nil,
+        isEntry: Bool? = nil,
+        id: String? = nil,
+        rawId: String? = nil,
+        code: String? = nil,
+        moduleType: String? = nil
+    ) {
+        self.hook = hook
+        self.specifier = specifier
+        self.importer = importer
+        self.isEntry = isEntry
+        self.id = id
+        self.rawId = rawId
+        self.code = code
+        self.moduleType = moduleType
+    }
+}
+
+/// Response returned from Swift plugin hook handler back to Rolldown.
+public struct ProductionBundlerHookResponse: Codable, Sendable, Equatable {
+    public let resolvedId: String?
+    public let external: Bool?
+    public let code: String?
+    public let moduleType: String?
+    public let error: String?
+
+    public init(
+        resolvedId: String? = nil,
+        external: Bool? = nil,
+        code: String? = nil,
+        moduleType: String? = nil,
+        error: String? = nil
+    ) {
+        self.resolvedId = resolvedId
+        self.external = external
+        self.code = code
+        self.moduleType = moduleType
+        self.error = error
+    }
+}

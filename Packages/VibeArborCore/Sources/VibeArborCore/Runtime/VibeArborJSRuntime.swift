@@ -24,6 +24,9 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
 
     public let moduleCompiler: any JSModuleCompiling
     public let archiveExtractor: any PackageArchiveExtracting
+    public let productionBundler: (any ProductionBundling)?
+    public let candidateScanner: (any TailwindCandidateScanning)?
+    public let tailwindAssetsURL: URL?
     public let urlSession: URLSession
     public let onServeRequest: (@Sendable (BunServeRegistration) -> String?)?
     public let onServeStop: (@Sendable (Int) -> Void)?
@@ -34,6 +37,9 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
     public init(
         moduleCompiler: any JSModuleCompiling = NoOpJSModuleCompiler(),
         archiveExtractor: any PackageArchiveExtracting = NoOpPackageArchiveExtractor(),
+        productionBundler: (any ProductionBundling)? = nil,
+        candidateScanner: (any TailwindCandidateScanning)? = nil,
+        tailwindAssetsURL: URL? = nil,
         urlSession: URLSession = NpmInstaller.makeDefaultURLSession(),
         onServeRequest: (@Sendable (BunServeRegistration) -> String?)? = nil,
         onServeStop: (@Sendable (Int) -> Void)? = nil,
@@ -43,6 +49,9 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
     ) {
         self.moduleCompiler = moduleCompiler
         self.archiveExtractor = archiveExtractor
+        self.productionBundler = productionBundler
+        self.candidateScanner = candidateScanner
+        self.tailwindAssetsURL = tailwindAssetsURL
         self.urlSession = urlSession
         self.onServeRequest = onServeRequest
         self.onServeStop = onServeStop
@@ -159,16 +168,6 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             milestone: "M20",
             fallbackHint: ""
         ),
-        "rollup": M15ToolStub(
-            versionBanner: "rollup 4.x-vibearbor-m15-stub (bundler in M18)\n",
-            milestone: "M18",
-            fallbackHint: "Use 'vite' dev server meanwhile."
-        ),
-        "rolldown": M15ToolStub(
-            versionBanner: "rolldown 1.6.0-vibearbor-m15-stub (bundler in M18)\n",
-            milestone: "M18",
-            fallbackHint: "Use 'vite' dev server meanwhile."
-        ),
     ]
 
     private static func executeM15ToolStub(tool: String, args: [String]) -> JSExecutionResult {
@@ -213,6 +212,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             let cmdName = URL(fileURLWithPath: first).lastPathComponent.lowercased()
             if cmdName == "bun" || cmdName == "node" || cmdName == "bunx" || cmdName == "npx"
                 || cmdName == "npm" || cmdName == "pnpm" || cmdName == "pnpx"
+                || cmdName == "rolldown" || cmdName == "rollup"
                 || Self.m15ToolStubs[cmdName] != nil
             {
                 invokedTool = cmdName
@@ -223,6 +223,23 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
 
         if Self.m15ToolStubs[invokedTool] != nil {
             return .syncResult(Self.executeM15ToolStub(tool: invokedTool, args: args))
+        }
+
+        if invokedTool == "rolldown" || invokedTool == "rollup" {
+            return .syncResult(
+                ViteBuildOrchestrator.runDirectBundler(
+                    tool: invokedTool,
+                    args: args,
+                    cwd: effectiveCwd,
+                    env: env,
+                    sandbox: sandbox,
+                    moduleCompiler: moduleCompiler,
+                    productionBundler: productionBundler,
+                    candidateScanner: candidateScanner,
+                    urlSession: urlSession,
+                    tailwindAssetsURL: tailwindAssetsURL
+                )
+            )
         }
 
         if invokedTool == "npm" {
@@ -421,25 +438,64 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             }
             return .syncResult(runCheck(path: target, cwd: effectiveCwd, sandbox: sandbox))
         case "build":
-            return .syncResult(JSExecutionResult(
-                exitCode: 1,
-                stdout: "",
-                stderr: "bun build: production bundling is scheduled for M18 (use 'bun run dev' or 'bun run build' scripts meanwhile).\n"
-            ))
+            return .syncResult(
+                ViteBuildOrchestrator.runDirectBundler(
+                    tool: "bun",
+                    args: Array(args.dropFirst()),
+                    cwd: effectiveCwd,
+                    env: env,
+                    sandbox: sandbox,
+                    moduleCompiler: moduleCompiler,
+                    productionBundler: productionBundler,
+                    candidateScanner: candidateScanner,
+                    urlSession: urlSession,
+                    tailwindAssetsURL: tailwindAssetsURL
+                )
+            )
         case "npm":
             return parseNpmCommand(args: Array(args.dropFirst()), cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
         case "pnpm":
             return parsePnpmCommand(args: Array(args.dropFirst()), cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
         case "pnpx":
             return parsePnpxCommand(args: Array(args.dropFirst()), cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
-        case "jest", "eslint", "biome", "prettier", "rollup", "rolldown":
+        case "jest", "eslint", "biome", "prettier":
             return .syncResult(Self.executeM15ToolStub(tool: sub, args: Array(args.dropFirst())))
+        case "rollup", "rolldown":
+            return .syncResult(
+                ViteBuildOrchestrator.runDirectBundler(
+                    tool: sub,
+                    args: Array(args.dropFirst()),
+                    cwd: effectiveCwd,
+                    env: env,
+                    sandbox: sandbox,
+                    moduleCompiler: moduleCompiler,
+                    productionBundler: productionBundler,
+                    candidateScanner: candidateScanner,
+                    urlSession: urlSession,
+                    tailwindAssetsURL: tailwindAssetsURL
+                )
+            )
         case "tsc":
             return .syncResult(runTsc(args: Array(args.dropFirst()), cwd: effectiveCwd, env: env, sandbox: sandbox))
         case "vite":
             let viteArgs = Array(args.dropFirst())
             if viteArgs.contains("--version") || viteArgs.contains("-v") {
                 return .syncResult(runViteCommand(args: viteArgs))
+            }
+            if viteArgs.first?.lowercased() == "build" {
+                return .syncResult(
+                    ViteBuildOrchestrator.runViteBuild(
+                        args: viteArgs,
+                        cwd: effectiveCwd,
+                        env: env,
+                        sandbox: sandbox,
+                        moduleCompiler: moduleCompiler,
+                        productionBundler: productionBundler,
+                        candidateScanner: candidateScanner,
+                        urlSession: urlSession,
+                        tailwindAssetsURL: tailwindAssetsURL
+                    )
+                )
             }
             switch PackageScriptParser.parseCLI(
                 argv: [invokedTool] + args,
