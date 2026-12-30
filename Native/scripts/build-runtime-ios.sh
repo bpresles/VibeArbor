@@ -7,68 +7,23 @@ NATIVE_DIR="${REPO_ROOT}/Native"
 MANIFEST_PATH="${NATIVE_DIR}/crates/vibearbor-runtime/Cargo.toml"
 TARGET_DIR="${NATIVE_DIR}/target-runtime"
 INCLUDE_DIR="${NATIVE_DIR}/include"
-XCFRAMEWORK_PATH="${NATIVE_DIR}/build/VibeArborRuntime.xcframework"
 
 export IPHONEOS_DEPLOYMENT_TARGET="26.0"
 unset SDKROOT || true
 
-echo "==> Building vibearbor-runtime for aarch64-apple-ios (IPHONEOS_DEPLOYMENT_TARGET=${IPHONEOS_DEPLOYMENT_TARGET})"
-cargo build \
-  --manifest-path "${MANIFEST_PATH}" \
-  --target-dir "${TARGET_DIR}" \
-  --release \
-  --target aarch64-apple-ios
-
-echo "==> Building vibearbor-runtime for aarch64-apple-ios-sim (IPHONEOS_DEPLOYMENT_TARGET=${IPHONEOS_DEPLOYMENT_TARGET})"
-cargo build \
-  --manifest-path "${MANIFEST_PATH}" \
-  --target-dir "${TARGET_DIR}" \
-  --release \
-  --target aarch64-apple-ios-sim
-
-IOS_LIB="${TARGET_DIR}/aarch64-apple-ios/release/libvibearbor_runtime.a"
-SIM_LIB="${TARGET_DIR}/aarch64-apple-ios-sim/release/libvibearbor_runtime.a"
-
-if [[ ! -f "${IOS_LIB}" ]]; then
-  echo "ERROR: missing device static library at ${IOS_LIB}" >&2
-  exit 1
-fi
-if [[ ! -f "${SIM_LIB}" ]]; then
-  echo "ERROR: missing simulator static library at ${SIM_LIB}" >&2
-  exit 1
-fi
-
-STAGED_HEADERS="$(mktemp -d)"
-trap 'rm -rf "${STAGED_HEADERS}"' EXIT
-mkdir -p "${STAGED_HEADERS}/VibeArborRuntimeFFI"
-cp "${INCLUDE_DIR}/vibearbor_ffi.h" "${INCLUDE_DIR}/module.modulemap" "${STAGED_HEADERS}/VibeArborRuntimeFFI/"
-
-rm -rf "${XCFRAMEWORK_PATH}"
-mkdir -p "$(dirname "${XCFRAMEWORK_PATH}")"
-
-echo "==> Creating ${XCFRAMEWORK_PATH}"
-xcodebuild -create-xcframework \
-  -library "${IOS_LIB}" -headers "${STAGED_HEADERS}" \
-  -library "${SIM_LIB}" -headers "${STAGED_HEADERS}" \
-  -output "${XCFRAMEWORK_PATH}"
-
-echo "==> Verifying XCFramework structure"
-REQUIRED_PATHS=(
-  "${XCFRAMEWORK_PATH}/Info.plist"
-  "${XCFRAMEWORK_PATH}/ios-arm64/libvibearbor_runtime.a"
-  "${XCFRAMEWORK_PATH}/ios-arm64/Headers/VibeArborRuntimeFFI/vibearbor_ffi.h"
-  "${XCFRAMEWORK_PATH}/ios-arm64/Headers/VibeArborRuntimeFFI/module.modulemap"
-  "${XCFRAMEWORK_PATH}/ios-arm64-simulator/libvibearbor_runtime.a"
-  "${XCFRAMEWORK_PATH}/ios-arm64-simulator/Headers/VibeArborRuntimeFFI/vibearbor_ffi.h"
-  "${XCFRAMEWORK_PATH}/ios-arm64-simulator/Headers/VibeArborRuntimeFFI/module.modulemap"
-)
-
-for path in "${REQUIRED_PATHS[@]}"; do
-  if [[ ! -e "${path}" ]]; then
-    echo "ERROR: expected artifact missing: ${path}" >&2
-    exit 1
+for stale_path in \
+  "${NATIVE_DIR}/build/VibeArborRuntime.xcframework" \
+  "${NATIVE_DIR}/build/lite" \
+  "${NATIVE_DIR}/build/full"
+do
+  if [[ -e "${stale_path}" ]]; then
+    echo "==> Removing stale ${stale_path}"
+    rm -rf "${stale_path}"
   fi
 done
+
+STAGING_ROOT="$(mktemp -d)"
+trap 'rm -rf "${STAGING_ROOT}"' EXIT
 
 REQUIRED_SYMBOLS=(
   "_vibearbor_runtime_version"
@@ -95,26 +50,132 @@ REQUIRED_SYMBOLS=(
   "_vibearbor_runtime_notify_files_changed_on_port"
 )
 
-for slice_lib in \
-  "${XCFRAMEWORK_PATH}/ios-arm64/libvibearbor_runtime.a" \
-  "${XCFRAMEWORK_PATH}/ios-arm64-simulator/libvibearbor_runtime.a"
-do
-  echo "==> Verifying exported C ABI symbols in ${slice_lib}"
-  symbols="$(nm -gU "${slice_lib}" 2>/dev/null || true)"
-  for sym in "${REQUIRED_SYMBOLS[@]}"; do
-    if ! grep -Eq "(^|[[:space:]])${sym}\$" <<< "${symbols}"; then
-      echo "ERROR: missing exported symbol ${sym} in ${slice_lib}" >&2
+FORBIDDEN_SYMBOL_REGEX='(^|[^a-zA-Z0-9_])(_fork|_vfork|_execv|_execve|_execvp|_execvP|_execl|_execlp|_execle|_fexecve|_posix_spawn|_posix_spawnp|_popen|_system|_ptrace|_dlopen|_dlsym|MAP_JIT)([^a-zA-Z0-9_]|$)'
+
+build_variant() {
+  local variant="$1"
+  local extra_features="$2"
+  local xcfw_name="$3"
+  local lib_filename="$4"
+  local module_name="$5"
+  local xcframework_path="${NATIVE_DIR}/build/${xcfw_name}"
+
+  local -a feature_args=()
+  if [[ -n "${extra_features}" ]]; then
+    feature_args=(--features "${extra_features}")
+  fi
+
+  echo "==> [${variant}] Building vibearbor-runtime for aarch64-apple-ios (IPHONEOS_DEPLOYMENT_TARGET=${IPHONEOS_DEPLOYMENT_TARGET})"
+  nice -n 10 cargo build -j 4 \
+    --manifest-path "${MANIFEST_PATH}" \
+    --target-dir "${TARGET_DIR}" \
+    --release \
+    --target aarch64-apple-ios \
+    ${feature_args[@]+"${feature_args[@]}"}
+
+  echo "==> [${variant}] Building vibearbor-runtime for aarch64-apple-ios-sim (IPHONEOS_DEPLOYMENT_TARGET=${IPHONEOS_DEPLOYMENT_TARGET})"
+  nice -n 10 cargo build -j 4 \
+    --manifest-path "${MANIFEST_PATH}" \
+    --target-dir "${TARGET_DIR}" \
+    --release \
+    --target aarch64-apple-ios-sim \
+    ${feature_args[@]+"${feature_args[@]}"}
+
+  local raw_ios_lib="${TARGET_DIR}/aarch64-apple-ios/release/libvibearbor_runtime.a"
+  local raw_sim_lib="${TARGET_DIR}/aarch64-apple-ios-sim/release/libvibearbor_runtime.a"
+
+  if [[ ! -f "${raw_ios_lib}" ]]; then
+    echo "ERROR: [${variant}] missing device static library at ${raw_ios_lib}" >&2
+    exit 1
+  fi
+  if [[ ! -f "${raw_sim_lib}" ]]; then
+    echo "ERROR: [${variant}] missing simulator static library at ${raw_sim_lib}" >&2
+    exit 1
+  fi
+
+  local variant_stage="${STAGING_ROOT}/${variant}"
+  local ios_stage="${variant_stage}/ios"
+  local sim_stage="${variant_stage}/sim"
+  local headers_stage="${variant_stage}/headers/${module_name}"
+  mkdir -p "${ios_stage}" "${sim_stage}" "${headers_stage}"
+
+  local staged_ios_lib="${ios_stage}/${lib_filename}"
+  local staged_sim_lib="${sim_stage}/${lib_filename}"
+  cp "${raw_ios_lib}" "${staged_ios_lib}"
+  cp "${raw_sim_lib}" "${staged_sim_lib}"
+
+  cp "${INCLUDE_DIR}/vibearbor_ffi.h" "${headers_stage}/vibearbor_ffi.h"
+  cat > "${headers_stage}/module.modulemap" <<EOF
+module ${module_name} {
+    header "vibearbor_ffi.h"
+    export *
+}
+EOF
+
+  rm -rf "${xcframework_path}"
+  mkdir -p "$(dirname "${xcframework_path}")"
+
+  echo "==> [${variant}] Creating ${xcframework_path}"
+  xcodebuild -create-xcframework \
+    -library "${staged_ios_lib}" -headers "${variant_stage}/headers" \
+    -library "${staged_sim_lib}" -headers "${variant_stage}/headers" \
+    -output "${xcframework_path}"
+
+  echo "==> [${variant}] Verifying XCFramework structure"
+  local required_paths=(
+    "${xcframework_path}/Info.plist"
+    "${xcframework_path}/ios-arm64/${lib_filename}"
+    "${xcframework_path}/ios-arm64/Headers/${module_name}/vibearbor_ffi.h"
+    "${xcframework_path}/ios-arm64/Headers/${module_name}/module.modulemap"
+    "${xcframework_path}/ios-arm64-simulator/${lib_filename}"
+    "${xcframework_path}/ios-arm64-simulator/Headers/${module_name}/vibearbor_ffi.h"
+    "${xcframework_path}/ios-arm64-simulator/Headers/${module_name}/module.modulemap"
+  )
+
+  for path in "${required_paths[@]}"; do
+    if [[ ! -e "${path}" ]]; then
+      echo "ERROR: [${variant}] expected artifact missing: ${path}" >&2
       exit 1
     fi
   done
 
-  echo "==> Checking App Store Guideline 2.5.2 forbidden symbols in ${slice_lib}"
-  forbidden="$(nm -u -m "${slice_lib}" 2>/dev/null | grep -v '11file_system' | grep -E '_fork|_exec|_posix_spawn|_popen|_system|_ptrace|_dlopen|_dlsym|MAP_JIT' || true)"
-  if [[ -n "${forbidden}" ]]; then
-    echo "ERROR: forbidden symbol(s) found in ${slice_lib}:" >&2
-    echo "${forbidden}" >&2
-    exit 1
-  fi
-done
+  for slice_lib in \
+    "${xcframework_path}/ios-arm64/${lib_filename}" \
+    "${xcframework_path}/ios-arm64-simulator/${lib_filename}"
+  do
+    echo "==> [${variant}] Verifying exported C ABI symbols in ${slice_lib}"
+    [[ -s "${slice_lib}" ]] || { echo "ERROR: [${variant}] empty or missing ${slice_lib}" >&2; exit 1; }
+    local symbols
+    symbols="$(nm -gU "${slice_lib}" 2>/dev/null || true)"
+    if [[ -z "${symbols}" ]]; then
+      echo "ERROR: [${variant}] nm -gU produced no symbol output for ${slice_lib}" >&2
+      exit 1
+    fi
+    for sym in "${REQUIRED_SYMBOLS[@]}"; do
+      if ! grep -Eq "(^|[[:space:]])${sym}\$" <<< "${symbols}"; then
+        echo "ERROR: [${variant}] missing exported symbol ${sym} in ${slice_lib}" >&2
+        exit 1
+      fi
+    done
 
-echo "==> VibeArborRuntime.xcframework built and verified at ${XCFRAMEWORK_PATH}"
+    echo "==> [${variant}] Checking App Store Guideline 2.5.2 forbidden symbols in ${slice_lib}"
+    local undefined_symbols
+    undefined_symbols="$(nm -u -m "${slice_lib}" 2>/dev/null || true)"
+    if [[ -z "${undefined_symbols}" ]]; then
+      echo "ERROR: [${variant}] nm -u -m produced no symbol output for ${slice_lib}" >&2
+      exit 1
+    fi
+    local forbidden
+    forbidden="$(grep -E "${FORBIDDEN_SYMBOL_REGEX}" <<< "${undefined_symbols}" || true)"
+    if [[ -n "${forbidden}" ]]; then
+      echo "ERROR: [${variant}] forbidden symbol(s) found in ${slice_lib}:" >&2
+      echo "${forbidden}" >&2
+      exit 1
+    fi
+  done
+
+  echo "==> [${variant}] ${xcfw_name} built and verified at ${xcframework_path}"
+}
+
+build_variant "lite" "" "VibeArborRuntimeLite.xcframework" "libvibearbor_runtime_lite.a" "VibeArborRuntimeLiteFFI"
+build_variant "full" "full-tooling" "VibeArborRuntimeFull.xcframework" "libvibearbor_runtime_full.a" "VibeArborRuntimeFullFFI"

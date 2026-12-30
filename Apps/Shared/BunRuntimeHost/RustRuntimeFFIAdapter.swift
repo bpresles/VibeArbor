@@ -2,7 +2,11 @@ import Darwin
 import Foundation
 import VibeArborContracts
 import VibeArborCore
-import VibeArborRuntimeFFI
+#if VIBEARBOR_RUNTIME_FULL
+import VibeArborRuntimeFullFFI
+#else
+import VibeArborRuntimeLiteFFI
+#endif
 
 /// In-process Rust (`oxc`, `oxc_resolver`, `tar`/`flate2`, Tailwind scanner, Vite/Bun dev server) FFI adapter for `BunRuntimeWorker`.
 struct RustRuntimeFFIAdapter: JSModuleCompiling, TailwindCandidateScanning, PackageArchiveExtracting, Sendable {

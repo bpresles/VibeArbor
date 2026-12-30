@@ -998,6 +998,60 @@ mod tests {
     }
 
     #[test]
+    fn m15_js_toolchain_cmds_are_in_external_delegated_cmds() {
+        const M15_CMDS: &[&str] = &[
+            "npm",
+            "pnpm",
+            "pnpx",
+            "vite",
+            "vitest",
+            "jest",
+            "eslint",
+            "biome",
+            "prettier",
+            "tsc",
+            "rollup",
+            "rolldown",
+        ];
+
+        let tmp = TempDir::new("m15-delegate");
+        let ctx_cstr = CString::new("bun-worker").unwrap();
+        let h = create_shell(
+            &tmp.path,
+            None,
+            Some(mock_external_cb),
+            ctx_cstr.as_ptr().cast_mut().cast(),
+        );
+
+        for &cmd in M15_CMDS {
+            assert!(
+                builtins::EXTERNAL_DELEGATED_CMDS.contains(&cmd),
+                "{cmd} missing from EXTERNAL_DELEGATED_CMDS"
+            );
+            assert!(
+                builtins::is_external_delegated(cmd),
+                "is_external_delegated({cmd}) should be true"
+            );
+
+            let which_res = eval_c(h, &format!("which {cmd}"));
+            assert_eq!(which_res.exit_code, 0, "which {cmd} failed");
+            assert_eq!(which_res.stdout.trim(), format!("/usr/local/bin/{cmd}"));
+
+            let eval_res = eval_c(h, &format!("{cmd} --version"));
+            assert_eq!(eval_res.exit_code, 0, "{cmd} --version failed");
+            assert!(
+                eval_res
+                    .stdout
+                    .contains(&format!("ctx=bun-worker;args={cmd},--version;")),
+                "unexpected delegation output for {cmd}: {}",
+                eval_res.stdout
+            );
+        }
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
     fn rtk_builtins_status_gain_on_off_reset() {
         let _guard = RTK_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = TempDir::new("rtk-builtins");

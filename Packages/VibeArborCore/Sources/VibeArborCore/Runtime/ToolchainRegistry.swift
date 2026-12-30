@@ -6,7 +6,13 @@ public enum ToolchainRegistry {
     public static let bunRuntime = ToolchainDescriptor(
         id: "bun-1.5-jsc-ios",
         version: "1.5.0-vibearbor-jsc",
-        exposedCommands: ["bun", "node", "bunx", "npx"],
+        exposedCommands: [
+            "bun", "node", "bunx", "npx",
+            "npm", "pnpm", "pnpx",
+            "vite", "vitest", "jest",
+            "eslint", "biome", "prettier",
+            "tsc", "rollup", "rolldown",
+        ],
         backend: .extensionWorker(.bun)
     )
 

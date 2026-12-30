@@ -268,6 +268,36 @@ BUN_WORKER_APPEX="$(resolve_appex_dir "BunRuntimeWorker")" || fail "Missing BunR
 check_strict_dir_files "BunRuntimeWorker.appex/BunRuntime" "${BUN_WORKER_APPEX}/BunRuntime" \
     "tailwind-v3-compiler.js" "tailwind-v4-compiler.js" "vite-client.js"
 
+if [[ -e "${BUN_WORKER_APPEX}/ToolingRuntime" || -L "${BUN_WORKER_APPEX}/ToolingRuntime" ]]; then
+    fail "Forbidden ToolingRuntime present inside BunRuntimeWorker.appex (${BUN_WORKER_APPEX}/ToolingRuntime)"
+fi
+pass "BunRuntimeWorker.appex/ToolingRuntime cleanly absent (extension isolation verified)"
+
+TOOLING_RUNTIME_DIR="${APP_PATH}/ToolingRuntime"
+if [[ -e "${TOOLING_RUNTIME_DIR}" || -L "${TOOLING_RUNTIME_DIR}" ]]; then
+    [[ -d "${TOOLING_RUNTIME_DIR}" && ! -L "${TOOLING_RUNTIME_DIR}" ]] || fail "VibeArborApp.app/ToolingRuntime must be a real directory, not a file or symlink"
+    non_regular="$(find "${TOOLING_RUNTIME_DIR}" -mindepth 1 ! -type d ! -type f -print -quit)"
+    [[ -z "${non_regular}" ]] || fail "VibeArborApp.app/ToolingRuntime contains non-regular entry (symlink/FIFO/etc.): ${non_regular}"
+    tooling_file_count=0
+    tooling_total_bytes=0
+    while IFS= read -r -d '' fpath; do
+        tooling_file_count=$((tooling_file_count + 1))
+        if [[ -x "${fpath}" ]]; then
+            fail "VibeArborApp.app/ToolingRuntime contains unexpected executable file: ${fpath}"
+        fi
+        case "${fpath}" in
+            *.js|*.mjs|*.cjs|*.json) ;;
+            *) fail "VibeArborApp.app/ToolingRuntime contains non-JS/JSON file: ${fpath}" ;;
+        esac
+        fsize="$(stat -f%z "${fpath}")"
+        tooling_total_bytes=$((tooling_total_bytes + fsize))
+    done < <(find "${TOOLING_RUNTIME_DIR}" -type f -print0)
+    [[ "${tooling_file_count}" -gt 0 ]] || fail "VibeArborApp.app/ToolingRuntime exists but is empty"
+    pass "VibeArborApp.app/ToolingRuntime: ${tooling_file_count} JS/JSON files verified (${tooling_total_bytes} bytes total)"
+else
+    echo "  [info] VibeArborApp.app/ToolingRuntime absent (expected in M15)"
+fi
+
 CORE_BUNDLE="${APP_PATH}/VibeArborCore_VibeArborCore.bundle"
 if [[ -e "${CORE_BUNDLE}/Resources" ]]; then
     fail "Forbidden top-level Resources/ directory inside flat iOS bundle ${CORE_BUNDLE} (breaks Apple codesign)"
@@ -293,7 +323,7 @@ pass "Font resources verified (HackNerdFontMono-Regular.ttf=${font_bytes} bytes,
 echo ""
 echo "[6/7] Auditing 6/6 Mach-O binary sizes & nm -u -m (Guideline 2.5.2)..."
 
-FORBIDDEN_SYMBOL_REGEX='(^|[^a-zA-Z0-9_])(_fork|_execv|_execve|_execvp|_execl|_execlp|_posix_spawn|_posix_spawnp|_popen|_system|_ptrace|MAP_JIT)([^a-zA-Z0-9_]|$)'
+FORBIDDEN_SYMBOL_REGEX='(^|[^a-zA-Z0-9_])(_fork|_vfork|_execv|_execve|_execvp|_execvP|_execl|_execlp|_execle|_fexecve|_posix_spawn|_posix_spawnp|_popen|_system|_ptrace|MAP_JIT)([^a-zA-Z0-9_]|$)'
 TRANSPARENT_SYMBOL_REGEX='(^|[^a-zA-Z0-9_])(_dlopen|_dlsym|_sqlite3_exec)([^a-zA-Z0-9_]|$)'
 
 DEBUG_LEAK_STRINGS=(
@@ -353,6 +383,26 @@ for idx in "${!BINARY_LABELS[@]}"; do
     fi
     pass "nm -u -m CLEAN for ${label}"
 done
+
+app_total_kb="$(du -sk "${APP_PATH}" | awk '{print $1}')"
+app_total_mib="$(awk -v kb="${app_total_kb}" 'BEGIN { printf "%.2f", kb / 1024.0 }')"
+bun_worker_macho_path="${BUN_WORKER_APPEX}/BunRuntimeWorker"
+bun_worker_macho_bytes="$(stat -f%z "${bun_worker_macho_path}")"
+bun_worker_macho_mib="$(awk -v b="${bun_worker_macho_bytes}" 'BEGIN { printf "%.2f", b / 1048576.0 }')"
+
+echo "  Size budgets: VibeArborApp.app=${app_total_mib} MiB (${app_total_kb} KiB), BunRuntimeWorker Mach-O=${bun_worker_macho_mib} MiB (${bun_worker_macho_bytes} bytes)"
+
+if [[ "${bun_worker_macho_bytes}" -gt $((25 * 1024 * 1024)) ]]; then
+    fail "BunRuntimeWorker Mach-O size (${bun_worker_macho_mib} MiB) exceeds 25 MiB isolation budget"
+fi
+
+if [[ "${app_total_kb}" -gt $((210 * 1024)) ]]; then
+    fail "VibeArborApp.app total size (${app_total_mib} MiB) exceeds 210 MiB hard budget"
+elif [[ "${app_total_kb}" -gt $((170 * 1024)) ]]; then
+    echo "⚠️  WARNING: VibeArborApp.app total size (${app_total_mib} MiB) exceeds 170 MiB soft budget (hard limit 210 MiB)"
+fi
+
+pass "Bundle size budgets OK (VibeArborApp.app=${app_total_mib} MiB <= 210 MiB, BunRuntimeWorker=${bun_worker_macho_mib} MiB <= 25 MiB)"
 
 echo ""
 echo "[7/7] Auditing 6/6 Mach-O strings for DEBUG/smoke leaks..."

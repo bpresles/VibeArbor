@@ -10,6 +10,10 @@ description = "VibeArbor iOS native runtime: oxc engine, safe npm tar/gzip gate,
 [lib]
 crate-type = ["staticlib", "rlib"]
 
+[features]
+default = []
+full-tooling = []
+
 [dependencies]
 oxc_allocator = { version = "0.165.1", default-features = false }
 oxc_span = { version = "0.165.1", default-features = false }

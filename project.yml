@@ -47,6 +47,11 @@ targets:
         SWIFT_APPROACHABLE_CONCURRENCY: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+      configs:
+        Debug:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DEBUG VIBEARBOR_RUNTIME_FULL"
+        Release:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) VIBEARBOR_RUNTIME_FULL"
     info:
       path: Apps/VibeArborApp/Info.plist
       properties:
@@ -96,7 +101,7 @@ targets:
         embed: false
       - framework: Native/build/VibeArborGit.xcframework
         embed: false
-      - framework: Native/build/VibeArborRuntime.xcframework
+      - framework: Native/build/VibeArborRuntimeFull.xcframework
         embed: false
       - target: BunRuntimeWorker
         embed: true
@@ -155,7 +160,7 @@ targets:
       - sdk: ExtensionFoundation.framework
       - sdk: JavaScriptCore.framework
       - sdk: libsqlite3.tbd
-      - framework: Native/build/VibeArborRuntime.xcframework
+      - framework: Native/build/VibeArborRuntimeLite.xcframework
         embed: false
 
   GitCommandWorker:

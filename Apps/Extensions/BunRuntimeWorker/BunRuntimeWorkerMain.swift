@@ -4,7 +4,7 @@ import Foundation
 import os
 import VibeArborContracts
 import VibeArborCore
-import VibeArborRuntimeFFI
+import VibeArborRuntimeLiteFFI
 
 @main
 struct BunRuntimeWorkerExtension: AppExtension {

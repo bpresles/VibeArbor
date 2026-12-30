@@ -2,7 +2,11 @@ import Darwin
 import Foundation
 import VibeArborContracts
 import VibeArborCore
-import VibeArborRuntimeFFI
+#if VIBEARBOR_RUNTIME_FULL
+import VibeArborRuntimeFullFFI
+#else
+import VibeArborRuntimeLiteFFI
+#endif
 
 /// Incoming dynamic HTTP request forwarded from the Rust dev server via `VibeArborDynamicRequestCallback`.
 struct DynamicHTTPRequest: Sendable {

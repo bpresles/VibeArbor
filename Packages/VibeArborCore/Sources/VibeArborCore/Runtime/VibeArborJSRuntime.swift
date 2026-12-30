@@ -111,6 +111,78 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         }
     }
 
+    private struct M15ToolStub {
+        let versionBanner: String
+        let milestone: String
+        let fallbackHint: String
+    }
+
+    private static let m15ToolStubs: [String: M15ToolStub] = [
+        "npm": M15ToolStub(
+            versionBanner: "npm 12.2.3-vibearbor-m15-stub (full CLI in M17)\n",
+            milestone: "M17",
+            fallbackHint: "Use 'bun' meanwhile."
+        ),
+        "pnpm": M15ToolStub(
+            versionBanner: "pnpm 12.31.0-vibearbor-m15-stub (full CLI in M17)\n",
+            milestone: "M17",
+            fallbackHint: "Use 'bun' meanwhile."
+        ),
+        "pnpx": M15ToolStub(
+            versionBanner: "pnpx 12.31.0-vibearbor-m15-stub (full CLI in M17)\n",
+            milestone: "M17",
+            fallbackHint: "Use 'bunx' meanwhile."
+        ),
+        "jest": M15ToolStub(
+            versionBanner: "jest 30.5.2-vibearbor-m15-stub (runner in M19)\n",
+            milestone: "M19",
+            fallbackHint: "Use 'bun test' or 'vitest' meanwhile."
+        ),
+        "biome": M15ToolStub(
+            versionBanner: "biome 2.6.12-vibearbor-m15-stub (engine in M20)\n",
+            milestone: "M20",
+            fallbackHint: "Use 'bun check' meanwhile."
+        ),
+        "eslint": M15ToolStub(
+            versionBanner: "eslint 10.17.0-vibearbor-m15-stub (engine in M20)\n",
+            milestone: "M20",
+            fallbackHint: "Use 'bun check' meanwhile."
+        ),
+        "prettier": M15ToolStub(
+            versionBanner: "prettier 3.10.3-vibearbor-m15-stub (engine in M20)\n",
+            milestone: "M20",
+            fallbackHint: ""
+        ),
+        "rollup": M15ToolStub(
+            versionBanner: "rollup 4.x-vibearbor-m15-stub (bundler in M18)\n",
+            milestone: "M18",
+            fallbackHint: "Use 'vite' dev server meanwhile."
+        ),
+        "rolldown": M15ToolStub(
+            versionBanner: "rolldown 1.6.0-vibearbor-m15-stub (bundler in M18)\n",
+            milestone: "M18",
+            fallbackHint: "Use 'vite' dev server meanwhile."
+        ),
+    ]
+
+    private static func executeM15ToolStub(tool: String, args: [String]) -> JSExecutionResult {
+        guard let stub = m15ToolStubs[tool] else {
+            return JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(tool): unsupported tool\n")
+        }
+        guard let firstArg = args.first else {
+            return JSExecutionResult(exitCode: 0, stdout: stub.versionBanner, stderr: "")
+        }
+        if firstArg == "--version" || firstArg == "-v" {
+            return JSExecutionResult(exitCode: 0, stdout: stub.versionBanner, stderr: "")
+        }
+        let hintSuffix = stub.fallbackHint.isEmpty ? "" : " \(stub.fallbackHint)"
+        return JSExecutionResult(
+            exitCode: 1,
+            stdout: "",
+            stderr: "\(tool): '\(firstArg)' is not yet implemented in M15 (scheduled for \(stub.milestone)).\(hintSuffix)\n"
+        )
+    }
+
     private enum ParsedExecution {
         case syncResult(JSExecutionResult)
         case scriptPlan(PackageScriptPlan, sandboxRoot: String)
@@ -132,10 +204,20 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         var invokedTool: String = "bun"
         if let first = args.first {
             let cmdName = URL(fileURLWithPath: first).lastPathComponent.lowercased()
-            if cmdName == "bun" || cmdName == "node" || cmdName == "bunx" || cmdName == "npx" {
+            if cmdName == "bun" || cmdName == "node" || cmdName == "bunx" || cmdName == "npx"
+                || Self.m15ToolStubs[cmdName] != nil
+            {
                 invokedTool = cmdName
                 invokedAsNode = (cmdName == "node" || cmdName == "npx")
                 args.removeFirst()
+            }
+        }
+
+        if Self.m15ToolStubs[invokedTool] != nil {
+            let isPackageRun = (invokedTool == "npm" || invokedTool == "pnpm")
+                && args.first?.lowercased() == "run"
+            if !isPackageRun {
+                return .syncResult(Self.executeM15ToolStub(tool: invokedTool, args: args))
             }
         }
 
@@ -180,9 +262,10 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             break
         }
 
-        guard let sub = args.first else {
+        guard let rawSub = args.first else {
             return .syncResult(JSExecutionResult(exitCode: 0, stdout: "\(Self.runtimeVersion)\n", stderr: ""))
         }
+        let sub = rawSub.lowercased()
 
         switch sub {
         case "--version", "-v":
@@ -310,6 +393,14 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                 return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "usage: bun check <file.ts|js>\n"))
             }
             return .syncResult(runCheck(path: target, cwd: effectiveCwd, sandbox: sandbox))
+        case "build":
+            return .syncResult(JSExecutionResult(
+                exitCode: 1,
+                stdout: "",
+                stderr: "bun build: production bundling is scheduled for M18 (use 'bun run dev' or 'bun run build' scripts meanwhile).\n"
+            ))
+        case "npm", "pnpm", "pnpx", "jest", "eslint", "biome", "prettier", "rollup", "rolldown":
+            return .syncResult(Self.executeM15ToolStub(tool: sub, args: Array(args.dropFirst())))
         case "tsc":
             return .syncResult(runTsc(args: Array(args.dropFirst()), cwd: effectiveCwd, env: env, sandbox: sandbox))
         case "vite":
@@ -333,7 +424,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                 JSExecutionResult(
                     exitCode: 1,
                     stdout: "",
-                    stderr: "'\(sub)' requires desktop native binaries, headless browsers, or containers and is outside the iPadOS sandbox runtime scope.\n"
+                    stderr: "'\(rawSub)' requires desktop native binaries, headless browsers, or containers and is outside the iPadOS sandbox runtime scope.\n"
                 )
             )
         default:
@@ -342,7 +433,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             if invokedAsNode || hasScriptExt {
                 return .syncResult(
                     runFile(
-                        path: sub,
+                        path: rawSub,
                         scriptArgs: Array(args.dropFirst()),
                         preloads: preloads,
                         cwd: effectiveCwd,
@@ -355,7 +446,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             return .syncResult(JSExecutionResult(
                 exitCode: 1,
                 stdout: "",
-                stderr: "bun: unsupported subcommand '\(sub)'\n"
+                stderr: "bun: unsupported subcommand '\(rawSub)'\n"
             ))
         }
     }

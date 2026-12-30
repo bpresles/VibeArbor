@@ -325,7 +325,7 @@ public enum PackageScriptParser: Sendable {
         var runnerTool = "bun"
         if let first = tokens.first {
             let base = URL(fileURLWithPath: first).lastPathComponent.lowercased()
-            if ["bun", "bunx", "node", "npx"].contains(base) {
+            if ["bun", "bunx", "node", "npx", "npm", "pnpm", "yarn"].contains(base) {
                 runnerTool = base
                 tokens.removeFirst()
             }
@@ -372,7 +372,17 @@ public enum PackageScriptParser: Sendable {
         }
 
         let remaining = Array(tokens.dropFirst(idx))
-        guard !remaining.isEmpty else {
+        if remaining.isEmpty {
+            if runnerTool == "npm" || runnerTool == "pnpm" {
+                let dotEnv = loadDotEnv(rootPath: currentCwd, baseEnv: env)
+                return .success(
+                    PackageScriptPlan(
+                        steps: [.jsRuntime(argv: [runnerTool], cwd: currentCwd, env: dotEnv.serverEnv)],
+                        serverEnv: dotEnv.serverEnv,
+                        browserDefines: dotEnv.browserDefines
+                    )
+                )
+            }
             return .failure(.emptyCommand)
         }
 
@@ -677,6 +687,12 @@ public enum PackageScriptParser: Sendable {
         }
 
         guard let cmd = remaining.first else {
+            if let toolPrefix, ["npm", "pnpm"].contains(toolPrefix) {
+                return .success((
+                    [.jsRuntime(argv: [toolPrefix], cwd: activeCwd, env: baseServerEnv)],
+                    []
+                ))
+            }
             return .success(([], []))
         }
         let cmdName = URL(fileURLWithPath: cmd).lastPathComponent.lowercased()
@@ -755,6 +771,14 @@ public enum PackageScriptParser: Sendable {
             ))
         }
 
+        // Non-`run` `npm` / `pnpm` commands (`npm install`, `npm --version`, `pnpm test`, etc.)
+        if let toolPrefix, ["npm", "pnpm"].contains(toolPrefix) {
+            return .success((
+                [.jsRuntime(argv: [toolPrefix] + remaining, cwd: activeCwd, env: baseServerEnv)],
+                []
+            ))
+        }
+
         // Unsupported native/desktop tools
         if unsupportedIPadOSTools.contains(cmdName) {
             return .success((
@@ -791,6 +815,14 @@ public enum PackageScriptParser: Sendable {
         if cmdName == "tsc" {
             return .success((
                 [.jsRuntime(argv: ["bun", "tsc"] + argsAfterCmd, cwd: activeCwd, env: baseServerEnv)],
+                []
+            ))
+        }
+
+        // M15 toolchain runners / stubs (`pnpx`, `jest`, `eslint`, `biome`, `prettier`, `rollup`, `rolldown`)
+        if ["pnpx", "jest", "eslint", "biome", "prettier", "rollup", "rolldown"].contains(cmdName) {
+            return .success((
+                [.jsRuntime(argv: [cmdName] + argsAfterCmd, cwd: activeCwd, env: baseServerEnv)],
                 []
             ))
         }

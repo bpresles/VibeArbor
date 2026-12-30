@@ -210,7 +210,11 @@ public struct CompositeExternalCommandRouter: ExternalCommandRouting {
         stdin: String?,
         onStreamOutput: (@Sendable (String) -> Void)?
     ) async -> (exitCode: Int32, stdout: String, stderr: String) {
-        guard let command = argv.first?.lowercased(), !command.isEmpty else {
+        guard let first = argv.first, !first.isEmpty else {
+            return (127, "", "Empty external command.\n")
+        }
+        let command = URL(fileURLWithPath: first).lastPathComponent.lowercased()
+        guard !command.isEmpty else {
             return (127, "", "Empty external command.\n")
         }
 
@@ -227,7 +231,8 @@ public struct CompositeExternalCommandRouter: ExternalCommandRouting {
                 return await streamingBunHandler(Array(argv.dropFirst()), cwd, stdin, onStreamOutput)
             }
             return await bunHandler(Array(argv.dropFirst()), cwd, stdin)
-        case "node", "npx", "vite", "vitest", "tsc":
+        case "node", "npx", "vite", "vitest", "tsc",
+             "npm", "pnpm", "pnpx", "jest", "eslint", "biome", "prettier", "rollup", "rolldown":
             if let streamingBunHandler {
                 return await streamingBunHandler(argv, cwd, stdin, onStreamOutput)
             }
@@ -246,7 +251,7 @@ public struct CompositeExternalCommandRouter: ExternalCommandRouting {
             return (
                 127,
                 "",
-                "\(command): command not available in sandboxed iPadOS shell (supported external tools: git, bun, bunx, node, npx, vite, vitest, tsc, curl, varbor, paradev, superset, ssh-keygen).\n"
+                "\(command): command not available in sandboxed iPadOS shell (supported external tools: git, bun, bunx, node, npx, npm, pnpm, pnpx, vite, vitest, jest, eslint, biome, prettier, tsc, rollup, rolldown, curl, varbor, paradev, superset, ssh-keygen).\n"
             )
         }
     }
