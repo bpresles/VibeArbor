@@ -78,6 +78,7 @@ EXPECTED_SYMBOLS=(
   "_vibearbor_shell_destroy"
   "_vibearbor_shell_eval"
   "_vibearbor_shell_interrupt"
+  "_vibearbor_shell_external_allows_streaming"
   "_vibearbor_shell_eval_result_free"
   "_vibearbor_shell_free_string"
 )

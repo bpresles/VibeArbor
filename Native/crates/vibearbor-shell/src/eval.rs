@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crate::builtins::{execute_builtin, is_builtin, is_external_delegated, BuiltinContext};
 use crate::parser::{
@@ -34,6 +35,7 @@ pub struct ShellSession {
     pub last_exit_code: i32,
     pub ext_cb: Option<VibeArborExternalCmdFn>,
     pub ext_ctx: usize,
+    pub ext_allow_live_stream: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,13 +79,15 @@ pub fn eval_script(
         }
     };
 
-    eval_lists(session, &lists, "", interrupt_flag)
+    eval_lists(session, &lists, "", false, false, interrupt_flag)
 }
 
 fn eval_lists(
     session: &mut ShellSession,
     lists: &[ListNode],
     initial_stdin: &str,
+    outer_stdout_captured: bool,
+    outer_stderr_captured: bool,
     interrupt_flag: &AtomicBool,
 ) -> EvalOutput {
     let mut total_out = String::new();
@@ -107,7 +111,14 @@ fn eval_lists(
         } else {
             ""
         };
-        let res = eval_pipeline(session, &list.first, stdin_for_first, interrupt_flag);
+        let res = eval_pipeline(
+            session,
+            &list.first,
+            stdin_for_first,
+            outer_stdout_captured,
+            outer_stderr_captured,
+            interrupt_flag,
+        );
         total_out.push_str(&res.stdout);
         total_err.push_str(&res.stderr);
         session.last_exit_code = res.exit_code;
@@ -132,7 +143,14 @@ fn eval_lists(
                 continue;
             }
 
-            let res = eval_pipeline(session, pipeline, "", interrupt_flag);
+            let res = eval_pipeline(
+                session,
+                pipeline,
+                "",
+                outer_stdout_captured,
+                outer_stderr_captured,
+                interrupt_flag,
+            );
             total_out.push_str(&res.stdout);
             total_err.push_str(&res.stderr);
             session.last_exit_code = res.exit_code;
@@ -150,13 +168,15 @@ fn eval_pipeline(
     session: &mut ShellSession,
     pipeline: &Pipeline,
     initial_stdin: &str,
+    outer_stdout_captured: bool,
+    outer_stderr_captured: bool,
     interrupt_flag: &AtomicBool,
 ) -> EvalOutput {
     let mut pipe_stdin = initial_stdin.to_string();
     let mut total_err = String::new();
     let mut last_code = 0;
 
-    for cmd in &pipeline.commands {
+    for (idx, cmd) in pipeline.commands.iter().enumerate() {
         if interrupt_flag.load(Ordering::SeqCst) {
             return EvalOutput {
                 exit_code: 130,
@@ -165,7 +185,15 @@ fn eval_pipeline(
             };
         }
 
-        let res = eval_command(session, cmd, &pipe_stdin, interrupt_flag);
+        let cmd_stdout_captured = outer_stdout_captured || (idx + 1 < pipeline.commands.len());
+        let res = eval_command(
+            session,
+            cmd,
+            &pipe_stdin,
+            cmd_stdout_captured,
+            outer_stderr_captured,
+            interrupt_flag,
+        );
         pipe_stdin = res.stdout;
         total_err.push_str(&res.stderr);
         last_code = res.exit_code;
@@ -182,13 +210,28 @@ fn eval_command(
     session: &mut ShellSession,
     cmd: &Command,
     stdin: &str,
+    outer_stdout_captured: bool,
+    outer_stderr_captured: bool,
     interrupt_flag: &AtomicBool,
 ) -> EvalOutput {
     match cmd {
-        Command::Simple(simple) => eval_simple_command(session, simple, stdin, interrupt_flag),
-        Command::Subshell { body, redirections } => {
-            eval_subshell(session, body, redirections, stdin, interrupt_flag)
-        }
+        Command::Simple(simple) => eval_simple_command(
+            session,
+            simple,
+            stdin,
+            outer_stdout_captured,
+            outer_stderr_captured,
+            interrupt_flag,
+        ),
+        Command::Subshell { body, redirections } => eval_subshell(
+            session,
+            body,
+            redirections,
+            stdin,
+            outer_stdout_captured,
+            outer_stderr_captured,
+            interrupt_flag,
+        ),
     }
 }
 
@@ -197,6 +240,8 @@ fn eval_subshell(
     body: &[ListNode],
     redirections: &[Redirection],
     stdin: &str,
+    outer_stdout_captured: bool,
+    outer_stderr_captured: bool,
     interrupt_flag: &AtomicBool,
 ) -> EvalOutput {
     let (input_override, stdout_dest, stderr_dest) = match resolve_redirections(
@@ -216,9 +261,20 @@ fn eval_subshell(
         }
     };
 
+    let sub_stdout_captured =
+        outer_stdout_captured || !matches!(stdout_dest, StreamDest::CaptureOut);
+    let sub_stderr_captured =
+        outer_stderr_captured || !matches!(stderr_dest, StreamDest::CaptureErr);
     let effective_stdin = input_override.as_deref().unwrap_or(stdin);
     let mut sub_session = session.clone();
-    let out = eval_lists(&mut sub_session, body, effective_stdin, interrupt_flag);
+    let out = eval_lists(
+        &mut sub_session,
+        body,
+        effective_stdin,
+        sub_stdout_captured,
+        sub_stderr_captured,
+        interrupt_flag,
+    );
     apply_stream_destinations(out, stdout_dest, stderr_dest)
 }
 
@@ -226,6 +282,8 @@ fn eval_simple_command(
     session: &mut ShellSession,
     simple: &SimpleCommand,
     stdin: &str,
+    outer_stdout_captured: bool,
+    outer_stderr_captured: bool,
     interrupt_flag: &AtomicBool,
 ) -> EvalOutput {
     let (input_override, stdout_dest, stderr_dest) = match resolve_redirections(
@@ -322,7 +380,12 @@ fn eval_simple_command(
             stderr: err,
         }
     } else if is_external_delegated(cmd_name) {
-        invoke_external_callback(session, &expanded_args, effective_stdin)
+        let stdout_redirected =
+            outer_stdout_captured || !matches!(stdout_dest, StreamDest::CaptureOut);
+        let stderr_redirected =
+            outer_stderr_captured || !matches!(stderr_dest, StreamDest::CaptureErr);
+        let allow_live_streaming = !stdout_redirected && !stderr_redirected;
+        invoke_external_callback(session, &expanded_args, effective_stdin, allow_live_streaming)
     } else {
         EvalOutput {
             exit_code: 127,
@@ -334,7 +397,23 @@ fn eval_simple_command(
     apply_stream_destinations(raw_out, stdout_dest, stderr_dest)
 }
 
-fn invoke_external_callback(session: &ShellSession, argv: &[String], stdin: &str) -> EvalOutput {
+struct LiveStreamGuard<'a> {
+    flag: &'a AtomicBool,
+    previous: bool,
+}
+
+impl Drop for LiveStreamGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(self.previous, Ordering::SeqCst);
+    }
+}
+
+fn invoke_external_callback(
+    session: &ShellSession,
+    argv: &[String],
+    stdin: &str,
+    allow_live_streaming: bool,
+) -> EvalOutput {
     let Some(cb) = session.ext_cb else {
         let cmd_name = argv.first().map(String::as_str).unwrap_or("");
         return EvalOutput {
@@ -361,6 +440,14 @@ fn invoke_external_callback(session: &ShellSession, argv: &[String], stdin: &str
 
     let mut out_stdout: *mut c_char = ptr::null_mut();
     let mut out_stderr: *mut c_char = ptr::null_mut();
+
+    let previous = session
+        .ext_allow_live_stream
+        .swap(allow_live_streaming, Ordering::SeqCst);
+    let _guard = LiveStreamGuard {
+        flag: &session.ext_allow_live_stream,
+        previous,
+    };
 
     // SAFETY: All pointers passed (`ptrs`, `c_cwd`, `stdin_ptr`, `&mut out_stdout`, `&mut out_stderr`)
     // remain valid for the duration of the synchronous FFI callback invocation.

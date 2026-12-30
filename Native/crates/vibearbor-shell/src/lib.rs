@@ -26,6 +26,7 @@ const SHELL_VERSION: &[u8] = b"vibearbor-shell 0.1.0 (zero-fork pure-Rust POSIX)
 /// Opaque handle representing an isolated shell session.
 pub struct VibeArborShellHandle {
     interrupt_flag: Arc<AtomicBool>,
+    ext_allow_live_stream: Arc<AtomicBool>,
     session: Mutex<ShellSession>,
 }
 
@@ -139,8 +140,10 @@ pub unsafe extern "C" fn vibearbor_shell_create(
         env.entry("TERM".to_string())
             .or_insert_with(|| "xterm-256color".to_string());
 
+        let ext_allow_live_stream = Arc::new(AtomicBool::new(false));
         let handle = VibeArborShellHandle {
             interrupt_flag: Arc::new(AtomicBool::new(false)),
+            ext_allow_live_stream: Arc::clone(&ext_allow_live_stream),
             session: Mutex::new(ShellSession {
                 cwd,
                 sandbox,
@@ -148,6 +151,7 @@ pub unsafe extern "C" fn vibearbor_shell_create(
                 last_exit_code: 0,
                 ext_cb,
                 ext_ctx: ext_ctx as usize,
+                ext_allow_live_stream,
             }),
         };
 
@@ -234,6 +238,30 @@ pub unsafe extern "C" fn vibearbor_shell_interrupt(handle: *mut VibeArborShellHa
             handle_ref.interrupt_flag.store(true, Ordering::SeqCst);
         }
     }));
+}
+
+/// Returns `1` if the currently executing external command callback may stream
+/// live output directly to the UI, or `0` if stdout/stderr is redirected or piped.
+///
+/// Lock-free: safe to call synchronously from inside `VibeArborExternalCmdFn` while
+/// `vibearbor_shell_eval` holds the session mutex.
+///
+/// # Safety
+/// `handle` must be null or a valid pointer returned by `vibearbor_shell_create`.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_shell_external_allows_streaming(
+    handle: *const VibeArborShellHandle,
+) -> u8 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return 0;
+        }
+        // SAFETY: Caller guarantees `handle` points to a live `VibeArborShellHandle`.
+        let handle_ref = unsafe { &*handle };
+        u8::from(handle_ref.ext_allow_live_stream.load(Ordering::SeqCst))
+    }));
+
+    result.unwrap_or(0)
 }
 
 /// Frees the heap-allocated UTF-8 strings inside `VibeArborShellEvalResult`.
@@ -1251,5 +1279,173 @@ mod tests {
 
         vibearbor_shell_rtk_set_enabled(1);
         rtk::reset_stats(None);
+    }
+
+    struct StreamTestState {
+        handle: *const VibeArborShellHandle,
+        observed_allows: Vec<u8>,
+    }
+
+    unsafe extern "C" fn stream_probe_external_cb(
+        context: *mut c_void,
+        argc: i32,
+        argv: *const *const c_char,
+        _cwd: *const c_char,
+        _stdin_utf8: *const c_char,
+        out_stdout_utf8: *mut *mut c_char,
+        out_stderr_utf8: *mut *mut c_char,
+    ) -> i32 {
+        let state = unsafe { &mut *context.cast::<StreamTestState>() };
+        let allowed = unsafe { vibearbor_shell_external_allows_streaming(state.handle) };
+        state.observed_allows.push(allowed);
+
+        let mut args = Vec::new();
+        for i in 0..(argc as usize) {
+            let p = unsafe { *argv.add(i) };
+            args.push(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned());
+        }
+
+        let out_str = CString::new(format!("out:foo:{}\nout:bar\n", args.join(" "))).unwrap();
+        let err_str = CString::new("err:warn\n").unwrap();
+        unsafe {
+            *out_stdout_utf8 = vibearbor_shell_alloc_string(out_str.as_ptr());
+            *out_stderr_utf8 = vibearbor_shell_alloc_string(err_str.as_ptr());
+        }
+        0
+    }
+
+    #[test]
+    fn external_allows_streaming_respects_redirections_and_pipelines() {
+        assert_eq!(
+            unsafe { vibearbor_shell_external_allows_streaming(ptr::null()) },
+            0
+        );
+
+        let tmp = TempDir::new("ext-live-stream");
+        let mut state = Box::new(StreamTestState {
+            handle: ptr::null(),
+            observed_allows: Vec::new(),
+        });
+        let ctx_ptr: *mut c_void = (&mut *state as *mut StreamTestState).cast();
+        let h = create_shell(
+            &tmp.path,
+            None,
+            Some(stream_probe_external_cb),
+            ctx_ptr,
+        );
+        state.handle = h;
+        assert_eq!(unsafe { vibearbor_shell_external_allows_streaming(h) }, 0);
+
+        let mut run_and_take_allows = |cmd: &str| -> (OwnedEval, Vec<u8>) {
+            state.observed_allows.clear();
+            let res = eval_c(h, cmd);
+            assert_eq!(
+                unsafe { vibearbor_shell_external_allows_streaming(h) },
+                0,
+                "flag must reset to 0 after eval for `{cmd}`"
+            );
+            let allows = std::mem::take(&mut state.observed_allows);
+            (res, allows)
+        };
+
+        // 1. Plain external command -> allows streaming (1)
+        let (r_plain, allows) = run_and_take_allows("bun run test");
+        assert_eq!(r_plain.exit_code, 0);
+        assert_eq!(allows, vec![1]);
+        assert!(r_plain.stdout.contains("out:foo:bun run test"));
+        assert_eq!(r_plain.stderr, "err:warn\n");
+
+        // 2. Quoted `>` argument -> allows streaming (1)
+        let (r_quoted, allows) = run_and_take_allows(r#"bun run test -t "a > b""#);
+        assert_eq!(r_quoted.exit_code, 0);
+        assert_eq!(allows, vec![1]);
+        assert!(r_quoted.stdout.contains("a > b"));
+
+        // 3. Prior command redirected in `&&` list -> second command still allows streaming (1)
+        let (r_seq, allows) = run_and_take_allows("echo hi > tmp.txt && bun run test");
+        assert_eq!(r_seq.exit_code, 0);
+        assert_eq!(allows, vec![1]);
+        assert_eq!(fs::read_to_string(tmp.path.join("tmp.txt")).unwrap(), "hi\n");
+
+        // 4. `>` file redirection -> streaming disabled (0), stdout written to out.txt
+        let (r_trunc, allows) = run_and_take_allows("bun run test > out.txt");
+        assert_eq!(r_trunc.exit_code, 0);
+        assert_eq!(allows, vec![0]);
+        assert_eq!(r_trunc.stdout, "");
+        assert_eq!(r_trunc.stderr, "err:warn\n");
+        let out_first = fs::read_to_string(tmp.path.join("out.txt")).unwrap();
+        assert_eq!(out_first, "out:foo:bun run test\nout:bar\n");
+
+        // 5. `>>` append redirection -> streaming disabled (0), stdout appended to out.txt
+        let (r_append, allows) = run_and_take_allows("bun run test >> out.txt");
+        assert_eq!(r_append.exit_code, 0);
+        assert_eq!(allows, vec![0]);
+        assert_eq!(r_append.stdout, "");
+        assert_eq!(
+            fs::read_to_string(tmp.path.join("out.txt")).unwrap(),
+            format!("{out_first}{out_first}")
+        );
+
+        // 6. `> out.txt 2>&1` and `&> out.txt` -> streaming disabled (0), both stdout & stderr written to out.txt
+        let (r_dup, allows) = run_and_take_allows("bun run test > out.txt 2>&1");
+        assert_eq!(r_dup.exit_code, 0);
+        assert_eq!(allows, vec![0]);
+        assert_eq!(r_dup.stdout, "");
+        assert_eq!(r_dup.stderr, "");
+        assert_eq!(
+            fs::read_to_string(tmp.path.join("out.txt")).unwrap(),
+            "out:foo:bun run test\nout:bar\nerr:warn\n"
+        );
+
+        let (r_both, allows) = run_and_take_allows("bun run test &> out_both.txt");
+        assert_eq!(r_both.exit_code, 0);
+        assert_eq!(allows, vec![0]);
+        assert_eq!(r_both.stdout, "");
+        assert_eq!(r_both.stderr, "");
+        assert_eq!(
+            fs::read_to_string(tmp.path.join("out_both.txt")).unwrap(),
+            "out:foo:bun run test\nout:bar\nerr:warn\n"
+        );
+
+        // 7. `2> err.txt` -> streaming disabled (0), stderr written to err.txt
+        let (r_err, allows) = run_and_take_allows("bun run test 2> err.txt");
+        assert_eq!(r_err.exit_code, 0);
+        assert_eq!(allows, vec![0]);
+        assert_eq!(r_err.stdout, "out:foo:bun run test\nout:bar\n");
+        assert_eq!(r_err.stderr, "");
+        assert_eq!(fs::read_to_string(tmp.path.join("err.txt")).unwrap(), "err:warn\n");
+
+        // 8. `> /dev/null` -> streaming disabled (0), stdout discarded
+        let (r_null, allows) = run_and_take_allows("bun run test > /dev/null");
+        assert_eq!(r_null.exit_code, 0);
+        assert_eq!(allows, vec![0]);
+        assert_eq!(r_null.stdout, "");
+        assert_eq!(r_null.stderr, "err:warn\n");
+
+        // 9. Pipelines (`| grep foo` and `2>&1 | tail -1`) -> streaming disabled (0), piped cleanly
+        let (r_pipe, allows) = run_and_take_allows("bun run test | grep foo");
+        assert_eq!(r_pipe.exit_code, 0);
+        assert_eq!(allows, vec![0]);
+        assert_eq!(r_pipe.stdout, "out:foo:bun run test\n");
+        assert_eq!(r_pipe.stderr, "err:warn\n");
+
+        let (r_pipe_both, allows) = run_and_take_allows("bun run test 2>&1 | tail -1");
+        assert_eq!(r_pipe_both.exit_code, 0);
+        assert_eq!(allows, vec![0]);
+        assert_eq!(r_pipe_both.stdout, "err:warn\n");
+        assert_eq!(r_pipe_both.stderr, "");
+
+        // 10. Subshell redirection `(bun run test) > sub.txt` -> streaming disabled (0), written to sub.txt
+        let (r_sub, allows) = run_and_take_allows("(bun run test) > sub.txt");
+        assert_eq!(r_sub.exit_code, 0);
+        assert_eq!(allows, vec![0]);
+        assert_eq!(r_sub.stdout, "");
+        assert_eq!(r_sub.stderr, "err:warn\n");
+        assert_eq!(
+            fs::read_to_string(tmp.path.join("sub.txt")).unwrap(),
+            "out:foo:bun run test\nout:bar\n"
+        );
+
+        unsafe { vibearbor_shell_destroy(h) };
     }
 }

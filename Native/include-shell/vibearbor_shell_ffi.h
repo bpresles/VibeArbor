@@ -54,6 +54,7 @@ VibeArborShellEvalResult vibearbor_shell_eval(
     const char *_Nonnull command_line
 );
 void vibearbor_shell_interrupt(VibeArborShellHandle *_Nullable handle);
+uint8_t vibearbor_shell_external_allows_streaming(const VibeArborShellHandle *_Nullable handle);
 void vibearbor_shell_eval_result_free(VibeArborShellEvalResult result);
 char *_Nullable vibearbor_shell_alloc_string(const char *_Nonnull s);
 void vibearbor_shell_free_string(char *_Nullable s);

@@ -441,7 +441,12 @@ public final class NativeShellRuntimeBridge: ShellRuntimeBridge, @unchecked Send
             return (130, "", "Interrupted (^C)\n")
         }
 
-        let streamHandler = handleLock.withLock { activeStreamOutput }
+        let streamHandler: (@Sendable (String) -> Void)? = handleLock.withLock {
+            guard let activeStreamOutput, let currentHandle = handle else { return nil }
+            return vibearbor_shell_external_allows_streaming(currentHandle) != 0
+                ? activeStreamOutput
+                : nil
+        }
         let task = Task.detached(priority: .userInitiated) {
             let outcome = await router.executeExternalCommand(
                 argv: argv,
