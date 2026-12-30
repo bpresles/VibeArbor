@@ -104,9 +104,6 @@ struct M15ToolchainFoundationTests {
         let runtime = VibeArborJSRuntime()
 
         let expectedStubs: [(tool: String, banner: String, milestone: String, subcmd: String)] = [
-            ("npm", "npm 12.2.3-vibearbor-m15-stub (full CLI in M17)\n", "M17", "install"),
-            ("pnpm", "pnpm 12.31.0-vibearbor-m15-stub (full CLI in M17)\n", "M17", "install"),
-            ("pnpx", "pnpx 12.31.0-vibearbor-m15-stub (full CLI in M17)\n", "M17", "cowsay"),
             ("jest", "jest 30.5.2-vibearbor-m15-stub (runner in M19)\n", "M19", "--watch"),
             ("biome", "biome 2.6.12-vibearbor-m15-stub (engine in M20)\n", "M20", "check"),
             ("eslint", "eslint 10.17.0-vibearbor-m15-stub (engine in M20)\n", "M20", "src/"),
@@ -114,6 +111,23 @@ struct M15ToolchainFoundationTests {
             ("rollup", "rollup 4.x-vibearbor-m15-stub (bundler in M18)\n", "M18", "-c"),
             ("rolldown", "rolldown 1.6.0-vibearbor-m15-stub (bundler in M18)\n", "M18", "-c"),
         ]
+
+        // M17 graduated CLIs (`npm`, `pnpm`, `pnpx`) return real M17 version banners
+        for (tool, expectedVersion) in [
+            ("npm", "12.2.3-vibearbor-jsc\n"),
+            ("pnpm", "12.31.0-vibearbor-jsc\n"),
+            ("pnpx", "12.31.0-vibearbor-jsc\n"),
+        ] {
+            let emptyRes = await runtime.executeAsync(argv: [tool], cwd: "/tmp", env: [:])
+            #expect(emptyRes.exitCode == 0)
+            #expect(emptyRes.stderr.isEmpty)
+            let longVerRes = await runtime.executeAsync(argv: [tool, "--version"], cwd: "/tmp", env: [:])
+            #expect(longVerRes.exitCode == 0)
+            #expect(longVerRes.stdout == expectedVersion)
+            let shortVerRes = await runtime.executeAsync(argv: [tool, "-v"], cwd: "/tmp", env: [:])
+            #expect(shortVerRes.exitCode == 0)
+            #expect(shortVerRes.stdout == expectedVersion)
+        }
 
         for entry in expectedStubs {
             // Empty args
@@ -335,11 +349,11 @@ struct M15ToolchainFoundationTests {
         // 3. Uppercase and path-prefixed invocations in VibeArborJSRuntime
         let upperNpm = await runtime.executeAsync(argv: ["NPM", "--version"], cwd: root.path, env: env)
         #expect(upperNpm.exitCode == 0)
-        #expect(upperNpm.stdout == "npm 12.2.3-vibearbor-m15-stub (full CLI in M17)\n")
+        #expect(upperNpm.stdout == "12.2.3-vibearbor-jsc\n")
 
         let pathNpm = await runtime.executeAsync(argv: ["/usr/local/bin/npm", "-v"], cwd: root.path, env: env)
         #expect(pathNpm.exitCode == 0)
-        #expect(pathNpm.stdout == "npm 12.2.3-vibearbor-m15-stub (full CLI in M17)\n")
+        #expect(pathNpm.stdout == "12.2.3-vibearbor-jsc\n")
 
         let bunUpperBuild = await runtime.executeAsync(argv: ["bun", "BUILD"], cwd: root.path, env: env)
         #expect(bunUpperBuild.exitCode == 1)

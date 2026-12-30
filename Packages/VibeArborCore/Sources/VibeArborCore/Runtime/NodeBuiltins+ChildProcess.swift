@@ -118,6 +118,9 @@ extension NodeBuiltins {
         "VIBEARBOR_SANDBOX_ROOT",
         "VIBEARBOR_TOOLING_RUNTIME_DIR",
         "VIBEARBOR_CHILD_DEPTH",
+        "VIBEARBOR_SHARED_PKG_STORE_DIR",
+        "VIBEARBOR_PNPM_STORE_DIR",
+        "VIBEARBOR_NPM_CACHE_DIR",
     ]
 
     private static func extractChildOptions(

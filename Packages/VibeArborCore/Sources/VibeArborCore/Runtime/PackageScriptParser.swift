@@ -204,8 +204,11 @@ public enum PackageScriptParser: Sendable {
         return ordered
     }
 
-    /// Formats a safe `bun run <script>` shell invocation, single-quoting any non-POSIX-unquoted names.
-    public static func shellCommand(forScriptName name: String) -> String? {
+    /// Formats a safe `<manager.runPrefix> <script>` shell invocation, single-quoting any non-POSIX-unquoted names.
+    public static func shellCommand(
+        forScriptName name: String,
+        manager: PackageManagerKind
+    ) -> String? {
         guard !name.isEmpty,
               !name.contains("\0"),
               !name.contains("\r"),
@@ -232,11 +235,25 @@ public enum PackageScriptParser: Sendable {
         }
 
         if isUnquotedSafe {
-            return "bun run \(name)"
+            return "\(manager.runPrefix) \(name)"
         }
         let escaped = name.replacingOccurrences(of: "'", with: "'\\''")
-        return "bun run '\(escaped)'"
+        return "\(manager.runPrefix) '\(escaped)'"
     }
+
+    /// Formats a safe `bun run <script>` shell invocation, single-quoting any non-POSIX-unquoted names.
+    public static func shellCommand(forScriptName name: String) -> String? {
+        shellCommand(forScriptName: name, manager: .bun)
+    }
+
+    private static let reservedRuntimeEnvKeys: Set<String> = [
+        "VIBEARBOR_SANDBOX_ROOT",
+        "VIBEARBOR_TOOLING_RUNTIME_DIR",
+        "VIBEARBOR_CHILD_DEPTH",
+        "VIBEARBOR_SHARED_PKG_STORE_DIR",
+        "VIBEARBOR_PNPM_STORE_DIR",
+        "VIBEARBOR_NPM_CACHE_DIR",
+    ]
 
     /// Loads `.env`, `.env.local`, `.env.development`, `.env.development.local` in Vite precedence.
     ///
@@ -261,7 +278,7 @@ public enum PackageScriptParser: Sendable {
             guard let contents = try? String(contentsOfFile: filePath, encoding: .utf8) else {
                 continue
             }
-            for (key, value) in parseDotEnvContents(contents) {
+            for (key, value) in parseDotEnvContents(contents) where !reservedRuntimeEnvKeys.contains(key) {
                 mergedDotEnv[key] = value
             }
         }
@@ -591,7 +608,7 @@ public enum PackageScriptParser: Sendable {
 
             var stepServerEnv = serverEnv
             var stepBrowserDefines = browserDefines
-            for (k, v) in inlineEnv {
+            for (k, v) in inlineEnv where !reservedRuntimeEnvKeys.contains(k) {
                 stepServerEnv[k] = v
                 if k.hasPrefix("VITE_"), let literal = jsonStringLiteral(v) {
                     stepBrowserDefines["import.meta.env.\(k)"] = literal

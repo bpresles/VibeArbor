@@ -11,15 +11,57 @@ public struct NpmInstallOptions: Sendable, Equatable {
     public var frozenLockfile: Bool
     public var production: Bool
     public var env: [String: String]
+    public var packageManager: PackageManagerKind
+    public var shamefullyHoist: Bool
+    public var nodeLinkerHoisted: Bool
+    public var omitDev: Bool
+    public var ignoreScripts: Bool
+    public var filter: String?
+    public var recursive: Bool
+    public var saveDev: Bool
+    public var saveExact: Bool
+    public var saveOptional: Bool
+    public var savePeer: Bool
+    public var sharedStoreRoot: String?
+    public var cleanInstall: Bool
+    public var ignoreLockPins: Bool
 
     public init(
         frozenLockfile: Bool = false,
         production: Bool = false,
-        env: [String: String] = [:]
+        env: [String: String] = [:],
+        packageManager: PackageManagerKind = .bun,
+        shamefullyHoist: Bool = false,
+        nodeLinkerHoisted: Bool = false,
+        omitDev: Bool = false,
+        ignoreScripts: Bool = true,
+        filter: String? = nil,
+        recursive: Bool = false,
+        saveDev: Bool = false,
+        saveExact: Bool = false,
+        saveOptional: Bool = false,
+        savePeer: Bool = false,
+        sharedStoreRoot: String? = nil,
+        cleanInstall: Bool = false,
+        ignoreLockPins: Bool = false
     ) {
         self.frozenLockfile = frozenLockfile
         self.production = production
         self.env = env
+        self.packageManager = packageManager
+        self.shamefullyHoist = shamefullyHoist
+        self.nodeLinkerHoisted = nodeLinkerHoisted
+        self.omitDev = omitDev
+        self.ignoreScripts = ignoreScripts
+        self.filter = filter
+        self.recursive = recursive
+        self.saveDev = saveDev
+        self.saveExact = saveExact
+        self.saveOptional = saveOptional
+        self.savePeer = savePeer
+        self.sharedStoreRoot = sharedStoreRoot
+        self.cleanInstall = cleanInstall
+        self.ignoreLockPins = ignoreLockPins
     }
 }
 
@@ -129,14 +171,17 @@ public final class NpmInstaller: Sendable {
     public let urlSession: URLSession
     public let archiveExtractor: any PackageArchiveExtracting
     public let cacheRoot: String
+    public let fileMaterializer: FileMaterializer
 
     public init(
         urlSession: URLSession = NpmInstaller.makeDefaultURLSession(),
         archiveExtractor: any PackageArchiveExtracting = NoOpPackageArchiveExtractor(),
-        cacheRoot: String? = nil
+        cacheRoot: String? = nil,
+        fileMaterializer: FileMaterializer = FileMaterializer()
     ) {
         self.urlSession = urlSession
         self.archiveExtractor = archiveExtractor
+        self.fileMaterializer = fileMaterializer
         if let cacheRoot, !cacheRoot.isEmpty {
             self.cacheRoot = cacheRoot
         } else {
@@ -175,6 +220,14 @@ public final class NpmInstaller: Sendable {
         options: NpmInstallOptions = NpmInstallOptions(),
         onProgress: (@Sendable (NpmInstallProgress) -> Void)? = nil
     ) async throws -> InstallDetails {
+        if options.packageManager != .bun {
+            return try await installMultiPMWithDetails(
+                projectDir: projectDir,
+                options: options,
+                onProgress: onProgress
+            )
+        }
+
         let rootURL = URL(fileURLWithPath: projectDir, isDirectory: true).standardizedFileURL
         let fm = FileManager.default
         var isDir: ObjCBool = false
@@ -188,15 +241,18 @@ public final class NpmInstaller: Sendable {
         }
 
         let rootManifest = try Self.loadPackageManifest(at: rootPackageJSONURL)
-        let effectiveCacheRoot = Self.resolveCacheRoot(defaultRoot: cacheRoot, projectRoot: rootURL.path, env: options.env)
+        let storeRoots = Self.resolveStoreRoots(defaultRoot: cacheRoot, options: options)
         let npmrc = try Self.loadNpmrcConfig(projectDir: rootURL.path, env: options.env)
 
         var warnings: [String] = []
-        let (existingLockfile, lockPins) = try Self.loadExistingLockfile(
+        let (existingLockfile, loadedLockPins) = try Self.loadExistingLockfile(
             projectDir: rootURL.path,
             frozenLockfile: options.frozenLockfile,
             warnings: &warnings
         )
+        let lockPins = options.ignoreLockPins
+            ? LockPins(hasLockfile: false, versionsByPackage: [:])
+            : loadedLockPins
 
         let workspaces = try Self.discoverWorkspaces(
             rootURL: rootURL,
@@ -244,17 +300,20 @@ public final class NpmInstaller: Sendable {
             }
         }
 
+        let effectiveProduction = options.production || options.omitDev
         let sessionState = InstallSessionState(
             projectRoot: rootURL,
-            cacheRoot: effectiveCacheRoot,
+            cacheRoot: storeRoots.metadataCacheRoot,
+            packageStoreRoot: storeRoots.packageStoreRoot,
             npmrc: npmrc,
             urlSession: urlSession,
             archiveExtractor: archiveExtractor,
+            fileMaterializer: fileMaterializer,
             lockPins: lockPins,
             existingLockfile: existingLockfile,
             workspacesByName: workspacesByName,
             frozenLockfile: options.frozenLockfile,
-            production: options.production,
+            production: effectiveProduction,
             onProgress: onProgress
         )
 
@@ -303,21 +362,31 @@ public final class NpmInstaller: Sendable {
         }
 
         let rootURL = URL(fileURLWithPath: projectDir, isDirectory: true).standardizedFileURL
-        let packageJSONURL = rootURL.appendingPathComponent("package.json")
-        guard FileManager.default.fileExists(atPath: packageJSONURL.path) else {
-            throw NpmInstallerError.packageJSONNotFound(packageJSONURL.path)
+        let targetManifestURL = try Self.resolveTargetManifestURL(rootURL: rootURL, options: options)
+        guard FileManager.default.fileExists(atPath: targetManifestURL.path) else {
+            throw NpmInstallerError.packageJSONNotFound(targetManifestURL.path)
         }
 
-        var jsonDict = try Self.loadRawJSONObject(at: packageJSONURL)
-        let effectiveCacheRoot = Self.resolveCacheRoot(defaultRoot: cacheRoot, projectRoot: rootURL.path, env: options.env)
+        var jsonDict = try Self.loadRawJSONObject(at: targetManifestURL)
+        let storeRoots = Self.resolveStoreRoots(defaultRoot: cacheRoot, options: options)
         let npmrc = try Self.loadNpmrcConfig(projectDir: rootURL.path, env: options.env)
         let fetcher = RegistryMetadataClient(
-            cacheRoot: effectiveCacheRoot,
+            cacheRoot: storeRoots.metadataCacheRoot,
             npmrc: npmrc,
             urlSession: urlSession
         )
 
-        let depKey = dev ? "devDependencies" : "dependencies"
+        let depKey: String
+        if options.saveOptional {
+            depKey = "optionalDependencies"
+        } else if options.savePeer {
+            depKey = "peerDependencies"
+        } else if dev || options.saveDev {
+            depKey = "devDependencies"
+        } else {
+            depKey = "dependencies"
+        }
+        let useExact = exact || options.saveExact
         var targetDeps = (jsonDict[depKey] as? [String: String]) ?? [:]
         var requestedNames: [String] = []
         var fallbackVersions: [String: String] = [:]
@@ -363,13 +432,13 @@ public final class NpmInstaller: Sendable {
                 } else {
                     throw NpmInstallerError.versionNotFound(package: pkgName, spec: requestedRange)
                 }
-                targetDeps[pkgName] = exact ? chosenVersion : requestedRange
+                targetDeps[pkgName] = useExact ? chosenVersion : requestedRange
             } else if let latest = metadata.distTags["latest"], metadata.versions[latest] != nil {
                 chosenVersion = latest
-                targetDeps[pkgName] = exact ? chosenVersion : "^\(chosenVersion)"
+                targetDeps[pkgName] = useExact ? chosenVersion : "^\(chosenVersion)"
             } else if let best = Self.selectBestVersion(in: metadata, spec: "*") {
                 chosenVersion = best.version
-                targetDeps[pkgName] = exact ? chosenVersion : "^\(chosenVersion)"
+                targetDeps[pkgName] = useExact ? chosenVersion : "^\(chosenVersion)"
             } else {
                 throw NpmInstallerError.versionNotFound(package: pkgName, spec: "latest")
             }
@@ -377,7 +446,7 @@ public final class NpmInstaller: Sendable {
         }
 
         jsonDict[depKey] = targetDeps
-        try Self.writeJSONObject(jsonDict, to: packageJSONURL)
+        try Self.writeJSONObject(jsonDict, to: targetManifestURL)
         var details = try await installWithDetails(projectDir: projectDir, options: options, onProgress: onProgress)
         let installedByName = Dictionary(details.directDependencies, uniquingKeysWith: { first, _ in first })
         details.addedPackages = requestedNames.map { name in
@@ -408,20 +477,21 @@ public final class NpmInstaller: Sendable {
         onProgress: (@Sendable (NpmInstallProgress) -> Void)? = nil
     ) async throws -> InstallDetails {
         let rootURL = URL(fileURLWithPath: projectDir, isDirectory: true).standardizedFileURL
-        let packageJSONURL = rootURL.appendingPathComponent("package.json")
-        guard FileManager.default.fileExists(atPath: packageJSONURL.path) else {
-            throw NpmInstallerError.packageJSONNotFound(packageJSONURL.path)
+        let targetManifestURL = try Self.resolveTargetManifestURL(rootURL: rootURL, options: options)
+        guard FileManager.default.fileExists(atPath: targetManifestURL.path) else {
+            throw NpmInstallerError.packageJSONNotFound(targetManifestURL.path)
         }
 
         let fm = FileManager.default
-        let lockfileURL = rootURL.appendingPathComponent("bun.lock")
-        let previousInstallPaths: Set<String> = fm.contents(atPath: lockfileURL.path)
-            .flatMap { BunLockfileCodec.parseIfValid(data: $0)?.installRelativePaths() } ?? []
+        let previousInstallPaths = Self.existingInstalledRelativePaths(
+            rootURL: rootURL,
+            packageManager: options.packageManager
+        )
 
-        var jsonDict = try Self.loadRawJSONObject(at: packageJSONURL)
+        var jsonDict = try Self.loadRawJSONObject(at: targetManifestURL)
         let removalSet = Set(packages)
         var removedDirect = Set<String>()
-        for section in ["dependencies", "devDependencies", "optionalDependencies"] {
+        for section in ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"] {
             if var dict = jsonDict[section] as? [String: String] {
                 for pkg in removalSet {
                     if dict.removeValue(forKey: pkg) != nil {
@@ -432,12 +502,14 @@ public final class NpmInstaller: Sendable {
             }
         }
 
-        try Self.writeJSONObject(jsonDict, to: packageJSONURL)
+        try Self.writeJSONObject(jsonDict, to: targetManifestURL)
 
-        let nodeModulesURL = rootURL.appendingPathComponent("node_modules", isDirectory: true)
+        let targetDirURL = targetManifestURL.deletingLastPathComponent()
+        let nodeModulesURL = targetDirURL.appendingPathComponent("node_modules", isDirectory: true)
         for pkg in removalSet where Self.isSafePackageName(pkg) {
             let pkgURL = Self.packageInstallURL(nodeModulesURL: nodeModulesURL, packageName: pkg)
-            if fm.fileExists(atPath: pkgURL.path) {
+            var st = stat()
+            if lstat(pkgURL.path, &st) == 0 || fm.fileExists(atPath: pkgURL.path) {
                 try? fm.removeItem(at: pkgURL)
             }
             Self.removeEmptyScopeDirectoryIfNeeded(forPackageURL: pkgURL, nodeModulesURL: nodeModulesURL)
@@ -445,8 +517,10 @@ public final class NpmInstaller: Sendable {
 
         var details = try await installWithDetails(projectDir: projectDir, options: options, onProgress: onProgress)
 
-        let newInstallPaths: Set<String> = fm.contents(atPath: lockfileURL.path)
-            .flatMap { BunLockfileCodec.parseIfValid(data: $0)?.installRelativePaths() } ?? []
+        let newInstallPaths = Self.existingInstalledRelativePaths(
+            rootURL: rootURL,
+            packageManager: options.packageManager
+        )
         let prunedPaths = previousInstallPaths.subtracting(newInstallPaths)
         for oldInstallPath in prunedPaths {
             Self.removeNodeModulesEntryIfSafe(relativePath: oldInstallPath, insideRoot: rootURL)
@@ -933,27 +1007,83 @@ public final class NpmInstaller: Sendable {
         return (name, version)
     }
 
-    // MARK: - Private Helpers
+    // MARK: - Shared Internal Helpers
 
-    private static func resolveDirectory(_ path: String, relativeTo cwd: String) -> String {
+    static func resolveDirectory(_ path: String, relativeTo cwd: String) -> String {
         if (path as NSString).isAbsolutePath {
             return URL(fileURLWithPath: path).standardizedFileURL.path
         }
         return URL(fileURLWithPath: cwd).appendingPathComponent(path).standardizedFileURL.path
     }
 
-    private static func resolveCacheRoot(defaultRoot: String, projectRoot: String, env: [String: String]) -> String {
-        if let override = env["VIBEARBOR_NPM_CACHE_DIR"], !override.isEmpty {
-            return override
+    struct StoreRoots: Sendable {
+        let metadataCacheRoot: String
+        let packageStoreRoot: String
+    }
+
+    static func resolveStoreRoots(defaultRoot: String, options: NpmInstallOptions) -> StoreRoots {
+        let env = options.env
+        let isDefaultFallbackCache = defaultRoot.contains("vibearbor-npm-cache")
+
+        let metaRoot: String
+        if let explicitShared = options.sharedStoreRoot, !explicitShared.isEmpty {
+            metaRoot = explicitShared
+        } else if let npmCache = env["VIBEARBOR_NPM_CACHE_DIR"], !npmCache.isEmpty {
+            metaRoot = npmCache
+        } else if options.packageManager == .pnpm, let pnpmStore = env["VIBEARBOR_PNPM_STORE_DIR"], !pnpmStore.isEmpty {
+            metaRoot = pnpmStore
+        } else if let sharedEnv = env["VIBEARBOR_SHARED_PKG_STORE_DIR"], !sharedEnv.isEmpty {
+            metaRoot = sharedEnv
+        } else if isDefaultFallbackCache, let sandbox = env["VIBEARBOR_SANDBOX_ROOT"], !sandbox.isEmpty {
+            metaRoot = (sandbox as NSString).appendingPathComponent("VibeArborInternal.noindex/bun/install/cache")
+        } else {
+            metaRoot = defaultRoot
         }
-        if let sandbox = env["VIBEARBOR_SANDBOX_ROOT"], !sandbox.isEmpty {
-            let candidate = (sandbox as NSString).appendingPathComponent("VibeArborInternal.noindex/bun/install/cache")
-            // Only redirect if defaultRoot was the global fallback (not explicitly injected in tests).
-            if defaultRoot.contains("vibearbor-npm-cache") {
-                return candidate
-            }
+
+        let pkgStoreRoot: String
+        if let explicitShared = options.sharedStoreRoot, !explicitShared.isEmpty {
+            pkgStoreRoot = explicitShared
+        } else if let sharedEnv = env["VIBEARBOR_SHARED_PKG_STORE_DIR"], !sharedEnv.isEmpty {
+            pkgStoreRoot = sharedEnv
+        } else if options.packageManager == .pnpm, let pnpmStore = env["VIBEARBOR_PNPM_STORE_DIR"], !pnpmStore.isEmpty {
+            pkgStoreRoot = pnpmStore
+        } else if let npmCache = env["VIBEARBOR_NPM_CACHE_DIR"], !npmCache.isEmpty {
+            pkgStoreRoot = npmCache
+        } else if isDefaultFallbackCache, let sandbox = env["VIBEARBOR_SANDBOX_ROOT"], !sandbox.isEmpty {
+            pkgStoreRoot = (sandbox as NSString).appendingPathComponent("VibeArborInternal.noindex/pkg-store/sha512")
+        } else {
+            pkgStoreRoot = defaultRoot
         }
-        return defaultRoot
+
+        return StoreRoots(metadataCacheRoot: metaRoot, packageStoreRoot: pkgStoreRoot)
+    }
+
+    static func sha512StoreBasePath(_ storeRoot: String) -> String {
+        let trimmed = storeRoot.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if trimmed.hasSuffix("/sha512") || trimmed == "sha512" {
+            return storeRoot
+        }
+        return (storeRoot as NSString).appendingPathComponent("sha512")
+    }
+
+    static func sharedPackageStorePath(
+        storeRoot: String,
+        sha512Hex: String,
+        packageName: String,
+        version: String
+    ) -> String {
+        let base = sha512StoreBasePath(storeRoot)
+        let bucket = String(sha512Hex.prefix(2))
+        let prefix = String(sha512Hex.prefix(16))
+        let safeName = packageName.replacingOccurrences(of: "/", with: "__")
+        let safeVersion = version.replacingOccurrences(of: "/", with: "_")
+        return ((base as NSString)
+            .appendingPathComponent(bucket) as NSString)
+            .appendingPathComponent("\(prefix)-\(safeName)@\(safeVersion)")
+    }
+
+    static func resolveCacheRoot(defaultRoot: String, projectRoot: String, env: [String: String]) -> String {
+        resolveStoreRoots(defaultRoot: defaultRoot, options: NpmInstallOptions(env: env)).metadataCacheRoot
     }
 
     private static func loadExistingLockfile(
@@ -1004,7 +1134,7 @@ public final class NpmInstaller: Sendable {
         return (existingDocument, LockPins(hasLockfile: existingDocument != nil, versionsByPackage: pinsByPkg))
     }
 
-    private static func removeNodeModulesEntryIfSafe(relativePath: String, insideRoot rootURL: URL) {
+    static func removeNodeModulesEntryIfSafe(relativePath: String, insideRoot rootURL: URL) {
         guard relativePath.contains("node_modules/") else { return }
         let fm = FileManager.default
         let staleURL = rootURL.appendingPathComponent(relativePath, isDirectory: true)
@@ -1039,7 +1169,7 @@ public final class NpmInstaller: Sendable {
         }
     }
 
-    private static func removeEmptyScopeDirectoryIfNeeded(forPackageURL pkgURL: URL, nodeModulesURL: URL) {
+    static func removeEmptyScopeDirectoryIfNeeded(forPackageURL pkgURL: URL, nodeModulesURL: URL) {
         let scopeDir = pkgURL.deletingLastPathComponent()
         guard scopeDir.lastPathComponent.hasPrefix("@"),
               scopeDir.deletingLastPathComponent().standardizedFileURL.path == nodeModulesURL.standardizedFileURL.path
@@ -1052,7 +1182,7 @@ public final class NpmInstaller: Sendable {
         }
     }
 
-    private static func loadPackageManifest(at url: URL) throws -> PackageManifest {
+    static func loadPackageManifest(at url: URL) throws -> PackageManifest {
         let data: Data
         do {
             data = try Data(contentsOf: url)
@@ -1066,7 +1196,7 @@ public final class NpmInstaller: Sendable {
         }
     }
 
-    private static func loadRawJSONObject(at url: URL) throws -> [String: Any] {
+    static func loadRawJSONObject(at url: URL) throws -> [String: Any] {
         let data = try Data(contentsOf: url)
         guard let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw NpmInstallerError.invalidPackageJSON("Root JSON value must be an object in \(url.path).")
@@ -1074,7 +1204,7 @@ public final class NpmInstaller: Sendable {
         return dict
     }
 
-    private static func writeJSONObject(_ dict: [String: Any], to url: URL) throws {
+    static func writeJSONObject(_ dict: [String: Any], to url: URL) throws {
         let data = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys])
         var finalData = data
         if finalData.last != 0x0A {
@@ -1083,7 +1213,7 @@ public final class NpmInstaller: Sendable {
         try finalData.write(to: url, options: .atomic)
     }
 
-    private static func loadNpmrcConfig(projectDir: String, env: [String: String]) throws -> NpmrcConfig {
+    static func loadNpmrcConfig(projectDir: String, env: [String: String]) throws -> NpmrcConfig {
         var paths: [String] = []
         if let userConfig = env["NPM_CONFIG_USERCONFIG"], !userConfig.isEmpty {
             paths.append(userConfig)
@@ -1152,7 +1282,7 @@ public final class NpmInstaller: Sendable {
         return output
     }
 
-    private static func discoverWorkspaces(
+    static func discoverWorkspaces(
         rootURL: URL,
         rootManifest: PackageManifest,
         warnings: inout [String]
@@ -1231,7 +1361,7 @@ public final class NpmInstaller: Sendable {
         return workspaces
     }
 
-    private static func parseAddArgument(_ raw: String) throws -> (name: String, range: String?) {
+    static func parseAddArgument(_ raw: String) throws -> (name: String, range: String?) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw NpmInstallerError.invalidPackageName(raw)
@@ -1256,9 +1386,63 @@ public final class NpmInstaller: Sendable {
         return (trimmed, nil)
     }
 
+    static func isSafeVersionString(_ version: String) -> Bool {
+        guard !version.isEmpty,
+              !version.contains("\0"),
+              !version.contains("/"),
+              !version.contains("\\")
+        else {
+            return false
+        }
+        let parts = version.split(separator: "/", omittingEmptySubsequences: false)
+        if parts.contains("..") || parts.contains(".") || version.contains("..") {
+            return false
+        }
+        return true
+    }
+
+    static func isSafeBinName(_ name: String) -> Bool {
+        guard !name.isEmpty,
+              name != ".",
+              name != "..",
+              !name.contains("/"),
+              !name.contains("\\"),
+              !name.contains("\0")
+        else {
+            return false
+        }
+        return true
+    }
+
+    static func validatedBinEntries(
+        rawEntries: [String: String],
+        in pkgDir: URL
+    ) -> [String: String] {
+        guard !rawEntries.isEmpty else { return [:] }
+        let pkgPolicy = SandboxPolicy(sandboxRoot: pkgDir.path)
+        var out: [String: String] = [:]
+        for (binName, relTarget) in rawEntries {
+            guard isSafeBinName(binName),
+                  !relTarget.isEmpty,
+                  !relTarget.hasPrefix("/"),
+                  !relTarget.contains("\0"),
+                  !relTarget.contains("\\"),
+                  case .success = pkgPolicy.resolvePath(relTarget, relativeTo: pkgDir.path)
+            else {
+                continue
+            }
+            out[binName] = relTarget
+        }
+        return out
+    }
+
     static func selectBestVersion(in metadata: AbbreviatedPackageMetadata, spec: String, pinnedVersions: [SemverVersion] = []) -> AbbreviatedVersion? {
         let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let tagTarget = metadata.distTags[trimmed], let ver = metadata.versions[tagTarget] {
+        if let tagTarget = metadata.distTags[trimmed],
+           isSafeVersionString(tagTarget),
+           let ver = metadata.versions[tagTarget],
+           isSafeVersionString(ver.version)
+        {
             return ver
         }
         guard let range = SemverRange.parse(trimmed) else {
@@ -1269,12 +1453,19 @@ public final class NpmInstaller: Sendable {
         let matchingPins = pinnedVersions.filter { pin in
             range.satisfies(pin) && metadata.versions[pin.description] != nil
         }
-        if let bestPin = matchingPins.max(), let exact = metadata.versions[bestPin.description] {
+        if let bestPin = matchingPins.max(),
+           let exact = metadata.versions[bestPin.description],
+           isSafeVersionString(exact.version)
+        {
             return exact
         }
 
         let parsedPairs: [(parsed: SemverVersion, meta: AbbreviatedVersion)] = metadata.versions.compactMap { key, meta in
-            guard let v = SemverVersion.parse(key) ?? SemverVersion.parse(meta.version) else { return nil }
+            guard isSafeVersionString(meta.version),
+                  let v = SemverVersion.parse(key) ?? SemverVersion.parse(meta.version)
+            else {
+                return nil
+            }
             return (v, meta)
         }
         guard let bestVersion = range.bestMatch(in: parsedPairs.map(\.parsed)) else {
@@ -1295,7 +1486,7 @@ public final class NpmInstaller: Sendable {
 
 // MARK: - Internal Models & Registry Client
 
-private struct NpmrcConfig: Sendable {
+struct NpmrcConfig: Sendable {
     var defaultRegistry: String
     var scopedRegistries: [String: String]
     var authTokens: [String: String]
@@ -1397,13 +1588,17 @@ private final class BunProgressPrinter: @unchecked Sendable {
     }
 }
 
-private struct WorkspaceManifest: Sendable {
+struct WorkspaceManifest: Sendable {
     let relativePath: String
     let url: URL
     let manifest: PackageManifest
 }
 
-private struct PackageManifest: Codable, Sendable {
+struct PnpmManifestSection: Codable, Sendable {
+    let onlyBuiltDependencies: [String]?
+}
+
+struct PackageManifest: Codable, Sendable {
     let name: String?
     let version: String?
     let dependencies: [String: String]?
@@ -1413,9 +1608,14 @@ private struct PackageManifest: Codable, Sendable {
     let workspaces: WorkspacesField?
     let scripts: [String: String]?
     let bin: BinField?
+    let engines: [String: String]?
+    let os: [String]?
+    let cpu: [String]?
+    let license: String?
+    let pnpm: PnpmManifestSection?
 }
 
-private enum WorkspacesField: Codable, Sendable {
+enum WorkspacesField: Codable, Sendable {
     case array([String])
     case object(WorkspacesObject)
 
@@ -1481,14 +1681,34 @@ enum BinField: Codable, Sendable {
         switch self {
         case let .single(path):
             let binName = packageName.split(separator: "/").last.map(String.init) ?? packageName
-            return [binName: Self.normalizeBinPath(path)]
+            let normalized = Self.normalizeBinPath(path)
+            guard NpmInstaller.isSafeBinName(binName), Self.isSafeRelativeBinTarget(normalized) else {
+                return [:]
+            }
+            return [binName: normalized]
         case let .map(dict):
             var out: [String: String] = [:]
             for (k, v) in dict {
-                out[k] = Self.normalizeBinPath(v)
+                let normalized = Self.normalizeBinPath(v)
+                guard NpmInstaller.isSafeBinName(k), Self.isSafeRelativeBinTarget(normalized) else {
+                    continue
+                }
+                out[k] = normalized
             }
             return out
         }
+    }
+
+    private static func isSafeRelativeBinTarget(_ path: String) -> Bool {
+        guard !path.isEmpty,
+              !path.hasPrefix("/"),
+              !path.contains("\0"),
+              !path.contains("\\")
+        else {
+            return false
+        }
+        let segments = path.split(separator: "/", omittingEmptySubsequences: false)
+        return !segments.contains("..")
     }
 
     private static func normalizeBinPath(_ raw: String) -> String {
@@ -1532,6 +1752,40 @@ struct AbbreviatedVersion: Codable, Sendable {
     let scripts: [String: String]?
     let bin: BinField?
     let dist: DistMetadata?
+    let engines: [String: String]?
+    let license: String?
+
+    init(
+        name: String? = nil,
+        version: String,
+        dependencies: [String: String]? = nil,
+        optionalDependencies: [String: String]? = nil,
+        peerDependencies: [String: String]? = nil,
+        peerDependenciesMeta: [String: PeerMeta]? = nil,
+        os: [String]? = nil,
+        cpu: [String]? = nil,
+        libc: [String]? = nil,
+        scripts: [String: String]? = nil,
+        bin: BinField? = nil,
+        dist: DistMetadata? = nil,
+        engines: [String: String]? = nil,
+        license: String? = nil
+    ) {
+        self.name = name
+        self.version = version
+        self.dependencies = dependencies
+        self.optionalDependencies = optionalDependencies
+        self.peerDependencies = peerDependencies
+        self.peerDependenciesMeta = peerDependenciesMeta
+        self.os = os
+        self.cpu = cpu
+        self.libc = libc
+        self.scripts = scripts
+        self.bin = bin
+        self.dist = dist
+        self.engines = engines
+        self.license = license
+    }
 
     struct PeerMeta: Codable, Sendable {
         let optional: Bool?
@@ -1544,7 +1798,7 @@ struct AbbreviatedVersion: Codable, Sendable {
     }
 }
 
-private final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     let isTarball: Bool
     private let lock = NSLock()
     private var _rejectedError: Error?
@@ -1619,7 +1873,7 @@ private final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, @unc
     }
 }
 
-private actor RegistryMetadataClient {
+actor RegistryMetadataClient {
     private static let maxMemoryCacheEntries = 4
 
     private let cacheRoot: String
@@ -1734,6 +1988,435 @@ private actor RegistryMetadataClient {
 
 // MARK: - Resolution & Materialization Session
 
+struct ResolvedDownload: Sendable {
+    let cacheKey: String
+    let packageName: String
+    let version: String
+    let tarballURL: URL?
+    let expectedIntegrity: String?
+    let expectedShasum: String?
+    let isOptional: Bool
+    let isShimmed: Bool
+    let shimTarget: String?
+    let cacheDirectory: String?
+    let reusedFromCache: Bool
+    let skippedOptional: Bool
+}
+
+extension NpmInstaller {
+    static func sha512HexFromSRI(_ sri: String) -> String? {
+        let tokens = sri.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard let token = tokens.first(where: { $0.hasPrefix("sha512-") }) else { return nil }
+        let b64 = String(token.dropFirst("sha512-".count))
+        guard let data = Data(base64Encoded: b64) else { return nil }
+        return data.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func hasMatchingInstalledPackageOnDisk(
+        destURL: URL,
+        expectedName: String,
+        expectedVersion: String
+    ) -> Bool {
+        let pkgJSON = destURL.appendingPathComponent("package.json")
+        return autoreleasepool {
+            guard let data = try? Data(contentsOf: pkgJSON),
+                  let manifest = try? JSONDecoder().decode(PackageManifest.self, from: data),
+                  manifest.name == expectedName,
+                  manifest.version == expectedVersion
+            else {
+                return false
+            }
+            return true
+        }
+    }
+
+    static func hasMatchingShimOnDisk(
+        installName: String,
+        version: String,
+        destURL: URL
+    ) -> Bool {
+        let pkgJSON = destURL.appendingPathComponent("package.json")
+        return autoreleasepool {
+            guard let data = try? Data(contentsOf: pkgJSON),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (obj["vibearborShim"] as? Bool) == true,
+                  (obj["name"] as? String) == installName,
+                  (obj["version"] as? String) == version
+            else {
+                return false
+            }
+            return true
+        }
+    }
+
+    static func countLifecycleScripts(in meta: AbbreviatedVersion, extractedDir: URL) -> Int {
+        var scriptKeys = Set((meta.scripts ?? [:]).keys)
+        if scriptKeys.isEmpty {
+            let pkgJSON = extractedDir.appendingPathComponent("package.json")
+            autoreleasepool {
+                if let data = try? Data(contentsOf: pkgJSON),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let scripts = obj["scripts"] as? [String: Any]
+                {
+                    scriptKeys = Set(scripts.keys)
+                }
+            }
+        }
+        return scriptKeys.intersection(lifecycleScriptNames).count
+    }
+
+    static func matchingOnlyBuiltDependencies(
+        in meta: AbbreviatedVersion,
+        extractedDir: URL,
+        packageName: String,
+        allowList: Set<String>
+    ) -> Bool {
+        guard allowList.contains(packageName) else { return false }
+        return countLifecycleScripts(in: meta, extractedDir: extractedDir) > 0
+    }
+
+    static func downloadAndExtractShared(
+        packageName: String,
+        version: String,
+        tarballString: String?,
+        expectedIntegrity: String?,
+        expectedShasum: String?,
+        isOptional: Bool,
+        metadataCacheRoot: String,
+        packageStoreRoot: String,
+        npmrc: NpmrcConfig,
+        urlSession: URLSession,
+        archiveExtractor: any PackageArchiveExtracting
+    ) async throws -> ResolvedDownload {
+        let cacheKey = "\(packageName)@\(version)#\(expectedIntegrity ?? expectedShasum ?? "")"
+        guard isSafePackageName(packageName), isSafeVersionString(version) else {
+            throw NpmInstallerError.versionNotFound(package: packageName, spec: version)
+        }
+
+        guard let tarballStr = tarballString, !tarballStr.isEmpty else {
+            if isOptional {
+                return ResolvedDownload(
+                    cacheKey: cacheKey,
+                    packageName: packageName,
+                    version: version,
+                    tarballURL: nil,
+                    expectedIntegrity: expectedIntegrity,
+                    expectedShasum: expectedShasum,
+                    isOptional: true,
+                    isShimmed: false,
+                    shimTarget: nil,
+                    cacheDirectory: nil,
+                    reusedFromCache: false,
+                    skippedOptional: true
+                )
+            }
+            throw NpmInstallerError.downloadFailed(url: packageName, reason: "Missing tarball URL in registry metadata.")
+        }
+
+        let tarballURL = try validatePublicHTTPSURL(tarballStr, isTarball: true)
+
+        if let expectedIntegrity, let expectedHex = sha512HexFromSRI(expectedIntegrity) {
+            let candidateStoreDir = sharedPackageStorePath(
+                storeRoot: packageStoreRoot,
+                sha512Hex: expectedHex,
+                packageName: packageName,
+                version: version
+            )
+            let marker = (candidateStoreDir as NSString).appendingPathComponent(".vibearbor-complete")
+            if FileManager.default.fileExists(atPath: marker) {
+                return ResolvedDownload(
+                    cacheKey: cacheKey,
+                    packageName: packageName,
+                    version: version,
+                    tarballURL: tarballURL,
+                    expectedIntegrity: expectedIntegrity,
+                    expectedShasum: expectedShasum,
+                    isOptional: isOptional,
+                    isShimmed: false,
+                    shimTarget: nil,
+                    cacheDirectory: candidateStoreDir,
+                    reusedFromCache: true,
+                    skippedOptional: false
+                )
+            }
+        }
+
+        var request = URLRequest(url: tarballURL)
+        request.httpMethod = "GET"
+        if let token = npmrc.authToken(for: tarballURL) {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+
+        let redirectDelegate = SafeRedirectDelegate(isTarball: true)
+        let (downloadedFileURL, response): (URL, URLResponse)
+        do {
+            (downloadedFileURL, response) = try await urlSession.download(for: request, delegate: redirectDelegate)
+        } catch {
+            if let redirectError = redirectDelegate.rejectedError {
+                throw redirectError
+            }
+            if isOptional {
+                return ResolvedDownload(
+                    cacheKey: cacheKey,
+                    packageName: packageName,
+                    version: version,
+                    tarballURL: tarballURL,
+                    expectedIntegrity: expectedIntegrity,
+                    expectedShasum: expectedShasum,
+                    isOptional: true,
+                    isShimmed: false,
+                    shimTarget: nil,
+                    cacheDirectory: nil,
+                    reusedFromCache: false,
+                    skippedOptional: true
+                )
+            }
+            throw NpmInstallerError.downloadFailed(url: tarballURL.absoluteString, reason: error.localizedDescription)
+        }
+        defer {
+            try? FileManager.default.removeItem(at: downloadedFileURL)
+        }
+
+        if let redirectError = redirectDelegate.rejectedError {
+            throw redirectError
+        }
+
+        if let httpResp = response as? HTTPURLResponse, !(200...299).contains(httpResp.statusCode) {
+            if isOptional {
+                return ResolvedDownload(
+                    cacheKey: cacheKey,
+                    packageName: packageName,
+                    version: version,
+                    tarballURL: tarballURL,
+                    expectedIntegrity: expectedIntegrity,
+                    expectedShasum: expectedShasum,
+                    isOptional: true,
+                    isShimmed: false,
+                    shimTarget: nil,
+                    cacheDirectory: nil,
+                    reusedFromCache: false,
+                    skippedOptional: true
+                )
+            }
+            throw NpmInstallerError.registryHTTPError(package: packageName, statusCode: httpResp.statusCode)
+        }
+
+        let fm = FileManager.default
+        if let attrs = try? fm.attributesOfItem(atPath: downloadedFileURL.path),
+           let fileSize = attrs[.size] as? NSNumber,
+           fileSize.int64Value > maxCompressedTarballBytes
+        {
+            throw NpmInstallerError.downloadFailed(
+                url: tarballURL.absoluteString,
+                reason: "Tarball exceeds maximum compressed size of 100 MiB."
+            )
+        }
+
+        let tmpDir = (metadataCacheRoot as NSString).appendingPathComponent("_tmp")
+        try fm.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+        let tempTgzPath = (tmpDir as NSString).appendingPathComponent("\(UUID().uuidString).tgz")
+        let stagingDir = (tmpDir as NSString).appendingPathComponent("extract-\(UUID().uuidString)")
+        try fm.createDirectory(atPath: stagingDir, withIntermediateDirectories: true)
+        defer {
+            try? fm.removeItem(atPath: tempTgzPath)
+            try? fm.removeItem(atPath: stagingDir)
+        }
+
+        let sriTokens = (expectedIntegrity ?? "").split(whereSeparator: \.isWhitespace).map(String.init)
+        let sha512Expected = sriTokens.first(where: { $0.hasPrefix("sha512-") })
+        let needsSHA1Fallback = (sha512Expected == nil) && (expectedShasum?.isEmpty == false)
+
+        if sha512Expected == nil && !needsSHA1Fallback {
+            throw NpmInstallerError.missingIntegrity(package: packageName)
+        }
+
+        let tempTgzURL = URL(fileURLWithPath: tempTgzPath)
+        _ = fm.createFile(atPath: tempTgzPath, contents: nil)
+        let inputHandle = try FileHandle(forReadingFrom: downloadedFileURL)
+        let outputHandle = try FileHandle(forWritingTo: tempTgzURL)
+        var handlesClosed = false
+        defer {
+            if !handlesClosed {
+                try? inputHandle.close()
+                try? outputHandle.close()
+            }
+        }
+
+        var sha512Hasher = SHA512()
+        var sha1Hasher: Insecure.SHA1? = needsSHA1Fallback ? Insecure.SHA1() : nil
+        var copiedBytes: Int64 = 0
+        let chunkSize = 64 * 1024
+
+        var stopCopying = false
+        while !stopCopying {
+            try autoreleasepool {
+                guard let chunk = try inputHandle.read(upToCount: chunkSize), !chunk.isEmpty else {
+                    stopCopying = true
+                    return
+                }
+                copiedBytes += Int64(chunk.count)
+                if copiedBytes > maxCompressedTarballBytes {
+                    throw NpmInstallerError.downloadFailed(
+                        url: tarballURL.absoluteString,
+                        reason: "Tarball exceeds maximum compressed size of 100 MiB."
+                    )
+                }
+                sha512Hasher.update(data: chunk)
+                sha1Hasher?.update(data: chunk)
+                try outputHandle.write(contentsOf: chunk)
+            }
+        }
+
+        try inputHandle.close()
+        try outputHandle.close()
+        handlesClosed = true
+
+        let sha512Digest = sha512Hasher.finalize()
+        let actualSRI = "sha512-" + Data(sha512Digest).base64EncodedString()
+        let sha512Hex = sha512Digest.map { String(format: "%02x", $0) }.joined()
+
+        if let sha512Expected {
+            if sha512Expected != actualSRI {
+                throw NpmInstallerError.integrityMismatch(
+                    package: packageName,
+                    expected: sha512Expected,
+                    actual: actualSRI
+                )
+            }
+        } else if let expectedShasum, !expectedShasum.isEmpty, let sha1Digest = sha1Hasher?.finalize() {
+            let actualSha1 = sha1Digest.map { String(format: "%02x", $0) }.joined()
+            if actualSha1 != expectedShasum.lowercased() {
+                throw NpmInstallerError.integrityMismatch(
+                    package: packageName,
+                    expected: expectedShasum,
+                    actual: actualSha1
+                )
+            }
+        } else {
+            throw NpmInstallerError.missingIntegrity(package: packageName)
+        }
+
+        let storeDir = sharedPackageStorePath(
+            storeRoot: packageStoreRoot,
+            sha512Hex: sha512Hex,
+            packageName: packageName,
+            version: version
+        )
+        let marker = (storeDir as NSString).appendingPathComponent(".vibearbor-complete")
+        if fm.fileExists(atPath: marker) {
+            return ResolvedDownload(
+                cacheKey: cacheKey,
+                packageName: packageName,
+                version: version,
+                tarballURL: tarballURL,
+                expectedIntegrity: expectedIntegrity,
+                expectedShasum: expectedShasum,
+                isOptional: isOptional,
+                isShimmed: false,
+                shimTarget: nil,
+                cacheDirectory: storeDir,
+                reusedFromCache: true,
+                skippedOptional: false
+            )
+        }
+
+        let extractResult = await archiveExtractor.extractNpmTarballAsync(
+            tgzPath: tempTgzPath,
+            destDir: stagingDir,
+            isOptional: isOptional
+        )
+
+        switch extractResult.status {
+        case "ok":
+            let storeParent = (storeDir as NSString).deletingLastPathComponent
+            try fm.createDirectory(atPath: storeParent, withIntermediateDirectories: true)
+            try Data("ok".utf8).write(to: URL(fileURLWithPath: (stagingDir as NSString).appendingPathComponent(".vibearbor-complete")))
+            if !fm.fileExists(atPath: marker) {
+                try? fm.removeItem(atPath: storeDir)
+                do {
+                    try fm.moveItem(atPath: stagingDir, toPath: storeDir)
+                } catch {
+                    if !fm.fileExists(atPath: marker) {
+                        throw error
+                    }
+                }
+            }
+            return ResolvedDownload(
+                cacheKey: cacheKey,
+                packageName: packageName,
+                version: version,
+                tarballURL: tarballURL,
+                expectedIntegrity: expectedIntegrity,
+                expectedShasum: expectedShasum,
+                isOptional: isOptional,
+                isShimmed: false,
+                shimTarget: nil,
+                cacheDirectory: storeDir,
+                reusedFromCache: false,
+                skippedOptional: false
+            )
+        case "skipped_optional":
+            return ResolvedDownload(
+                cacheKey: cacheKey,
+                packageName: packageName,
+                version: version,
+                tarballURL: tarballURL,
+                expectedIntegrity: expectedIntegrity,
+                expectedShasum: expectedShasum,
+                isOptional: isOptional,
+                isShimmed: false,
+                shimTarget: nil,
+                cacheDirectory: nil,
+                reusedFromCache: false,
+                skippedOptional: true
+            )
+        case "blocked", "blocked_native":
+            if isOptional {
+                return ResolvedDownload(
+                    cacheKey: cacheKey,
+                    packageName: packageName,
+                    version: version,
+                    tarballURL: tarballURL,
+                    expectedIntegrity: expectedIntegrity,
+                    expectedShasum: expectedShasum,
+                    isOptional: true,
+                    isShimmed: false,
+                    shimTarget: nil,
+                    cacheDirectory: nil,
+                    reusedFromCache: false,
+                    skippedOptional: true
+                )
+            }
+            throw NpmInstallerError.blockedNativeBinary(
+                package: packageName,
+                files: extractResult.blockedFiles,
+                reason: extractResult.reason ?? "Native executable binary blocked by App Store Guideline 2.5.2."
+            )
+        default:
+            if isOptional {
+                return ResolvedDownload(
+                    cacheKey: cacheKey,
+                    packageName: packageName,
+                    version: version,
+                    tarballURL: tarballURL,
+                    expectedIntegrity: expectedIntegrity,
+                    expectedShasum: expectedShasum,
+                    isOptional: true,
+                    isShimmed: false,
+                    shimTarget: nil,
+                    cacheDirectory: nil,
+                    reusedFromCache: false,
+                    skippedOptional: true
+                )
+            }
+            throw NpmInstallerError.extractionFailed(
+                package: packageName,
+                reason: extractResult.reason ?? "Extraction returned status '\(extractResult.status)'."
+            )
+        }
+    }
+}
+
 private actor InstallSessionState {
     struct PlannedPackage: Sendable {
         let installName: String
@@ -1745,26 +2428,13 @@ private actor InstallSessionState {
         let shimTarget: String?
     }
 
-    struct ResolvedDownload: Sendable {
-        let cacheKey: String
-        let packageName: String
-        let version: String
-        let tarballURL: URL?
-        let expectedIntegrity: String?
-        let expectedShasum: String?
-        let isOptional: Bool
-        let isShimmed: Bool
-        let shimTarget: String?
-        let cacheDirectory: String?
-        let reusedFromCache: Bool
-        let skippedOptional: Bool
-    }
-
     private let projectRoot: URL
     private let cacheRoot: String
+    private let packageStoreRoot: String
     private let npmrc: NpmrcConfig
     private let urlSession: URLSession
     private let archiveExtractor: any PackageArchiveExtracting
+    private let fileMaterializer: FileMaterializer
     private let metadataClient: RegistryMetadataClient
     private let lockPins: LockPins
     private let existingLockfile: BunLockfileDocument?
@@ -1786,9 +2456,11 @@ private actor InstallSessionState {
     init(
         projectRoot: URL,
         cacheRoot: String,
+        packageStoreRoot: String,
         npmrc: NpmrcConfig,
         urlSession: URLSession,
         archiveExtractor: any PackageArchiveExtracting,
+        fileMaterializer: FileMaterializer,
         lockPins: LockPins,
         existingLockfile: BunLockfileDocument?,
         workspacesByName: [String: WorkspaceManifest],
@@ -1798,9 +2470,11 @@ private actor InstallSessionState {
     ) {
         self.projectRoot = projectRoot
         self.cacheRoot = cacheRoot
+        self.packageStoreRoot = packageStoreRoot
         self.npmrc = npmrc
         self.urlSession = urlSession
         self.archiveExtractor = archiveExtractor
+        self.fileMaterializer = fileMaterializer
         self.metadataClient = RegistryMetadataClient(cacheRoot: cacheRoot, npmrc: npmrc, urlSession: urlSession)
         self.lockPins = lockPins
         self.existingLockfile = existingLockfile
@@ -2189,7 +2863,11 @@ private actor InstallSessionState {
 
             let destURL = projectRoot.appendingPathComponent(pkg.installRelativePath, isDirectory: true)
             if pkg.isShimmed {
-                if !Self.hasMatchingShimOnDisk(pkg: pkg, destURL: destURL) {
+                if !NpmInstaller.hasMatchingShimOnDisk(
+                    installName: pkg.installName,
+                    version: pkg.versionMeta.version,
+                    destURL: destURL
+                ) {
                     try Self.writeShimPackage(pkg: pkg, destURL: destURL)
                     newlyMaterializedCount += 1
                 }
@@ -2203,68 +2881,23 @@ private actor InstallSessionState {
             }
             guard let cacheDir = download.cacheDirectory else { continue }
 
-            if !Self.hasMatchingInstalledPackageOnDisk(
+            if !NpmInstaller.hasMatchingInstalledPackageOnDisk(
                 destURL: destURL,
                 expectedName: pkg.realPackageName,
                 expectedVersion: pkg.versionMeta.version
             ) {
-                try Self.cloneDirectoryContents(from: URL(fileURLWithPath: cacheDir, isDirectory: true), to: destURL)
+                try fileMaterializer.materializeDirectory(
+                    from: URL(fileURLWithPath: cacheDir, isDirectory: true),
+                    to: destURL,
+                    confinementRoot: destURL
+                )
                 newlyMaterializedCount += 1
             }
 
             // Count lifecycle scripts without executing any.
-            let scriptsCount = countLifecycleScripts(in: pkg.versionMeta, extractedDir: destURL)
+            let scriptsCount = NpmInstaller.countLifecycleScripts(in: pkg.versionMeta, extractedDir: destURL)
             skippedLifecycleScriptCount += scriptsCount
         }
-    }
-
-    private static func hasMatchingShimOnDisk(pkg: PlannedPackage, destURL: URL) -> Bool {
-        let pkgJSON = destURL.appendingPathComponent("package.json")
-        return autoreleasepool {
-            guard let data = try? Data(contentsOf: pkgJSON),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  (obj["vibearborShim"] as? Bool) == true,
-                  (obj["name"] as? String) == pkg.installName,
-                  (obj["version"] as? String) == pkg.versionMeta.version
-            else {
-                return false
-            }
-            return true
-        }
-    }
-
-    private static func hasMatchingInstalledPackageOnDisk(
-        destURL: URL,
-        expectedName: String,
-        expectedVersion: String
-    ) -> Bool {
-        let pkgJSON = destURL.appendingPathComponent("package.json")
-        return autoreleasepool {
-            guard let data = try? Data(contentsOf: pkgJSON),
-                  let manifest = try? JSONDecoder().decode(PackageManifest.self, from: data),
-                  manifest.name == expectedName,
-                  manifest.version == expectedVersion
-            else {
-                return false
-            }
-            return true
-        }
-    }
-
-    private func countLifecycleScripts(in meta: AbbreviatedVersion, extractedDir: URL) -> Int {
-        var scriptKeys = Set((meta.scripts ?? [:]).keys)
-        if scriptKeys.isEmpty {
-            let pkgJSON = extractedDir.appendingPathComponent("package.json")
-            autoreleasepool {
-                if let data = try? Data(contentsOf: pkgJSON),
-                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let scripts = obj["scripts"] as? [String: Any]
-                {
-                    scriptKeys = Set(scripts.keys)
-                }
-            }
-        }
-        return scriptKeys.intersection(NpmInstaller.lifecycleScriptNames).count
     }
 
     private func downloadAndExtractBounded(tasks: [PlannedPackage]) async throws -> [ResolvedDownload] {
@@ -2274,6 +2907,7 @@ private actor InstallSessionState {
         let extractor = archiveExtractor
         let npmrcConfig = npmrc
         let cacheBase = cacheRoot
+        let storeBase = packageStoreRoot
         let avail: Int = {
             #if os(iOS) && canImport(os)
             return Int(os_proc_available_memory())
@@ -2300,6 +2934,7 @@ private actor InstallSessionState {
                     try await Self.downloadAndExtractOne(
                         pkg: pkg,
                         cacheRoot: cacheBase,
+                        packageStoreRoot: storeBase,
                         npmrc: npmrcConfig,
                         urlSession: session,
                         archiveExtractor: extractor
@@ -2330,339 +2965,24 @@ private actor InstallSessionState {
     private static func downloadAndExtractOne(
         pkg: PlannedPackage,
         cacheRoot: String,
+        packageStoreRoot: String,
         npmrc: NpmrcConfig,
         urlSession: URLSession,
         archiveExtractor: any PackageArchiveExtracting
     ) async throws -> ResolvedDownload {
-        let name = pkg.realPackageName
-        let version = pkg.versionMeta.version
-        let expectedIntegrity = pkg.versionMeta.dist?.integrity
-        let expectedShasum = pkg.versionMeta.dist?.shasum
-        let cacheKey = "\(name)@\(version)#\(expectedIntegrity ?? expectedShasum ?? "")"
-
-        guard let tarballStr = pkg.versionMeta.dist?.tarball, !tarballStr.isEmpty else {
-            if pkg.isOptional {
-                return ResolvedDownload(
-                    cacheKey: cacheKey,
-                    packageName: name,
-                    version: version,
-                    tarballURL: nil,
-                    expectedIntegrity: expectedIntegrity,
-                    expectedShasum: expectedShasum,
-                    isOptional: pkg.isOptional,
-                    isShimmed: false,
-                    shimTarget: nil,
-                    cacheDirectory: nil,
-                    reusedFromCache: false,
-                    skippedOptional: true
-                )
-            }
-            throw NpmInstallerError.downloadFailed(url: name, reason: "Missing tarball URL in registry metadata.")
-        }
-
-        let tarballURL = try NpmInstaller.validatePublicHTTPSURL(tarballStr, isTarball: true)
-
-        // If SRI sha512 is known ahead of time, check immutable cache before downloading!
-        if let expectedIntegrity, let expectedHex = Self.sha512HexFromSRI(expectedIntegrity) {
-            let candidateCacheDir = Self.cacheDirectoryPath(
-                cacheRoot: cacheRoot,
-                sha512Hex: expectedHex,
-                packageName: name,
-                version: version
-            )
-            let marker = (candidateCacheDir as NSString).appendingPathComponent(".vibearbor-complete")
-            if FileManager.default.fileExists(atPath: marker) {
-                return ResolvedDownload(
-                    cacheKey: cacheKey,
-                    packageName: name,
-                    version: version,
-                    tarballURL: tarballURL,
-                    expectedIntegrity: expectedIntegrity,
-                    expectedShasum: expectedShasum,
-                    isOptional: pkg.isOptional,
-                    isShimmed: false,
-                    shimTarget: nil,
-                    cacheDirectory: candidateCacheDir,
-                    reusedFromCache: true,
-                    skippedOptional: false
-                )
-            }
-        }
-
-        var request = URLRequest(url: tarballURL)
-        request.httpMethod = "GET"
-        if let token = npmrc.authToken(for: tarballURL) {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
-
-        let redirectDelegate = SafeRedirectDelegate(isTarball: true)
-        let (downloadedFileURL, response): (URL, URLResponse)
-        do {
-            (downloadedFileURL, response) = try await urlSession.download(for: request, delegate: redirectDelegate)
-        } catch {
-            if let redirectError = redirectDelegate.rejectedError {
-                throw redirectError
-            }
-            if pkg.isOptional {
-                return ResolvedDownload(
-                    cacheKey: cacheKey,
-                    packageName: name,
-                    version: version,
-                    tarballURL: tarballURL,
-                    expectedIntegrity: expectedIntegrity,
-                    expectedShasum: expectedShasum,
-                    isOptional: true,
-                    isShimmed: false,
-                    shimTarget: nil,
-                    cacheDirectory: nil,
-                    reusedFromCache: false,
-                    skippedOptional: true
-                )
-            }
-            throw NpmInstallerError.downloadFailed(url: tarballURL.absoluteString, reason: error.localizedDescription)
-        }
-        defer {
-            try? FileManager.default.removeItem(at: downloadedFileURL)
-        }
-
-        if let redirectError = redirectDelegate.rejectedError {
-            throw redirectError
-        }
-
-        if let httpResp = response as? HTTPURLResponse, !(200...299).contains(httpResp.statusCode) {
-            if pkg.isOptional {
-                return ResolvedDownload(
-                    cacheKey: cacheKey,
-                    packageName: name,
-                    version: version,
-                    tarballURL: tarballURL,
-                    expectedIntegrity: expectedIntegrity,
-                    expectedShasum: expectedShasum,
-                    isOptional: true,
-                    isShimmed: false,
-                    shimTarget: nil,
-                    cacheDirectory: nil,
-                    reusedFromCache: false,
-                    skippedOptional: true
-                )
-            }
-            throw NpmInstallerError.registryHTTPError(package: name, statusCode: httpResp.statusCode)
-        }
-
-        let fm = FileManager.default
-        if let attrs = try? fm.attributesOfItem(atPath: downloadedFileURL.path),
-           let fileSize = attrs[.size] as? NSNumber,
-           fileSize.int64Value > NpmInstaller.maxCompressedTarballBytes
-        {
-            throw NpmInstallerError.downloadFailed(
-                url: tarballURL.absoluteString,
-                reason: "Tarball exceeds maximum compressed size of 100 MiB."
-            )
-        }
-
-        let tmpDir = (cacheRoot as NSString).appendingPathComponent("_tmp")
-        try fm.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
-        let tempTgzPath = (tmpDir as NSString).appendingPathComponent("\(UUID().uuidString).tgz")
-        let stagingDir = (tmpDir as NSString).appendingPathComponent("extract-\(UUID().uuidString)")
-        try fm.createDirectory(atPath: stagingDir, withIntermediateDirectories: true)
-        defer {
-            try? fm.removeItem(atPath: tempTgzPath)
-            try? fm.removeItem(atPath: stagingDir)
-        }
-
-        let sriTokens = (expectedIntegrity ?? "").split(whereSeparator: \.isWhitespace).map(String.init)
-        let sha512Expected = sriTokens.first(where: { $0.hasPrefix("sha512-") })
-        let needsSHA1Fallback = (sha512Expected == nil) && (expectedShasum?.isEmpty == false)
-
-        if sha512Expected == nil && !needsSHA1Fallback {
-            throw NpmInstallerError.missingIntegrity(package: name)
-        }
-
-        let tempTgzURL = URL(fileURLWithPath: tempTgzPath)
-        _ = fm.createFile(atPath: tempTgzPath, contents: nil)
-        let inputHandle = try FileHandle(forReadingFrom: downloadedFileURL)
-        let outputHandle = try FileHandle(forWritingTo: tempTgzURL)
-        var handlesClosed = false
-        defer {
-            if !handlesClosed {
-                try? inputHandle.close()
-                try? outputHandle.close()
-            }
-        }
-
-        var sha512Hasher = SHA512()
-        var sha1Hasher: Insecure.SHA1? = needsSHA1Fallback ? Insecure.SHA1() : nil
-        var copiedBytes: Int64 = 0
-        let chunkSize = 64 * 1024
-
-        var stopCopying = false
-        while !stopCopying {
-            try autoreleasepool {
-                guard let chunk = try inputHandle.read(upToCount: chunkSize), !chunk.isEmpty else {
-                    stopCopying = true
-                    return
-                }
-                copiedBytes += Int64(chunk.count)
-                if copiedBytes > NpmInstaller.maxCompressedTarballBytes {
-                    throw NpmInstallerError.downloadFailed(
-                        url: tarballURL.absoluteString,
-                        reason: "Tarball exceeds maximum compressed size of 100 MiB."
-                    )
-                }
-                sha512Hasher.update(data: chunk)
-                sha1Hasher?.update(data: chunk)
-                try outputHandle.write(contentsOf: chunk)
-            }
-        }
-
-        try inputHandle.close()
-        try outputHandle.close()
-        handlesClosed = true
-
-        // Verify SHA-512 SRI (or legacy SHA-1 shasum) from streamed digests.
-        let sha512Digest = sha512Hasher.finalize()
-        let actualSRI = "sha512-" + Data(sha512Digest).base64EncodedString()
-        let sha512Hex = sha512Digest.map { String(format: "%02x", $0) }.joined()
-
-        if let sha512Expected {
-            if sha512Expected != actualSRI {
-                throw NpmInstallerError.integrityMismatch(
-                    package: name,
-                    expected: sha512Expected,
-                    actual: actualSRI
-                )
-            }
-        } else if let expectedShasum, !expectedShasum.isEmpty, let sha1Digest = sha1Hasher?.finalize() {
-            let actualSha1 = sha1Digest.map { String(format: "%02x", $0) }.joined()
-            if actualSha1 != expectedShasum.lowercased() {
-                throw NpmInstallerError.integrityMismatch(
-                    package: name,
-                    expected: expectedShasum,
-                    actual: actualSha1
-                )
-            }
-        } else {
-            throw NpmInstallerError.missingIntegrity(package: name)
-        }
-
-        let cacheDir = Self.cacheDirectoryPath(
-            cacheRoot: cacheRoot,
-            sha512Hex: sha512Hex,
-            packageName: name,
-            version: version
+        try await NpmInstaller.downloadAndExtractShared(
+            packageName: pkg.realPackageName,
+            version: pkg.versionMeta.version,
+            tarballString: pkg.versionMeta.dist?.tarball,
+            expectedIntegrity: pkg.versionMeta.dist?.integrity,
+            expectedShasum: pkg.versionMeta.dist?.shasum,
+            isOptional: pkg.isOptional,
+            metadataCacheRoot: cacheRoot,
+            packageStoreRoot: packageStoreRoot,
+            npmrc: npmrc,
+            urlSession: urlSession,
+            archiveExtractor: archiveExtractor
         )
-        let marker = (cacheDir as NSString).appendingPathComponent(".vibearbor-complete")
-        if fm.fileExists(atPath: marker) {
-            return ResolvedDownload(
-                cacheKey: cacheKey,
-                packageName: name,
-                version: version,
-                tarballURL: tarballURL,
-                expectedIntegrity: expectedIntegrity,
-                expectedShasum: expectedShasum,
-                isOptional: pkg.isOptional,
-                isShimmed: false,
-                shimTarget: nil,
-                cacheDirectory: cacheDir,
-                reusedFromCache: true,
-                skippedOptional: false
-            )
-        }
-
-        let extractResult = await archiveExtractor.extractNpmTarballAsync(
-            tgzPath: tempTgzPath,
-            destDir: stagingDir,
-            isOptional: pkg.isOptional
-        )
-
-        switch extractResult.status {
-        case "ok":
-            let cacheParent = (cacheDir as NSString).deletingLastPathComponent
-            try fm.createDirectory(atPath: cacheParent, withIntermediateDirectories: true)
-            try Data("ok".utf8).write(to: URL(fileURLWithPath: (stagingDir as NSString).appendingPathComponent(".vibearbor-complete")))
-            if !fm.fileExists(atPath: marker) {
-                try? fm.removeItem(atPath: cacheDir)
-                do {
-                    try fm.moveItem(atPath: stagingDir, toPath: cacheDir)
-                } catch {
-                    if !fm.fileExists(atPath: marker) {
-                        throw error
-                    }
-                }
-            }
-            return ResolvedDownload(
-                cacheKey: cacheKey,
-                packageName: name,
-                version: version,
-                tarballURL: tarballURL,
-                expectedIntegrity: expectedIntegrity,
-                expectedShasum: expectedShasum,
-                isOptional: pkg.isOptional,
-                isShimmed: false,
-                shimTarget: nil,
-                cacheDirectory: cacheDir,
-                reusedFromCache: false,
-                skippedOptional: false
-            )
-        case "skipped_optional":
-            return ResolvedDownload(
-                cacheKey: cacheKey,
-                packageName: name,
-                version: version,
-                tarballURL: tarballURL,
-                expectedIntegrity: expectedIntegrity,
-                expectedShasum: expectedShasum,
-                isOptional: pkg.isOptional,
-                isShimmed: false,
-                shimTarget: nil,
-                cacheDirectory: nil,
-                reusedFromCache: false,
-                skippedOptional: true
-            )
-        case "blocked", "blocked_native":
-            if pkg.isOptional {
-                return ResolvedDownload(
-                    cacheKey: cacheKey,
-                    packageName: name,
-                    version: version,
-                    tarballURL: tarballURL,
-                    expectedIntegrity: expectedIntegrity,
-                    expectedShasum: expectedShasum,
-                    isOptional: true,
-                    isShimmed: false,
-                    shimTarget: nil,
-                    cacheDirectory: nil,
-                    reusedFromCache: false,
-                    skippedOptional: true
-                )
-            }
-            throw NpmInstallerError.blockedNativeBinary(
-                package: name,
-                files: extractResult.blockedFiles,
-                reason: extractResult.reason ?? "Native executable binary blocked by App Store Guideline 2.5.2."
-            )
-        default:
-            if pkg.isOptional {
-                return ResolvedDownload(
-                    cacheKey: cacheKey,
-                    packageName: name,
-                    version: version,
-                    tarballURL: tarballURL,
-                    expectedIntegrity: expectedIntegrity,
-                    expectedShasum: expectedShasum,
-                    isOptional: true,
-                    isShimmed: false,
-                    shimTarget: nil,
-                    cacheDirectory: nil,
-                    reusedFromCache: false,
-                    skippedOptional: true
-                )
-            }
-            throw NpmInstallerError.extractionFailed(
-                package: name,
-                reason: extractResult.reason ?? "Extraction returned status '\(extractResult.status)'."
-            )
-        }
     }
 
     func writeOutputs(
@@ -2708,18 +3028,20 @@ private actor InstallSessionState {
             )
 
             // Collect bin entries (from hoisted/root node_modules packages, or all installed packages).
-            var pkgBins = pkg.versionMeta.bin?.resolvedEntries(packageName: pkg.installName) ?? [:]
-            if pkgBins.isEmpty && !pkg.isShimmed {
-                let extractedPkgJSON = projectRoot
-                    .appendingPathComponent(installRelPath, isDirectory: true)
-                    .appendingPathComponent("package.json")
+            let pkgDirURL = projectRoot.appendingPathComponent(installRelPath, isDirectory: true)
+            var rawBins = pkg.versionMeta.bin?.resolvedEntries(packageName: pkg.installName) ?? [:]
+            if rawBins.isEmpty && !pkg.isShimmed {
+                let extractedPkgJSON = pkgDirURL.appendingPathComponent("package.json")
                 if let data = try? Data(contentsOf: extractedPkgJSON),
                    let manifest = try? JSONDecoder().decode(PackageManifest.self, from: data),
                    let diskBin = manifest.bin
                 {
-                    pkgBins = diskBin.resolvedEntries(packageName: pkg.installName)
+                    rawBins = diskBin.resolvedEntries(packageName: pkg.installName)
                 }
             }
+            let pkgBins = pkg.isShimmed
+                ? rawBins
+                : NpmInstaller.validatedBinEntries(rawEntries: rawBins, in: pkgDirURL)
             let isRootHoisted = (installRelPath == "node_modules/\(pkg.installName)")
             if isRootHoisted {
                 if pkg.isShimmed {
@@ -2866,29 +3188,6 @@ private actor InstallSessionState {
         installRel.split(separator: "/").filter { $0 == "node_modules" }.count
     }
 
-    private static func cacheDirectoryPath(
-        cacheRoot: String,
-        sha512Hex: String,
-        packageName: String,
-        version: String
-    ) -> String {
-        let bucket = String(sha512Hex.prefix(2))
-        let prefix = String(sha512Hex.prefix(16))
-        let safeName = packageName.replacingOccurrences(of: "/", with: "__")
-        let safeVersion = version.replacingOccurrences(of: "/", with: "_")
-        return ((cacheRoot as NSString)
-            .appendingPathComponent(bucket) as NSString)
-            .appendingPathComponent("\(prefix)-\(safeName)@\(safeVersion)")
-    }
-
-    private static func sha512HexFromSRI(_ sri: String) -> String? {
-        let tokens = sri.split(whereSeparator: \.isWhitespace).map(String.init)
-        guard let token = tokens.first(where: { $0.hasPrefix("sha512-") }) else { return nil }
-        let b64 = String(token.dropFirst("sha512-".count))
-        guard let data = Data(base64Encoded: b64) else { return nil }
-        return data.map { String(format: "%02x", $0) }.joined()
-    }
-
     private static func writeShimPackage(pkg: PlannedPackage, destURL: URL) throws {
         let fm = FileManager.default
         if fm.fileExists(atPath: destURL.path) {
@@ -2903,83 +3202,7 @@ private actor InstallSessionState {
         )
     }
 
-    /// Clones a cached package directory into `destURL` using `Darwin.clonefile()` per regular file (APFS CoW O(1)),
-    /// copying symlinks verbatim via `readlink` + `createSymbolicLink` and falling back to `FileManager.copyItem`
-    /// on `EXDEV` / `ENOTSUP` / `EPERM`.
-    private static func cloneDirectoryContents(from srcURL: URL, to destURL: URL) throws {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: destURL.path) {
-            try fm.removeItem(at: destURL)
-        }
-        try fm.createDirectory(at: destURL, withIntermediateDirectories: true)
-
-        let srcPath = srcURL.resolvingSymlinksInPath().path
-        guard let enumerator = fm.enumerator(atPath: srcPath) else {
-            return
-        }
-
-        while let relPath = enumerator.nextObject() as? String {
-            if relPath == ".vibearbor-complete" { continue }
-
-            let srcItemPath = (srcPath as NSString).appendingPathComponent(relPath)
-            let dstItemURL = destURL.appendingPathComponent(relPath)
-
-            var st = stat()
-            guard lstat(srcItemPath, &st) == 0 else { continue }
-            let fileType = st.st_mode & S_IFMT
-
-            if fileType == S_IFDIR {
-                try fm.createDirectory(at: dstItemURL, withIntermediateDirectories: true)
-            } else if fileType == S_IFLNK {
-                let parent = dstItemURL.deletingLastPathComponent()
-                if !fm.fileExists(atPath: parent.path) {
-                    try fm.createDirectory(at: parent, withIntermediateDirectories: true)
-                }
-                let target = try readSymbolicLinkTarget(atPath: srcItemPath)
-                try fm.createSymbolicLink(atPath: dstItemURL.path, withDestinationPath: target)
-            } else {
-                let parent = dstItemURL.deletingLastPathComponent()
-                if !fm.fileExists(atPath: parent.path) {
-                    try fm.createDirectory(at: parent, withIntermediateDirectories: true)
-                }
-                let rc = Darwin.clonefile(srcItemPath, dstItemURL.path, UInt32(CLONE_NOFOLLOW))
-                if rc != 0 {
-                    let err = errno
-                    if err == EXDEV || err == ENOTSUP || err == EPERM {
-                        try fm.copyItem(atPath: srcItemPath, toPath: dstItemURL.path)
-                    } else {
-                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
-                    }
-                }
-            }
-        }
-    }
-
-    private static func readSymbolicLinkTarget(atPath path: String) throws -> String {
-        var bufferSize = Int(PATH_MAX)
-        while true {
-            var buffer = [CChar](repeating: 0, count: bufferSize)
-            let len = Darwin.readlink(path, &buffer, buffer.count)
-            if len < 0 {
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-            }
-            if len < buffer.count {
-                let bytes = buffer[0..<len].map { UInt8(bitPattern: $0) }
-                return String(decoding: bytes, as: UTF8.self)
-            }
-            bufferSize *= 2
-        }
-    }
-
     private static func relativePath(from baseDir: URL, to target: URL) -> String {
-        let baseComponents = baseDir.standardizedFileURL.pathComponents
-        let targetComponents = target.standardizedFileURL.pathComponents
-        var common = 0
-        while common < baseComponents.count && common < targetComponents.count && baseComponents[common] == targetComponents[common] {
-            common += 1
-        }
-        let ups = Array(repeating: "..", count: baseComponents.count - common)
-        let downs = targetComponents[common...]
-        return (ups + downs).joined(separator: "/")
+        FileMaterializer.relativePath(from: baseDir, to: target)
     }
 }

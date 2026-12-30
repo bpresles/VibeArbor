@@ -168,6 +168,7 @@ struct RootIDEView: View {
     @State private var diffSummaryGeneration: UInt64 = 0
     @State private var workspacePackageScripts: [PackageScriptItem] = []
     @State private var hasWorkspacePackageJSON: Bool = false
+    @State private var workspacePackageManager: PackageManagerKind = .bun
     @State private var pendingInitialCommandByPaneID: [UUID: String] = [:]
     @State private var activeSmokeStatus: String?
 
@@ -1242,6 +1243,7 @@ struct RootIDEView: View {
                         },
                         packageScripts: workspacePackageScripts,
                         hasPackageManifest: hasWorkspacePackageJSON,
+                        installCommandLabel: workspacePackageManager.installCommand,
                         isRunScriptDisabled: entitlementGate.isReadOnly,
                         onRunBunInstall: {
                             runBunInstall()
@@ -1533,6 +1535,7 @@ struct RootIDEView: View {
         guard !path.isEmpty, !isContainerRootWorkspacePath(path) else {
             hasWorkspacePackageJSON = false
             workspacePackageScripts = []
+            workspacePackageManager = .bun
             return
         }
         let manifestURL = URL(fileURLWithPath: path).appendingPathComponent("package.json")
@@ -1540,6 +1543,7 @@ struct RootIDEView: View {
         hasWorkspacePackageJSON = FileManager.default.fileExists(atPath: manifestURL.path, isDirectory: &isDirectory)
             && !isDirectory.boolValue
         workspacePackageScripts = PackageScriptParser.orderedPackageScripts(at: path)
+        workspacePackageManager = PackageManagerDetector.detect(at: path)
     }
 
     @MainActor
@@ -1550,18 +1554,22 @@ struct RootIDEView: View {
         else {
             return
         }
-        runWorkspaceTerminalCommand(title: "bun install", command: "bun install")
+        let command = workspacePackageManager.installCommand
+        runWorkspaceTerminalCommand(title: command, command: command)
     }
 
     @MainActor
     private func runPackageScript(_ script: PackageScriptItem) {
         guard !entitlementGate.isReadOnly,
               !isContainerRootWorkspacePath(selectedWorkspacePath),
-              let command = PackageScriptParser.shellCommand(forScriptName: script.name)
+              let command = PackageScriptParser.shellCommand(
+                  forScriptName: script.name,
+                  manager: workspacePackageManager
+              )
         else {
             return
         }
-        runWorkspaceTerminalCommand(title: "bun run \(script.name)", command: command)
+        runWorkspaceTerminalCommand(title: "\(workspacePackageManager.runPrefix) \(script.name)", command: command)
     }
 
     @MainActor
@@ -2637,6 +2645,12 @@ struct RootIDEView: View {
         }
 
         let fallbackSandboxRoot = layout?.repos.path ?? initialCwd
+        let sharedPkgStoreDir = layout?.internalRoot
+            .appendingPathComponent("pkg-store/sha512", isDirectory: true)
+            .path
+        let sharedPnpmStoreDir = layout?.internalRoot
+            .appendingPathComponent("pnpm/store/v10", isDirectory: true)
+            .path
         let sharedNpmCacheDir = layout?.internalRoot
             .appendingPathComponent("bun/install/cache", isDirectory: true)
             .path
@@ -2653,6 +2667,12 @@ struct RootIDEView: View {
             }
 
             var bunEnv = ["VIBEARBOR_SANDBOX_ROOT": scopedSandbox]
+            if let sharedPkgStoreDir, !sharedPkgStoreDir.isEmpty {
+                bunEnv["VIBEARBOR_SHARED_PKG_STORE_DIR"] = sharedPkgStoreDir
+            }
+            if let sharedPnpmStoreDir, !sharedPnpmStoreDir.isEmpty {
+                bunEnv["VIBEARBOR_PNPM_STORE_DIR"] = sharedPnpmStoreDir
+            }
             if let sharedNpmCacheDir, !sharedNpmCacheDir.isEmpty {
                 bunEnv["VIBEARBOR_NPM_CACHE_DIR"] = sharedNpmCacheDir
             }
@@ -4433,6 +4453,20 @@ struct RootIDEView: View {
                 layout: layout
             )
             var bunEnv = ["VIBEARBOR_SANDBOX_ROOT": scopedSandbox]
+            if let sharedPkgStoreDir = layout?.internalRoot
+                .appendingPathComponent("pkg-store/sha512", isDirectory: true)
+                .path,
+               !sharedPkgStoreDir.isEmpty
+            {
+                bunEnv["VIBEARBOR_SHARED_PKG_STORE_DIR"] = sharedPkgStoreDir
+            }
+            if let sharedPnpmStoreDir = layout?.internalRoot
+                .appendingPathComponent("pnpm/store/v10", isDirectory: true)
+                .path,
+               !sharedPnpmStoreDir.isEmpty
+            {
+                bunEnv["VIBEARBOR_PNPM_STORE_DIR"] = sharedPnpmStoreDir
+            }
             if let sharedNpmCacheDir = layout?.internalRoot
                 .appendingPathComponent("bun/install/cache", isDirectory: true)
                 .path,

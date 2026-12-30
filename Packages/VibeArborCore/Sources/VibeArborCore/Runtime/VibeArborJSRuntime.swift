@@ -66,6 +66,14 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                 return runInstall(targetDir: targetDir, cwd: effectiveCwd, env: env, sandbox: sandbox)
             }
             return runPackageCommandSync(subcommand: subcommand, args: args, cwd: effectiveCwd, env: env)
+        case let .multiPMPackageCommand(packageManager, subcommand, args, effectiveCwd):
+            return runMultiPMPackageCommandSync(
+                packageManager: packageManager,
+                subcommand: subcommand,
+                args: args,
+                cwd: effectiveCwd,
+                env: env
+            )
         }
     }
 
@@ -112,6 +120,15 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                 env: env,
                 onStreamOutput: onStreamOutput
             )
+        case let .multiPMPackageCommand(packageManager, subcommand, args, effectiveCwd):
+            return await runMultiPMPackageCommandAsync(
+                packageManager: packageManager,
+                subcommand: subcommand,
+                args: args,
+                cwd: effectiveCwd,
+                env: env,
+                onStreamOutput: onStreamOutput
+            )
         }
     }
 
@@ -122,21 +139,6 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
     }
 
     private static let m15ToolStubs: [String: M15ToolStub] = [
-        "npm": M15ToolStub(
-            versionBanner: "npm 12.2.3-vibearbor-m15-stub (full CLI in M17)\n",
-            milestone: "M17",
-            fallbackHint: "Use 'bun' meanwhile."
-        ),
-        "pnpm": M15ToolStub(
-            versionBanner: "pnpm 12.31.0-vibearbor-m15-stub (full CLI in M17)\n",
-            milestone: "M17",
-            fallbackHint: "Use 'bun' meanwhile."
-        ),
-        "pnpx": M15ToolStub(
-            versionBanner: "pnpx 12.31.0-vibearbor-m15-stub (full CLI in M17)\n",
-            milestone: "M17",
-            fallbackHint: "Use 'bunx' meanwhile."
-        ),
         "jest": M15ToolStub(
             versionBanner: "jest 30.5.2-vibearbor-m15-stub (runner in M19)\n",
             milestone: "M19",
@@ -191,6 +193,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         case syncResult(JSExecutionResult)
         case scriptPlan(PackageScriptPlan, sandboxRoot: String)
         case packageCommand(subcommand: String, args: [String], cwd: String)
+        case multiPMPackageCommand(packageManager: PackageManagerKind, subcommand: String, args: [String], cwd: String)
     }
 
     private func parseCommand(
@@ -209,6 +212,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         if let first = args.first {
             let cmdName = URL(fileURLWithPath: first).lastPathComponent.lowercased()
             if cmdName == "bun" || cmdName == "node" || cmdName == "bunx" || cmdName == "npx"
+                || cmdName == "npm" || cmdName == "pnpm" || cmdName == "pnpx"
                 || Self.m15ToolStubs[cmdName] != nil
             {
                 invokedTool = cmdName
@@ -218,11 +222,20 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         }
 
         if Self.m15ToolStubs[invokedTool] != nil {
-            let isPackageRun = (invokedTool == "npm" || invokedTool == "pnpm")
-                && args.first?.lowercased() == "run"
-            if !isPackageRun {
-                return .syncResult(Self.executeM15ToolStub(tool: invokedTool, args: args))
-            }
+            return .syncResult(Self.executeM15ToolStub(tool: invokedTool, args: args))
+        }
+
+        if invokedTool == "npm" {
+            return parseNpmCommand(args: args, cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
+        }
+        if invokedTool == "pnpm" {
+            return parsePnpmCommand(args: args, cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
+        }
+        if invokedTool == "pnpx" {
+            return parsePnpxCommand(args: args, cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
+        }
+        if invokedTool == "npx" {
+            return parseNpxCommand(args: args, cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
         }
 
         if invokedTool == "node" {
@@ -413,7 +426,13 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                 stdout: "",
                 stderr: "bun build: production bundling is scheduled for M18 (use 'bun run dev' or 'bun run build' scripts meanwhile).\n"
             ))
-        case "npm", "pnpm", "pnpx", "jest", "eslint", "biome", "prettier", "rollup", "rolldown":
+        case "npm":
+            return parseNpmCommand(args: Array(args.dropFirst()), cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
+        case "pnpm":
+            return parsePnpmCommand(args: Array(args.dropFirst()), cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
+        case "pnpx":
+            return parsePnpxCommand(args: Array(args.dropFirst()), cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
+        case "jest", "eslint", "biome", "prettier", "rollup", "rolldown":
             return .syncResult(Self.executeM15ToolStub(tool: sub, args: Array(args.dropFirst())))
         case "tsc":
             return .syncResult(runTsc(args: Array(args.dropFirst()), cwd: effectiveCwd, env: env, sandbox: sandbox))
@@ -683,6 +702,768 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         }
         semaphore.wait()
         return box.value
+    }
+
+    private func runMultiPMPackageCommandAsync(
+        packageManager: PackageManagerKind,
+        subcommand: String,
+        args: [String],
+        cwd: String,
+        env: [String: String],
+        onStreamOutput: (@Sendable (String) -> Void)? = nil
+    ) async -> JSExecutionResult {
+        let installer = NpmInstaller(urlSession: urlSession, archiveExtractor: archiveExtractor)
+        return await installer.executePackageManagerCLI(
+            packageManager: packageManager,
+            subcommand: subcommand,
+            args: args,
+            cwd: cwd,
+            env: env,
+            onStreamOutput: onStreamOutput
+        )
+    }
+
+    private func runMultiPMPackageCommandSync(
+        packageManager: PackageManagerKind,
+        subcommand: String,
+        args: [String],
+        cwd: String,
+        env: [String: String]
+    ) -> JSExecutionResult {
+        final class ResultBox: @unchecked Sendable {
+            var value = JSExecutionResult(exitCode: 1, stdout: "", stderr: "package command cancelled\n")
+        }
+        let box = ResultBox()
+        let semaphore = DispatchSemaphore(value: 0)
+        Task.detached { [self] in
+            box.value = await self.runMultiPMPackageCommandAsync(
+                packageManager: packageManager,
+                subcommand: subcommand,
+                args: args,
+                cwd: cwd,
+                env: env
+            )
+            semaphore.signal()
+        }
+        semaphore.wait()
+        return box.value
+    }
+
+    // MARK: - npm v12, npx, pnpm v12, pnpx CLI Dispatch (M17)
+
+    private func parseNpmCommand(
+        args rawArgs: [String],
+        cwd: String,
+        env: [String: String],
+        sandbox: SandboxPolicy,
+        cancelCheck: (@Sendable () -> Bool)?
+    ) -> ParsedExecution {
+        var effectiveCwd = cwd
+        var rest: [String] = []
+        var i = 0
+        var seenSubcommand = false
+
+        while i < rawArgs.count {
+            let tok = rawArgs[i]
+            if !seenSubcommand && (tok == "-C" || tok == "--prefix" || tok == "--cwd") && i + 1 < rawArgs.count {
+                switch sandbox.resolvePath(rawArgs[i + 1], relativeTo: effectiveCwd) {
+                case let .success(safe):
+                    effectiveCwd = safe
+                case let .failure(err):
+                    return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n"))
+                }
+                i += 2
+                continue
+            }
+            if !seenSubcommand && (tok.hasPrefix("--prefix=") || tok.hasPrefix("--cwd=")) {
+                let rawDir = tok.hasPrefix("--prefix=")
+                    ? String(tok.dropFirst("--prefix=".count))
+                    : String(tok.dropFirst("--cwd=".count))
+                switch sandbox.resolvePath(rawDir, relativeTo: effectiveCwd) {
+                case let .success(safe):
+                    effectiveCwd = safe
+                case let .failure(err):
+                    return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n"))
+                }
+                i += 1
+                continue
+            }
+            if !tok.hasPrefix("-") {
+                seenSubcommand = true
+            }
+            rest.append(tok)
+            i += 1
+        }
+
+        guard let first = rest.first else {
+            return .syncResult(JSExecutionResult(
+                exitCode: 0,
+                stdout: "npm 12.2.3-vibearbor-jsc\nusage: npm <install|ci|add|remove|update|run|test|start|build|exec|ls|why|outdated|cache|init|pkg>\n",
+                stderr: ""
+            ))
+        }
+
+        if first == "-v" || first == "--version" {
+            return .syncResult(JSExecutionResult(exitCode: 0, stdout: "12.2.3-vibearbor-jsc\n", stderr: ""))
+        }
+
+        let sub = first.lowercased()
+        let subArgs = Array(rest.dropFirst())
+
+        if let dirError = validateMultiPMDirectoryFlags(args: subArgs, cwd: effectiveCwd, sandbox: sandbox) {
+            return .syncResult(dirError)
+        }
+
+        switch sub {
+        case "install", "i", "ci", "add", "uninstall", "remove", "rm", "un", "update", "up",
+             "ls", "list", "why", "explain", "outdated", "cache":
+            return .multiPMPackageCommand(packageManager: .npm, subcommand: sub, args: subArgs, cwd: effectiveCwd)
+
+        case "run", "run-script":
+            return parsePackageRunSubcommand(
+                toolLabel: "npm",
+                args: subArgs,
+                cwd: effectiveCwd,
+                env: env,
+                sandbox: sandbox,
+                cancelCheck: cancelCheck
+            )
+
+        case "test", "t":
+            if case let .success(scripts) = PackageScriptParser.loadPackageScripts(at: effectiveCwd),
+               scripts["test"] != nil
+            {
+                return parsePackageScriptByName("test", extraArgs: subArgs, cwd: effectiveCwd, env: env, sandbox: sandbox)
+            }
+            let opts = TestRunner.parseOptions(from: subArgs, preloads: [])
+            return .syncResult(
+                TestRunner.runTests(
+                    options: opts,
+                    cwd: effectiveCwd,
+                    env: env,
+                    sandbox: sandbox,
+                    urlSession: urlSession,
+                    moduleCompiler: moduleCompiler,
+                    cancelCheck: cancelCheck
+                )
+            )
+
+        case "start":
+            return parsePackageScriptByName("start", extraArgs: subArgs, cwd: effectiveCwd, env: env, sandbox: sandbox)
+
+        case "build":
+            return parsePackageScriptByName("build", extraArgs: subArgs, cwd: effectiveCwd, env: env, sandbox: sandbox)
+
+        case "exec", "x":
+            return parseExecCommand(toolLabel: "npm exec", args: subArgs, cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
+
+        case "init":
+            return .syncResult(runNpmInit(args: subArgs, cwd: effectiveCwd, sandbox: sandbox))
+
+        case "pkg":
+            return .syncResult(runNpmPkg(args: subArgs, cwd: effectiveCwd, sandbox: sandbox))
+
+        default:
+            return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "npm: unsupported subcommand '\(first)'\n"))
+        }
+    }
+
+    private func parseNpxCommand(
+        args rawArgs: [String],
+        cwd: String,
+        env: [String: String],
+        sandbox: SandboxPolicy,
+        cancelCheck: (@Sendable () -> Bool)?
+    ) -> ParsedExecution {
+        guard let first = rawArgs.first else {
+            return .syncResult(JSExecutionResult(exitCode: 0, stdout: "12.2.3-vibearbor-jsc\n", stderr: ""))
+        }
+        if first == "-v" || first == "--version" {
+            return .syncResult(JSExecutionResult(exitCode: 0, stdout: "12.2.3-vibearbor-jsc\n", stderr: ""))
+        }
+        var filtered: [String] = []
+        var pastCmd = false
+        for tok in rawArgs {
+            if !pastCmd && (tok == "-y" || tok == "--yes" || tok == "-q" || tok == "--quiet" || tok == "--no-install") {
+                continue
+            }
+            if !tok.hasPrefix("-") {
+                pastCmd = true
+            }
+            filtered.append(tok)
+        }
+        return parseExecCommand(toolLabel: "npx", args: filtered, cwd: cwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
+    }
+
+    private func parsePnpmCommand(
+        args rawArgs: [String],
+        cwd: String,
+        env: [String: String],
+        sandbox: SandboxPolicy,
+        cancelCheck: (@Sendable () -> Bool)?
+    ) -> ParsedExecution {
+        var effectiveCwd = cwd
+        var filterArg: String?
+        var recursive = false
+        var rest: [String] = []
+        var seenSubcommand = false
+
+        var i = 0
+        while i < rawArgs.count {
+            let tok = rawArgs[i]
+            if !seenSubcommand && (tok == "-C" || tok == "--dir" || tok == "--cwd") && i + 1 < rawArgs.count {
+                switch sandbox.resolvePath(rawArgs[i + 1], relativeTo: effectiveCwd) {
+                case let .success(safe):
+                    effectiveCwd = safe
+                case let .failure(err):
+                    return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n"))
+                }
+                i += 2
+                continue
+            }
+            if !seenSubcommand && (tok.hasPrefix("--dir=") || tok.hasPrefix("--cwd=")) {
+                let rawDir = tok.hasPrefix("--dir=")
+                    ? String(tok.dropFirst("--dir=".count))
+                    : String(tok.dropFirst("--cwd=".count))
+                switch sandbox.resolvePath(rawDir, relativeTo: effectiveCwd) {
+                case let .success(safe):
+                    effectiveCwd = safe
+                case let .failure(err):
+                    return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n"))
+                }
+                i += 1
+                continue
+            }
+            if !seenSubcommand && (tok == "-F" || tok == "--filter") && i + 1 < rawArgs.count {
+                filterArg = rawArgs[i + 1]
+                rest.append(tok)
+                rest.append(rawArgs[i + 1])
+                i += 2
+                continue
+            }
+            if !seenSubcommand && tok.hasPrefix("--filter=") {
+                filterArg = String(tok.dropFirst("--filter=".count))
+                rest.append(tok)
+                i += 1
+                continue
+            }
+            if !seenSubcommand && (tok == "-r" || tok == "--recursive") {
+                recursive = true
+                rest.append(tok)
+                i += 1
+                continue
+            }
+            if !tok.hasPrefix("-") {
+                seenSubcommand = true
+            }
+            rest.append(tok)
+            i += 1
+        }
+
+        // Remove leading filter/recursive flags to inspect the subcommand token cleanly, while keeping them for package manager CLI
+        var nonGlobalTokens: [String] = []
+        var j = 0
+        while j < rest.count {
+            let tok = rest[j]
+            if nonGlobalTokens.isEmpty && (tok == "-F" || tok == "--filter") && j + 1 < rest.count {
+                j += 2
+                continue
+            }
+            if nonGlobalTokens.isEmpty && (tok.hasPrefix("--filter=") || tok == "-r" || tok == "--recursive") {
+                j += 1
+                continue
+            }
+            nonGlobalTokens.append(tok)
+            j += 1
+        }
+
+        guard let first = nonGlobalTokens.first else {
+            return .syncResult(JSExecutionResult(
+                exitCode: 0,
+                stdout: "pnpm 12.31.0-vibearbor-jsc\nusage: pnpm <install|add|remove|update|run|test|start|build|exec|dlx|ls|why|outdated|store>\n",
+                stderr: ""
+            ))
+        }
+
+        if first == "-v" || first == "--version" {
+            return .syncResult(JSExecutionResult(exitCode: 0, stdout: "12.31.0-vibearbor-jsc\n", stderr: ""))
+        }
+
+        let sub = first.lowercased()
+        let subArgs = Array(nonGlobalTokens.dropFirst())
+
+        if let dirError = validateMultiPMDirectoryFlags(args: subArgs, cwd: effectiveCwd, sandbox: sandbox) {
+            return .syncResult(dirError)
+        }
+
+        switch sub {
+        case "install", "i", "add", "remove", "rm", "uninstall", "update", "up",
+             "ls", "list", "why", "explain", "outdated", "store":
+            var combinedArgs = subArgs
+            if let filterArg {
+                combinedArgs.append(contentsOf: ["--filter", filterArg])
+            }
+            if recursive {
+                combinedArgs.append("--recursive")
+            }
+            return .multiPMPackageCommand(packageManager: .pnpm, subcommand: sub, args: combinedArgs, cwd: effectiveCwd)
+
+        case "run":
+            if filterArg != nil || recursive {
+                return parsePnpmWorkspaceScriptRun(
+                    args: subArgs,
+                    filter: filterArg,
+                    recursive: recursive,
+                    cwd: effectiveCwd,
+                    env: env,
+                    sandbox: sandbox
+                )
+            }
+            return parsePackageRunSubcommand(
+                toolLabel: "pnpm",
+                args: subArgs,
+                cwd: effectiveCwd,
+                env: env,
+                sandbox: sandbox,
+                cancelCheck: cancelCheck
+            )
+
+        case "test":
+            if case let .success(scripts) = PackageScriptParser.loadPackageScripts(at: effectiveCwd),
+               scripts["test"] != nil
+            {
+                return parsePackageScriptByName("test", extraArgs: subArgs, cwd: effectiveCwd, env: env, sandbox: sandbox)
+            }
+            let opts = TestRunner.parseOptions(from: subArgs, preloads: [])
+            return .syncResult(
+                TestRunner.runTests(
+                    options: opts,
+                    cwd: effectiveCwd,
+                    env: env,
+                    sandbox: sandbox,
+                    urlSession: urlSession,
+                    moduleCompiler: moduleCompiler,
+                    cancelCheck: cancelCheck
+                )
+            )
+
+        case "start":
+            return parsePackageScriptByName("start", extraArgs: subArgs, cwd: effectiveCwd, env: env, sandbox: sandbox)
+
+        case "build":
+            return parsePackageScriptByName("build", extraArgs: subArgs, cwd: effectiveCwd, env: env, sandbox: sandbox)
+
+        case "exec", "dlx":
+            return parseExecCommand(toolLabel: "pnpm \(sub)", args: subArgs, cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
+
+        default:
+            if case let .success(scripts) = PackageScriptParser.loadPackageScripts(at: effectiveCwd),
+               scripts[first] != nil
+            {
+                return parsePackageScriptByName(first, extraArgs: subArgs, cwd: effectiveCwd, env: env, sandbox: sandbox)
+            }
+            return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "pnpm: unsupported subcommand '\(first)'\n"))
+        }
+    }
+
+    private func parsePnpxCommand(
+        args rawArgs: [String],
+        cwd: String,
+        env: [String: String],
+        sandbox: SandboxPolicy,
+        cancelCheck: (@Sendable () -> Bool)?
+    ) -> ParsedExecution {
+        guard let first = rawArgs.first else {
+            return .syncResult(JSExecutionResult(exitCode: 0, stdout: "12.31.0-vibearbor-jsc\n", stderr: ""))
+        }
+        if first == "-v" || first == "--version" {
+            return .syncResult(JSExecutionResult(exitCode: 0, stdout: "12.31.0-vibearbor-jsc\n", stderr: ""))
+        }
+        return parseExecCommand(toolLabel: "pnpx", args: rawArgs, cwd: cwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
+    }
+
+    private func validateMultiPMDirectoryFlags(
+        args: [String],
+        cwd: String,
+        sandbox: SandboxPolicy
+    ) -> JSExecutionResult? {
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            if (arg == "-C" || arg == "--cwd" || arg == "--dir" || arg == "--prefix"), i + 1 < args.count {
+                if case let .failure(err) = sandbox.resolvePath(args[i + 1], relativeTo: cwd) {
+                    return JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n")
+                }
+                i += 2
+                continue
+            }
+            for prefix in ["--cwd=", "--dir=", "--prefix="] where arg.hasPrefix(prefix) {
+                let rawDir = String(arg.dropFirst(prefix.count))
+                if case let .failure(err) = sandbox.resolvePath(rawDir, relativeTo: cwd) {
+                    return JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n")
+                }
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    private func parsePackageRunSubcommand(
+        toolLabel: String,
+        args rest: [String],
+        cwd: String,
+        env: [String: String],
+        sandbox: SandboxPolicy,
+        cancelCheck: (@Sendable () -> Bool)?
+    ) -> ParsedExecution {
+        var runCwd = cwd
+        var parseRunFlags = true
+        var target: String?
+        var scriptArgs: [String] = []
+
+        var rIdx = 0
+        while rIdx < rest.count {
+            let tok = rest[rIdx]
+            if parseRunFlags && tok == "--" {
+                parseRunFlags = false
+                rIdx += 1
+                continue
+            }
+            if parseRunFlags && target == nil {
+                if (tok == "--cwd" || tok == "-C" || tok == "--dir" || tok == "--prefix"), rIdx + 1 < rest.count {
+                    switch sandbox.resolvePath(rest[rIdx + 1], relativeTo: runCwd) {
+                    case let .success(safeDir):
+                        runCwd = safeDir
+                    case let .failure(err):
+                        return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n"))
+                    }
+                    rIdx += 2
+                    continue
+                }
+                if tok.hasPrefix("--cwd=") || tok.hasPrefix("--dir=") || tok.hasPrefix("--prefix=") {
+                    let rawDir: String
+                    if tok.hasPrefix("--cwd=") { rawDir = String(tok.dropFirst("--cwd=".count)) }
+                    else if tok.hasPrefix("--dir=") { rawDir = String(tok.dropFirst("--dir=".count)) }
+                    else { rawDir = String(tok.dropFirst("--prefix=".count)) }
+                    switch sandbox.resolvePath(rawDir, relativeTo: runCwd) {
+                    case let .success(safeDir):
+                        runCwd = safeDir
+                    case let .failure(err):
+                        return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n"))
+                    }
+                    rIdx += 1
+                    continue
+                }
+                target = tok
+            } else {
+                if tok == "--" && scriptArgs.isEmpty {
+                    rIdx += 1
+                    continue
+                }
+                scriptArgs.append(tok)
+            }
+            rIdx += 1
+        }
+
+        guard let target else {
+            return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "usage: \(toolLabel) run <script>\n"))
+        }
+
+        if case let .success(scripts) = PackageScriptParser.loadPackageScripts(at: runCwd),
+           scripts[target] != nil
+        {
+            return parsePackageScriptByName(target, extraArgs: scriptArgs, cwd: runCwd, env: env, sandbox: sandbox)
+        }
+
+        return .syncResult(
+            runFile(
+                path: target,
+                scriptArgs: scriptArgs,
+                preloads: [],
+                cwd: runCwd,
+                env: env,
+                sandbox: sandbox,
+                cancelCheck: cancelCheck
+            )
+        )
+    }
+
+    private func parsePackageScriptByName(
+        _ name: String,
+        extraArgs: [String],
+        cwd: String,
+        env: [String: String],
+        sandbox: SandboxPolicy
+    ) -> ParsedExecution {
+        switch PackageScriptParser.parseScript(
+            name: name,
+            extraArgs: extraArgs,
+            cwd: cwd,
+            env: env,
+            sandboxRoot: sandbox.resolvedRoot
+        ) {
+        case let .success(plan):
+            return .scriptPlan(plan, sandboxRoot: sandbox.resolvedRoot)
+        case let .failure(err):
+            return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n"))
+        }
+    }
+
+    private func parsePnpmWorkspaceScriptRun(
+        args: [String],
+        filter: String?,
+        recursive: Bool,
+        cwd: String,
+        env: [String: String],
+        sandbox: SandboxPolicy
+    ) -> ParsedExecution {
+        guard let scriptName = args.first else {
+            return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "usage: pnpm [-r] [-F <filter>] run <script>\n"))
+        }
+        let extraArgs = Array(args.dropFirst())
+        do {
+            let discovered = try PnpmWorkspaceResolver.discoverWorkspaces(at: cwd, sandboxRoot: sandbox.resolvedRoot)
+            var targets = discovered.packages
+            if let filter, !filter.isEmpty {
+                targets = PnpmWorkspaceResolver.filterWorkspaces(targets, filter: filter, rootPath: cwd)
+            } else if recursive {
+                targets = PnpmWorkspaceResolver.topologicalOrder(workspaces: targets)
+            }
+            var combinedSteps: [PackageScriptStep] = []
+            var combinedWarnings: [String] = []
+            for ws in targets {
+                if case let .success(scripts) = PackageScriptParser.loadPackageScripts(at: ws.directoryURL.path),
+                   scripts[scriptName] != nil
+                {
+                    switch PackageScriptParser.parseScript(
+                        name: scriptName,
+                        extraArgs: extraArgs,
+                        cwd: ws.directoryURL.path,
+                        env: env,
+                        sandboxRoot: sandbox.resolvedRoot
+                    ) {
+                    case let .success(plan):
+                        combinedSteps.append(contentsOf: plan.steps)
+                        combinedWarnings.append(contentsOf: plan.warnings)
+                    case let .failure(err):
+                        return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n"))
+                    }
+                }
+            }
+            let dotEnv = PackageScriptParser.loadDotEnv(rootPath: cwd, baseEnv: env)
+            let plan = PackageScriptPlan(
+                steps: combinedSteps,
+                serverEnv: dotEnv.serverEnv,
+                browserDefines: dotEnv.browserDefines,
+                warnings: combinedWarnings
+            )
+            return .scriptPlan(plan, sandboxRoot: sandbox.resolvedRoot)
+        } catch {
+            return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(error.localizedDescription)\n"))
+        }
+    }
+
+    private func parseExecCommand(
+        toolLabel: String,
+        args: [String],
+        cwd: String,
+        env: [String: String],
+        sandbox: SandboxPolicy,
+        cancelCheck: (@Sendable () -> Bool)?
+    ) -> ParsedExecution {
+        var remaining = args
+        if remaining.first == "--" {
+            remaining.removeFirst()
+        }
+        guard let cmd = remaining.first, !cmd.isEmpty else {
+            return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "usage: \(toolLabel) <command> [args...]\n"))
+        }
+        let cmdArgs = Array(remaining.dropFirst())
+        let baseCmd = URL(fileURLWithPath: cmd).lastPathComponent
+
+        // 1. Walk up from cwd to sandbox.resolvedRoot looking for node_modules/.bin/<cmd> or .vibearbor-bins.json
+        if let localBinPath = resolveLocalBinScript(command: baseCmd, cwd: cwd, sandbox: sandbox) {
+            return .syncResult(
+                runFile(
+                    path: localBinPath,
+                    scriptArgs: cmdArgs,
+                    preloads: [],
+                    cwd: cwd,
+                    env: env,
+                    sandbox: sandbox,
+                    invokedTool: "node",
+                    stripTypesEnabled: true,
+                    resolveConditions: nil,
+                    cancelCheck: cancelCheck
+                )
+            )
+        }
+
+        // 2. Built-in VibeArbor tools
+        let lowerCmd = baseCmd.lowercased()
+        switch lowerCmd {
+        case "bun", "node", "npm", "pnpm", "pnpx", "tsc", "vite", "vitest",
+             "jest", "eslint", "biome", "prettier", "rollup", "rolldown":
+            return parseCommand(argv: [lowerCmd] + cmdArgs, cwd: cwd, env: env, cancelCheck: cancelCheck)
+        case "remotion", "ffmpeg", "playwright", "docker":
+            return .syncResult(JSExecutionResult(
+                exitCode: 1,
+                stdout: "",
+                stderr: "'\(baseCmd)' requires desktop native binaries, headless browsers, or containers and is outside the iPadOS sandbox runtime scope.\n"
+            ))
+        default:
+            return .syncResult(JSExecutionResult(
+                exitCode: 1,
+                stdout: "",
+                stderr: "\(toolLabel): command '\(cmd)' not found in node_modules/.bin or built-in VibeArbor tools.\n"
+            ))
+        }
+    }
+
+    private func resolveLocalBinScript(
+        command: String,
+        cwd: String,
+        sandbox: SandboxPolicy
+    ) -> String? {
+        guard !command.isEmpty, !command.contains("/"), !command.contains("\\"), !command.contains("..") else {
+            return nil
+        }
+        let fm = FileManager.default
+        let rootPath = sandbox.resolvedRoot
+        var currentDir: String
+        switch sandbox.resolvePath(cwd, relativeTo: cwd) {
+        case let .success(safe):
+            currentDir = safe
+        case .failure:
+            return nil
+        }
+
+        while true {
+            let nmDir = (currentDir as NSString).appendingPathComponent("node_modules")
+            let binCandidate = ((nmDir as NSString).appendingPathComponent(".bin") as NSString).appendingPathComponent(command)
+            if fm.fileExists(atPath: binCandidate),
+               case let .success(resolvedBin) = sandbox.resolvePath(binCandidate, relativeTo: currentDir)
+            {
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: resolvedBin, isDirectory: &isDir), !isDir.boolValue {
+                    return resolvedBin
+                }
+            }
+
+            let binsJSON = (nmDir as NSString).appendingPathComponent(".vibearbor-bins.json")
+            if case let .success(safeBinsJSON) = sandbox.resolvePath(binsJSON, relativeTo: currentDir),
+               let data = fm.contents(atPath: safeBinsJSON),
+               let map = try? JSONDecoder().decode([String: String].self, from: data),
+               let relTarget = map[command],
+               case let .success(resolvedTarget) = sandbox.resolvePath(relTarget, relativeTo: currentDir)
+            {
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: resolvedTarget, isDirectory: &isDir), !isDir.boolValue {
+                    return resolvedTarget
+                }
+            }
+
+            if currentDir == rootPath || currentDir == "/" {
+                break
+            }
+            let parent = (currentDir as NSString).deletingLastPathComponent
+            if parent == currentDir || (parent != rootPath && !parent.hasPrefix(rootPath + "/")) {
+                break
+            }
+            currentDir = parent
+        }
+        return nil
+    }
+
+    private func runNpmInit(args: [String], cwd: String, sandbox: SandboxPolicy) -> JSExecutionResult {
+        guard case let .success(safeCwd) = sandbox.resolvePath(cwd, relativeTo: cwd) else {
+            return JSExecutionResult(exitCode: 1, stdout: "", stderr: "sandbox error: invalid cwd\n")
+        }
+        let pkgURL = URL(fileURLWithPath: safeCwd, isDirectory: true).appendingPathComponent("package.json")
+        if FileManager.default.fileExists(atPath: pkgURL.path) {
+            return JSExecutionResult(exitCode: 0, stdout: "package.json already exists at \(pkgURL.path)\n", stderr: "")
+        }
+        let name = URL(fileURLWithPath: safeCwd).lastPathComponent.lowercased()
+        let manifest: [String: Any] = [
+            "name": name.isEmpty ? "app" : name,
+            "version": "1.0.0",
+            "description": "",
+            "main": "index.js",
+            "scripts": [
+                "test": "echo \"Error: no test specified\" && exit 1",
+            ],
+            "keywords": [] as [String],
+            "author": "",
+            "license": "ISC",
+        ]
+        do {
+            let data = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
+            try (data + Data("\n".utf8)).write(to: pkgURL, options: .atomic)
+            return JSExecutionResult(exitCode: 0, stdout: "Wrote to \(pkgURL.path)\n", stderr: "")
+        } catch {
+            return JSExecutionResult(exitCode: 1, stdout: "", stderr: "npm init: \(error.localizedDescription)\n")
+        }
+    }
+
+    private func runNpmPkg(args: [String], cwd: String, sandbox: SandboxPolicy) -> JSExecutionResult {
+        guard args.first?.lowercased() == "get" else {
+            return JSExecutionResult(exitCode: 1, stdout: "", stderr: "usage: npm pkg get <key...>\n")
+        }
+        guard case let .success(safeCwd) = sandbox.resolvePath(cwd, relativeTo: cwd) else {
+            return JSExecutionResult(exitCode: 1, stdout: "", stderr: "sandbox error: invalid cwd\n")
+        }
+        let pkgURL = URL(fileURLWithPath: safeCwd, isDirectory: true).appendingPathComponent("package.json")
+        guard let data = FileManager.default.contents(atPath: pkgURL.path),
+              let rootObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return JSExecutionResult(exitCode: 1, stdout: "", stderr: "npm pkg get: failed to read package.json\n")
+        }
+
+        let keys = Array(args.dropFirst())
+        if keys.isEmpty {
+            if let encoded = try? JSONSerialization.data(withJSONObject: rootObj, options: [.prettyPrinted, .sortedKeys]),
+               let text = String(data: encoded, encoding: .utf8)
+            {
+                return JSExecutionResult(exitCode: 0, stdout: text + "\n", stderr: "")
+            }
+            return JSExecutionResult(exitCode: 0, stdout: "{}\n", stderr: "")
+        }
+
+        func lookup(_ path: String) -> Any? {
+            var cursor: Any = rootObj
+            for part in path.split(separator: ".").map(String.init) {
+                guard let dict = cursor as? [String: Any], let next = dict[part] else {
+                    return nil
+                }
+                cursor = next
+            }
+            return cursor
+        }
+
+        if keys.count == 1, let val = lookup(keys[0]) {
+            if let str = val as? String {
+                return JSExecutionResult(exitCode: 0, stdout: "\"\(str)\"\n", stderr: "")
+            }
+            if let encoded = try? JSONSerialization.data(withJSONObject: val, options: [.prettyPrinted, .sortedKeys]),
+               let text = String(data: encoded, encoding: .utf8)
+            {
+                return JSExecutionResult(exitCode: 0, stdout: text + "\n", stderr: "")
+            }
+            return JSExecutionResult(exitCode: 0, stdout: "\(val)\n", stderr: "")
+        }
+
+        var resultDict: [String: Any] = [:]
+        for key in keys {
+            if let val = lookup(key) {
+                resultDict[key] = val
+            }
+        }
+        if let encoded = try? JSONSerialization.data(withJSONObject: resultDict, options: [.prettyPrinted, .sortedKeys]),
+           let text = String(data: encoded, encoding: .utf8)
+        {
+            return JSExecutionResult(exitCode: 0, stdout: text + "\n", stderr: "")
+        }
+        return JSExecutionResult(exitCode: 0, stdout: "{}\n", stderr: "")
     }
 
     // MARK: - Node.js 26 CLI
@@ -993,6 +1774,9 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             if key == "VIBEARBOR_SANDBOX_ROOT"
                 || key == "VIBEARBOR_TOOLING_RUNTIME_DIR"
                 || key == "VIBEARBOR_CHILD_DEPTH"
+                || key == "VIBEARBOR_SHARED_PKG_STORE_DIR"
+                || key == "VIBEARBOR_PNPM_STORE_DIR"
+                || key == "VIBEARBOR_NPM_CACHE_DIR"
             {
                 continue
             }

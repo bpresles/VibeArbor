@@ -17,6 +17,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
     private let onToggleLeftSidebar: (() -> Void)?
     private let packageScripts: [PackageScriptItem]
     private let hasPackageManifest: Bool
+    private let installCommandLabel: String
     private let isRunScriptDisabled: Bool
     private let onRunBunInstall: (() -> Void)?
     private let onRunPackageScript: ((PackageScriptItem) -> Void)?
@@ -36,6 +37,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         onToggleLeftSidebar: (() -> Void)? = nil,
         packageScripts: [PackageScriptItem] = [],
         hasPackageManifest: Bool = false,
+        installCommandLabel: String = "bun install",
         isRunScriptDisabled: Bool = false,
         onRunBunInstall: (() -> Void)? = nil,
         onRunPackageScript: ((PackageScriptItem) -> Void)? = nil,
@@ -54,6 +56,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         self.onToggleLeftSidebar = onToggleLeftSidebar
         self.packageScripts = packageScripts
         self.hasPackageManifest = hasPackageManifest
+        self.installCommandLabel = installCommandLabel
         self.isRunScriptDisabled = isRunScriptDisabled
         self.onRunBunInstall = onRunBunInstall
         self.onRunPackageScript = onRunPackageScript
@@ -474,7 +477,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                 onRunBunInstall()
             } label: {
                 Text("Install Dependencies")
-                Text("bun install")
+                Text(installCommandLabel)
             }
             if !packageScripts.isEmpty {
                 Divider()
