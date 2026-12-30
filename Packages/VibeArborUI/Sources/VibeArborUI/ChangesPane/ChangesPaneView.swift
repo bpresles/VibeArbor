@@ -264,6 +264,8 @@ public struct ChangesPaneView: View {
         .onChange(of: isFocused) { _, newValue in
             if !newValue {
                 isCommitFieldFocused = false
+            } else if !isBusy {
+                Task { await performRefresh() }
             }
         }
         .onChange(of: workspacePath) { oldPath, newPath in

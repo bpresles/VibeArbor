@@ -15,6 +15,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
     private let sidebarAllowedPaneKinds: [PaneKind]
     private let isLeftSidebarOpen: Bool
     private let onToggleLeftSidebar: (() -> Void)?
+    private let onToggleMaximizeMainView: (() -> Void)?
     private let packageScripts: [PackageScriptItem]
     private let hasPackageManifest: Bool
     private let installCommandLabel: String
@@ -35,6 +36,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         sidebarAllowedPaneKinds: [PaneKind] = SplitPaneTreeEngine.rightSidebarPaneKinds,
         isLeftSidebarOpen: Bool = true,
         onToggleLeftSidebar: (() -> Void)? = nil,
+        onToggleMaximizeMainView: (() -> Void)? = nil,
         packageScripts: [PackageScriptItem] = [],
         hasPackageManifest: Bool = false,
         installCommandLabel: String = "bun install",
@@ -54,6 +56,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         self.sidebarAllowedPaneKinds = sidebarAllowedPaneKinds
         self.isLeftSidebarOpen = isLeftSidebarOpen
         self.onToggleLeftSidebar = onToggleLeftSidebar
+        self.onToggleMaximizeMainView = onToggleMaximizeMainView
         self.packageScripts = packageScripts
         self.hasPackageManifest = hasPackageManifest
         self.installCommandLabel = installCommandLabel
@@ -286,11 +289,11 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                         }
 
                         Button {
-                            toggleFullscreenSidebar()
+                            toggleMaximizeMainView()
                         } label: {
                             Label(
-                                layout.sidebar.fullScreen ? "Exit Fullscreen Sidebar" : "Fullscreen Sidebar",
-                                systemImage: layout.sidebar.fullScreen
+                                isMainViewMaximized ? "Restore Workspace Sidebars" : "Maximize Central View",
+                                systemImage: isMainViewMaximized
                                     ? "arrow.down.right.and.arrow.up.left"
                                     : "arrow.up.left.and.arrow.down.right"
                             )
@@ -379,15 +382,18 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                         }
                     }
 
+                    let maximizeLabel = isMainViewMaximized
+                        ? "Restore Workspace Sidebars"
+                        : "Maximize Central View"
                     PaneIconButton(
-                        systemImage: layout.sidebar.fullScreen
+                        systemImage: isMainViewMaximized
                             ? "arrow.down.right.and.arrow.up.left"
                             : "arrow.up.left.and.arrow.down.right",
-                        variant: layout.sidebar.fullScreen ? .active : .standard,
-                        accessibilityLabel: "Toggle Fullscreen Sidebar",
-                        help: "Toggle Fullscreen Sidebar"
+                        variant: isMainViewMaximized ? .active : .standard,
+                        accessibilityLabel: maximizeLabel,
+                        help: maximizeLabel
                     ) {
-                        toggleFullscreenSidebar()
+                        toggleMaximizeMainView()
                     }
                 }
             }
@@ -814,6 +820,31 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
             return
         }
         focusedPaneID = activeMainTab?.panes.first?.id ?? activeSidebarTab?.panes.first?.id
+    }
+
+    private var isMainViewMaximized: Bool {
+        !isLeftSidebarOpen && !layout.sidebar.open
+    }
+
+    private func toggleMaximizeMainView() {
+        if let onToggleMaximizeMainView {
+            onToggleMaximizeMainView()
+            return
+        }
+        if isMainViewMaximized {
+            layout = SplitPaneTreeEngine.setSidebar(in: layout, open: true, fullScreen: false)
+            if !isLeftSidebarOpen {
+                onToggleLeftSidebar?()
+            }
+        } else {
+            if layout.sidebar.open || layout.sidebar.fullScreen {
+                layout = SplitPaneTreeEngine.setSidebar(in: layout, open: false, fullScreen: false)
+                shiftFocusToMainIfNeeded()
+            }
+            if isLeftSidebarOpen {
+                onToggleLeftSidebar?()
+            }
+        }
     }
 
     private func toggleFullscreenSidebar() {

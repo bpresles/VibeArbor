@@ -112,6 +112,9 @@ struct RootIDEView: View {
     @State private var latestTelemetryReport: TelemetryMemoryReport?
 
     @State private var isLeftSidebarOpen: Bool = true
+    @State private var hasMainMaximizeSnapshot: Bool = false
+    @State private var savedLeftSidebarBeforeMaximize: Bool = true
+    @State private var savedRightSidebarBeforeMaximize: Bool = false
     @State private var leftSidebarWidth: CGFloat
     @State private var selectedSection: SectionDestination = .agent
     @State private var selectedWorkspacePath: String
@@ -168,6 +171,7 @@ struct RootIDEView: View {
     @State private var alertMessage: String?
     @State private var pendingTerminalLinkURL: URL?
     @State private var changesRefreshToken: Int = 0
+    @State private var editorExternalRefreshToken: Int = 0
     @State private var workspaceDiffSummary: GitDiffSummary = .zero
     @State private var diffSummaryRefreshTask: Task<Void, Never>?
     @State private var diffSummaryGeneration: UInt64 = 0
@@ -1249,6 +1253,9 @@ struct RootIDEView: View {
                                 isLeftSidebarOpen.toggle()
                             }
                         },
+                        onToggleMaximizeMainView: {
+                            toggleMaximizeMainView()
+                        },
                         packageScripts: workspacePackageScripts,
                         hasPackageManifest: hasWorkspacePackageJSON,
                         installCommandLabel: workspacePackageManager.installCommand,
@@ -1325,6 +1332,37 @@ struct RootIDEView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func toggleMaximizeMainView() {
+        let isCurrentlyMaximized = !isLeftSidebarOpen && !workspaceLayout.sidebar.open
+        withAnimation(.easeInOut(duration: 0.18)) {
+            if !isCurrentlyMaximized {
+                savedLeftSidebarBeforeMaximize = isLeftSidebarOpen
+                savedRightSidebarBeforeMaximize = workspaceLayout.sidebar.open
+                hasMainMaximizeSnapshot = true
+                isLeftSidebarOpen = false
+                if workspaceLayout.sidebar.open || workspaceLayout.sidebar.fullScreen {
+                    workspaceLayout = SplitPaneTreeEngine.setSidebar(
+                        in: workspaceLayout,
+                        open: false,
+                        fullScreen: false
+                    )
+                }
+            } else {
+                if hasMainMaximizeSnapshot && (savedLeftSidebarBeforeMaximize || savedRightSidebarBeforeMaximize) {
+                    isLeftSidebarOpen = savedLeftSidebarBeforeMaximize
+                    workspaceLayout = SplitPaneTreeEngine.setSidebar(
+                        in: workspaceLayout,
+                        open: savedRightSidebarBeforeMaximize,
+                        fullScreen: false
+                    )
+                } else {
+                    isLeftSidebarOpen = true
+                }
+                hasMainMaximizeSnapshot = false
+            }
         }
     }
 
@@ -1732,6 +1770,7 @@ struct RootIDEView: View {
             isReadOnly: entitlementGate.isReadOnly,
             fontSize: CGFloat(preferencesStore.editorFontSize),
             isFocused: isFocused,
+            externalRefreshToken: editorExternalRefreshToken,
             diagnosticsService: diagnosticsService,
             biomeEngine: biomeEngine,
             moduleCompiler: moduleCompiler,
@@ -1884,6 +1923,9 @@ struct RootIDEView: View {
                 let output = await nativeGit.runCLIAsync(argv: ["add", "-A"], cwd: repoPath)
                 if output.exitCode == 0 {
                     await fileProviderSyncNotifier.scheduleWorkingSetSignal()
+                    await MainActor.run {
+                        self.editorExternalRefreshToken &+= 1
+                    }
                     return nil
                 }
                 return output.stderr.isEmpty ? output.stdout : output.stderr
@@ -1914,6 +1956,9 @@ struct RootIDEView: View {
                 )
                 if output.exitCode == 0 {
                     await fileProviderSyncNotifier.scheduleWorkingSetSignal()
+                    await MainActor.run {
+                        self.editorExternalRefreshToken &+= 1
+                    }
                     return nil
                 }
                 return output.stderr.isEmpty ? output.stdout : output.stderr
@@ -2151,6 +2196,7 @@ struct RootIDEView: View {
                 await fileProviderSyncNotifier.scheduleWorkingSetSignal()
                 await MainActor.run {
                     self.reloadWorkspacePackageScripts(for: repoPath)
+                    self.editorExternalRefreshToken &+= 1
                 }
                 return nil
             }

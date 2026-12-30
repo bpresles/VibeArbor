@@ -145,6 +145,7 @@ public struct CodeEditorPaneView: View {
     private let isReadOnly: Bool
     private let fontSize: CGFloat
     private let isFocused: Bool
+    private let externalRefreshToken: Int
     private let diagnosticsService: TypeScriptDiagnosticsService
     private let unifiedDiagnosticsService: UnifiedDiagnosticsService
     private let formattingService: EditorFormattingService
@@ -209,6 +210,7 @@ public struct CodeEditorPaneView: View {
         isReadOnly: Bool = false,
         fontSize: CGFloat = 13.5,
         isFocused: Bool = true,
+        externalRefreshToken: Int = 0,
         diagnosticsService: TypeScriptDiagnosticsService = TypeScriptDiagnosticsService(),
         biomeEngine: any BiomeEngineProviding = NoOpBiomeEngine(),
         moduleCompiler: (any JSModuleCompiling)? = nil,
@@ -226,6 +228,7 @@ public struct CodeEditorPaneView: View {
         self.isReadOnly = isReadOnly
         self.fontSize = fontSize
         self.isFocused = isFocused
+        self.externalRefreshToken = externalRefreshToken
         self.diagnosticsService = diagnosticsService
         self.unifiedDiagnosticsService = UnifiedDiagnosticsService(
             typeScriptService: diagnosticsService,
@@ -313,7 +316,7 @@ public struct CodeEditorPaneView: View {
                         expandedPaths: $expandedDirectoryPaths,
                         selectedDirectoryPath: $selectedDirectoryPath,
                         onRefresh: {
-                            refreshWorkspaceFiles()
+                            syncWithDiskAndWorkspace()
                         },
                         onSelectFile: { path in
                             openFile(atPath: path)
@@ -367,13 +370,15 @@ public struct CodeEditorPaneView: View {
             if let paneID {
                 stateStore?.register(paneID)
             }
-            refreshWorkspaceFiles()
+            let didSyncActiveTab = syncWithDiskAndWorkspace()
             if tabs.isEmpty, let initialFilePath {
                 openFile(atPath: initialFilePath)
             } else if let active = activeTab {
-                runDiagnosticsNow(filePath: active.filePath, content: buffers[active.id] ?? "")
-                if showFindBar && !findQuery.isEmpty {
-                    recomputeFindMatches(selectNearest: false)
+                if !didSyncActiveTab {
+                    runDiagnosticsNow(filePath: active.filePath, content: buffers[active.id] ?? "")
+                    if showFindBar && !findQuery.isEmpty {
+                        recomputeFindMatches(selectNearest: false)
+                    }
                 }
                 if active.cursorLine > 1 && jumpRequest == nil && currentCursorUTF16Offset == 0 {
                     jumpRequest = EditorJumpRequest(line: active.cursorLine, column: 1)
@@ -399,10 +404,15 @@ public struct CodeEditorPaneView: View {
                 showReplaceRow = false
             }
         }
+        .onChange(of: externalRefreshToken) { _, _ in
+            syncWithDiskAndWorkspace()
+        }
         .onChange(of: isFocused) { _, newValue in
             if !newValue {
                 focusedFindField = nil
                 dismissCompletions()
+            } else {
+                syncWithDiskAndWorkspace()
             }
         }
         .onChange(of: showGlobalSearchSheet) { _, isPresented in
@@ -1453,6 +1463,82 @@ public struct CodeEditorPaneView: View {
     }
 
     // MARK: - File Operations & Diagnostics
+
+    @discardableResult
+    private func syncWithDiskAndWorkspace() -> Bool {
+        refreshWorkspaceFiles()
+        return syncOpenTabsWithDisk()
+    }
+
+    @discardableResult
+    private func syncOpenTabsWithDisk() -> Bool {
+        guard !isSaving else { return false }
+
+        let previousActiveTabID = activeTab?.id
+        var deletedTabIDs: [UUID] = []
+        var didReloadActiveTabBuffer = false
+        var didMutateTabsOrBuffers = false
+
+        for tab in tabs {
+            if tab.isDirty {
+                continue
+            }
+            if let safePath = WorktreeFileTreeEngine.resolveSafePath(tab.filePath, insideRoot: worktreePath),
+               FileManager.default.fileExists(atPath: safePath)
+            {
+                if let diskContent = try? String(contentsOfFile: safePath, encoding: .utf8),
+                   diskContent != (buffers[tab.id] ?? "")
+                {
+                    buffers[tab.id] = diskContent
+                    bufferVersions[tab.id] = (bufferVersions[tab.id] ?? 0) + 1
+                    didMutateTabsOrBuffers = true
+                    if tab.id == previousActiveTabID {
+                        didReloadActiveTabBuffer = true
+                    }
+                }
+            } else {
+                deletedTabIDs.append(tab.id)
+            }
+        }
+
+        var didDeleteActiveTab = false
+        if !deletedTabIDs.isEmpty {
+            let deletedSet = Set(deletedTabIDs)
+            tabs.removeAll { deletedSet.contains($0.id) }
+            for id in deletedSet {
+                buffers.removeValue(forKey: id)
+                bufferVersions.removeValue(forKey: id)
+            }
+            if let previousActiveTabID, deletedSet.contains(previousActiveTabID) {
+                activeTabID = tabs.first?.id
+                didDeleteActiveTab = true
+            }
+            didMutateTabsOrBuffers = true
+        }
+
+        guard didMutateTabsOrBuffers else { return false }
+
+        let didMutateActiveTab: Bool
+        if let active = activeTab {
+            didMutateActiveTab = didReloadActiveTabBuffer || didDeleteActiveTab
+            if didMutateActiveTab {
+                dismissCompletions()
+                runDiagnosticsNow(filePath: active.filePath, content: buffers[active.id] ?? "")
+                if showFindBar && !findQuery.isEmpty {
+                    recomputeFindMatches(selectNearest: false)
+                }
+            }
+        } else {
+            didMutateActiveTab = false
+            diagnosticsTask?.cancel()
+            tier2DiagnosticsTask?.cancel()
+            diagnostics = []
+            closeFindBar()
+            dismissCompletions()
+        }
+        persistStateIfNotPruned()
+        return didMutateActiveTab
+    }
 
     private func refreshWorkspaceFiles() {
         let badges = gitStatusProvider?() ?? [:]
