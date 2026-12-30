@@ -19,6 +19,8 @@ public final class AppPreferencesBacking: @unchecked Sendable {
         public static let ompSessionMaxCostUSD = "\(keyPrefix)ompSessionMaxCostUSD"
         public static let gitUserName = "\(keyPrefix)gitUserName"
         public static let gitUserEmail = "\(keyPrefix)gitUserEmail"
+        public static let editorFormatter = "\(keyPrefix)editorFormatter"
+        public static let editorFormatOnSave = "\(keyPrefix)editorFormatOnSave"
         public static let lastSelectedProviderID = "\(keyPrefix)lastSelectedProviderID"
         public static let lastSelectedModelID = "\(keyPrefix)lastSelectedModelID"
         public static let rightSidebarWidthFraction = "\(keyPrefix)rightSidebarWidthFraction"
@@ -37,6 +39,8 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             ompSessionMaxCostUSD,
             gitUserName,
             gitUserEmail,
+            editorFormatter,
+            editorFormatOnSave,
             lastSelectedProviderID,
             lastSelectedModelID,
             rightSidebarWidthFraction,
@@ -70,7 +74,9 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             ompSessionWarnCostUSD: snapshot.ompSessionWarnCostUSD,
             ompSessionMaxCostUSD: snapshot.ompSessionMaxCostUSD,
             gitUserName: snapshot.gitUserName,
-            gitUserEmail: snapshot.gitUserEmail
+            gitUserEmail: snapshot.gitUserEmail,
+            editorFormatter: snapshot.editorFormatter,
+            editorFormatOnSave: snapshot.editorFormatOnSave
         )
 
         lock.withLock {
@@ -86,6 +92,8 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             defaults.set(clamped.ompSessionMaxCostUSD, forKey: Keys.ompSessionMaxCostUSD)
             defaults.set(clamped.gitUserName, forKey: Keys.gitUserName)
             defaults.set(clamped.gitUserEmail, forKey: Keys.gitUserEmail)
+            defaults.set(clamped.editorFormatter.rawValue, forKey: Keys.editorFormatter)
+            defaults.set(clamped.editorFormatOnSave, forKey: Keys.editorFormatOnSave)
         }
     }
 
@@ -205,6 +213,18 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             defaults.set(sanitized, forKey: Keys.gitUserEmail)
         }
         return sanitized
+    }
+
+    public func setEditorFormatter(_ formatter: EditorFormatterPreference) {
+        lock.withLock {
+            defaults.set(formatter.rawValue, forKey: Keys.editorFormatter)
+        }
+    }
+
+    public func setEditorFormatOnSave(_ enabled: Bool) {
+        lock.withLock {
+            defaults.set(enabled, forKey: Keys.editorFormatOnSave)
+        }
     }
 
     public func lastSelectedProviderID() -> String? {
@@ -334,6 +354,15 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             return parsed
         }()
 
+        let editorFormatter: EditorFormatterPreference = {
+            guard let raw = defaults.string(forKey: Keys.editorFormatter),
+                  let parsed = EditorFormatterPreference(rawValue: raw)
+            else {
+                return defaultsSnap.editorFormatter
+            }
+            return parsed
+        }()
+
         return AppSettingsSnapshot(
             appearanceMode: appearanceMode,
             keepAwakeDuringAgentRuns: readBool(forKey: Keys.keepAwakeDuringAgentRuns, default: defaultsSnap.keepAwakeDuringAgentRuns),
@@ -346,7 +375,9 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             ompSessionWarnCostUSD: readDouble(forKey: Keys.ompSessionWarnCostUSD, default: defaultsSnap.ompSessionWarnCostUSD),
             ompSessionMaxCostUSD: readDouble(forKey: Keys.ompSessionMaxCostUSD, default: defaultsSnap.ompSessionMaxCostUSD),
             gitUserName: defaults.string(forKey: Keys.gitUserName) ?? defaultsSnap.gitUserName,
-            gitUserEmail: defaults.string(forKey: Keys.gitUserEmail) ?? defaultsSnap.gitUserEmail
+            gitUserEmail: defaults.string(forKey: Keys.gitUserEmail) ?? defaultsSnap.gitUserEmail,
+            editorFormatter: editorFormatter,
+            editorFormatOnSave: readBool(forKey: Keys.editorFormatOnSave, default: defaultsSnap.editorFormatOnSave)
         )
     }
 
@@ -474,6 +505,20 @@ public final class AppPreferencesStore {
         }
     }
 
+    public var editorFormatter: EditorFormatterPreference {
+        didSet {
+            guard !isSynchronizing else { return }
+            backing.setEditorFormatter(editorFormatter)
+        }
+    }
+
+    public var editorFormatOnSave: Bool {
+        didSet {
+            guard !isSynchronizing else { return }
+            backing.setEditorFormatOnSave(editorFormatOnSave)
+        }
+    }
+
     public var lastSelectedProviderID: String? {
         didSet {
             guard !isSynchronizing else { return }
@@ -535,6 +580,8 @@ public final class AppPreferencesStore {
         self.ompSessionMaxCostUSD = initial.ompSessionMaxCostUSD
         self.gitUserName = initial.gitUserName
         self.gitUserEmail = initial.gitUserEmail
+        self.editorFormatter = initial.editorFormatter
+        self.editorFormatOnSave = initial.editorFormatOnSave
         self.lastSelectedProviderID = backing.lastSelectedProviderID()
         self.lastSelectedModelID = backing.lastSelectedModelID()
         self.rightSidebarWidthFraction = backing.rightSidebarWidthFraction()
@@ -558,7 +605,9 @@ public final class AppPreferencesStore {
             ompSessionWarnCostUSD: ompSessionWarnCostUSD,
             ompSessionMaxCostUSD: ompSessionMaxCostUSD,
             gitUserName: gitUserName,
-            gitUserEmail: gitUserEmail
+            gitUserEmail: gitUserEmail,
+            editorFormatter: editorFormatter,
+            editorFormatOnSave: editorFormatOnSave
         )
     }
 
@@ -577,6 +626,8 @@ public final class AppPreferencesStore {
             ompSessionMaxCostUSD = defaults.ompSessionMaxCostUSD
             gitUserName = defaults.gitUserName
             gitUserEmail = defaults.gitUserEmail
+            editorFormatter = defaults.editorFormatter
+            editorFormatOnSave = defaults.editorFormatOnSave
             lastSelectedProviderID = nil
             lastSelectedModelID = nil
             rightSidebarWidthFraction = SplitPaneTreeEngine.defaultSidebarWidthFraction

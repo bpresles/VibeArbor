@@ -51,6 +51,29 @@ public enum TerminalFontChoice: String, Codable, Sendable, CaseIterable, Identif
     }
 }
 
+/// Preferred formatter engine for the code editor.
+public enum EditorFormatterPreference: String, Codable, Sendable, CaseIterable, Identifiable {
+    case auto
+    case biome
+    case prettier
+    case eslint
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto:
+            return "Auto"
+        case .biome:
+            return "Biome"
+        case .prettier:
+            return "Prettier"
+        case .eslint:
+            return "ESLint"
+        }
+    }
+}
+
 /// Immutable snapshot of user-configurable VibeArbor preferences with clamped safe defaults.
 public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
     public static let fontSizeRange: ClosedRange<Double> = 10.0...24.0
@@ -68,6 +91,8 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
     public var ompSessionMaxCostUSD: Double
     public var gitUserName: String
     public var gitUserEmail: String
+    public var editorFormatter: EditorFormatterPreference
+    public var editorFormatOnSave: Bool
 
     public init(
         appearanceMode: AppAppearanceMode = .system,
@@ -81,7 +106,9 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
         ompSessionWarnCostUSD: Double = 5.0,
         ompSessionMaxCostUSD: Double = 25.0,
         gitUserName: String = "",
-        gitUserEmail: String = ""
+        gitUserEmail: String = "",
+        editorFormatter: EditorFormatterPreference = .auto,
+        editorFormatOnSave: Bool = false
     ) {
         self.appearanceMode = appearanceMode
         self.keepAwakeDuringAgentRuns = keepAwakeDuringAgentRuns
@@ -98,6 +125,8 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
         self.ompSessionMaxCostUSD = clampedMaxCost
         self.gitUserName = Self.sanitizeGitIdentityValue(gitUserName)
         self.gitUserEmail = Self.sanitizeGitIdentityValue(gitUserEmail)
+        self.editorFormatter = editorFormatter
+        self.editorFormatOnSave = editorFormatOnSave
     }
 
     public init(from decoder: Decoder) throws {
@@ -114,6 +143,8 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
         let maxCost = try container.decodeIfPresent(Double.self, forKey: .ompSessionMaxCostUSD) ?? 25.0
         let gitUserName = try container.decodeIfPresent(String.self, forKey: .gitUserName) ?? ""
         let gitUserEmail = try container.decodeIfPresent(String.self, forKey: .gitUserEmail) ?? ""
+        let editorFormatter = try container.decodeIfPresent(EditorFormatterPreference.self, forKey: .editorFormatter) ?? .auto
+        let editorFormatOnSave = try container.decodeIfPresent(Bool.self, forKey: .editorFormatOnSave) ?? false
 
         self.init(
             appearanceMode: appearanceMode,
@@ -127,7 +158,9 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
             ompSessionWarnCostUSD: warnCost,
             ompSessionMaxCostUSD: maxCost,
             gitUserName: gitUserName,
-            gitUserEmail: gitUserEmail
+            gitUserEmail: gitUserEmail,
+            editorFormatter: editorFormatter,
+            editorFormatOnSave: editorFormatOnSave
         )
     }
 

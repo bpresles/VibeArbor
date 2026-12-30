@@ -29,6 +29,7 @@ public struct GeneralSettingsSectionView: View {
 
             appearanceSection
             typographySection
+            editorFormattingSection
             livePreviewSection
             resetSection
         }
@@ -93,6 +94,22 @@ public struct GeneralSettingsSectionView: View {
             Text("Typography")
         } footer: {
             Text("Font sizes apply live across terminal panes and code editors (10.0–24.0 pt).")
+        }
+    }
+
+    private var editorFormattingSection: some View {
+        Section {
+            Picker("Formatter", selection: $preferencesStore.editorFormatter) {
+                ForEach(EditorFormatterPreference.allCases) { choice in
+                    Text(choice.displayName).tag(choice)
+                }
+            }
+
+            Toggle("Format on Save", isOn: $preferencesStore.editorFormatOnSave)
+        } header: {
+            Text("Code Formatting")
+        } footer: {
+            Text("Auto chooses Biome when biome.json exists, Prettier when .prettierrc exists, or Biome native as fallback. Format on Save is off by default.")
         }
     }
 

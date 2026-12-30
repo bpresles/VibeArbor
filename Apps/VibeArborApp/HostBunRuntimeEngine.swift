@@ -46,6 +46,7 @@ final class HostBunRuntimeEngine {
 
     init() {
         let adapter = RustRuntimeFFIAdapter()
+        let biomeAdapter = RustBiomeFFIAdapter()
         let devCoordinator = DevServerCoordinator(
             ffiAdapter: adapter,
             assetsDirectoryURL: Bundle.main.url(forResource: "BunRuntime", withExtension: nil)
@@ -58,6 +59,7 @@ final class HostBunRuntimeEngine {
             archiveExtractor: adapter,
             productionBundler: adapter,
             candidateScanner: adapter,
+            biomeEngine: biomeAdapter,
             tailwindAssetsURL: Bundle.main.url(forResource: "BunRuntime", withExtension: nil),
             onServeRequest: { registration in
                 devCoordinator.startBunServe(registration: registration)
@@ -95,6 +97,8 @@ final class HostBunRuntimeEngine {
         }
         memoryPressureSource.setEventHandler {
             devCoordinator.evictCaches()
+            ESLintRunner.shared.evictCaches()
+            PrettierRunner.shared.evictCaches()
         }
         memoryPressureSource.resume()
     }

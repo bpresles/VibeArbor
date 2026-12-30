@@ -8,6 +8,8 @@ OUT_DIR="$REPO_ROOT/Native/build/ToolingRuntime"
 ASSETS=(
   "node26-polyfills.js"
   "test-runtime.js"
+  "prettier-standalone.js"
+  "eslint-standalone.js"
 )
 
 if ! command -v bun >/dev/null 2>&1; then
@@ -20,7 +22,7 @@ if [[ ! -d "$ASSETS_DIR/node_modules" ]]; then
   (cd "$ASSETS_DIR" && bun install --frozen-lockfile 2>/dev/null || bun install)
 fi
 
-echo "Building ToolingRuntime JS assets (node26-polyfills.js, test-runtime.js)..."
+echo "Building ToolingRuntime JS assets (node26-polyfills.js, test-runtime.js, prettier-standalone.js, eslint-standalone.js)..."
 (cd "$ASSETS_DIR" && bun run build)
 
 echo "Verified ToolingRuntime assets in $OUT_DIR:"

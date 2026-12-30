@@ -26,6 +26,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
     public let archiveExtractor: any PackageArchiveExtracting
     public let productionBundler: (any ProductionBundling)?
     public let candidateScanner: (any TailwindCandidateScanning)?
+    public let biomeEngine: any BiomeEngineProviding
     public let tailwindAssetsURL: URL?
     public let urlSession: URLSession
     public let onServeRequest: (@Sendable (BunServeRegistration) -> String?)?
@@ -39,6 +40,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         archiveExtractor: any PackageArchiveExtracting = NoOpPackageArchiveExtractor(),
         productionBundler: (any ProductionBundling)? = nil,
         candidateScanner: (any TailwindCandidateScanning)? = nil,
+        biomeEngine: any BiomeEngineProviding = NoOpBiomeEngine(),
         tailwindAssetsURL: URL? = nil,
         urlSession: URLSession = NpmInstaller.makeDefaultURLSession(),
         onServeRequest: (@Sendable (BunServeRegistration) -> String?)? = nil,
@@ -51,6 +53,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         self.archiveExtractor = archiveExtractor
         self.productionBundler = productionBundler
         self.candidateScanner = candidateScanner
+        self.biomeEngine = biomeEngine
         self.tailwindAssetsURL = tailwindAssetsURL
         self.urlSession = urlSession
         self.onServeRequest = onServeRequest
@@ -141,46 +144,74 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         }
     }
 
-    private struct M15ToolStub {
-        let versionBanner: String
-        let milestone: String
-        let fallbackHint: String
-    }
-
-    private static let m15ToolStubs: [String: M15ToolStub] = [
-        "biome": M15ToolStub(
-            versionBanner: "biome 2.6.12-vibearbor-m15-stub (engine in M20)\n",
-            milestone: "M20",
-            fallbackHint: "Use 'bun check' meanwhile."
-        ),
-        "eslint": M15ToolStub(
-            versionBanner: "eslint 10.17.0-vibearbor-m15-stub (engine in M20)\n",
-            milestone: "M20",
-            fallbackHint: "Use 'bun check' meanwhile."
-        ),
-        "prettier": M15ToolStub(
-            versionBanner: "prettier 3.10.3-vibearbor-m15-stub (engine in M20)\n",
-            milestone: "M20",
-            fallbackHint: ""
-        ),
+    private static let lintAndFormatTools: Set<String> = [
+        "biome", "eslint", "prettier",
     ]
 
-    private static func executeM15ToolStub(tool: String, args: [String]) -> JSExecutionResult {
-        guard let stub = m15ToolStubs[tool] else {
+    private func executeLintOrFormatTool(
+        tool: String,
+        args: [String],
+        cwd: String,
+        env: [String: String],
+        sandbox: SandboxPolicy
+    ) -> JSExecutionResult {
+        switch tool {
+        case "biome":
+            let extCmd = onExternalCommand
+            let gitChangedFiles: (@Sendable (Bool, String) -> [String])?
+            if let extCmd {
+                gitChangedFiles = { (stagedOnly: Bool, targetCwd: String) -> [String] in
+                    final class PathsBox: @unchecked Sendable {
+                        var paths: [String] = []
+                    }
+                    let box = PathsBox()
+                    let sem = DispatchSemaphore(value: 0)
+                    let capturedEnv = env
+                    Task.detached {
+                        let gitArgv = stagedOnly
+                            ? ["git", "diff", "--cached", "--name-only", "--relative"]
+                            : ["git", "diff", "--name-only", "--relative", "HEAD"]
+                        let res = await extCmd(gitArgv, targetCwd, capturedEnv, nil)
+                        if res.exitCode == 0 {
+                            box.paths = res.stdout
+                                .components(separatedBy: .newlines)
+                                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                .filter { !$0.isEmpty }
+                        }
+                        sem.signal()
+                    }
+                    sem.wait()
+                    return box.paths
+                }
+            } else {
+                gitChangedFiles = nil
+            }
+            return BiomeRunner.run(
+                args: args,
+                cwd: cwd,
+                sandbox: sandbox,
+                engine: biomeEngine,
+                gitChangedFiles: gitChangedFiles
+            )
+        case "eslint":
+            return ESLintRunner.run(
+                args: args,
+                cwd: cwd,
+                env: env,
+                sandbox: sandbox,
+                moduleCompiler: moduleCompiler
+            )
+        case "prettier":
+            return PrettierRunner.run(
+                args: args,
+                cwd: cwd,
+                stdin: env["__VIBEARBOR_STDIN"],
+                sandbox: sandbox,
+                moduleCompiler: moduleCompiler
+            )
+        default:
             return JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(tool): unsupported tool\n")
         }
-        guard let firstArg = args.first else {
-            return JSExecutionResult(exitCode: 0, stdout: stub.versionBanner, stderr: "")
-        }
-        if firstArg == "--version" || firstArg == "-v" {
-            return JSExecutionResult(exitCode: 0, stdout: stub.versionBanner, stderr: "")
-        }
-        let hintSuffix = stub.fallbackHint.isEmpty ? "" : " \(stub.fallbackHint)"
-        return JSExecutionResult(
-            exitCode: 1,
-            stdout: "",
-            stderr: "\(tool): '\(firstArg)' is not yet implemented in M15 (scheduled for \(stub.milestone)).\(hintSuffix)\n"
-        )
     }
 
     private enum ParsedExecution {
@@ -209,7 +240,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                 || cmdName == "npm" || cmdName == "pnpm" || cmdName == "pnpx"
                 || cmdName == "rolldown" || cmdName == "rollup"
                 || cmdName == "jest" || cmdName == "vitest"
-                || Self.m15ToolStubs[cmdName] != nil
+                || Self.lintAndFormatTools.contains(cmdName)
             {
                 invokedTool = cmdName
                 invokedAsNode = (cmdName == "node" || cmdName == "npx")
@@ -217,8 +248,16 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             }
         }
 
-        if Self.m15ToolStubs[invokedTool] != nil {
-            return .syncResult(Self.executeM15ToolStub(tool: invokedTool, args: args))
+        if Self.lintAndFormatTools.contains(invokedTool) {
+            return .syncResult(
+                executeLintOrFormatTool(
+                    tool: invokedTool,
+                    args: args,
+                    cwd: effectiveCwd,
+                    env: env,
+                    sandbox: sandbox
+                )
+            )
         }
 
         if invokedTool == "jest" || invokedTool == "vitest" {
@@ -481,7 +520,15 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         case "pnpx":
             return parsePnpxCommand(args: Array(args.dropFirst()), cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
         case "eslint", "biome", "prettier":
-            return .syncResult(Self.executeM15ToolStub(tool: sub, args: Array(args.dropFirst())))
+            return .syncResult(
+                executeLintOrFormatTool(
+                    tool: sub,
+                    args: Array(args.dropFirst()),
+                    cwd: effectiveCwd,
+                    env: env,
+                    sandbox: sandbox
+                )
+            )
         case "rollup", "rolldown":
             return .syncResult(
                 ViteBuildOrchestrator.runDirectBundler(
@@ -1384,6 +1431,12 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         }
         let cmdArgs = Array(remaining.dropFirst())
         let baseCmd = URL(fileURLWithPath: cmd).lastPathComponent
+        let lowerCmd = baseCmd.lowercased()
+
+        // 0. Route built-in native/JSC linters & formatters directly so native wrappers (e.g. @biomejs/biome) don't fail
+        if Self.lintAndFormatTools.contains(lowerCmd) {
+            return parseCommand(argv: [lowerCmd] + cmdArgs, cwd: cwd, env: env, cancelCheck: cancelCheck)
+        }
 
         // 1. Walk up from cwd to sandbox.resolvedRoot looking for node_modules/.bin/<cmd> or .vibearbor-bins.json
         if let localBinPath = resolveLocalBinScript(command: baseCmd, cwd: cwd, sandbox: sandbox) {
@@ -1404,7 +1457,6 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         }
 
         // 2. Built-in VibeArbor tools
-        let lowerCmd = baseCmd.lowercased()
         switch lowerCmd {
         case "bun", "node", "npm", "pnpm", "pnpx", "tsc", "vite", "vitest",
              "jest", "eslint", "biome", "prettier", "rollup", "rolldown":

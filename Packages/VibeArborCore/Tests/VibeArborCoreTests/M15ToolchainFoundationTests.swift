@@ -18,7 +18,7 @@ private final class M15RecordedInvocations: @unchecked Sendable {
     }
 }
 
-@Suite("M15 Toolchain Foundation, Shell Routing & Stubs")
+@Suite("M15 Toolchain Foundation & Shell Routing (All 12 Delegated Tools Graduated)")
 struct M15ToolchainFoundationTests {
     private static let twelveNewCommands: [String] = [
         "npm", "pnpm", "pnpx",
@@ -97,19 +97,13 @@ struct M15ToolchainFoundationTests {
         #expect(unknown.stderr.contains("rolldown"))
     }
 
-    // MARK: - 3. VibeArborJSRuntime M15 Stubs & `bun build`
+    // MARK: - 3. VibeArborJSRuntime Graduated CLIs (Zero Remaining Stubs)
 
-    @Test("VibeArborJSRuntime returns exact M15 stub banners on empty/--version/-v and actionable errors otherwise")
-    func jsRuntimeM15StubBannersAndErrors() async {
+    @Test("VibeArborJSRuntime returns live version banners for all graduated tools including biome, eslint, prettier")
+    func jsRuntimeAllTwelveToolsGraduated() async {
         let runtime = VibeArborJSRuntime()
 
-        let expectedStubs: [(tool: String, banner: String, milestone: String, subcmd: String)] = [
-            ("biome", "biome 2.6.12-vibearbor-m15-stub (engine in M20)\n", "M20", "check"),
-            ("eslint", "eslint 10.17.0-vibearbor-m15-stub (engine in M20)\n", "M20", "src/"),
-            ("prettier", "prettier 3.10.3-vibearbor-m15-stub (engine in M20)\n", "M20", "--check"),
-        ]
-
-        // M17, M18 & M19 graduated CLIs (`npm`, `pnpm`, `pnpx`, `rollup`, `rolldown`, `jest`) return real version banners
+        // All M17, M18, M19 & M20 graduated CLIs return real version banners (zero remaining M15 stubs!)
         for (tool, expectedVersion) in [
             ("npm", "12.2.3-vibearbor-jsc\n"),
             ("pnpm", "12.31.0-vibearbor-jsc\n"),
@@ -117,6 +111,9 @@ struct M15ToolchainFoundationTests {
             ("rollup", "rollup 4.x-vibearbor (rolldown 1.6.0)\n"),
             ("rolldown", "rolldown 1.6.0-vibearbor\n"),
             ("jest", "30.5.2-vibearbor-jsc\n"),
+            ("biome", "2.6.12-vibearbor-native\n"),
+            ("eslint", "10.17.0-vibearbor-jsc\n"),
+            ("prettier", "3.10.3-vibearbor-jsc\n"),
         ] {
             if tool != "jest" {
                 let emptyRes = await runtime.executeAsync(argv: [tool], cwd: "/tmp", env: [:])
@@ -140,31 +137,18 @@ struct M15ToolchainFoundationTests {
             #expect(shortVerRes.stdout == expectedVersion)
         }
 
-        for entry in expectedStubs {
-            // Empty args
-            let emptyRes = await runtime.executeAsync(argv: [entry.tool], cwd: "/tmp", env: [:])
-            #expect(emptyRes.exitCode == 0, "\(entry.tool) empty args should exit 0")
-            #expect(emptyRes.stdout == entry.banner)
-            #expect(emptyRes.stderr.isEmpty)
+        // Graduated M20 tools no longer emit M15 stub messages on subcommands
+        let biomeSub = await runtime.executeAsync(argv: ["biome", "check", "."], cwd: "/tmp", env: [:])
+        #expect(!biomeSub.stderr.contains("not yet implemented in M15"))
+        #expect(!biomeSub.stderr.contains("unsupported subcommand"))
 
-            // --version
-            let longVerRes = await runtime.executeAsync(argv: [entry.tool, "--version"], cwd: "/tmp", env: [:])
-            #expect(longVerRes.exitCode == 0, "\(entry.tool) --version should exit 0")
-            #expect(longVerRes.stdout == entry.banner)
+        let eslintSub = await runtime.executeAsync(argv: ["eslint", "missing.js"], cwd: "/tmp", env: [:])
+        #expect(!eslintSub.stderr.contains("not yet implemented in M15"))
+        #expect(!eslintSub.stderr.contains("unsupported subcommand"))
 
-            // -v
-            let shortVerRes = await runtime.executeAsync(argv: [entry.tool, "-v"], cwd: "/tmp", env: [:])
-            #expect(shortVerRes.exitCode == 0, "\(entry.tool) -v should exit 0")
-            #expect(shortVerRes.stdout == entry.banner)
-
-            // Non-version subcommand
-            let subRes = await runtime.executeAsync(argv: [entry.tool, entry.subcmd], cwd: "/tmp", env: [:])
-            #expect(subRes.exitCode == 1, "\(entry.tool) \(entry.subcmd) should exit 1")
-            #expect(subRes.stderr.contains(entry.tool))
-            #expect(subRes.stderr.contains(entry.milestone))
-            #expect(!subRes.stderr.contains("unsupported subcommand"))
-            #expect(!subRes.stderr.contains("command not found"))
-        }
+        let prettierSub = await runtime.executeAsync(argv: ["prettier", "--check", "missing.js"], cwd: "/tmp", env: [:])
+        #expect(!prettierSub.stderr.contains("not yet implemented in M15"))
+        #expect(!prettierSub.stderr.contains("unsupported subcommand"))
 
         // `bun build`, `rolldown`, and `rollup` graduated in M18 (require ProductionBundling when invoked without full FFI)
         let bunBuildRes = await runtime.executeAsync(argv: ["bun", "build", "src/index.ts"], cwd: "/tmp", env: [:])
@@ -379,7 +363,7 @@ struct M15ToolchainFoundationTests {
 
         let bunUpperEslint = await runtime.executeAsync(argv: ["bun", "ESLINT", "--version"], cwd: root.path, env: env)
         #expect(bunUpperEslint.exitCode == 0)
-        #expect(bunUpperEslint.stdout == "eslint 10.17.0-vibearbor-m15-stub (engine in M20)\n")
+        #expect(bunUpperEslint.stdout == "10.17.0-vibearbor-jsc\n")
 
         // 4. Uppercase and path-prefixed invocations in CompositeExternalCommandRouter
         let recorded = M15RecordedInvocations()

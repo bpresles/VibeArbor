@@ -1346,7 +1346,7 @@ private enum DelimiterAndLiteralScanner {
 
 // MARK: - Line-Preserving TypeScript Stripper
 
-private enum LinePreservingTypeScriptStripper {
+enum LinePreservingTypeScriptStripper {
     static func strip(_ source: String) -> String {
         var result = stripModuleAndDeclarationBlocks(source)
         result = stripInlineAnnotations(result)

@@ -18,6 +18,7 @@ final class ModuleLoader {
     private let compiler: any JSModuleCompiling
     private var moduleCache: [String: JSValue] = [:]
     private var moduleMocks: [String: JSValue] = [:]
+    private var fallbackModules: [String: JSValue] = [:]
     private var resolutionCache: [String: String] = [:]
     private var loadStack: [LoadFrame] = []
     private var entrypointPath: String?
@@ -36,8 +37,13 @@ final class ModuleLoader {
     func clearCache() {
         moduleCache.removeAll()
         moduleMocks.removeAll()
+        fallbackModules.removeAll()
         resolutionCache.removeAll()
         loadStack.removeAll()
+    }
+
+    func registerFallbackModule(specifier: String, exports: JSValue) {
+        fallbackModules[specifier] = exports
     }
 
     func registerModuleMock(specifier: String, fromFile: String, factory: JSValue?) {
@@ -266,6 +272,9 @@ final class ModuleLoader {
         do {
             canonicalPath = try resolveSpecifier(specifier, fromFile: fromFile, isRequireContext: isRequireContext)
         } catch {
+            if let fallback = fallbackModules[specifier] {
+                return fallback
+            }
             if let scopeMessage = Self.unsupportedDesktopPackageMessage(for: specifier) {
                 session.throwJS(scopeMessage)
             } else {

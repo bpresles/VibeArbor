@@ -274,29 +274,18 @@ fi
 pass "BunRuntimeWorker.appex/ToolingRuntime cleanly absent (extension isolation verified)"
 
 TOOLING_RUNTIME_DIR="${APP_PATH}/ToolingRuntime"
-if [[ -e "${TOOLING_RUNTIME_DIR}" || -L "${TOOLING_RUNTIME_DIR}" ]]; then
-    [[ -d "${TOOLING_RUNTIME_DIR}" && ! -L "${TOOLING_RUNTIME_DIR}" ]] || fail "VibeArborApp.app/ToolingRuntime must be a real directory, not a file or symlink"
-    non_regular="$(find "${TOOLING_RUNTIME_DIR}" -mindepth 1 ! -type d ! -type f -print -quit)"
-    [[ -z "${non_regular}" ]] || fail "VibeArborApp.app/ToolingRuntime contains non-regular entry (symlink/FIFO/etc.): ${non_regular}"
-    tooling_file_count=0
-    tooling_total_bytes=0
-    while IFS= read -r -d '' fpath; do
-        tooling_file_count=$((tooling_file_count + 1))
-        if [[ -x "${fpath}" ]]; then
-            fail "VibeArborApp.app/ToolingRuntime contains unexpected executable file: ${fpath}"
-        fi
-        case "${fpath}" in
-            *.js|*.mjs|*.cjs|*.json) ;;
-            *) fail "VibeArborApp.app/ToolingRuntime contains non-JS/JSON file: ${fpath}" ;;
-        esac
-        fsize="$(stat -f%z "${fpath}")"
-        tooling_total_bytes=$((tooling_total_bytes + fsize))
-    done < <(find "${TOOLING_RUNTIME_DIR}" -type f -print0)
-    [[ "${tooling_file_count}" -gt 0 ]] || fail "VibeArborApp.app/ToolingRuntime exists but is empty"
-    pass "VibeArborApp.app/ToolingRuntime: ${tooling_file_count} JS/JSON files verified (${tooling_total_bytes} bytes total)"
-else
-    echo "  [info] VibeArborApp.app/ToolingRuntime absent (expected in M15)"
-fi
+check_strict_dir_files "VibeArborApp.app/ToolingRuntime" "${TOOLING_RUNTIME_DIR}" \
+    "eslint-standalone.js" "node26-polyfills.js" "prettier-standalone.js" "test-runtime.js"
+[[ ! -L "${TOOLING_RUNTIME_DIR}" ]] || fail "VibeArborApp.app/ToolingRuntime must be a real directory, not a symlink"
+while IFS= read -r -d '' fpath; do
+    if [[ -L "${fpath}" ]]; then
+        fail "VibeArborApp.app/ToolingRuntime contains unexpected symlink: ${fpath}"
+    fi
+    if [[ -x "${fpath}" ]]; then
+        fail "VibeArborApp.app/ToolingRuntime contains unexpected executable file: ${fpath}"
+    fi
+done < <(find "${TOOLING_RUNTIME_DIR}" -mindepth 1 -print0)
+pass "VibeArborApp.app/ToolingRuntime: 4/4 non-executable JS assets verified"
 
 CORE_BUNDLE="${APP_PATH}/VibeArborCore_VibeArborCore.bundle"
 if [[ -e "${CORE_BUNDLE}/Resources" ]]; then
@@ -396,13 +385,13 @@ if [[ "${bun_worker_macho_bytes}" -gt $((25 * 1024 * 1024)) ]]; then
     fail "BunRuntimeWorker Mach-O size (${bun_worker_macho_mib} MiB) exceeds 25 MiB isolation budget"
 fi
 
-if [[ "${app_total_kb}" -gt $((210 * 1024)) ]]; then
-    fail "VibeArborApp.app total size (${app_total_mib} MiB) exceeds 210 MiB hard budget"
-elif [[ "${app_total_kb}" -gt $((170 * 1024)) ]]; then
-    echo "⚠️  WARNING: VibeArborApp.app total size (${app_total_mib} MiB) exceeds 170 MiB soft budget (hard limit 210 MiB)"
+if [[ "${app_total_kb}" -gt $((260 * 1024)) ]]; then
+    fail "VibeArborApp.app total size (${app_total_mib} MiB) exceeds 260 MiB hard budget"
+elif [[ "${app_total_kb}" -gt $((220 * 1024)) ]]; then
+    echo "⚠️  WARNING: VibeArborApp.app total size (${app_total_mib} MiB) exceeds 220 MiB soft budget (hard limit 260 MiB)"
 fi
 
-pass "Bundle size budgets OK (VibeArborApp.app=${app_total_mib} MiB <= 210 MiB, BunRuntimeWorker=${bun_worker_macho_mib} MiB <= 25 MiB)"
+pass "Bundle size budgets OK (VibeArborApp.app=${app_total_mib} MiB <= 260 MiB, BunRuntimeWorker=${bun_worker_macho_mib} MiB <= 25 MiB)"
 
 echo ""
 echo "[7/7] Auditing 6/6 Mach-O strings for DEBUG/smoke leaks..."

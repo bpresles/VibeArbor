@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+
+[package]
+name = "vibearbor-biome"
+version = "0.1.0"
+edition = "2024"
+description = "VibeArbor iOS native Biome v2.6.12 linter, formatter, and import organizer FFI"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+biome_service = { git = "https://github.com/biomejs/biome", tag = "@biomejs/biome@2.6.12", default-features = false, features = ["lang_js", "lang_json", "lang_css", "lang_html"] }
+biome_fs = { git = "https://github.com/biomejs/biome", tag = "@biomejs/biome@2.6.12" }
+biome_diagnostics = { git = "https://github.com/biomejs/biome", tag = "@biomejs/biome@2.6.12" }
+biome_analyze = { git = "https://github.com/biomejs/biome", tag = "@biomejs/biome@2.6.12" }
+biome_configuration = { git = "https://github.com/biomejs/biome", tag = "@biomejs/biome@2.6.12", features = ["lang_json"] }
+biome_deserialize = { git = "https://github.com/biomejs/biome", tag = "@biomejs/biome@2.6.12" }
+biome_json_parser = { git = "https://github.com/biomejs/biome", tag = "@biomejs/biome@2.6.12" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "debuginfo"

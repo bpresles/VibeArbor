@@ -5,9 +5,15 @@ import UIKit
 import VibeArborContracts
 import VibeArborCore
 
+/// Notifications posted by the Command Palette to invoke actions on the currently focused `CodeEditorPaneView`.
+public enum VibeArborEditorNotifications {
+    public static let formatDocument = Notification.Name("VibeArborEditorFormatDocument")
+    public static let organizeImports = Notification.Name("VibeArborEditorOrganizeImports")
+}
+
 /// Lightweight native `UITextView`-backed code editor pane with line-number gutter,
 /// live syntax highlighting, worktree file browser, multi-tab management, completions,
-/// global workspace search, and TypeScript/JS/JSON diagnostics.
+/// global workspace search, and TypeScript/JS/JSON/Biome/ESLint diagnostics.
 public struct CodeEditorPaneView: View {
     private static let statusBannerAutoDismissDelay: Duration = .seconds(10)
 
@@ -29,6 +35,10 @@ public struct CodeEditorPaneView: View {
     private let fontSize: CGFloat
     private let isFocused: Bool
     private let diagnosticsService: TypeScriptDiagnosticsService
+    private let unifiedDiagnosticsService: UnifiedDiagnosticsService
+    private let formattingService: EditorFormattingService
+    private let formatterPreference: EditorFormatterPreference
+    private let formatOnSave: Bool
     private let gitStatusProvider: (@Sendable () -> [String: WorktreeGitBadge])?
     private let onWorkspaceFilesMutated: (@MainActor (_ paths: [String]) async -> Void)?
     private let onSaveFile: (@MainActor (_ filePath: String, _ content: String) async throws -> Void)?
@@ -74,6 +84,7 @@ public struct CodeEditorPaneView: View {
     @State private var findSelectionRequest: EditorRangeSelectionRequest?
     @State private var findReplaceRequest: EditorRangeReplaceRequest?
     @State private var diagnosticsTask: Task<Void, Never>?
+    @State private var tier2DiagnosticsTask: Task<Void, Never>?
     @State private var completionTask: Task<Void, Never>?
     @State private var statusDismissTask: Task<Void, Never>?
     @State private var statusBannerVersion: Int = 0
@@ -86,6 +97,10 @@ public struct CodeEditorPaneView: View {
         fontSize: CGFloat = 13.5,
         isFocused: Bool = true,
         diagnosticsService: TypeScriptDiagnosticsService = TypeScriptDiagnosticsService(),
+        biomeEngine: any BiomeEngineProviding = NoOpBiomeEngine(),
+        moduleCompiler: (any JSModuleCompiling)? = nil,
+        formatterPreference: EditorFormatterPreference = .auto,
+        formatOnSave: Bool = false,
         gitStatusProvider: (@Sendable () -> [String: WorktreeGitBadge])? = nil,
         onWorkspaceFilesMutated: (@MainActor (_ paths: [String]) async -> Void)? = nil,
         onSaveFile: (@MainActor (_ filePath: String, _ content: String) async throws -> Void)? = nil,
@@ -97,6 +112,17 @@ public struct CodeEditorPaneView: View {
         self.fontSize = fontSize
         self.isFocused = isFocused
         self.diagnosticsService = diagnosticsService
+        self.unifiedDiagnosticsService = UnifiedDiagnosticsService(
+            typeScriptService: diagnosticsService,
+            biomeEngine: biomeEngine,
+            moduleCompiler: moduleCompiler
+        )
+        self.formattingService = EditorFormattingService(
+            biomeEngine: biomeEngine,
+            moduleCompiler: moduleCompiler
+        )
+        self.formatterPreference = formatterPreference
+        self.formatOnSave = formatOnSave
         self.gitStatusProvider = gitStatusProvider
         self.onWorkspaceFilesMutated = onWorkspaceFilesMutated
         self.onSaveFile = onSaveFile
@@ -228,8 +254,17 @@ public struct CodeEditorPaneView: View {
         }
         .onDisappear {
             diagnosticsTask?.cancel()
+            tier2DiagnosticsTask?.cancel()
             completionTask?.cancel()
             statusDismissTask?.cancel()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: VibeArborEditorNotifications.formatDocument)) { _ in
+            guard isFocused && !isReadOnly && activeTab != nil else { return }
+            formatActiveDocument()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: VibeArborEditorNotifications.organizeImports)) { _ in
+            guard isFocused && !isReadOnly && activeTab != nil else { return }
+            organizeActiveDocumentImports()
         }
         .sheet(isPresented: $showGlobalSearchSheet) {
             globalSearchSheet
@@ -368,6 +403,26 @@ public struct CodeEditorPaneView: View {
                 help: "Find & Replace in File (⌘F)"
             ) {
                 toggleFindBar(showReplace: false)
+            }
+
+            PaneIconButton(
+                systemImage: "wand.and.stars",
+                variant: .standard,
+                isDisabled: isReadOnly || activeTab == nil,
+                accessibilityLabel: "Format Document",
+                help: "Format Document (⇧⌥F)"
+            ) {
+                formatActiveDocument()
+            }
+
+            PaneIconButton(
+                systemImage: "arrow.up.arrow.down",
+                variant: .standard,
+                isDisabled: isReadOnly || activeTab == nil,
+                accessibilityLabel: "Organize Imports",
+                help: "Organize Imports (Biome)"
+            ) {
+                organizeActiveDocumentImports()
             }
 
             PaneIconBadgeButton(
@@ -756,6 +811,12 @@ public struct CodeEditorPaneView: View {
             .keyboardShortcut("f", modifiers: [.command, .option])
             .disabled(!isFocused || isReadOnly || activeTab == nil || showGlobalSearchSheet)
 
+            Button("Format Document") {
+                formatActiveDocument()
+            }
+            .keyboardShortcut("f", modifiers: [.shift, .option])
+            .disabled(!isFocused || isReadOnly || activeTab == nil || showGlobalSearchSheet)
+
             Button("Search Across Workspace") {
                 showGlobalSearchSheet = true
             }
@@ -840,6 +901,10 @@ public struct CodeEditorPaneView: View {
             onFindStepRequested: { direction in
                 guard isFocused && !showGlobalSearchSheet else { return }
                 stepFindMatch(direction: direction)
+            },
+            onFormatRequested: {
+                guard isFocused && !isReadOnly && !showGlobalSearchSheet else { return }
+                formatActiveDocument()
             },
             onEditorFocus: {
                 onRequestFocus?()
@@ -1460,6 +1525,7 @@ public struct CodeEditorPaneView: View {
                 runDiagnosticsNow(filePath: next.filePath, content: buffers[next.id] ?? "")
             } else {
                 diagnosticsTask?.cancel()
+                tier2DiagnosticsTask?.cancel()
                 diagnostics = []
             }
         }
@@ -1534,6 +1600,11 @@ public struct CodeEditorPaneView: View {
             showErrorMessage("Blocked saving outside worktree sandbox.")
             return
         }
+
+        if formatOnSave {
+            await applyFormatBeforeSave(for: tab, safePath: safePath)
+        }
+
         let savedVersion = bufferVersions[tab.id] ?? 0
         let content = buffers[tab.id] ?? ""
         do {
@@ -1553,6 +1624,154 @@ public struct CodeEditorPaneView: View {
             }
         } catch {
             showErrorMessage("Save failed: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Formatting & Import Organization
+
+    private func formatActiveDocument() {
+        guard !isReadOnly, let tab = activeTab else { return }
+        let content = buffers[tab.id] ?? ""
+        let startVersion = bufferVersions[tab.id] ?? 0
+        let service = formattingService
+        let root = worktreePath
+        let pref = formatterPreference
+        let filePath = tab.filePath
+
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                service.formatDocument(
+                    content: content,
+                    filePath: filePath,
+                    workspaceRoot: root,
+                    preference: pref
+                )
+            }.value
+
+            guard activeTab?.id == tab.id,
+                  (bufferVersions[tab.id] ?? 0) == startVersion
+            else {
+                return
+            }
+
+            if let error = result.error, !error.isEmpty {
+                showErrorMessage("\(result.formatterUsed) format failed: \(error)")
+                return
+            }
+
+            applyFormattedBuffer(
+                result.formattedCode,
+                to: tab,
+                previousContent: content,
+                statusText: result.changed
+                    ? "Formatted with \(result.formatterUsed)"
+                    : "Already formatted (\(result.formatterUsed))"
+            )
+        }
+    }
+
+    private func organizeActiveDocumentImports() {
+        guard !isReadOnly, let tab = activeTab else { return }
+        let content = buffers[tab.id] ?? ""
+        let startVersion = bufferVersions[tab.id] ?? 0
+        let service = formattingService
+        let root = worktreePath
+        let filePath = tab.filePath
+
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                service.organizeImports(
+                    content: content,
+                    filePath: filePath,
+                    workspaceRoot: root
+                )
+            }.value
+
+            guard activeTab?.id == tab.id,
+                  (bufferVersions[tab.id] ?? 0) == startVersion
+            else {
+                return
+            }
+
+            if let error = result.error, !error.isEmpty {
+                showErrorMessage("Organize imports failed: \(error)")
+                return
+            }
+
+            applyFormattedBuffer(
+                result.formattedCode,
+                to: tab,
+                previousContent: content,
+                statusText: result.changed ? "Organized imports (Biome)" : "Imports already organized"
+            )
+        }
+    }
+
+    private func applyFormatBeforeSave(for tab: EditorTabModel, safePath: String) async {
+        let content = buffers[tab.id] ?? ""
+        let startVersion = bufferVersions[tab.id] ?? 0
+        let service = formattingService
+        let root = worktreePath
+        let pref = formatterPreference
+
+        let result = await Task.detached(priority: .userInitiated) {
+            service.formatDocument(
+                content: content,
+                filePath: safePath,
+                workspaceRoot: root,
+                preference: pref
+            )
+        }.value
+
+        guard result.error == nil,
+              result.changed,
+              activeTab?.id == tab.id,
+              (bufferVersions[tab.id] ?? 0) == startVersion
+        else {
+            return
+        }
+
+        applyFormattedBuffer(
+            result.formattedCode,
+            to: tab,
+            previousContent: content,
+            statusText: nil
+        )
+    }
+
+    private func applyFormattedBuffer(
+        _ formatted: String,
+        to tab: EditorTabModel,
+        previousContent: String,
+        statusText: String?
+    ) {
+        errorMessage = nil
+        guard formatted != previousContent else {
+            if let statusText {
+                showStatusMessage(statusText)
+            }
+            return
+        }
+
+        buffers[tab.id] = formatted
+        let nextVersion = (bufferVersions[tab.id] ?? 0) + 1
+        bufferVersions[tab.id] = nextVersion
+        markTabDirty(tab.id, isDirty: true)
+        findReplaceRequest = EditorRangeReplaceRequest(
+            rangeToReplace: EditorTextRange(location: 0, length: (previousContent as NSString).length),
+            replacementText: formatted,
+            expectedResultText: formatted,
+            nextSelectionRange: nil,
+            preserveScrollOffset: true
+        )
+        scheduleDiagnostics(
+            for: tab.id,
+            filePath: tab.filePath,
+            content: formatted,
+            version: nextVersion
+        )
+        if let statusText {
+            showStatusMessage(statusText)
         }
     }
 
@@ -1723,18 +1942,23 @@ public struct CodeEditorPaneView: View {
         for tabID: UUID,
         filePath: String,
         content: String,
-        version: Int
+        version: Int,
+        debounceMilliseconds: Int = 150
     ) {
         diagnosticsTask?.cancel()
-        let service = diagnosticsService
+        tier2DiagnosticsTask?.cancel()
+        let service = unifiedDiagnosticsService
+        let root = worktreePath
         diagnosticsTask = Task {
-            try? await Task.sleep(for: .milliseconds(220))
-            guard !Task.isCancelled else { return }
+            if debounceMilliseconds > 0 {
+                try? await Task.sleep(for: .milliseconds(debounceMilliseconds))
+                guard !Task.isCancelled else { return }
+            }
 
             let analysisTask = Task.detached(priority: .utility) {
-                service.analyze(filePath: filePath, content: content)
+                service.analyzeTier1(filePath: filePath, content: content, workspaceRoot: root)
             }
-            let results = await withTaskCancellationHandler {
+            let tier1Results = await withTaskCancellationHandler {
                 await analysisTask.value
             } onCancel: {
                 analysisTask.cancel()
@@ -1746,13 +1970,69 @@ public struct CodeEditorPaneView: View {
             else {
                 return
             }
-            diagnostics = results
+            diagnostics = tier1Results
+
+            if service.hasESLintConfig(in: root) {
+                scheduleTier2ESLint(
+                    for: tabID,
+                    filePath: filePath,
+                    content: content,
+                    version: version,
+                    tier1Baseline: tier1Results
+                )
+            }
+        }
+    }
+
+    private func scheduleTier2ESLint(
+        for tabID: UUID,
+        filePath: String,
+        content: String,
+        version: Int,
+        tier1Baseline: [EditorDiagnostic]
+    ) {
+        tier2DiagnosticsTask?.cancel()
+        let service = unifiedDiagnosticsService
+        let root = worktreePath
+        tier2DiagnosticsTask = Task {
+            try? await Task.sleep(for: .milliseconds(700))
+            guard !Task.isCancelled else { return }
+
+            let eslintTask = Task.detached(priority: .utility) {
+                service.analyzeTier2ESLint(filePath: filePath, content: content, workspaceRoot: root)
+            }
+            let eslintResults = await withTaskCancellationHandler {
+                await eslintTask.value
+            } onCancel: {
+                eslintTask.cancel()
+            }
+
+            guard !Task.isCancelled,
+                  !eslintResults.isEmpty,
+                  activeTab?.id == tabID,
+                  (bufferVersions[tabID] ?? 0) == version
+            else {
+                return
+            }
+            diagnostics = UnifiedDiagnosticsService.deduplicate(tier1Baseline + eslintResults)
         }
     }
 
     private func runDiagnosticsNow(filePath: String, content: String) {
-        diagnosticsTask?.cancel()
-        diagnostics = diagnosticsService.analyze(filePath: filePath, content: content)
+        guard let tab = activeTab else {
+            diagnosticsTask?.cancel()
+            tier2DiagnosticsTask?.cancel()
+            diagnostics = []
+            return
+        }
+        let version = bufferVersions[tab.id] ?? 0
+        scheduleDiagnostics(
+            for: tab.id,
+            filePath: filePath,
+            content: content,
+            version: version,
+            debounceMilliseconds: 0
+        )
     }
 
     private func runGlobalSearch() {
@@ -1811,6 +2091,7 @@ private struct EditorRangeReplaceRequest: Equatable {
     let replacementText: String
     let expectedResultText: String
     let nextSelectionRange: EditorTextRange?
+    var preserveScrollOffset: Bool = false
 }
 
 private struct FindHighlightSignature: Equatable {
@@ -1862,6 +2143,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
     let onFindRequested: @MainActor (Bool, String?) -> Void
     let onWorkspaceSearchRequested: @MainActor () -> Void
     let onFindStepRequested: @MainActor (EditorFindDirection) -> Void
+    let onFormatRequested: @MainActor () -> Void
     let onEditorFocus: @MainActor () -> Void
     let onEditorBlur: @MainActor () -> Void
 
@@ -1887,6 +2169,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         onFindRequested: @escaping @MainActor (Bool, String?) -> Void,
         onWorkspaceSearchRequested: @escaping @MainActor () -> Void,
         onFindStepRequested: @escaping @MainActor (EditorFindDirection) -> Void,
+        onFormatRequested: @escaping @MainActor () -> Void,
         onEditorFocus: @escaping @MainActor () -> Void,
         onEditorBlur: @escaping @MainActor () -> Void
     ) {
@@ -1911,6 +2194,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         self.onFindRequested = onFindRequested
         self.onWorkspaceSearchRequested = onWorkspaceSearchRequested
         self.onFindStepRequested = onFindStepRequested
+        self.onFormatRequested = onFormatRequested
         self.onEditorFocus = onEditorFocus
         self.onEditorBlur = onEditorBlur
     }
@@ -1950,6 +2234,9 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         }
         textView.onFindStepRequested = { [weak coordinator = context.coordinator] direction in
             coordinator?.parent.onFindStepRequested(direction)
+        }
+        textView.onFormatRequested = { [weak coordinator = context.coordinator] in
+            coordinator?.parent.onFormatRequested()
         }
         container.updateEditorFont(size: fontSize)
         container.applyTheme(colorScheme: colorScheme)
@@ -2003,6 +2290,9 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         }
         textView.onFindStepRequested = { [weak coordinator = context.coordinator] direction in
             coordinator?.parent.onFindStepRequested(direction)
+        }
+        textView.onFormatRequested = { [weak coordinator = context.coordinator] in
+            coordinator?.parent.onFormatRequested()
         }
 
         let fontChanged = abs(context.coordinator.lastFontSize - fontSize) > 0.01
@@ -2264,6 +2554,8 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
             let textView = container.textView
             let currentNSString = (textView.text ?? "") as NSString
             let currentLength = currentNSString.length
+            let previousSelection = textView.selectedRange
+            let previousOffset = textView.contentOffset
 
             isApplyingInternalEdit = true
             let range = request.rangeToReplace
@@ -2309,6 +2601,14 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
 
             if let nextSelectionRange = request.nextSelectionRange {
                 selectRange(nextSelectionRange, in: container)
+            } else if request.preserveScrollOffset {
+                let maxLoc = (updatedText as NSString).length
+                let safeLoc = min(max(0, previousSelection.location), maxLoc)
+                textView.selectedRange = NSRange(location: safeLoc, length: 0)
+                let maxOffsetY = max(0, textView.contentSize.height - textView.bounds.height)
+                let clampedY = min(max(0, previousOffset.y), maxOffsetY)
+                textView.setContentOffset(CGPoint(x: previousOffset.x, y: clampedY), animated: false)
+                container.gutterView.setNeedsDisplay()
             }
             return true
         }
@@ -2490,6 +2790,7 @@ private final class CodeEditorTextView: UITextView {
     var onFindRequested: ((Bool, String?) -> Void)?
     var onWorkspaceSearchRequested: (() -> Void)?
     var onFindStepRequested: ((EditorFindDirection) -> Void)?
+    var onFormatRequested: (() -> Void)?
 
     override var keyCommands: [UIKeyCommand]? {
         var commands: [UIKeyCommand] = super.keyCommands ?? []
@@ -2533,6 +2834,15 @@ private final class CodeEditorTextView: UITextView {
             )
             findReplaceCommand.wantsPriorityOverSystemBehavior = true
             commands.append(findReplaceCommand)
+
+            let formatCommand = UIKeyCommand(
+                title: "Format Document",
+                action: #selector(handleFormatCommand),
+                input: "f",
+                modifierFlags: [.shift, .alternate]
+            )
+            formatCommand.wantsPriorityOverSystemBehavior = true
+            commands.append(formatCommand)
 
             let triggerCommand = UIKeyCommand(
                 input: " ",
@@ -2613,6 +2923,7 @@ private final class CodeEditorTextView: UITextView {
         }
         if action == #selector(handleSaveCommand)
             || action == #selector(handleFindReplaceCommand)
+            || action == #selector(handleFormatCommand)
             || action == #selector(handleCompletionTrigger)
         {
             return isPaneFocused && isEditable && isKeyCommandSender
@@ -2652,6 +2963,10 @@ private final class CodeEditorTextView: UITextView {
 
     @objc private func handleFindReplaceCommand() {
         onFindRequested?(true, selectedSingleLinePrefill())
+    }
+
+    @objc private func handleFormatCommand() {
+        onFormatRequested?()
     }
 
     @objc private func handleWorkspaceSearchCommand() {

@@ -1,0 +1,4 @@
+module VibeArborBiomeFFI {
+    header "vibearbor_biome_ffi.h"
+    export *
+}

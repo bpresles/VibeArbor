@@ -106,6 +106,8 @@ targets:
         embed: false
       - framework: Native/build/VibeArborRuntimeFull.xcframework
         embed: false
+      - framework: Native/build/VibeArborBiome.xcframework
+        embed: false
       - target: BunRuntimeWorker
         embed: true
         codeSign: true

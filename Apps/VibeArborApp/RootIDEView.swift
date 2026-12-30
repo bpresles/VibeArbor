@@ -67,6 +67,8 @@ struct RootIDEView: View {
     private static let sharedRTKFilter: any RTKOutputFiltering = FallbackRTKOutputFilter()
     #endif
     private let diagnosticsService = TypeScriptDiagnosticsService(moduleCompiler: RustRuntimeFFIAdapter())
+    private let biomeEngine = RustBiomeFFIAdapter()
+    private let moduleCompiler = RustRuntimeFFIAdapter()
     private let workspaceExporter = WorkspaceExporter()
     private let fileProviderSyncNotifier = FileProviderSyncNotifier()
     private let telemetryStore: MetricKitTelemetryStore
@@ -1687,6 +1689,10 @@ struct RootIDEView: View {
             fontSize: CGFloat(preferencesStore.editorFontSize),
             isFocused: isFocused,
             diagnosticsService: diagnosticsService,
+            biomeEngine: biomeEngine,
+            moduleCompiler: moduleCompiler,
+            formatterPreference: preferencesStore.editorFormatter,
+            formatOnSave: preferencesStore.editorFormatOnSave,
             gitStatusProvider: {
                 guard !workspacePath.isEmpty else { return [:] }
                 switch gitService.status(repoPath: workspacePath) {
@@ -7485,6 +7491,22 @@ struct RootIDEView: View {
                 shortcutHint: "⌘1"
             ),
             CommandPaletteItem(
+                id: "editor.formatDocument",
+                title: "Format Document",
+                subtitle: "Format the active file using Biome, Prettier, or ESLint (⇧⌥F)",
+                category: "Editor",
+                systemImage: "wand.and.stars",
+                shortcutHint: "⇧⌥F"
+            ),
+            CommandPaletteItem(
+                id: "editor.organizeImports",
+                title: "Organize Imports",
+                subtitle: "Sort and clean imports in the active file via Biome",
+                category: "Editor",
+                systemImage: "arrow.up.arrow.down",
+                shortcutHint: nil
+            ),
+            CommandPaletteItem(
                 id: "section.changes",
                 title: "Open Changes (Right Sidebar)",
                 subtitle: "Open or focus Git Changes in the Right Sidebar (⌘2)",
@@ -7592,6 +7614,10 @@ struct RootIDEView: View {
             openNewWorkspaceMainTab(kind: .terminal)
         case "section.editor":
             openRightSidebarPane(kind: .editor)
+        case "editor.formatDocument":
+            dispatchEditorCommand(VibeArborEditorNotifications.formatDocument)
+        case "editor.organizeImports":
+            dispatchEditorCommand(VibeArborEditorNotifications.organizeImports)
         case "section.changes":
             openRightSidebarPane(kind: .changes)
         case "section.browser":
@@ -7629,6 +7655,27 @@ struct RootIDEView: View {
             isShowingPaywallSheet = true
         default:
             break
+        }
+    }
+
+    private func dispatchEditorCommand(_ notificationName: Notification.Name) {
+        let focusedIsEditor: Bool = {
+            guard let focusedPaneID,
+                  let pane = SplitPaneTreeEngine.findPane(in: workspaceLayout, paneID: focusedPaneID)
+            else {
+                return false
+            }
+            return pane.kind == .editor
+        }()
+
+        if focusedIsEditor {
+            NotificationCenter.default.post(name: notificationName, object: nil)
+        } else {
+            openRightSidebarPane(kind: .editor)
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(50))
+                NotificationCenter.default.post(name: notificationName, object: nil)
+            }
         }
     }
 }
