@@ -148,11 +148,6 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
     }
 
     private static let m15ToolStubs: [String: M15ToolStub] = [
-        "jest": M15ToolStub(
-            versionBanner: "jest 30.5.2-vibearbor-m15-stub (runner in M19)\n",
-            milestone: "M19",
-            fallbackHint: "Use 'bun test' or 'vitest' meanwhile."
-        ),
         "biome": M15ToolStub(
             versionBanner: "biome 2.6.12-vibearbor-m15-stub (engine in M20)\n",
             milestone: "M20",
@@ -213,6 +208,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             if cmdName == "bun" || cmdName == "node" || cmdName == "bunx" || cmdName == "npx"
                 || cmdName == "npm" || cmdName == "pnpm" || cmdName == "pnpx"
                 || cmdName == "rolldown" || cmdName == "rollup"
+                || cmdName == "jest" || cmdName == "vitest"
                 || Self.m15ToolStubs[cmdName] != nil
             {
                 invokedTool = cmdName
@@ -223,6 +219,20 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
 
         if Self.m15ToolStubs[invokedTool] != nil {
             return .syncResult(Self.executeM15ToolStub(tool: invokedTool, args: args))
+        }
+
+        if invokedTool == "jest" || invokedTool == "vitest" {
+            return .syncResult(
+                runDedicatedTestTool(
+                    tool: invokedTool,
+                    args: args,
+                    preloads: [],
+                    cwd: effectiveCwd,
+                    env: env,
+                    sandbox: sandbox,
+                    cancelCheck: cancelCheck
+                )
+            )
         }
 
         if invokedTool == "rolldown" || invokedTool == "rollup" {
@@ -413,7 +423,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                     cancelCheck: cancelCheck
                 )
             )
-        case "test", "vitest":
+        case "test":
             let opts = TestRunner.parseOptions(from: Array(args.dropFirst()), preloads: preloads)
             return .syncResult(
                 TestRunner.runTests(
@@ -423,6 +433,18 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                     sandbox: sandbox,
                     urlSession: urlSession,
                     moduleCompiler: moduleCompiler,
+                    cancelCheck: cancelCheck
+                )
+            )
+        case "vitest", "jest":
+            return .syncResult(
+                runDedicatedTestTool(
+                    tool: sub,
+                    args: Array(args.dropFirst()),
+                    preloads: preloads,
+                    cwd: effectiveCwd,
+                    env: env,
+                    sandbox: sandbox,
                     cancelCheck: cancelCheck
                 )
             )
@@ -458,7 +480,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             return parsePnpmCommand(args: Array(args.dropFirst()), cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
         case "pnpx":
             return parsePnpxCommand(args: Array(args.dropFirst()), cwd: effectiveCwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck)
-        case "jest", "eslint", "biome", "prettier":
+        case "eslint", "biome", "prettier":
             return .syncResult(Self.executeM15ToolStub(tool: sub, args: Array(args.dropFirst())))
         case "rollup", "rolldown":
             return .syncResult(
@@ -538,6 +560,32 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                 stderr: "bun: unsupported subcommand '\(rawSub)'\n"
             ))
         }
+    }
+
+    private func runDedicatedTestTool(
+        tool: String,
+        args: [String],
+        preloads: [String],
+        cwd: String,
+        env: [String: String],
+        sandbox: SandboxPolicy,
+        cancelCheck: (@Sendable () -> Bool)?
+    ) -> JSExecutionResult {
+        if let first = args.first, first == "--version" || first == "-v" {
+            let banner = tool == "jest" ? "30.5.2-vibearbor-jsc\n" : "vitest/5.1.0-vibearbor-jsc\n"
+            return JSExecutionResult(exitCode: 0, stdout: banner, stderr: "")
+        }
+        let opts = TestRunner.parseOptions(from: args, preloads: preloads)
+        return TestRunner.runTests(
+            options: opts,
+            cwd: cwd,
+            env: env,
+            sandbox: sandbox,
+            urlSession: urlSession,
+            moduleCompiler: moduleCompiler,
+            invokedTool: tool,
+            cancelCheck: cancelCheck
+        )
     }
 
     private func executePlanAsync(_ plan: PackageScriptPlan, sandboxRoot: String) async -> JSExecutionResult {

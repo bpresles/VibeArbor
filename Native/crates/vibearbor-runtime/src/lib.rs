@@ -7,6 +7,8 @@ pub mod oxc_engine;
 pub mod prod_bundler;
 pub mod tailwind_scan;
 pub mod tar_extract;
+#[cfg(feature = "full-tooling")]
+pub mod test_hoist;
 pub mod vite_server;
 pub mod watcher;
 mod ws;
@@ -802,6 +804,50 @@ pub unsafe extern "C" fn vibearbor_runtime_minify_module(
         };
 
         let out = prod_bundler::minify_module(source, filename, options);
+        VibeArborTransformResult {
+            exit_code: out.exit_code,
+            code_utf8: into_opt_c_string_ptr(out.code),
+            map_utf8: into_opt_c_string_ptr(out.map),
+            exports_json: into_opt_c_string_ptr(out.exports_json),
+            error_utf8: into_opt_c_string_ptr(out.error),
+        }
+    }));
+
+    result.unwrap_or_else(|_| make_transform_error("vibearbor-runtime: internal panic"))
+}
+
+/// Transforms a JS/TS/JSX module with extended options (e.g. `"test_worker_cjs"` mock hoisting).
+///
+/// # Safety
+/// Non-null pointers must point to valid NUL-terminated UTF-8 C strings.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_runtime_transform_module_ex(
+    source_utf8: *const c_char,
+    filename_utf8: *const c_char,
+    mode_utf8: *const c_char,
+    options_json: *const c_char,
+) -> VibeArborTransformResult {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Caller guarantees non-null pointers are valid NUL-terminated C strings.
+        let source = match unsafe { read_required_c_str(source_utf8, "source_utf8") } {
+            Ok(s) => s,
+            Err(err) => return make_transform_error(&err),
+        };
+        let filename = match unsafe { read_required_c_str(filename_utf8, "filename_utf8") } {
+            Ok(s) => s,
+            Err(err) => return make_transform_error(&err),
+        };
+        let mode = match unsafe { read_required_c_str(mode_utf8, "mode_utf8") } {
+            Ok(s) => s,
+            Err(err) => return make_transform_error(&err),
+        };
+        let options = match unsafe { read_optional_c_str(options_json, "options_json") } {
+            Ok(s) => s,
+            Err(err) => return make_transform_error(&err),
+        };
+
+        let out = test_hoist::transform_module_ex(source, filename, mode, options);
         VibeArborTransformResult {
             exit_code: out.exit_code,
             code_utf8: into_opt_c_string_ptr(out.code),
@@ -2958,5 +3004,36 @@ mod tests {
         vibearbor_runtime_stop_http_server();
         let _ = fs::remove_dir_all(&root_a);
         let _ = fs::remove_dir_all(&root_b);
+    }
+
+    #[cfg(feature = "full-tooling")]
+    #[test]
+    fn full_tooling_ffi_transform_module_ex_hoists_mocks() {
+        let src = CString::new(
+            r#"
+            import { greet } from "./greet";
+            const x = vi.hoisted(() => "ok");
+            vi.mock("./greet", () => ({ greet: () => x }));
+            export const out = greet();
+            "#,
+        )
+        .unwrap();
+        let file = CString::new("ffi_hoist.test.ts").unwrap();
+        let mode = CString::new("test_worker_cjs").unwrap();
+        let opts = CString::new(r#"{"hoistMocks":true}"#).unwrap();
+
+        let res = unsafe {
+            vibearbor_runtime_transform_module_ex(
+                src.as_ptr(),
+                file.as_ptr(),
+                mode.as_ptr(),
+                opts.as_ptr(),
+            )
+        };
+        assert_eq!(res.exit_code, 0);
+        let code = read_c_str_owned(res.code_utf8);
+        assert!(code.find("vi.hoisted").unwrap() < code.find("vi.mock").unwrap());
+        assert!(code.find("vi.mock").unwrap() < code.find("require(\"./greet\")").unwrap());
+        unsafe { vibearbor_transform_result_free(res) };
     }
 }

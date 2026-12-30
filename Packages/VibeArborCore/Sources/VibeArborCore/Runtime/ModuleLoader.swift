@@ -40,10 +40,30 @@ final class ModuleLoader {
         loadStack.removeAll()
     }
 
-    func registerModuleMock(specifier: String, fromFile: String, factory: JSValue) {
+    func registerModuleMock(specifier: String, fromFile: String, factory: JSValue?) {
         let key = mockKey(for: specifier, fromFile: fromFile)
-        moduleMocks[key] = factory
+        if let factory, !factory.isUndefined {
+            moduleMocks[key] = factory
+        } else if let ctx = session.context, let nullVal = JSValue(nullIn: ctx) {
+            // `vi.mock("./mod")` without factory -> auto-mock sentinel
+            moduleMocks[key] = nullVal
+        }
         moduleCache.removeValue(forKey: key)
+        if key != specifier {
+            moduleCache.removeValue(forKey: specifier)
+        }
+    }
+
+    func unregisterModuleMock(specifier: String, fromFile: String) {
+        let key = mockKey(for: specifier, fromFile: fromFile)
+        moduleMocks.removeValue(forKey: key)
+        moduleMocks.removeValue(forKey: specifier)
+        moduleCache.removeValue(forKey: key)
+        moduleCache.removeValue(forKey: specifier)
+    }
+
+    func resetModules() {
+        moduleCache.removeAll()
     }
 
     func clearModuleMocks() {
@@ -205,18 +225,20 @@ final class ModuleLoader {
     func require(specifier: String, fromFile: String, isRequireContext: Bool = true) -> JSValue? {
         guard let ctx = session.context else { return nil }
 
-        // Check DOM/Snapshot test warnings
+        // Check DOM/Snapshot test warnings (only when no DOM environment is active)
         if specifier == "@testing-library/react" || specifier == "jsdom" || specifier == "happy-dom" {
-            session.appendStderr("Warning: '\(specifier)' requires a browser DOM environment (DOM/snapshot tests are scheduled post-M8).\n")
+            if !session.isDOMEnvironmentActive {
+                session.appendStderr("Warning: '\(specifier)' requires a browser DOM environment (DOM/snapshot tests are scheduled post-M8).\n")
+            }
         }
 
         // Check mock overrides first (exact specifier or resolved path)
         if let mockFactory = moduleMocks[specifier] {
-            return evaluateMockFactory(mockFactory, cacheKey: specifier, in: ctx)
+            return evaluateMockFactory(mockFactory, specifier: specifier, fromFile: fromFile, cacheKey: specifier, in: ctx)
         }
 
         if let testRunner = session.testRunnerBridge,
-           specifier == "bun:test" || specifier == "vitest" || specifier == "node:test"
+           specifier == "bun:test" || specifier == "vitest" || specifier == "node:test" || specifier == "@jest/globals"
         {
             return testRunner.testModuleExports(specifier: specifier, in: ctx)
         }
@@ -235,7 +257,7 @@ final class ModuleLoader {
             }
         }
 
-        if specifier == "bun:test" || specifier == "vitest" {
+        if specifier == "bun:test" || specifier == "vitest" || specifier == "@jest/globals" {
             let runner = TestRunner.installStub(on: ctx, session: session)
             return runner.testModuleExports(specifier: specifier, in: ctx)
         }
@@ -253,10 +275,65 @@ final class ModuleLoader {
         }
 
         if let mockFactory = moduleMocks[canonicalPath] {
-            return evaluateMockFactory(mockFactory, cacheKey: canonicalPath, in: ctx)
+            return evaluateMockFactory(mockFactory, specifier: specifier, fromFile: fromFile, cacheKey: canonicalPath, in: ctx)
         }
 
         return loadModule(atCanonicalPath: canonicalPath, isRequireContext: isRequireContext)
+    }
+
+    func importActual(specifier: String, fromFile: String) -> JSValue? {
+        guard let ctx = session.context else { return nil }
+        if let testRunner = session.testRunnerBridge,
+           specifier == "bun:test" || specifier == "vitest" || specifier == "node:test" || specifier == "@jest/globals"
+        {
+            return testRunner.testModuleExports(specifier: specifier, in: ctx)
+        }
+        if NodeBuiltins.builtinSpecifiers.contains(specifier) {
+            let createReq: @convention(block) (String) -> JSValue = { [weak self] targetFile in
+                guard let self else { return JSValue() }
+                return self.makeRequireFunction(fromFile: targetFile, isRequireContext: true)
+            }
+            if let builtin = NodeBuiltins.resolveBuiltinModule(specifier: specifier, session: session, createRequireFn: createReq) {
+                return builtin
+            }
+        }
+
+        let canonicalPath: String
+        do {
+            canonicalPath = try resolveSpecifier(specifier, fromFile: fromFile, isRequireContext: false)
+        } catch {
+            session.throwJSError(error.localizedDescription, code: "MODULE_NOT_FOUND")
+            return JSValue(undefinedIn: ctx)
+        }
+
+        let savedCached = moduleCache.removeValue(forKey: canonicalPath)
+        let savedMock = moduleMocks.removeValue(forKey: canonicalPath)
+        let actual = loadModule(atCanonicalPath: canonicalPath, isRequireContext: false)
+        if let savedMock {
+            moduleMocks[canonicalPath] = savedMock
+        }
+        if let savedCached {
+            moduleCache[canonicalPath] = savedCached
+        } else {
+            moduleCache.removeValue(forKey: canonicalPath)
+        }
+        return actual
+    }
+
+    func importMock(specifier: String, fromFile: String) -> JSValue? {
+        guard let ctx = session.context else { return nil }
+        if let mockFactory = moduleMocks[specifier] {
+            return evaluateMockFactory(mockFactory, specifier: specifier, fromFile: fromFile, cacheKey: specifier, in: ctx)
+        }
+        if let canonical = try? resolveSpecifier(specifier, fromFile: fromFile, isRequireContext: false),
+           let mockFactory = moduleMocks[canonical]
+        {
+            return evaluateMockFactory(mockFactory, specifier: specifier, fromFile: fromFile, cacheKey: canonical, in: ctx)
+        }
+        guard let actual = importActual(specifier: specifier, fromFile: fromFile) else {
+            return JSValue(undefinedIn: ctx)
+        }
+        return ctx.objectForKeyedSubscript("__vaAutoMockObject")?.call(withArguments: [actual]) ?? actual
     }
 
     private func dynamicImportEntry(specifier: String, fromFile: String) -> JSValue? {
@@ -543,11 +620,30 @@ final class ModuleLoader {
         return source.range(of: #"(?:^|\n)\s*(?:import\s+|export\s+)"#, options: .regularExpression) != nil
     }
 
-    private func evaluateMockFactory(_ factory: JSValue, cacheKey: String, in ctx: JSContext) -> JSValue? {
+    private func evaluateMockFactory(
+        _ factory: JSValue,
+        specifier: String,
+        fromFile: String,
+        cacheKey: String,
+        in ctx: JSContext
+    ) -> JSValue? {
         if let cached = moduleCache[cacheKey] {
             return cached.objectForKeyedSubscript("exports")
         }
-        let result = factory.isObject ? (factory.call(withArguments: []) ?? factory) : factory
+        let result: JSValue
+        if factory.isNull || factory.isUndefined {
+            if let actual = importActual(specifier: specifier, fromFile: fromFile),
+               let autoMocked = ctx.objectForKeyedSubscript("__vaAutoMockObject")?.call(withArguments: [actual])
+            {
+                result = autoMocked
+            } else {
+                result = JSValue(newObjectIn: ctx) ?? factory
+            }
+        } else if ctx.evaluateScript("(function(v){ return typeof v === 'function'; })")?.call(withArguments: [factory])?.toBool() == true {
+            result = factory.call(withArguments: []) ?? JSValue(undefinedIn: ctx)
+        } else {
+            result = factory
+        }
         if let moduleObj = JSValue(newObjectIn: ctx) {
             moduleObj.setObject(result, forKeyedSubscript: "exports" as NSString)
             moduleObj.setObject(true, forKeyedSubscript: "loaded" as NSString)
@@ -557,7 +653,20 @@ final class ModuleLoader {
     }
 
     private func compileToWorkerCJS(source: String, filename: String) -> (code: String, hasTopLevelAwait: Bool)? {
-        let output = compiler.transform(source: source, filename: filename, mode: .workerCJS)
+        let shouldHoistMocks = (session.testRunnerBridge != nil)
+        let output: JSTransformOutput
+        if shouldHoistMocks {
+            output = compiler.transformModuleEx(
+                source: source,
+                filename: filename,
+                mode: .workerCJS,
+                hoistMocks: true,
+                jsxRuntime: nil,
+                defineJSON: nil
+            )
+        } else {
+            output = compiler.transform(source: source, filename: filename, mode: .workerCJS)
+        }
         if output.exitCode != 0 {
             let msg = output.error ?? "Transform failed for '\(filename)'"
             session.throwJS(msg)
@@ -634,7 +743,7 @@ final class ModuleLoader {
     }
 
     private func mockKey(for specifier: String, fromFile: String) -> String {
-        if NodeBuiltins.builtinSpecifiers.contains(specifier) || specifier == "bun:test" || specifier == "vitest" {
+        if NodeBuiltins.builtinSpecifiers.contains(specifier) || specifier == "bun:test" || specifier == "vitest" || specifier == "@jest/globals" {
             return specifier
         }
         if let resolved = try? resolveSpecifier(specifier, fromFile: fromFile, isRequireContext: true) {
@@ -660,7 +769,7 @@ final class ModuleLoader {
     }
 
     func resolveSpecifier(_ specifier: String, fromFile: String, isRequireContext: Bool = true) throws -> String {
-        if NodeBuiltins.builtinSpecifiers.contains(specifier) || specifier == "bun:test" || specifier == "vitest" {
+        if NodeBuiltins.builtinSpecifiers.contains(specifier) || specifier == "bun:test" || specifier == "vitest" || specifier == "@jest/globals" {
             return specifier
         }
 
@@ -672,9 +781,10 @@ final class ModuleLoader {
             throw err
         }
 
+        let effectiveSpecifier = applyTestAlias(specifier)
         let conditions = resolveConditionsList(isRequireContext: isRequireContext)
         let fromDir = (safeFrom as NSString).deletingLastPathComponent
-        let cacheKey = "\(isRequireContext ? "req" : "imp")|\(fromDir)|\(conditions.joined(separator: ","))|\(specifier)"
+        let cacheKey = "\(isRequireContext ? "req" : "imp")|\(fromDir)|\(conditions.joined(separator: ","))|\(effectiveSpecifier)"
         if let cached = resolutionCache[cacheKey] {
             return cached
         }
@@ -685,10 +795,10 @@ final class ModuleLoader {
             mainFields: ["module", "main"],
             extensions: Self.probeExtensions,
             tsconfigPath: tsconfigPath,
-            aliases: [:]
+            aliases: session.testAliases
         )
 
-        if let ffiResolved = compiler.resolve(specifier: specifier, fromFile: safeFrom, options: options) {
+        if let ffiResolved = compiler.resolve(specifier: effectiveSpecifier, fromFile: safeFrom, options: options) {
             switch session.sandbox.resolvePath(ffiResolved, relativeTo: session.cwd) {
             case let .success(safe):
                 resolutionCache[cacheKey] = safe
@@ -699,7 +809,7 @@ final class ModuleLoader {
         }
 
         guard let fallback = fallbackResolve(
-            specifier: specifier,
+            specifier: effectiveSpecifier,
             fromFile: safeFrom,
             tsconfigPath: tsconfigPath,
             conditions: conditions
@@ -714,6 +824,30 @@ final class ModuleLoader {
         case let .failure(err):
             throw err
         }
+    }
+
+    private func applyTestAlias(_ specifier: String) -> String {
+        guard !session.testAliases.isEmpty else { return specifier }
+        if let exact = session.testAliases[specifier] {
+            return exact
+        }
+        for (pattern, target) in session.testAliases.sorted(by: { $0.key.count > $1.key.count }) {
+            if pattern.hasSuffix("*"), target.hasSuffix("*") {
+                let prefix = String(pattern.dropLast())
+                if specifier.hasPrefix(prefix) {
+                    let rest = String(specifier.dropFirst(prefix.count))
+                    return String(target.dropLast()) + rest
+                }
+            } else if pattern.hasSuffix("/"), specifier.hasPrefix(pattern) {
+                let rest = String(specifier.dropFirst(pattern.count))
+                let sep = target.hasSuffix("/") ? "" : "/"
+                return target + sep + rest
+            } else if specifier.hasPrefix(pattern + "/") {
+                let rest = String(specifier.dropFirst(pattern.count))
+                return target + rest
+            }
+        }
+        return specifier
     }
 
     private func findNearestTsconfig(fromFile: String) -> String? {
@@ -1749,7 +1883,7 @@ enum FallbackScriptTransformer {
 
     // MARK: - ESM -> Worker CJS Lowering
 
-    private struct ImportBinding {
+    struct ImportBinding {
         let tempVar: String
         let importedProp: String? // nil for namespace import
     }
@@ -1868,13 +2002,13 @@ enum FallbackScriptTransformer {
         return header.joined(separator: "\n")
     }
 
-    private struct ParsedImport {
+    struct ParsedImport {
         let jsStatement: String
         let bindings: [String: ImportBinding]
         let needsToESM: Bool
     }
 
-    private static func parseImportStatement(_ trimmed: String, counter: inout Int) -> ParsedImport? {
+    static func parseImportStatement(_ trimmed: String, counter: inout Int) -> ParsedImport? {
         // Side-effect import: `import "mod";`
         if let m = matchRegex(#"^import\s+["']([^"']+)["']\s*;?$"#, in: trimmed), m.count == 2 {
             let lit = jsonStringLiteral(m[1]) ?? "\"\""
@@ -1937,7 +2071,7 @@ enum FallbackScriptTransformer {
         )
     }
 
-    private struct ParsedExport {
+    struct ParsedExport {
         let importStmts: [String]
         let getters: [(String, String)]
         let bodyCode: String
@@ -1945,7 +2079,7 @@ enum FallbackScriptTransformer {
         let needsExportStar: Bool
     }
 
-    private static func parseExportStatement(_ raw: String, trimmed: String, counter: inout Int) -> ParsedExport? {
+    static func parseExportStatement(_ raw: String, trimmed: String, counter: inout Int) -> ParsedExport? {
         // `export * from "mod";`
         if let m = matchRegex(#"^export\s+\*\s+from\s+["']([^"']+)["']\s*;?$"#, in: trimmed), m.count == 2 {
             let lit = jsonStringLiteral(m[1]) ?? "\"\""
@@ -2094,7 +2228,7 @@ enum FallbackScriptTransformer {
         )
     }
 
-    private static func rewriteImportedIdentifiers(in source: String, bindings: [String: ImportBinding]) -> String {
+    static func rewriteImportedIdentifiers(in source: String, bindings: [String: ImportBinding]) -> String {
         let chars = Array(source)
         let n = chars.count
         var out: [Character] = []
@@ -2177,7 +2311,7 @@ enum FallbackScriptTransformer {
         return nil
     }
 
-    private static func bindingExpr(_ binding: ImportBinding) -> String {
+    static func bindingExpr(_ binding: ImportBinding) -> String {
         guard let prop = binding.importedProp else { return binding.tempVar }
         if isSimpleIdent(prop) {
             return "\(binding.tempVar).\(prop)"
@@ -2187,7 +2321,7 @@ enum FallbackScriptTransformer {
     }
 
     /// Splits source into top-level statements preserving whitespace/newlines cleanly so multiline imports/exports are parsed intact.
-    private static func splitTopLevelStatements(_ source: String) -> [String] {
+    static func splitTopLevelStatements(_ source: String) -> [String] {
         let chars = Array(source)
         let n = chars.count
         var statements: [String] = []
@@ -2240,7 +2374,7 @@ enum FallbackScriptTransformer {
 
     // MARK: - Low-level Scanner Helpers
 
-    private static func matchRegex(_ pattern: String, in input: String) -> [String]? {
+    static func matchRegex(_ pattern: String, in input: String) -> [String]? {
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
         let ns = input as NSString
         guard let match = regex.firstMatch(in: input, range: NSRange(location: 0, length: ns.length)) else {
@@ -2313,7 +2447,7 @@ enum FallbackScriptTransformer {
         return ranges
     }
 
-    private static func skipLiteralOrComment(_ chars: [Character], at i: Int) -> Int? {
+    static func skipLiteralOrComment(_ chars: [Character], at i: Int) -> Int? {
         let n = chars.count
         let c = chars[i]
         if c == "\"" || c == "'" || c == "`" {
@@ -2512,27 +2646,27 @@ enum FallbackScriptTransformer {
         return true
     }
 
-    private static func skipWhitespace(_ chars: [Character], from start: Int) -> Int {
+    static func skipWhitespace(_ chars: [Character], from start: Int) -> Int {
         var i = start
         while i < chars.count && chars[i].isWhitespace { i += 1 }
         return i
     }
 
-    private static func isIdentStart(_ c: Character) -> Bool {
+    static func isIdentStart(_ c: Character) -> Bool {
         c.isLetter || c == "_" || c == "$"
     }
 
-    private static func isIdentCont(_ c: Character) -> Bool {
+    static func isIdentCont(_ c: Character) -> Bool {
         isIdentStart(c) || c.isNumber
     }
 
-    private static func isSimpleIdent(_ s: String) -> Bool {
+    static func isSimpleIdent(_ s: String) -> Bool {
         guard let first = s.first, isIdentStart(first) else { return false }
         return s.dropFirst().allSatisfy(isIdentCont)
     }
 
-    private static func jsonStringLiteral(_ value: String) -> String? {
-        guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+    static func jsonStringLiteral(_ value: String) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value], options: [.withoutEscapingSlashes]),
               let str = String(data: data, encoding: .utf8),
               str.count >= 2
         else { return nil }

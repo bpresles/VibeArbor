@@ -40,12 +40,12 @@ struct DiagnosticJson {
 
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ModuleMetadataJson {
-    imports: Vec<String>,
-    exports: Vec<String>,
-    reexports: Vec<String>,
-    dynamic_imports: Vec<String>,
-    has_top_level_await: bool,
+pub(crate) struct ModuleMetadataJson {
+    pub(crate) imports: Vec<String>,
+    pub(crate) exports: Vec<String>,
+    pub(crate) reexports: Vec<String>,
+    pub(crate) dynamic_imports: Vec<String>,
+    pub(crate) has_top_level_await: bool,
 }
 
 static RESOLVER_CACHE: OnceLock<Mutex<HashMap<String, Arc<Resolver>>>> = OnceLock::new();
@@ -506,7 +506,7 @@ pub(crate) fn js_str_lossy(s: JSStr<'_>) -> String {
         .unwrap_or_else(|| String::from_utf8_lossy(s.as_bytes()).into_owned())
 }
 
-fn module_export_name_str<'a>(name: &'a ModuleExportName<'a>) -> &'a str {
+pub(crate) fn module_export_name_str<'a>(name: &'a ModuleExportName<'a>) -> &'a str {
     match name {
         ModuleExportName::IdentifierName(id) => id.name.as_str(),
         ModuleExportName::IdentifierReference(id) => id.name.as_str(),
@@ -514,7 +514,7 @@ fn module_export_name_str<'a>(name: &'a ModuleExportName<'a>) -> &'a str {
     }
 }
 
-fn collect_binding_names<'a>(pattern: &BindingPattern<'a>, out: &mut Vec<String>) {
+pub(crate) fn collect_binding_names<'a>(pattern: &BindingPattern<'a>, out: &mut Vec<String>) {
     match pattern {
         BindingPattern::BindingIdentifier(id) => out.push(id.name.to_string()),
         BindingPattern::ObjectPattern(obj) => {
@@ -619,7 +619,7 @@ impl<'a> oxc_ast_visit::Visit<'a> for TopLevelAwaitDetector {
     }
 }
 
-fn collect_module_metadata(program: &Program<'_>) -> ModuleMetadataJson {
+pub(crate) fn collect_module_metadata(program: &Program<'_>) -> ModuleMetadataJson {
     let mut meta = ModuleMetadataJson::default();
     let mut seen_imports = BTreeSet::new();
     let mut seen_exports = BTreeSet::new();
@@ -729,14 +729,14 @@ fn collect_module_metadata(program: &Program<'_>) -> ModuleMetadataJson {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
-struct ImportBindingTarget {
-    temp_var: String,
+pub(crate) struct ImportBindingTarget {
+    pub(crate) temp_var: String,
     /// `None` means namespace import (`_imp_N`); `Some(name)` means property access `_imp_N.name`.
-    imported_prop: Option<String>,
+    pub(crate) imported_prop: Option<String>,
 }
 
 impl ImportBindingTarget {
-    fn to_js_expr(&self) -> String {
+    pub(crate) fn to_js_expr(&self) -> String {
         match &self.imported_prop {
             None => self.temp_var.clone(),
             Some(prop) => {
@@ -751,7 +751,7 @@ impl ImportBindingTarget {
     }
 }
 
-enum ExportGetterSource {
+pub(crate) enum ExportGetterSource {
     Expr(String),
     LocalOrImport {
         local_name: String,
@@ -759,11 +759,11 @@ enum ExportGetterSource {
     },
 }
 
-struct CjsReferenceRewriter<'a, 's> {
-    allocator: &'a Allocator,
-    scoping: &'s Scoping,
-    bindings: HashMap<oxc_semantic::SymbolId, ImportBindingTarget>,
-    saw_import_meta: bool,
+pub(crate) struct CjsReferenceRewriter<'a, 's> {
+    pub(crate) allocator: &'a Allocator,
+    pub(crate) scoping: &'s Scoping,
+    pub(crate) bindings: HashMap<oxc_semantic::SymbolId, ImportBindingTarget>,
+    pub(crate) saw_import_meta: bool,
 }
 
 impl<'a, 's> CjsReferenceRewriter<'a, 's> {
@@ -860,7 +860,7 @@ impl<'a, 's> VisitMut<'a> for CjsReferenceRewriter<'a, 's> {
     }
 }
 
-fn parse_statements<'a>(allocator: &'a Allocator, code: &str) -> Vec<Statement<'a>> {
+pub(crate) fn parse_statements<'a>(allocator: &'a Allocator, code: &str) -> Vec<Statement<'a>> {
     let arena_src = allocator.alloc_str(code);
     let mut parsed = Parser::new(allocator, arena_src, SourceType::cjs()).parse();
     SpanZeroer.visit_program(&mut parsed.program);
@@ -1231,7 +1231,7 @@ pub(crate) fn convert_esm_to_cjs_opts<'a>(
     }
 }
 
-trait IntoExpressionOpt<'a> {
+pub(crate) trait IntoExpressionOpt<'a> {
     fn into_expression_opt(self) -> Option<Expression<'a>>;
 }
 

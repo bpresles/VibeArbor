@@ -392,6 +392,9 @@ final class JSSession: @unchecked Sendable {
     var moduleLoader: ModuleLoader?
     var testRunnerBridge: TestRunner?
     var workerPool: WorkerThreadPool?
+    var testAliases: [String: String] = [:]
+    var isDOMEnvironmentActive: Bool = false
+    var activeDOMKind: String? = nil
     private var cleanupHooks: [() -> Void] = []
 
     private let outputLock = NSLock()

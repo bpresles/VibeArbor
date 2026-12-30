@@ -54,6 +54,7 @@ REQUIRED_SYMBOLS=(
 REQUIRED_FULL_ONLY_SYMBOLS=(
   "_vibearbor_runtime_build_bundle"
   "_vibearbor_runtime_minify_module"
+  "_vibearbor_runtime_transform_module_ex"
 )
 
 FORBIDDEN_SYMBOL_REGEX='(^|[^a-zA-Z0-9_])(_fork|_vfork|_execv|_execve|_execvp|_execvP|_execl|_execlp|_execle|_fexecve|_posix_spawn|_posix_spawnp|_popen|_system|_ptrace|_dlopen|_dlsym|MAP_JIT)([^a-zA-Z0-9_]|$)'

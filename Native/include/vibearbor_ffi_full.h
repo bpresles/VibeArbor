@@ -47,6 +47,19 @@ VibeArborTransformResult vibearbor_runtime_minify_module(
     const char *_Nonnull options_json
 );
 
+/**
+ * Extended module transform supporting `"test_worker_cjs"` AST mock/hoist lowering.
+ *
+ * `options_json` may be NULL or a JSON object (e.g. `{"hoistMocks":true,"jsxRuntime":"automatic","defines":{...}}`).
+ * Caller must free the returned struct with `vibearbor_transform_result_free`.
+ */
+VibeArborTransformResult vibearbor_runtime_transform_module_ex(
+    const char *_Nonnull source_utf8,
+    const char *_Nonnull filename_utf8,
+    const char *_Nonnull mode_utf8,
+    const char *_Nullable options_json
+);
+
 #ifdef __cplusplus
 }
 #endif

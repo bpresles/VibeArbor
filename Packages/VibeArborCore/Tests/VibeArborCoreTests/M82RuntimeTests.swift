@@ -670,7 +670,7 @@ struct M82RuntimeTests {
         #expect(onlyRes.stdout.contains("1 pass"))
         #expect(onlyRes.stdout.contains("1 skip"))
 
-        // Verify actionable warning on toMatchSnapshot / @testing-library/react
+        // Verify toMatchSnapshot creates and matches .snap v1 cleanly (graduated in M19)
         let snapFile = root.appendingPathComponent("snap.test.ts")
         try """
         import { test, expect } from "bun:test";
@@ -682,8 +682,8 @@ struct M82RuntimeTests {
             cwd: root.path,
             env: ["VIBEARBOR_SANDBOX_ROOT": root.path]
         )
-        #expect(snapRes.exitCode == 1)
-        #expect(snapRes.stderr.contains("post-M8"))
+        #expect(snapRes.exitCode == 0, "stderr: \(snapRes.stderr)")
+        #expect(snapRes.stdout.contains("1 pass"))
     }
 
     @Test("CLI flags (--bun, --preload, node, tsc, vite), node:module createRequire, node:util, and vi.mock")

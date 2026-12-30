@@ -7,6 +7,10 @@
     "build": "bun build-assets.ts"
   },
   "dependencies": {
+    "@sinonjs/fake-timers": "^15.5.0",
+    "chai": "^6.3.0",
+    "linkedom": "^0.18.15",
+    "pretty-format": "^30.5.1",
     "temporal-polyfill": "^0.3.0"
   },
   "devDependencies": {

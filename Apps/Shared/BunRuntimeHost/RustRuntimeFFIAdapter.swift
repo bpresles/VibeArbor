@@ -47,6 +47,62 @@ struct RustRuntimeFFIAdapter: JSModuleCompiling, ProductionBundling, TailwindCan
         )
     }
 
+    func transformModuleEx(
+        source: String,
+        filename: String,
+        mode: JSTransformMode,
+        hoistMocks: Bool,
+        jsxRuntime: String?,
+        defineJSON: String?
+    ) -> JSTransformOutput {
+        #if VIBEARBOR_RUNTIME_FULL
+        let modeString = (hoistMocks && mode == .workerCJS) ? "test_worker_cjs" : mode.rawValue
+        let optionsJSON = Self.encodeTransformExOptions(
+            hoistMocks: hoistMocks,
+            jsxRuntime: jsxRuntime,
+            defineJSON: defineJSON
+        )
+        let raw: VibeArborTransformResult = source.withCString { srcPtr in
+            filename.withCString { filePtr in
+                modeString.withCString { modePtr in
+                    Self.withOptionalCString(optionsJSON) { optPtr in
+                        vibearbor_runtime_transform_module_ex(srcPtr, filePtr, modePtr, optPtr)
+                    }
+                }
+            }
+        }
+        defer {
+            vibearbor_transform_result_free(raw)
+        }
+
+        return JSTransformOutput(
+            exitCode: raw.exit_code,
+            code: raw.code_utf8.map { String(cString: $0) } ?? "",
+            sourceMap: raw.map_utf8.map { String(cString: $0) },
+            error: raw.error_utf8.map { String(cString: $0) },
+            exportsJSON: raw.exports_json.map { String(cString: $0) }
+        )
+        #else
+        if hoistMocks {
+            switch mode {
+            case .workerCJS:
+                return TestMockHoister.hoistAndTransformToWorkerCJS(source: source, filename: filename)
+            case .browserESM:
+                return TestMockHoister.hoistESMOnly(source: source)
+            case .check, .svgr:
+                break
+            }
+        }
+        return transform(
+            source: source,
+            filename: filename,
+            mode: mode,
+            jsxRuntime: jsxRuntime,
+            defineJSON: defineJSON
+        )
+        #endif
+    }
+
     func resolve(
         specifier: String,
         fromFile: String,
@@ -486,6 +542,32 @@ struct RustRuntimeFFIAdapter: JSModuleCompiling, ProductionBundling, TailwindCan
         }
         return json
     }
+
+    #if VIBEARBOR_RUNTIME_FULL
+    private static func encodeTransformExOptions(
+        hoistMocks: Bool,
+        jsxRuntime: String?,
+        defineJSON: String?
+    ) -> String? {
+        var payload: [String: Any] = ["hoistMocks": hoistMocks]
+        if let jsxRuntime, !jsxRuntime.isEmpty {
+            payload["jsxRuntime"] = jsxRuntime
+        }
+        if let defineJSON,
+           let data = defineJSON.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           !parsed.isEmpty
+        {
+            payload["defines"] = parsed
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8)
+        else {
+            return nil
+        }
+        return json
+    }
+    #endif
 
     private static func encodePrebundleOptions(
         _ options: PrebundleOptions,

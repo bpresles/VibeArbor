@@ -11,6 +11,15 @@ public protocol JSModuleCompiling: Sendable {
         defineJSON: String?
     ) -> JSTransformOutput
 
+    func transformModuleEx(
+        source: String,
+        filename: String,
+        mode: JSTransformMode,
+        hoistMocks: Bool,
+        jsxRuntime: String?,
+        defineJSON: String?
+    ) -> JSTransformOutput
+
     func resolve(
         specifier: String,
         fromFile: String,
@@ -27,6 +36,23 @@ public extension JSModuleCompiling {
         mode: JSTransformMode
     ) -> JSTransformOutput {
         transform(source: source, filename: filename, mode: mode, jsxRuntime: nil, defineJSON: nil)
+    }
+
+    func transformModuleEx(
+        source: String,
+        filename: String,
+        mode: JSTransformMode,
+        hoistMocks: Bool,
+        jsxRuntime: String?,
+        defineJSON: String?
+    ) -> JSTransformOutput {
+        transform(
+            source: source,
+            filename: filename,
+            mode: mode,
+            jsxRuntime: jsxRuntime,
+            defineJSON: defineJSON
+        )
     }
 }
 
@@ -87,6 +113,33 @@ public struct NoOpJSModuleCompiler: JSModuleCompiling, ProductionBundling {
                 error: "SVGR compilation requires VibeArborRuntimeFFI."
             )
         }
+    }
+
+    public func transformModuleEx(
+        source: String,
+        filename: String,
+        mode: JSTransformMode,
+        hoistMocks: Bool,
+        jsxRuntime: String?,
+        defineJSON: String?
+    ) -> JSTransformOutput {
+        if hoistMocks {
+            switch mode {
+            case .workerCJS:
+                return TestMockHoister.hoistAndTransformToWorkerCJS(source: source, filename: filename)
+            case .browserESM:
+                return TestMockHoister.hoistESMOnly(source: source)
+            case .check, .svgr:
+                break
+            }
+        }
+        return transform(
+            source: source,
+            filename: filename,
+            mode: mode,
+            jsxRuntime: jsxRuntime,
+            defineJSON: defineJSON
+        )
     }
 
     public func resolve(

@@ -2,42 +2,107 @@ import Foundation
 import JavaScriptCore
 import VibeArborContracts
 
-/// Options parsed for `bun test` / `vitest` runs.
-struct TestRunOptions: Sendable {
-    var targets: [String] = []
-    var bail: Bool = false
-    var timeoutMs: Int = 5_000
-    var testNamePattern: String? = nil
-    var preloadFiles: [String] = []
+/// Options parsed for `bun test`, `vitest`, and `jest` runs.
+public struct TestRunOptions: Sendable {
+    public var targets: [String] = []
+    public var bail: Bool = false
+    public var timeoutMs: Int? = nil
+    public var testNamePattern: String? = nil
+    public var preloadFiles: [String] = []
+    public var runInBand: Bool = false
+    public var maxWorkers: Int? = nil
+    public var environment: String? = nil
+    public var configPath: String? = nil
+    public var updateSnapshots: Bool = false
+    public var passWithNoTests: Bool = false
+    public var reporter: TestReporterKind = .default
+
+    public init() {}
 }
 
-/// Unified `bun:test` and `vitest` test runner executing each file in an isolated `JSSession` inside `autoreleasepool`.
+/// Unified `bun:test`, `vitest`, `jest`, and `node:test` runner executing test files across
+/// isolated `JSSession` + `JSVirtualMachine` workers with AST mock hoisting, DOM shims,
+/// `.snap` v1 snapshots, fake timers, and multiple reporters.
 final class TestRunner {
     private unowned let session: JSSession
     var activeFilePath: String?
+    var snapshotStore: SnapshotStore?
+    var updateSnapshots: Bool = false
+    private var currentTestFullName: String = ""
+    private var snapshotKeyCounters: [String: Int] = [:]
+    private var inlineSnapshotCallIndex: Int = 0
+    private var hasSkippedOrFilteredTests: Bool = false
 
     init(session: JSSession) {
         self.session = session
     }
 
     @discardableResult
-    static func installStub(on context: JSContext, session: JSSession) -> TestRunner {
+    static func installStub(
+        on context: JSContext,
+        session: JSSession,
+        snapshotStore: SnapshotStore? = nil,
+        updateSnapshots: Bool = false
+    ) -> TestRunner {
         if let existing = session.testRunnerBridge {
+            if let snapshotStore {
+                existing.snapshotStore = snapshotStore
+            }
+            existing.updateSnapshots = updateSnapshots
             return existing
         }
         let runner = TestRunner(session: session)
+        runner.snapshotStore = snapshotStore
+        runner.updateSnapshots = updateSnapshots
         session.testRunnerBridge = runner
         runner.install(on: context)
         return runner
     }
 
     func install(on context: JSContext) {
+        if context.objectForKeyedSubscript("__vibearborTestRuntime")?.isUndefined ?? true {
+            if let runtimeScript = ToolingAssetsLocator.shared.loadScript(
+                named: "test-runtime.js",
+                environment: session.env
+            ) {
+                _ = context.evaluateScript(runtimeScript)
+            }
+        }
+
         let registerMockModule: @convention(block) (String, JSValue) -> Void = { [weak self] specifier, factory in
             guard let self else { return }
             let fromFile = self.activeFilePath
                 ?? self.session.moduleLoader?.currentEntrypointPath
                 ?? (self.session.cwd as NSString).appendingPathComponent("index.ts")
             self.session.moduleLoader?.registerModuleMock(specifier: specifier, fromFile: fromFile, factory: factory)
+        }
+
+        let unregisterMockModule: @convention(block) (String) -> Void = { [weak self] specifier in
+            guard let self else { return }
+            let fromFile = self.activeFilePath
+                ?? self.session.moduleLoader?.currentEntrypointPath
+                ?? (self.session.cwd as NSString).appendingPathComponent("index.ts")
+            self.session.moduleLoader?.unregisterModuleMock(specifier: specifier, fromFile: fromFile)
+        }
+
+        let resetModules: @convention(block) () -> Void = { [weak self] in
+            self?.session.moduleLoader?.resetModules()
+        }
+
+        let importActualHook: @convention(block) (String) -> JSValue = { [weak self] specifier in
+            guard let self, let ctx = self.session.context else { return JSValue() }
+            let fromFile = self.activeFilePath
+                ?? self.session.moduleLoader?.currentEntrypointPath
+                ?? (self.session.cwd as NSString).appendingPathComponent("index.ts")
+            return self.session.moduleLoader?.importActual(specifier: specifier, fromFile: fromFile) ?? JSValue(undefinedIn: ctx)
+        }
+
+        let importMockHook: @convention(block) (String) -> JSValue = { [weak self] specifier in
+            guard let self, let ctx = self.session.context else { return JSValue() }
+            let fromFile = self.activeFilePath
+                ?? self.session.moduleLoader?.currentEntrypointPath
+                ?? (self.session.cwd as NSString).appendingPathComponent("index.ts")
+            return self.session.moduleLoader?.importMock(specifier: specifier, fromFile: fromFile) ?? JSValue(undefinedIn: ctx)
         }
 
         let clearMockModules: @convention(block) () -> Void = { [weak self] in
@@ -48,9 +113,81 @@ final class TestRunner {
             self?.session.appendStderr("Warning: \(msg)\n")
         }
 
+        let matchSnapshotHook: @convention(block) (String, String, Bool, JSValue, JSValue) -> JSValue = {
+            [weak self] hint, actualFormatted, isInline, expectedInlineVal, testNameVal in
+            guard let self, let ctx = self.session.context else { return JSValue() }
+            let testFile = self.activeFilePath
+                ?? self.session.moduleLoader?.currentEntrypointPath
+                ?? (self.session.cwd as NSString).appendingPathComponent("unknown.test.ts")
+            let store = self.snapshotStore ?? SnapshotStore(sandbox: self.session.sandbox, cwd: self.session.cwd)
+
+            let outcome: SnapshotMatchOutcome
+            if isInline {
+                let expectedStr: String? = (!expectedInlineVal.isUndefined && !expectedInlineVal.isNull)
+                    ? expectedInlineVal.toString()
+                    : nil
+                let idx = self.inlineSnapshotCallIndex
+                self.inlineSnapshotCallIndex += 1
+                outcome = store.matchInlineSnapshot(
+                    testFile: testFile,
+                    actualFormatted: actualFormatted,
+                    expectedInline: expectedStr,
+                    callIndex: idx,
+                    updateSnapshots: self.updateSnapshots,
+                    allowInlineRewrite: !self.hasSkippedOrFilteredTests
+                )
+            } else {
+                let explicitTestName: String? = (!testNameVal.isUndefined && !testNameVal.isNull)
+                    ? testNameVal.toString()
+                    : nil
+                let baseName: String
+                if let explicitTestName, !explicitTestName.isEmpty {
+                    baseName = explicitTestName
+                } else if !self.currentTestFullName.isEmpty {
+                    baseName = self.currentTestFullName
+                } else {
+                    baseName = "snapshot"
+                }
+                let keyPrefix = hint.isEmpty ? baseName : "\(baseName): \(hint)"
+                let count = (self.snapshotKeyCounters[keyPrefix] ?? 0) + 1
+                self.snapshotKeyCounters[keyPrefix] = count
+                let fullKey = "\(keyPrefix) \(count)"
+                outcome = store.matchSnapshot(
+                    testFile: testFile,
+                    key: fullKey,
+                    actualFormatted: actualFormatted,
+                    updateSnapshots: self.updateSnapshots
+                )
+            }
+
+            let res = JSValue(newObjectIn: ctx)
+            switch outcome {
+            case .matched, .created, .updated:
+                res?.setObject(true, forKeyedSubscript: "ok" as NSString)
+            case let .mismatched(expected, actual):
+                res?.setObject(false, forKeyedSubscript: "ok" as NSString)
+                res?.setObject("Snapshot mismatch:\nExpected:\n\(expected)\n\nReceived:\n\(actual)", forKeyedSubscript: "error" as NSString)
+            case let .error(msg):
+                res?.setObject(false, forKeyedSubscript: "ok" as NSString)
+                res?.setObject(msg, forKeyedSubscript: "error" as NSString)
+            }
+            return res ?? JSValue(undefinedIn: ctx)
+        }
+
+        let setActiveTestName: @convention(block) (String) -> Void = { [weak self] name in
+            self?.currentTestFullName = name
+        }
+
         context.setObject(registerMockModule, forKeyedSubscript: "__vaRegisterModuleMock" as NSString)
+        context.setObject(unregisterMockModule, forKeyedSubscript: "__vaUnregisterModuleMock" as NSString)
+        context.setObject(resetModules, forKeyedSubscript: "__vaResetModules" as NSString)
+        context.setObject(importActualHook, forKeyedSubscript: "__vaImportActual" as NSString)
+        context.setObject(importMockHook, forKeyedSubscript: "__vaImportMock" as NSString)
         context.setObject(clearMockModules, forKeyedSubscript: "__vaClearModuleMocks" as NSString)
         context.setObject(warnUnsupported, forKeyedSubscript: "__vaTestWarning" as NSString)
+        context.setObject(matchSnapshotHook, forKeyedSubscript: "__vaMatchSnapshot" as NSString)
+        context.setObject(setActiveTestName, forKeyedSubscript: "__vaSetActiveTestName" as NSString)
+
         session.lastError = nil
         _ = context.evaluateScript(Self.testHarnessJS)
         if let err = session.lastError {
@@ -65,10 +202,13 @@ final class TestRunner {
         if specifier == "node:test" {
             return context.objectForKeyedSubscript("__vaNodeTestModule")
         }
+        if specifier == "@jest/globals" {
+            return context.objectForKeyedSubscript("__vaJestGlobalsModule")
+        }
         return context.objectForKeyedSubscript("__vaBunTestModule")
     }
 
-    // MARK: - CLI Execution
+    // MARK: - CLI Option Parsing
 
     static func parseOptions(from args: [String], preloads: [String] = []) -> TestRunOptions {
         var opts = TestRunOptions()
@@ -76,26 +216,72 @@ final class TestRunner {
         var i = 0
         while i < args.count {
             let arg = args[i]
-            if arg == "run" && opts.targets.isEmpty && i == 0 {
-                // `vitest run ...`
+            if (arg == "run" || arg == "--run") && opts.targets.isEmpty {
+                i += 1
+                continue
+            }
+            if arg == "--run" {
                 i += 1
                 continue
             }
             if arg == "--bail" || arg == "-b" {
                 opts.bail = true
-            } else if arg == "--timeout", i + 1 < args.count {
+            } else if arg == "--runInBand" || arg == "--run-in-band" || arg == "-i" || arg == "--no-file-parallelism" {
+                opts.runInBand = true
+            } else if arg == "-u" || arg == "--updateSnapshot" || arg == "--update-snapshots" {
+                opts.updateSnapshots = true
+            } else if arg == "--passWithNoTests" || arg == "--pass-with-no-tests" {
+                opts.passWithNoTests = true
+            } else if (arg == "--timeout" || arg == "--testTimeout"), i + 1 < args.count {
                 if let ms = Int(args[i + 1]), ms > 0 { opts.timeoutMs = ms }
                 i += 2
                 continue
             } else if arg.hasPrefix("--timeout=") {
                 let raw = String(arg.dropFirst("--timeout=".count))
                 if let ms = Int(raw), ms > 0 { opts.timeoutMs = ms }
-            } else if (arg == "-t" || arg == "--test-name-pattern"), i + 1 < args.count {
+            } else if arg.hasPrefix("--testTimeout=") {
+                let raw = String(arg.dropFirst("--testTimeout=".count))
+                if let ms = Int(raw), ms > 0 { opts.timeoutMs = ms }
+            } else if (arg == "-t" || arg == "--test-name-pattern" || arg == "--testNamePattern"), i + 1 < args.count {
                 opts.testNamePattern = args[i + 1]
                 i += 2
                 continue
             } else if arg.hasPrefix("--test-name-pattern=") {
                 opts.testNamePattern = String(arg.dropFirst("--test-name-pattern=".count))
+            } else if arg.hasPrefix("--testNamePattern=") {
+                opts.testNamePattern = String(arg.dropFirst("--testNamePattern=".count))
+            } else if arg.hasPrefix("-t=") {
+                opts.testNamePattern = String(arg.dropFirst("-t=".count))
+            } else if (arg == "--environment" || arg == "--testEnvironment"), i + 1 < args.count {
+                opts.environment = TestConfigLoader.normalizeEnvironmentName(args[i + 1])
+                i += 2
+                continue
+            } else if arg.hasPrefix("--environment=") {
+                opts.environment = TestConfigLoader.normalizeEnvironmentName(String(arg.dropFirst("--environment=".count)))
+            } else if arg.hasPrefix("--testEnvironment=") {
+                opts.environment = TestConfigLoader.normalizeEnvironmentName(String(arg.dropFirst("--testEnvironment=".count)))
+            } else if (arg == "--config" || arg == "-c"), i + 1 < args.count {
+                opts.configPath = args[i + 1]
+                i += 2
+                continue
+            } else if arg.hasPrefix("--config=") {
+                opts.configPath = String(arg.dropFirst("--config=".count))
+            } else if (arg == "--reporter" || arg == "--reporters"), i + 1 < args.count {
+                opts.reporter = TestReporterKind(rawOption: args[i + 1])
+                i += 2
+                continue
+            } else if arg.hasPrefix("--reporter=") {
+                opts.reporter = TestReporterKind(rawOption: String(arg.dropFirst("--reporter=".count)))
+            } else if arg.hasPrefix("--reporters=") {
+                opts.reporter = TestReporterKind(rawOption: String(arg.dropFirst("--reporters=".count)))
+            } else if (arg == "--maxWorkers" || arg == "--max-workers" || arg == "-w"), i + 1 < args.count {
+                opts.maxWorkers = parseMaxWorkersValue(args[i + 1])
+                i += 2
+                continue
+            } else if arg.hasPrefix("--maxWorkers=") {
+                opts.maxWorkers = parseMaxWorkersValue(String(arg.dropFirst("--maxWorkers=".count)))
+            } else if arg.hasPrefix("--max-workers=") {
+                opts.maxWorkers = parseMaxWorkersValue(String(arg.dropFirst("--max-workers=".count)))
             } else if !arg.hasPrefix("-") {
                 opts.targets.append(arg)
             }
@@ -103,6 +289,20 @@ final class TestRunner {
         }
         return opts
     }
+
+    private static func parseMaxWorkersValue(_ raw: String) -> Int? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasSuffix("%"), let pct = Int(trimmed.dropLast()), pct > 0 {
+            let cores = ProcessInfo.processInfo.activeProcessorCount
+            return max(1, (cores * pct) / 100)
+        }
+        if let n = Int(trimmed), n > 0 {
+            return n
+        }
+        return nil
+    }
+
+    // MARK: - Execution
 
     static func runTests(
         options: TestRunOptions,
@@ -116,8 +316,31 @@ final class TestRunner {
         resolveConditions: [String]? = nil,
         cancelCheck: (@Sendable () -> Bool)? = nil
     ) -> JSExecutionResult {
+        let runStartNs = DispatchTime.now().uptimeNanoseconds
+
+        let projectConfig: TestProjectConfig
+        switch TestConfigLoader.loadConfig(
+            cwd: cwd,
+            explicitConfigPath: options.configPath,
+            env: env,
+            sandbox: sandbox,
+            urlSession: urlSession,
+            moduleCompiler: moduleCompiler
+        ) {
+        case let .success(cfg):
+            projectConfig = cfg
+        case let .failure(err):
+            return JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n")
+        }
+
         let files: [String]
-        switch discoverTestFiles(targets: options.targets, cwd: cwd, sandbox: sandbox) {
+        switch discoverTestFiles(
+            targets: options.targets,
+            cwd: cwd,
+            sandbox: sandbox,
+            includeGlobs: projectConfig.include,
+            excludeGlobs: projectConfig.exclude
+        ) {
         case let .success(found):
             files = found
         case let .failure(err):
@@ -125,159 +348,405 @@ final class TestRunner {
         }
 
         if files.isEmpty {
+            if options.passWithNoTests {
+                let emptyReport = TestRunReport(files: [], totalDurationMs: 0)
+                if options.reporter == .json || options.reporter == .junit || options.reporter == .tap {
+                    let rendered = TestReporter.render(report: emptyReport, kind: options.reporter, cwd: cwd)
+                    return JSExecutionResult(exitCode: 0, stdout: rendered.stdout, stderr: rendered.stderr)
+                }
+                return JSExecutionResult(
+                    exitCode: 0,
+                    stdout: "No test files found, exiting with code 0 (--passWithNoTests)\n",
+                    stderr: ""
+                )
+            }
             return JSExecutionResult(exitCode: 1, stdout: "", stderr: "error: no test files found\n")
         }
 
-        var totalPass = 0
-        var totalFail = 0
-        var totalSkip = 0
-        var stdout = ""
-        var stderr = ""
-        let testTimeoutSec = max(0.05, Double(options.timeoutMs) / 1000.0)
+        let effectiveTimeoutMs = options.timeoutMs ?? projectConfig.testTimeoutMs ?? 5_000
+        let testTimeoutSec = max(0.05, Double(effectiveTimeoutMs) / 1000.0)
+        let snapshotStore = SnapshotStore(sandbox: sandbox, cwd: cwd)
+        let workerCount = TestWorkerPool.recommendedWorkerCount(
+            fileCount: files.count,
+            requestedMaxWorkers: options.maxWorkers,
+            runInBand: options.runInBand
+        )
+        let allPreloads = options.preloadFiles + projectConfig.setupFiles
 
-        for file in files {
-            if cancelCheck?() == true {
-                stderr += "Test run cancelled.\n"
-                return JSExecutionResult(exitCode: 130, stdout: stdout, stderr: stderr)
+        let (fileReports, cancelled) = TestWorkerPool.execute(
+            files: files,
+            workerCount: workerCount,
+            bail: options.bail,
+            cancelCheck: cancelCheck
+        ) { file, workerIndex, virtualMachine in
+            executeSingleTestFile(
+                file: file,
+                workerIndex: workerIndex,
+                virtualMachine: virtualMachine,
+                options: options,
+                projectConfig: projectConfig,
+                allPreloads: allPreloads,
+                testTimeoutMs: effectiveTimeoutMs,
+                testTimeoutSec: testTimeoutSec,
+                snapshotStore: snapshotStore,
+                cwd: cwd,
+                env: env,
+                sandbox: sandbox,
+                urlSession: urlSession,
+                moduleCompiler: moduleCompiler,
+                invokedTool: invokedTool,
+                stripTypesEnabled: stripTypesEnabled,
+                resolveConditions: resolveConditions,
+                cancelCheck: cancelCheck
+            )
+        }
+
+        let totalDurationMs = Double(DispatchTime.now().uptimeNanoseconds &- runStartNs) / 1_000_000.0
+        let runReport = TestRunReport(
+            files: fileReports,
+            totalDurationMs: totalDurationMs,
+            snapshotSummary: snapshotStore.currentSummary(),
+            cancelled: cancelled
+        )
+
+        var rendered = TestReporter.render(report: runReport, kind: options.reporter, cwd: cwd)
+        if cancelled {
+            rendered.stderr += "Test run cancelled.\n"
+            return JSExecutionResult(exitCode: 130, stdout: rendered.stdout, stderr: rendered.stderr)
+        }
+
+        return JSExecutionResult(
+            exitCode: runReport.totalFail > 0 ? 1 : 0,
+            stdout: rendered.stdout,
+            stderr: rendered.stderr
+        )
+    }
+
+    private static func executeSingleTestFile(
+        file: String,
+        workerIndex: Int,
+        virtualMachine: JSVirtualMachine,
+        options: TestRunOptions,
+        projectConfig: TestProjectConfig,
+        allPreloads: [String],
+        testTimeoutMs: Int,
+        testTimeoutSec: TimeInterval,
+        snapshotStore: SnapshotStore,
+        cwd: String,
+        env: [String: String],
+        sandbox: SandboxPolicy,
+        urlSession: URLSession,
+        moduleCompiler: any JSModuleCompiling,
+        invokedTool: String,
+        stripTypesEnabled: Bool,
+        resolveConditions: [String]?,
+        cancelCheck: (@Sendable () -> Bool)?
+    ) -> TestFileReport {
+        let fileStartNs = DispatchTime.now().uptimeNanoseconds
+        guard let session = JSSession(
+            cwd: cwd,
+            argv: [invokedTool, "test", file],
+            env: env,
+            sandbox: sandbox,
+            urlSession: urlSession,
+            moduleCompiler: moduleCompiler,
+            virtualMachine: virtualMachine,
+            invokedTool: invokedTool,
+            stripTypesEnabled: stripTypesEnabled,
+            resolveConditions: resolveConditions
+        ) else {
+            return TestFileReport(
+                filePath: file,
+                passCount: 0,
+                failCount: 1,
+                skipCount: 0,
+                durationMs: 0,
+                stdout: "",
+                stderr: "error: failed to create JSContext for '\(file)'\n",
+                cases: [],
+                fileError: "failed to create JSContext",
+                workerIndex: workerIndex
+            )
+        }
+
+        session.testAliases = projectConfig.alias
+
+        defer {
+            session.eventLoop.performSync {
+                if let ctx = session.context {
+                    _ = ctx.evaluateScript("""
+                    try { if (typeof vi !== "undefined" && typeof vi.useRealTimers === "function") vi.useRealTimers(); } catch (_) {}
+                    try { if (globalThis.__vibearborDOMEnv && typeof globalThis.__vibearborDOMEnv.teardown === "function") globalThis.__vibearborDOMEnv.teardown(); } catch (_) {}
+                    """)
+                    JSGarbageCollect(ctx.jsGlobalContextRef)
+                }
             }
-            if options.bail && totalFail > 0 {
+            session.closeAll()
+        }
+
+        guard let runner = session.eventLoop.performSync({
+            TestRunner.installStub(
+                on: session.context,
+                session: session,
+                snapshotStore: snapshotStore,
+                updateSnapshots: options.updateSnapshots
+            )
+        }) else {
+            return TestFileReport(
+                filePath: file,
+                passCount: 0,
+                failCount: 1,
+                skipCount: 0,
+                durationMs: 0,
+                stdout: "",
+                stderr: "error: event loop stopped while initializing runner for '\(file)'\n",
+                cases: [],
+                fileError: "event loop stopped",
+                workerIndex: workerIndex
+            )
+        }
+
+        // Resolve effective test environment: docblock > CLI flag > config > "node"
+        let docblockEnv = TestConfigLoader.parseEnvironmentDocblock(inFileAt: file)
+        let effectiveEnv = docblockEnv ?? options.environment ?? projectConfig.environment ?? "node"
+        if effectiveEnv == "linkedom" || effectiveEnv == "happy-dom" || effectiveEnv == "jsdom" {
+            let domInstalled: String? = session.eventLoop.performSync { () -> String? in
+                guard let ctx = session.context else { return "JSContext missing" }
+                session.lastError = nil
+                _ = ctx.evaluateScript("if (globalThis.__vibearborTestRuntime && typeof globalThis.__vibearborTestRuntime.installDOMEnvironment === 'function') { globalThis.__vibearborTestRuntime.installDOMEnvironment(\(Self.jsonLiteral(effectiveEnv))); }")
+                return session.lastError
+            } ?? nil
+            if let domErr = domInstalled {
+                let snap = session.snapshotOutput()
+                let dur = Double(DispatchTime.now().uptimeNanoseconds &- fileStartNs) / 1_000_000.0
+                return TestFileReport(
+                    filePath: file,
+                    passCount: 0,
+                    failCount: 1,
+                    skipCount: 0,
+                    durationMs: dur,
+                    stdout: snap.stdout,
+                    stderr: snap.stderr + "✗ \(file): DOM environment setup failed: \(domErr)\n",
+                    cases: [],
+                    fileError: domErr,
+                    workerIndex: workerIndex
+                )
+            }
+            session.isDOMEnvironmentActive = true
+            session.activeDOMKind = effectiveEnv
+        }
+
+        // Load preload / setupFiles
+        for preload in allPreloads {
+            _ = session.eventLoop.performSync {
+                if case let .success(safePreload) = session.sandbox.resolvePath(preload, relativeTo: cwd) {
+                    runner.activeFilePath = safePreload
+                }
+                session.moduleLoader?.loadEntry(filePath: preload)
+            }
+            if let loadErr = session.lastError {
+                let snap = session.snapshotOutput()
+                let dur = Double(DispatchTime.now().uptimeNanoseconds &- fileStartNs) / 1_000_000.0
+                return TestFileReport(
+                    filePath: file,
+                    passCount: 0,
+                    failCount: 1,
+                    skipCount: 0,
+                    durationMs: dur,
+                    stdout: snap.stdout,
+                    stderr: snap.stderr + "✗ preload '\(preload)': \(loadErr)\n",
+                    cases: [],
+                    fileError: "preload '\(preload)': \(loadErr)",
+                    workerIndex: workerIndex
+                )
+            }
+        }
+
+        // Load test file through ModuleLoader
+        _ = session.eventLoop.performSync {
+            runner.activeFilePath = file
+            session.moduleLoader?.loadEntry(filePath: file)
+        }
+
+        // Drain any top-level await in test file before building plan
+        if session.lastError == nil {
+            _ = session.drainUntilIdle(timeout: testTimeoutSec, cancelCheck: cancelCheck)
+        }
+
+        if let loadErr = session.lastError {
+            let snap = session.snapshotOutput()
+            let dur = Double(DispatchTime.now().uptimeNanoseconds &- fileStartNs) / 1_000_000.0
+            return TestFileReport(
+                filePath: file,
+                passCount: 0,
+                failCount: 1,
+                skipCount: 0,
+                durationMs: dur,
+                stdout: snap.stdout,
+                stderr: snap.stderr + "✗ \(file): \(loadErr)\n",
+                cases: [],
+                fileError: loadErr,
+                workerIndex: workerIndex
+            )
+        }
+
+        let plan = runner.preparePlan(pattern: options.testNamePattern)
+        runner.hasSkippedOrFilteredTests = session.eventLoop.performSync {
+            session.context.objectForKeyedSubscript("__vaHasSkippedOrFilteredTests")?.call(withArguments: [])?.toBool() ?? false
+        } ?? false
+        var fPass = 0
+        var fFail = 0
+        var fSkip = 0
+        var cases: [TestCaseReport] = []
+
+        var planCursor = 0
+        while planCursor < plan.count {
+            if cancelCheck?() == true {
+                break
+            }
+            if options.bail && fFail > 0 {
                 break
             }
 
-            let fileResult: (pass: Int, fail: Int, skip: Int, out: String, err: String, cancelled: Bool) = autoreleasepool {
-                guard let session = JSSession(
-                    cwd: cwd,
-                    argv: [invokedTool, "test", file],
-                    env: env,
-                    sandbox: sandbox,
-                    urlSession: urlSession,
-                    moduleCompiler: moduleCompiler,
-                    invokedTool: invokedTool,
-                    stripTypesEnabled: stripTypesEnabled,
-                    resolveConditions: resolveConditions
-                ) else {
-                    return (0, 1, 0, "", "error: failed to create JSContext for '\(file)'\n", false)
-                }
-                defer { session.closeAll() }
+            let step = plan[planCursor]
+            if step.skipped {
+                fSkip += 1
+                session.appendStdout("○ \(step.label) (skipped)\n")
+                cases.append(TestCaseReport(name: step.label, status: .skipped))
+                planCursor += 1
+                continue
+            }
 
-                guard let runner = session.eventLoop.performSync({
-                    TestRunner.installStub(on: session.context, session: session)
-                }) else {
-                    return (0, 1, 0, "", "error: event loop stopped while initializing runner for '\(file)'\n", false)
-                }
-
-                // Load optional preload files
-                for preload in options.preloadFiles {
-                    _ = session.eventLoop.performSync {
-                        if case let .success(safePreload) = session.sandbox.resolvePath(preload, relativeTo: cwd) {
-                            runner.activeFilePath = safePreload
-                        }
-                        session.moduleLoader?.loadEntry(filePath: preload)
-                    }
-                    if let loadErr = session.lastError {
-                        let snap = session.snapshotOutput()
-                        return (0, 1, 0, snap.stdout, snap.stderr + "✗ preload '\(preload)': \(loadErr)\n", false)
-                    }
-                }
-
-                // Load test file through ModuleLoader (supports multi-file ESM/CJS imports)
-                _ = session.eventLoop.performSync {
-                    runner.activeFilePath = file
-                    session.moduleLoader?.loadEntry(filePath: file)
-                }
-
-                if let loadErr = session.lastError {
-                    let snap = session.snapshotOutput()
-                    return (0, 1, 0, snap.stdout, snap.stderr + "✗ \(file): \(loadErr)\n", false)
-                }
-
-                let plan = runner.preparePlan(pattern: options.testNamePattern)
-                var fPass = 0
-                var fFail = 0
-                var fSkip = 0
-
-                for step in plan {
-                    if cancelCheck?() == true {
-                        let snap = session.snapshotOutput()
-                        return (fPass, fFail, fSkip, snap.stdout, snap.stderr + "Test run cancelled.\n", true)
-                    }
-                    if options.bail && fFail > 0 {
+            // Collect a contiguous batch of concurrent tests if `step.concurrent && step.kind == "test"`
+            var batchSteps: [PlanStep] = [step]
+            if step.kind == "test" && step.concurrent {
+                var lookahead = planCursor + 1
+                while lookahead < plan.count {
+                    let next = plan[lookahead]
+                    if next.kind == "test" && next.concurrent && !next.skipped && next.suiteID == step.suiteID {
+                        batchSteps.append(next)
+                        lookahead += 1
+                    } else {
                         break
                     }
-                    if step.skipped {
-                        fSkip += 1
-                        session.appendStdout("○ \(step.label) (skipped)\n")
-                        continue
-                    }
+                }
+            }
+            planCursor += batchSteps.count
 
-                    session.lastError = nil
-                    session.eventLoop.performSync {
-                        _ = session.context.objectForKeyedSubscript("__vaStartPlanStep")?.call(withArguments: [step.index])
-                    }
+            let stepStartNs = DispatchTime.now().uptimeNanoseconds
+            session.lastError = nil
 
-                    let drainOutcome = session.drainUntilIdle(timeout: testTimeoutSec, cancelCheck: cancelCheck)
-                    if drainOutcome == .cancelled {
-                        let snap = session.snapshotOutput()
-                        return (fPass, fFail, fSkip, snap.stdout, snap.stderr + "Test run cancelled.\n", true)
-                    }
-
-                    let asyncError = session.lastError
-                    let stepOutcome = session.eventLoop.performSync { () -> (settled: Bool, error: String?) in
-                        let state = session.context.objectForKeyedSubscript("__vaGetStepState")?.call(withArguments: [])
-                        let settled = state?.objectForKeyedSubscript("settled")?.toBool() ?? false
-                        let errVal = state?.objectForKeyedSubscript("error")
+            if batchSteps.count > 1 {
+                let indices = batchSteps.map(\.index)
+                session.eventLoop.performSync {
+                    _ = session.context.objectForKeyedSubscript("__vaStartPlanBatch")?.call(withArguments: [indices])
+                }
+                let drainOutcome = session.drainUntilIdle(timeout: testTimeoutSec, cancelCheck: cancelCheck)
+                if drainOutcome == .cancelled {
+                    break
+                }
+                let outcomes = session.eventLoop.performSync { () -> [(settled: Bool, error: String?, durationMs: Double)] in
+                    let arr = session.context.objectForKeyedSubscript("__vaGetBatchState")?.call(withArguments: [])
+                    return (0..<batchSteps.count).map { idx in
+                        let item = arr?.atIndex(idx)
+                        let settled = item?.objectForKeyedSubscript("settled")?.toBool() ?? false
+                        let errVal = item?.objectForKeyedSubscript("error")
                         let errStr: String? = (errVal != nil && !errVal!.isNull && !errVal!.isUndefined) ? errVal!.toString() : nil
-                        return (settled, errStr)
-                    } ?? (settled: false, error: "Event loop stopped")
+                        let dur = item?.objectForKeyedSubscript("durationMs")?.toDouble() ?? 0
+                        return (settled, errStr, dur)
+                    }
+                } ?? []
 
+                for (idx, bStep) in batchSteps.enumerated() {
+                    let item = idx < outcomes.count ? outcomes[idx] : (false, "Event loop stopped", 0.0)
                     let effectiveError: String?
                     if drainOutcome == .timedOut {
-                        effectiveError = "Timed out after \(options.timeoutMs)ms"
-                    } else if let err = stepOutcome.error {
+                        effectiveError = "Timed out after \(testTimeoutMs)ms"
+                    } else if let err = item.error {
                         effectiveError = err
-                    } else if let asyncError {
+                    } else if let asyncError = session.lastError {
                         effectiveError = asyncError
-                    } else if !stepOutcome.settled {
+                    } else if !item.settled {
                         effectiveError = "Async test/hook promise did not settle"
                     } else {
                         effectiveError = nil
                     }
 
-                    if step.kind == "test" {
-                        if let effectiveError {
-                            fFail += 1
-                            session.appendStderr("✗ \(step.label): \(effectiveError)\n")
-                        } else {
-                            fPass += 1
-                            session.appendStdout("✓ \(step.label)\n")
-                        }
-                    } else if let effectiveError {
-                        // Hook failure (`beforeAll` / `afterAll`)
+                    if let effectiveError {
                         fFail += 1
-                        session.appendStderr("✗ \(step.label) (\(step.kind)): \(effectiveError)\n")
+                        session.appendStderr("✗ \(bStep.label): \(effectiveError)\n")
+                        cases.append(TestCaseReport(name: bStep.label, status: .failed, durationMs: item.durationMs, error: effectiveError))
+                    } else {
+                        fPass += 1
+                        session.appendStdout("✓ \(bStep.label)\n")
+                        cases.append(TestCaseReport(name: bStep.label, status: .passed, durationMs: item.durationMs))
                     }
                 }
+            } else {
+                session.eventLoop.performSync {
+                    _ = session.context.objectForKeyedSubscript("__vaStartPlanStep")?.call(withArguments: [step.index])
+                }
 
-                let snap = session.snapshotOutput()
-                return (fPass, fFail, fSkip, snap.stdout, snap.stderr, false)
-            }
+                let drainOutcome = session.drainUntilIdle(timeout: testTimeoutSec, cancelCheck: cancelCheck)
+                if drainOutcome == .cancelled {
+                    break
+                }
 
-            totalPass += fileResult.pass
-            totalFail += fileResult.fail
-            totalSkip += fileResult.skip
-            stdout += fileResult.out
-            stderr += fileResult.err
+                let stepDurMs = Double(DispatchTime.now().uptimeNanoseconds &- stepStartNs) / 1_000_000.0
+                let asyncError = session.lastError
+                let stepOutcome = session.eventLoop.performSync { () -> (settled: Bool, error: String?) in
+                    let state = session.context.objectForKeyedSubscript("__vaGetStepState")?.call(withArguments: [])
+                    let settled = state?.objectForKeyedSubscript("settled")?.toBool() ?? false
+                    let errVal = state?.objectForKeyedSubscript("error")
+                    let errStr: String? = (errVal != nil && !errVal!.isNull && !errVal!.isUndefined) ? errVal!.toString() : nil
+                    return (settled, errStr)
+                } ?? (settled: false, error: "Event loop stopped")
 
-            if fileResult.cancelled {
-                return JSExecutionResult(exitCode: 130, stdout: stdout, stderr: stderr)
+                let effectiveError: String?
+                if drainOutcome == .timedOut {
+                    effectiveError = "Timed out after \(testTimeoutMs)ms"
+                } else if let err = stepOutcome.error {
+                    effectiveError = err
+                } else if let asyncError {
+                    effectiveError = asyncError
+                } else if !stepOutcome.settled {
+                    effectiveError = "Async test/hook promise did not settle"
+                } else {
+                    effectiveError = nil
+                }
+
+                if step.kind == "test" {
+                    if let effectiveError {
+                        fFail += 1
+                        session.appendStderr("✗ \(step.label): \(effectiveError)\n")
+                        cases.append(TestCaseReport(name: step.label, status: .failed, durationMs: stepDurMs, error: effectiveError))
+                    } else {
+                        fPass += 1
+                        session.appendStdout("✓ \(step.label)\n")
+                        cases.append(TestCaseReport(name: step.label, status: .passed, durationMs: stepDurMs))
+                    }
+                } else if let effectiveError {
+                    fFail += 1
+                    session.appendStderr("✗ \(step.label) (\(step.kind)): \(effectiveError)\n")
+                    cases.append(TestCaseReport(name: "\(step.label) (\(step.kind))", status: .failed, durationMs: stepDurMs, error: effectiveError))
+                }
             }
         }
 
-        stdout += "\n \(totalPass) pass\n \(totalFail) fail\n"
-        if totalSkip > 0 {
-            stdout += " \(totalSkip) skip\n"
-        }
-        return JSExecutionResult(exitCode: totalFail > 0 ? 1 : 0, stdout: stdout, stderr: stderr)
+        let snap = session.snapshotOutput()
+        let fileDurMs = Double(DispatchTime.now().uptimeNanoseconds &- fileStartNs) / 1_000_000.0
+        return TestFileReport(
+            filePath: file,
+            passCount: fPass,
+            failCount: fFail,
+            skipCount: fSkip,
+            durationMs: fileDurMs,
+            stdout: snap.stdout,
+            stderr: snap.stderr,
+            cases: cases,
+            fileError: nil,
+            workerIndex: workerIndex
+        )
     }
 
     private struct PlanStep {
@@ -285,6 +754,8 @@ final class TestRunner {
         let kind: String
         let label: String
         let skipped: Bool
+        let concurrent: Bool
+        let suiteID: Int
     }
 
     private func preparePlan(pattern: String?) -> [PlanStep] {
@@ -304,10 +775,29 @@ final class TestRunner {
                 let kind = item.objectForKeyedSubscript("kind")?.toString() ?? "test"
                 let label = item.objectForKeyedSubscript("label")?.toString() ?? ""
                 let skipped = item.objectForKeyedSubscript("skipped")?.toBool() ?? false
-                steps.append(PlanStep(index: idx, kind: kind, label: label, skipped: skipped))
+                let concurrent = item.objectForKeyedSubscript("concurrent")?.toBool() ?? false
+                let suiteID = Int(item.objectForKeyedSubscript("suiteId")?.toInt32() ?? 0)
+                steps.append(PlanStep(
+                    index: idx,
+                    kind: kind,
+                    label: label,
+                    skipped: skipped,
+                    concurrent: concurrent,
+                    suiteID: suiteID
+                ))
             }
             return steps
         } ?? []
+    }
+
+    private static func jsonLiteral(_ value: String) -> String {
+        if let data = try? JSONSerialization.data(withJSONObject: [value]),
+           let str = String(data: data, encoding: .utf8),
+           str.count >= 2
+        {
+            return String(str.dropFirst().dropLast())
+        }
+        return "\"node\""
     }
 
     // MARK: - Test File Discovery
@@ -315,7 +805,9 @@ final class TestRunner {
     static func discoverTestFiles(
         targets: [String],
         cwd: String,
-        sandbox: SandboxPolicy
+        sandbox: SandboxPolicy,
+        includeGlobs: [String] = [],
+        excludeGlobs: [String] = []
     ) -> Result<[String], SandboxError> {
         let fm = FileManager.default
         let searchRoots: [String]
@@ -334,6 +826,9 @@ final class TestRunner {
             searchRoots = resolvedRoots
         }
 
+        let normalizedCwd = (try? SandboxPolicy.normalize(cwd)) ?? cwd
+        let cwdPrefix = normalizedCwd.hasSuffix("/") ? normalizedCwd : normalizedCwd + "/"
+
         var collected: [String] = []
         for root in searchRoots {
             var isDir: ObjCBool = false
@@ -344,38 +839,67 @@ final class TestRunner {
             }
             guard let enumerator = fm.enumerator(atPath: root) else { continue }
             while let rel = enumerator.nextObject() as? String {
-                if rel.hasPrefix("node_modules/") || rel.hasPrefix(".git/") || rel.contains("/node_modules/") {
+                if rel.hasPrefix("node_modules/") || rel.hasPrefix(".git/") || rel.contains("/node_modules/") || rel.contains("/__snapshots__/") {
                     continue
                 }
-                let name = (rel as NSString).lastPathComponent
-                if name.hasSuffix(".test.ts") || name.hasSuffix(".test.tsx")
-                    || name.hasSuffix(".test.js") || name.hasSuffix(".test.jsx")
-                    || name.hasSuffix(".test.mts") || name.hasSuffix(".test.mjs")
-                    || name.hasSuffix(".test.cts") || name.hasSuffix(".test.cjs")
-                    || name.hasSuffix(".spec.ts") || name.hasSuffix(".spec.tsx")
-                    || name.hasSuffix(".spec.js") || name.hasSuffix(".spec.jsx")
-                    || name.hasSuffix(".spec.mts") || name.hasSuffix(".spec.mjs")
-                    || name.hasSuffix(".spec.cts") || name.hasSuffix(".spec.cjs")
-                {
-                    let full = (root as NSString).appendingPathComponent(rel)
-                    if case let .success(safePath) = sandbox.resolvePath(full, relativeTo: cwd) {
+                let full = (root as NSString).appendingPathComponent(rel)
+                guard case let .success(safePath) = sandbox.resolvePath(full, relativeTo: cwd) else {
+                    continue
+                }
+                var itemIsDir: ObjCBool = false
+                if fm.fileExists(atPath: safePath, isDirectory: &itemIsDir), itemIsDir.boolValue {
+                    continue
+                }
+
+                let relFromCwd = safePath.hasPrefix(cwdPrefix)
+                    ? String(safePath.dropFirst(cwdPrefix.count))
+                    : rel
+
+                if !includeGlobs.isEmpty {
+                    if TestConfigLoader.matchesGlobs(relativePath: relFromCwd, include: includeGlobs, exclude: excludeGlobs) {
                         collected.append(safePath)
                     }
+                    continue
+                }
+
+                if !excludeGlobs.isEmpty,
+                   !TestConfigLoader.matchesGlobs(relativePath: relFromCwd, include: [], exclude: excludeGlobs)
+                {
+                    continue
+                }
+
+                let name = (rel as NSString).lastPathComponent
+                if isDefaultTestFilename(name) {
+                    collected.append(safePath)
                 }
             }
         }
-        return .success(collected.sorted())
+        return .success(Array(Set(collected)).sorted())
     }
 
-    // MARK: - Unified `bun:test` & `vitest` JS Harness
+    private static func isDefaultTestFilename(_ name: String) -> Bool {
+        name.hasSuffix(".test.ts") || name.hasSuffix(".test.tsx")
+            || name.hasSuffix(".test.js") || name.hasSuffix(".test.jsx")
+            || name.hasSuffix(".test.mts") || name.hasSuffix(".test.mjs")
+            || name.hasSuffix(".test.cts") || name.hasSuffix(".test.cjs")
+            || name.hasSuffix(".spec.ts") || name.hasSuffix(".spec.tsx")
+            || name.hasSuffix(".spec.js") || name.hasSuffix(".spec.jsx")
+            || name.hasSuffix(".spec.mts") || name.hasSuffix(".spec.mjs")
+            || name.hasSuffix(".spec.cts") || name.hasSuffix(".spec.cjs")
+    }
+
+    // MARK: - Unified `bun:test`, `vitest`, `jest` & `node:test` JS Harness
 
     private static let testHarnessJS = """
+    var __vaSuiteIdSeq = 1;
     var __vaSuiteStack = [];
     var __vaRootSuite = {
+        id: 0,
         name: "",
         fullName: "",
         skip: false,
         only: false,
+        concurrent: false,
         beforeAll: [],
         afterAll: [],
         beforeEach: [],
@@ -392,12 +916,14 @@ final class TestRunner {
     function __vaCreateSuite(name, fn, opts) {
         opts = opts || {};
         var parent = __vaCurrentSuite();
-        var fullName = parent.fullName ? (parent.fullName + " > " + name) : name;
+        var fullName = parent.fullName ? (parent.fullName + " > " + name) : String(name);
         var suite = {
+            id: __vaSuiteIdSeq++,
             name: String(name),
             fullName: fullName,
             skip: parent.skip || Boolean(opts.skip),
             only: Boolean(opts.only),
+            concurrent: opts.concurrent !== undefined ? Boolean(opts.concurrent) : parent.concurrent,
             beforeAll: [],
             afterAll: [],
             beforeEach: [],
@@ -408,54 +934,13 @@ final class TestRunner {
         parent.children.push(suite);
         __vaSuiteStack.push(suite);
         try {
-            fn();
+            if (typeof fn === "function") fn();
         } finally {
             __vaSuiteStack.pop();
         }
     }
 
-    function describe(name, fn) { __vaCreateSuite(name, fn, {}); }
-    describe.skip = function(name, fn) { __vaCreateSuite(name, fn, { skip: true }); };
-    describe.only = function(name, fn) { __vaCreateSuite(name, fn, { only: true }); };
-    describe.each = function(table) {
-        var args = Array.prototype.slice.call(arguments);
-        var rows = __vaParseEachTable.apply(undefined, args);
-        return function(title, fn) {
-            for (var i = 0; i < rows.length; i++) {
-                (function(row, idx) {
-                    var label = __vaFormatEachTitle(title, row, idx);
-                    describe(label, function() {
-                        if (Array.isArray(row)) fn.apply(undefined, row);
-                        else fn(row);
-                    });
-                })(rows[i], i);
-            }
-        };
-    };
-
-    function beforeAll(fn) { __vaCurrentSuite().beforeAll.push(fn); }
-    function afterAll(fn) { __vaCurrentSuite().afterAll.push(fn); }
-    function beforeEach(fn) { __vaCurrentSuite().beforeEach.push(fn); }
-    function afterEach(fn) { __vaCurrentSuite().afterEach.push(fn); }
-
-    function __vaRegisterTest(name, fn, opts) {
-        opts = opts || {};
-        var suite = __vaCurrentSuite();
-        suite.tests.push({
-            name: String(name),
-            fn: fn,
-            skip: suite.skip || Boolean(opts.skip),
-            only: Boolean(opts.only)
-        });
-    }
-
-    function test(name, fn) { __vaRegisterTest(name, fn, {}); }
-    test.skip = function(name, fn) { __vaRegisterTest(name, fn || function() {}, { skip: true }); };
-    test.todo = function(name) { __vaRegisterTest(name + " [todo]", function() {}, { skip: true }); };
-    test.only = function(name, fn) { __vaRegisterTest(name, fn, { only: true }); };
-
     function __vaParseEachTable(table) {
-        // Tagged template table support (check before Array.isArray since template objects are Arrays)
         if (table && Array.isArray(table.raw)) {
             var values = Array.prototype.slice.call(arguments, 1);
             var combined = "";
@@ -486,8 +971,9 @@ final class TestRunner {
         var str = String(title);
         if (Array.isArray(row)) {
             var argIdx = 0;
-            str = str.replace(/%([sdifoOj%])/g, function(m, spec) {
+            str = str.replace(/%([sdifoOj%#])/g, function(m, spec) {
                 if (spec === "%") return "%";
+                if (spec === "#") return String(idx);
                 if (argIdx >= row.length) return m;
                 var val = row[argIdx++];
                 if (spec === "s") return String(val);
@@ -502,28 +988,172 @@ final class TestRunner {
             str = str.replace(/\\$([A-Za-z_][A-Za-z0-9_]*)/g, function(m, key) {
                 return Object.prototype.hasOwnProperty.call(row, key) ? String(row[key]) : m;
             });
+            str = str.replace(/%s/g, __vaFormatArg(row)).replace(/%#/g, String(idx));
             return str;
         }
         return str.replace(/%s/g, String(row)).replace(/%i|%d/g, String(row)).replace(/%#/g, String(idx));
     }
 
-    test.each = function(table) {
-        var args = Array.prototype.slice.call(arguments);
-        var rows = __vaParseEachTable.apply(undefined, args);
-        return function(title, fn) {
-            for (var i = 0; i < rows.length; i++) {
-                (function(row, idx) {
-                    var label = __vaFormatEachTitle(title, row, idx);
-                    test(label, function() {
-                        if (Array.isArray(row)) return fn.apply(undefined, row);
-                        return fn(row);
-                    });
-                })(rows[i], i);
-            }
+    function __vaMakeDescribeVariant(baseOpts) {
+        baseOpts = baseOpts || {};
+        function d(name, fn) {
+            __vaCreateSuite(name, fn, baseOpts);
+        }
+        d.skip = function(name, fn) {
+            __vaCreateSuite(name, fn, Object.assign({}, baseOpts, { skip: true }));
         };
-    };
+        d.only = function(name, fn) {
+            __vaCreateSuite(name, fn, Object.assign({}, baseOpts, { only: true }));
+        };
+        d.todo = function(name) {
+            __vaCreateSuite(String(name) + " [todo]", function() {}, Object.assign({}, baseOpts, { skip: true }));
+        };
+        d.skipIf = function(cond) {
+            return cond ? __vaMakeDescribeVariant(Object.assign({}, baseOpts, { skip: true })) : d;
+        };
+        d.runIf = function(cond) {
+            return cond ? d : __vaMakeDescribeVariant(Object.assign({}, baseOpts, { skip: true }));
+        };
+        d.each = function(table) {
+            var args = Array.prototype.slice.call(arguments);
+            var rows = __vaParseEachTable.apply(undefined, args);
+            return function(title, fn) {
+                for (var i = 0; i < rows.length; i++) {
+                    (function(row, idx) {
+                        var label = __vaFormatEachTitle(title, row, idx);
+                        d(label, function() {
+                            if (Array.isArray(row)) fn.apply(undefined, row);
+                            else fn(row);
+                        });
+                    })(rows[i], i);
+                }
+            };
+        };
+        d.for = function(table) {
+            var args = Array.prototype.slice.call(arguments);
+            var rows = __vaParseEachTable.apply(undefined, args);
+            return function(title, fn) {
+                for (var i = 0; i < rows.length; i++) {
+                    (function(row, idx) {
+                        var label = __vaFormatEachTitle(title, row, idx);
+                        d(label, function() {
+                            fn(row);
+                        });
+                    })(rows[i], i);
+                }
+            };
+        };
+        return d;
+    }
 
+    var describe = __vaMakeDescribeVariant({});
+    describe.concurrent = __vaMakeDescribeVariant({ concurrent: true });
+    describe.sequential = __vaMakeDescribeVariant({ concurrent: false });
+
+    function beforeAll(fn) { __vaCurrentSuite().beforeAll.push(fn); }
+    function afterAll(fn) { __vaCurrentSuite().afterAll.push(fn); }
+    function beforeEach(fn) { __vaCurrentSuite().beforeEach.push(fn); }
+    function afterEach(fn) { __vaCurrentSuite().afterEach.push(fn); }
+
+    var __vaActiveTestContext = null;
+    function onTestFinished(fn) {
+        if (typeof fn !== "function") return;
+        if (__vaActiveTestContext && Array.isArray(__vaActiveTestContext.onFinishedHooks)) {
+            __vaActiveTestContext.onFinishedHooks.push(fn);
+        } else {
+            throw new Error("onTestFinished() must be called inside a running test");
+        }
+    }
+
+    function __vaRegisterTest(name, fn, opts) {
+        opts = opts || {};
+        var suite = __vaCurrentSuite();
+        var isConcurrent = opts.concurrent !== undefined ? Boolean(opts.concurrent) : Boolean(suite.concurrent);
+        suite.tests.push({
+            name: String(name),
+            fn: fn || function() {},
+            skip: suite.skip || Boolean(opts.skip),
+            only: Boolean(opts.only),
+            concurrent: isConcurrent,
+            fails: Boolean(opts.fails),
+            passTestCtx: opts.passTestCtx !== false
+        });
+    }
+
+    function __vaMakeTestVariant(baseOpts) {
+        baseOpts = baseOpts || {};
+        function t(name, fnOrOpts, maybeFn) {
+            var fn = typeof fnOrOpts === "function" ? fnOrOpts : maybeFn;
+            var callOpts = (typeof fnOrOpts === "object" && fnOrOpts !== null) ? fnOrOpts : {};
+            var merged = Object.assign({}, baseOpts, callOpts);
+            __vaRegisterTest(name, fn, merged);
+        }
+        t.skip = function(name, fn) {
+            __vaRegisterTest(name, fn || function() {}, Object.assign({}, baseOpts, { skip: true }));
+        };
+        t.todo = function(name) {
+            __vaRegisterTest(String(name) + " [todo]", function() {}, Object.assign({}, baseOpts, { skip: true }));
+        };
+        t.only = function(name, fn) {
+            __vaRegisterTest(name, fn, Object.assign({}, baseOpts, { only: true }));
+        };
+        t.skipIf = function(cond) {
+            return cond ? __vaMakeTestVariant(Object.assign({}, baseOpts, { skip: true })) : t;
+        };
+        t.runIf = function(cond) {
+            return cond ? t : __vaMakeTestVariant(Object.assign({}, baseOpts, { skip: true }));
+        };
+        t.each = function(table) {
+            var args = Array.prototype.slice.call(arguments);
+            var rows = __vaParseEachTable.apply(undefined, args);
+            return function(title, fn) {
+                for (var i = 0; i < rows.length; i++) {
+                    (function(row, idx) {
+                        var label = __vaFormatEachTitle(title, row, idx);
+                        __vaRegisterTest(label, function() {
+                            if (Array.isArray(row)) return fn.apply(undefined, row);
+                            return fn(row);
+                        }, Object.assign({}, baseOpts, { passTestCtx: false }));
+                    })(rows[i], i);
+                }
+            };
+        };
+        t.for = function(table) {
+            var args = Array.prototype.slice.call(arguments);
+            var rows = __vaParseEachTable.apply(undefined, args);
+            return function(title, fn) {
+                for (var i = 0; i < rows.length; i++) {
+                    (function(row, idx) {
+                        var label = __vaFormatEachTitle(title, row, idx);
+                        __vaRegisterTest(label, function(testCtx) {
+                            return fn(row, testCtx);
+                        }, baseOpts);
+                    })(rows[i], i);
+                }
+            };
+        };
+        return t;
+    }
+
+    var test = __vaMakeTestVariant({});
+    test.concurrent = __vaMakeTestVariant({ concurrent: true });
+    test.sequential = __vaMakeTestVariant({ concurrent: false });
+    test.fails = __vaMakeTestVariant({ fails: true });
+    test.concurrent.fails = __vaMakeTestVariant({ concurrent: true, fails: true });
+    test.fails.concurrent = test.concurrent.fails;
+    test.skipIf = function(cond) { return cond ? test.skip : test; };
+    test.runIf = function(cond) { return cond ? test : test.skip; };
     var it = test;
+
+    // ---- Formatting & Pretty Print ----
+    function __vaPrettyFormat(val) {
+        if (globalThis.__vibearborTestRuntime && typeof globalThis.__vibearborTestRuntime.prettyFormat === "function") {
+            try {
+                return globalThis.__vibearborTestRuntime.prettyFormat(val);
+            } catch (_) {}
+        }
+        return __vaFormatArg(val);
+    }
 
     // ---- Asymmetric Matchers ----
     function __vaAsymmetric(kind, checkFn, desc) {
@@ -617,238 +1247,280 @@ final class TestRunner {
     }
 
     // ---- Expect ----
-    function expect(actual) {
-        function makeMatchers(negated, promiseMode) {
-            function check(cond, msg) {
-                var ok = negated ? !cond : cond;
-                if (!ok) throw new Error(msg);
-            }
-
-            function buildSync(val) {
-                return {
-                    toBe: function(expected) {
-                        check(Object.is(val, expected), "Expected " + __vaFormatArg(val) + (negated ? " not" : "") + " to be " + __vaFormatArg(expected));
-                    },
-                    toEqual: function(expected) {
-                        check(__vaDeepEqual(val, expected, false), "Expected " + __vaFormatArg(val) + (negated ? " not" : "") + " to equal " + __vaFormatArg(expected));
-                    },
-                    toStrictEqual: function(expected) {
-                        check(__vaDeepEqual(val, expected, true), "Expected " + __vaFormatArg(val) + (negated ? " not" : "") + " to strictly equal " + __vaFormatArg(expected));
-                    },
-                    toBeCloseTo: function(expected, numDigits) {
-                        var digits = numDigits !== undefined ? numDigits : 2;
-                        var precision = Math.pow(10, -digits) / 2;
-                        var diff = Math.abs(val - expected);
-                        check(typeof val === "number" && diff < precision, "Expected " + val + " to be close to " + expected + " (precision " + digits + ")");
-                    },
-                    toMatch: function(pattern) {
-                        var re = pattern instanceof RegExp ? pattern : new RegExp(String(pattern));
-                        check(typeof val === "string" && re.test(val), "Expected " + __vaFormatArg(val) + (negated ? " not" : "") + " to match " + re);
-                    },
-                    toMatchObject: function(subset) {
-                        check(__vaMatchObject(val, subset), "Expected " + __vaFormatArg(val) + (negated ? " not" : "") + " to match object " + __vaFormatArg(subset));
-                    },
-                    toContain: function(item) {
-                        var found = false;
-                        if (typeof val === "string") found = val.indexOf(item) !== -1;
-                        else if (Array.isArray(val)) found = val.indexOf(item) !== -1;
-                        else if (val instanceof Set) found = val.has(item);
-                        check(found, "Expected " + __vaFormatArg(val) + (negated ? " not" : "") + " to contain " + __vaFormatArg(item));
-                    },
-                    toContainEqual: function(item) {
-                        var arr = Array.isArray(val) ? val : (val && val[Symbol.iterator] ? Array.from(val) : []);
-                        var found = false;
-                        for (var i = 0; i < arr.length; i++) {
-                            if (__vaDeepEqual(arr[i], item, false)) { found = true; break; }
-                        }
-                        check(found, "Expected " + __vaFormatArg(val) + (negated ? " not" : "") + " to contain equal " + __vaFormatArg(item));
-                    },
-                    toHaveProperty: function(keyPath, expectedVal) {
-                        var res = __vaGetProperty(val, keyPath);
-                        if (arguments.length >= 2) {
-                            check(res.found && __vaDeepEqual(res.value, expectedVal, false), "Expected property '" + keyPath + "' to equal " + __vaFormatArg(expectedVal) + " (got " + __vaFormatArg(res.value) + ")");
-                        } else {
-                            check(res.found, "Expected object to have property '" + keyPath + "'");
-                        }
-                    },
-                    toBeInstanceOf: function(ctor) {
-                        check(val instanceof ctor, "Expected value to be instance of " + (ctor && ctor.name ? ctor.name : String(ctor)));
-                    },
-                    toBeTruthy: function() {
-                        check(Boolean(val), "Expected " + __vaFormatArg(val) + (negated ? " not" : "") + " to be truthy");
-                    },
-                    toBeFalsy: function() {
-                        check(!Boolean(val), "Expected " + __vaFormatArg(val) + (negated ? " not" : "") + " to be falsy");
-                    },
-                    toBeNull: function() {
-                        check(val === null, "Expected " + __vaFormatArg(val) + (negated ? " not" : "") + " to be null");
-                    },
-                    toBeUndefined: function() {
-                        check(val === undefined, "Expected " + __vaFormatArg(val) + (negated ? " not" : "") + " to be undefined");
-                    },
-                    toBeDefined: function() {
-                        check(val !== undefined, "Expected value to be defined");
-                    },
-                    toBeNaN: function() {
-                        check(typeof val === "number" && Number.isNaN(val), "Expected " + __vaFormatArg(val) + " to be NaN");
-                    },
-                    toBeGreaterThan: function(n) {
-                        check(val > n, "Expected " + val + " > " + n);
-                    },
-                    toBeGreaterThanOrEqual: function(n) {
-                        check(val >= n, "Expected " + val + " >= " + n);
-                    },
-                    toBeLessThan: function(n) {
-                        check(val < n, "Expected " + val + " < " + n);
-                    },
-                    toBeLessThanOrEqual: function(n) {
-                        check(val <= n, "Expected " + val + " <= " + n);
-                    },
-                    toHaveLength: function(n) {
-                        var len = val !== null && val !== undefined ? (val.length !== undefined ? val.length : val.size) : undefined;
-                        check(len === n, "Expected length " + n + " but got " + len);
-                    },
-                    toThrow: function(expected) {
-                        var threw = false;
-                        var caught;
-                        if (promiseMode === "rejects") {
-                            threw = true;
-                            caught = val;
-                        } else {
-                            try { val(); } catch (e) { threw = true; caught = e; }
-                        }
-                        if (!expected) {
-                            check(threw, negated ? "Expected not to throw" : "Expected to throw");
-                            return;
-                        }
-                        var matches = false;
-                        if (threw) {
-                            var msg = caught && caught.message ? caught.message : String(caught);
-                            if (typeof expected === "string") matches = msg.indexOf(expected) !== -1;
-                            else if (expected instanceof RegExp) matches = expected.test(msg);
-                            else if (typeof expected === "function") matches = caught instanceof expected;
-                        }
-                        check(threw && matches, "Expected error to match " + __vaFormatArg(expected) + " (got " + __vaFormatArg(caught) + ")");
-                    },
-                    toHaveBeenCalled: function() {
-                        var calls = val && val.mock ? val.mock.calls : [];
-                        check(calls.length > 0, "Expected mock to have been called");
-                    },
-                    toHaveBeenCalledTimes: function(n) {
-                        var calls = val && val.mock ? val.mock.calls : [];
-                        check(calls.length === n, "Expected mock to be called " + n + " times, got " + calls.length);
-                    },
-                    toHaveBeenCalledWith: function() {
-                        var expectedArgs = Array.prototype.slice.call(arguments);
-                        var calls = val && val.mock ? val.mock.calls : [];
-                        var matched = false;
-                        for (var i = 0; i < calls.length; i++) {
-                            if (__vaDeepEqual(calls[i], expectedArgs, false)) { matched = true; break; }
-                        }
-                        check(matched, "Expected mock to have been called with " + __vaFormatArg(expectedArgs) + ", calls: " + __vaFormatArg(calls));
-                    },
-                    toHaveBeenLastCalledWith: function() {
-                        var expectedArgs = Array.prototype.slice.call(arguments);
-                        var calls = val && val.mock ? val.mock.calls : [];
-                        var last = calls.length > 0 ? calls[calls.length - 1] : undefined;
-                        check(calls.length > 0 && __vaDeepEqual(last, expectedArgs, false), "Expected last call to be " + __vaFormatArg(expectedArgs) + ", got " + __vaFormatArg(last));
-                    },
-                    toMatchSnapshot: function() {
-                        __vaTestWarning("toMatchSnapshot() is not supported in this runtime (DOM/snapshot tests scheduled post-M8).");
-                        throw new Error("toMatchSnapshot() is not supported in VibeArbor JSC runtime (scheduled post-M8)");
+    function __vaAttachExpectHelpers(fn) {
+        fn.any = function(ctor) {
+            return __vaAsymmetric("any", function(val) {
+                if (ctor === String) return typeof val === "string" || val instanceof String;
+                if (ctor === Number) return typeof val === "number" || val instanceof Number;
+                if (ctor === Boolean) return typeof val === "boolean" || val instanceof Boolean;
+                if (ctor === Function) return typeof val === "function";
+                if (ctor === Array) return Array.isArray(val);
+                if (ctor === Object) return val !== null && typeof val === "object";
+                return val instanceof ctor;
+            }, "Any<" + (ctor && ctor.name ? ctor.name : "?") + ">");
+        };
+        fn.anything = function() {
+            return __vaAsymmetric("anything", function(val) { return val !== null && val !== undefined; }, "Anything");
+        };
+        fn.objectContaining = function(subset) {
+            return __vaAsymmetric("objectContaining", function(val) { return __vaMatchObject(val, subset); }, "ObjectContaining");
+        };
+        fn.arrayContaining = function(expectedArr) {
+            return __vaAsymmetric("arrayContaining", function(val) {
+                if (!Array.isArray(val)) return false;
+                for (var i = 0; i < expectedArr.length; i++) {
+                    var found = false;
+                    for (var j = 0; j < val.length; j++) {
+                        if (__vaDeepEqual(val[j], expectedArr[i], false)) { found = true; break; }
                     }
-                };
-            }
-
-            if (!promiseMode) {
-                return buildSync(actual);
-            }
-
-            var syncStub = buildSync(undefined);
-            var asyncMatchers = {};
-            var names = Object.keys(syncStub);
-            for (var i = 0; i < names.length; i++) {
-                (function(mName) {
-                    asyncMatchers[mName] = function() {
-                        var mArgs = Array.prototype.slice.call(arguments);
-                        return Promise.resolve(actual).then(
-                            function(resolved) {
-                                if (promiseMode === "rejects") {
-                                    throw new Error("Expected promise to reject, but resolved with " + __vaFormatArg(resolved));
-                                }
-                                return buildSync(resolved)[mName].apply(undefined, mArgs);
-                            },
-                            function(rejected) {
-                                if (promiseMode === "resolves") {
-                                    throw new Error("Expected promise to resolve, but rejected with " + __vaFormatArg(rejected));
-                                }
-                                return buildSync(rejected)[mName].apply(undefined, mArgs);
-                            }
-                        );
-                    };
-                })(names[i]);
-            }
-            return asyncMatchers;
-        }
-
-        var root = makeMatchers(false, null);
-        root.not = makeMatchers(true, null);
-        root.resolves = makeMatchers(false, "resolves");
-        root.resolves.not = makeMatchers(true, "resolves");
-        root.rejects = makeMatchers(false, "rejects");
-        root.rejects.not = makeMatchers(true, "rejects");
-        return root;
+                    if (!found) return false;
+                }
+                return true;
+            }, "ArrayContaining");
+        };
+        fn.stringContaining = function(sub) {
+            return __vaAsymmetric("stringContaining", function(val) {
+                return typeof val === "string" && val.indexOf(String(sub)) !== -1;
+            }, "StringContaining");
+        };
+        fn.stringMatching = function(pattern) {
+            var re = pattern instanceof RegExp ? pattern : new RegExp(String(pattern));
+            return __vaAsymmetric("stringMatching", function(val) {
+                return typeof val === "string" && re.test(val);
+            }, "StringMatching");
+        };
+        return fn;
     }
 
-    expect.any = function(ctor) {
-        return __vaAsymmetric("any", function(val) {
-            if (ctor === String) return typeof val === "string" || val instanceof String;
-            if (ctor === Number) return typeof val === "number" || val instanceof Number;
-            if (ctor === Boolean) return typeof val === "boolean" || val instanceof Boolean;
-            if (ctor === Function) return typeof val === "function";
-            if (ctor === Array) return Array.isArray(val);
-            if (ctor === Object) return val !== null && typeof val === "object";
-            return val instanceof ctor;
-        }, "Any<" + (ctor && ctor.name ? ctor.name : "?") + ">");
-    };
-    expect.anything = function() {
-        return __vaAsymmetric("anything", function(val) { return val !== null && val !== undefined; }, "Anything");
-    };
-    expect.objectContaining = function(subset) {
-        return __vaAsymmetric("objectContaining", function(val) { return __vaMatchObject(val, subset); }, "ObjectContaining");
-    };
-    expect.arrayContaining = function(expectedArr) {
-        return __vaAsymmetric("arrayContaining", function(val) {
-            if (!Array.isArray(val)) return false;
-            for (var i = 0; i < expectedArr.length; i++) {
-                var found = false;
-                for (var j = 0; j < val.length; j++) {
-                    if (__vaDeepEqual(val[j], expectedArr[i], false)) { found = true; break; }
+    function __vaCreateExpect(boundTestName) {
+        function scopedExpect(actual) {
+            function makeMatchers(negated, promiseMode) {
+                function check(cond, msg) {
+                    var ok = negated ? !cond : cond;
+                    if (!ok) throw new Error(msg);
                 }
-                if (!found) return false;
-            }
-            return true;
-        }, "ArrayContaining");
-    };
-    expect.stringContaining = function(sub) {
-        return __vaAsymmetric("stringContaining", function(val) {
-            return typeof val === "string" && val.indexOf(String(sub)) !== -1;
-        }, "StringContaining");
-    };
-    expect.stringMatching = function(pattern) {
-        var re = pattern instanceof RegExp ? pattern : new RegExp(String(pattern));
-        return __vaAsymmetric("stringMatching", function(val) {
-            return typeof val === "string" && re.test(val);
-        }, "StringMatching");
-    };
 
-    // ---- Mocks & Spies (`vi`, `jest`, `mock`) ----
+                function buildSync(val) {
+                    return {
+                        toBe: function(expected) {
+                            check(Object.is(val, expected), "Expected " + __vaFormatArg(val) + (negated ? " not" : "") + " to be " + __vaFormatArg(expected));
+                        },
+                        toEqual: function(expected) {
+                            check(__vaDeepEqual(val, expected, false), "Expected " + __vaFormatArg(val) + (negated ? " not" : "") + " to equal " + __vaFormatArg(expected));
+                        },
+                        toStrictEqual: function(expected) {
+                            check(__vaDeepEqual(val, expected, true), "Expected " + __vaFormatArg(val) + (negated ? " not" : "") + " to strictly equal " + __vaFormatArg(expected));
+                        },
+                        toBeCloseTo: function(expected, numDigits) {
+                            var digits = numDigits !== undefined ? numDigits : 2;
+                            var precision = Math.pow(10, -digits) / 2;
+                            var diff = Math.abs(val - expected);
+                            check(typeof val === "number" && diff < precision, "Expected " + val + " to be close to " + expected + " (precision " + digits + ")");
+                        },
+                        toMatch: function(pattern) {
+                            var re = pattern instanceof RegExp ? pattern : new RegExp(String(pattern));
+                            check(typeof val === "string" && re.test(val), "Expected " + __vaFormatArg(val) + (negated ? " not" : "") + " to match " + re);
+                        },
+                        toMatchObject: function(subset) {
+                            check(__vaMatchObject(val, subset), "Expected " + __vaFormatArg(val) + (negated ? " not" : "") + " to match object " + __vaFormatArg(subset));
+                        },
+                        toContain: function(item) {
+                            var found = false;
+                            if (typeof val === "string") found = val.indexOf(item) !== -1;
+                            else if (Array.isArray(val)) found = val.indexOf(item) !== -1;
+                            else if (val instanceof Set) found = val.has(item);
+                            check(found, "Expected " + __vaFormatArg(val) + (negated ? " not" : "") + " to contain " + __vaFormatArg(item));
+                        },
+                        toContainEqual: function(item) {
+                            var arr = Array.isArray(val) ? val : (val && val[Symbol.iterator] ? Array.from(val) : []);
+                            var found = false;
+                            for (var i = 0; i < arr.length; i++) {
+                                if (__vaDeepEqual(arr[i], item, false)) { found = true; break; }
+                            }
+                            check(found, "Expected " + __vaFormatArg(val) + (negated ? " not" : "") + " to contain equal " + __vaFormatArg(item));
+                        },
+                        toHaveProperty: function(keyPath, expectedVal) {
+                            var res = __vaGetProperty(val, keyPath);
+                            if (arguments.length >= 2) {
+                                check(res.found && __vaDeepEqual(res.value, expectedVal, false), "Expected property '" + keyPath + "' to equal " + __vaFormatArg(expectedVal) + " (got " + __vaFormatArg(res.value) + ")");
+                            } else {
+                                check(res.found, "Expected object to have property '" + keyPath + "'");
+                            }
+                        },
+                        toBeInstanceOf: function(ctor) {
+                            check(val instanceof ctor, "Expected value to be instance of " + (ctor && ctor.name ? ctor.name : String(ctor)));
+                        },
+                        toBeTruthy: function() {
+                            check(Boolean(val), "Expected " + __vaFormatArg(val) + (negated ? " not" : "") + " to be truthy");
+                        },
+                        toBeFalsy: function() {
+                            check(!Boolean(val), "Expected " + __vaFormatArg(val) + (negated ? " not" : "") + " to be falsy");
+                        },
+                        toBeNull: function() {
+                            check(val === null, "Expected " + __vaFormatArg(val) + (negated ? " not" : "") + " to be null");
+                        },
+                        toBeUndefined: function() {
+                            check(val === undefined, "Expected " + __vaFormatArg(val) + (negated ? " not" : "") + " to be undefined");
+                        },
+                        toBeDefined: function() {
+                            check(val !== undefined, "Expected value to be defined");
+                        },
+                        toBeNaN: function() {
+                            check(typeof val === "number" && Number.isNaN(val), "Expected " + __vaFormatArg(val) + " to be NaN");
+                        },
+                        toBeGreaterThan: function(n) {
+                            check(val > n, "Expected " + val + " > " + n);
+                        },
+                        toBeGreaterThanOrEqual: function(n) {
+                            check(val >= n, "Expected " + val + " >= " + n);
+                        },
+                        toBeLessThan: function(n) {
+                            check(val < n, "Expected " + val + " < " + n);
+                        },
+                        toBeLessThanOrEqual: function(n) {
+                            check(val <= n, "Expected " + val + " <= " + n);
+                        },
+                        toHaveLength: function(n) {
+                            var len = val !== null && val !== undefined ? (val.length !== undefined ? val.length : val.size) : undefined;
+                            check(len === n, "Expected length " + n + " but got " + len);
+                        },
+                        toThrow: function(expected) {
+                            var threw = false;
+                            var caught;
+                            if (promiseMode === "rejects") {
+                                threw = true;
+                                caught = val;
+                            } else {
+                                try { val(); } catch (e) { threw = true; caught = e; }
+                            }
+                            if (!expected) {
+                                check(threw, negated ? "Expected not to throw" : "Expected to throw");
+                                return;
+                            }
+                            var matches = false;
+                            if (threw) {
+                                var msg = caught && caught.message ? caught.message : String(caught);
+                                if (typeof expected === "string") matches = msg.indexOf(expected) !== -1;
+                                else if (expected instanceof RegExp) matches = expected.test(msg);
+                                else if (typeof expected === "function") matches = caught instanceof expected;
+                            }
+                            check(threw && matches, "Expected error to match " + __vaFormatArg(expected) + " (got " + __vaFormatArg(caught) + ")");
+                        },
+                        toHaveBeenCalled: function() {
+                            var calls = val && val.mock ? val.mock.calls : [];
+                            check(calls.length > 0, "Expected mock to have been called");
+                        },
+                        toHaveBeenCalledTimes: function(n) {
+                            var calls = val && val.mock ? val.mock.calls : [];
+                            check(calls.length === n, "Expected mock to be called " + n + " times, got " + calls.length);
+                        },
+                        toHaveBeenCalledWith: function() {
+                            var expectedArgs = Array.prototype.slice.call(arguments);
+                            var calls = val && val.mock ? val.mock.calls : [];
+                            var matched = false;
+                            for (var i = 0; i < calls.length; i++) {
+                                if (__vaDeepEqual(calls[i], expectedArgs, false)) { matched = true; break; }
+                            }
+                            check(matched, "Expected mock to have been called with " + __vaFormatArg(expectedArgs) + ", calls: " + __vaFormatArg(calls));
+                        },
+                        toHaveBeenLastCalledWith: function() {
+                            var expectedArgs = Array.prototype.slice.call(arguments);
+                            var calls = val && val.mock ? val.mock.calls : [];
+                            var last = calls.length > 0 ? calls[calls.length - 1] : undefined;
+                            check(calls.length > 0 && __vaDeepEqual(last, expectedArgs, false), "Expected last call to be " + __vaFormatArg(expectedArgs) + ", got " + __vaFormatArg(last));
+                        },
+                        toMatchSnapshot: function(hint) {
+                            var formatted = __vaPrettyFormat(val);
+                            var res = __vaMatchSnapshot(hint ? String(hint) : "", formatted, false, null, boundTestName || null);
+                            if (!res || !res.ok) {
+                                throw new Error((res && res.error) ? res.error : "Snapshot mismatch");
+                            }
+                        },
+                        toMatchInlineSnapshot: function(expectedInline) {
+                            var formatted = __vaPrettyFormat(val);
+                            var hasArg = arguments.length >= 1 && expectedInline !== undefined;
+                            var res = __vaMatchSnapshot("", formatted, true, hasArg ? String(expectedInline) : null, boundTestName || null);
+                            if (!res || !res.ok) {
+                                throw new Error((res && res.error) ? res.error : "Inline snapshot mismatch");
+                            }
+                        },
+                        toThrowErrorMatchingSnapshot: function(hint) {
+                            var threw = false;
+                            var caught;
+                            if (promiseMode === "rejects") {
+                                threw = true;
+                                caught = val;
+                            } else {
+                                try { val(); } catch (e) { threw = true; caught = e; }
+                            }
+                            if (!threw) {
+                                throw new Error("Expected function to throw for toThrowErrorMatchingSnapshot()");
+                            }
+                            var msg = (caught && caught.message !== undefined) ? String(caught.message) : String(caught);
+                            var formatted = __vaPrettyFormat(msg);
+                            var res = __vaMatchSnapshot(hint ? String(hint) : "", formatted, false, null, boundTestName || null);
+                            if (!res || !res.ok) {
+                                throw new Error((res && res.error) ? res.error : "Snapshot mismatch");
+                            }
+                        }
+                    };
+                }
+
+                if (!promiseMode) {
+                    return buildSync(actual);
+                }
+
+                var syncStub = buildSync(undefined);
+                var asyncMatchers = {};
+                var names = Object.keys(syncStub);
+                for (var i = 0; i < names.length; i++) {
+                    (function(mName) {
+                        asyncMatchers[mName] = function() {
+                            var mArgs = Array.prototype.slice.call(arguments);
+                            return Promise.resolve(actual).then(
+                                function(resolved) {
+                                    if (promiseMode === "rejects") {
+                                        throw new Error("Expected promise to reject, but resolved with " + __vaFormatArg(resolved));
+                                    }
+                                    return buildSync(resolved)[mName].apply(undefined, mArgs);
+                                },
+                                function(rejected) {
+                                    if (promiseMode === "resolves") {
+                                        throw new Error("Expected promise to resolve, but rejected with " + __vaFormatArg(rejected));
+                                    }
+                                    return buildSync(rejected)[mName].apply(undefined, mArgs);
+                                }
+                            );
+                        };
+                    })(names[i]);
+                }
+                return asyncMatchers;
+            }
+
+            var root = makeMatchers(false, null);
+            root.not = makeMatchers(true, null);
+            root.resolves = makeMatchers(false, "resolves");
+            root.resolves.not = makeMatchers(true, "resolves");
+            root.rejects = makeMatchers(false, "rejects");
+            root.rejects.not = makeMatchers(true, "rejects");
+            return root;
+        }
+        return __vaAttachExpectHelpers(scopedExpect);
+    }
+
+    var expect = __vaCreateExpect(null);
+
+    // ---- Mocks, Spies, Stubs & Fake Timers (`vi`, `jest`, `mock`) ----
     var __vaAllMocks = [];
+    var __vaStubbedEnvs = new Map();
+    var __vaStubbedGlobals = new Map();
+    var __vaActiveFakeClock = null;
 
     function __vaCreateMockFn(defaultImpl) {
         var impl = defaultImpl;
         var onceQueue = [];
         var restoreFn = null;
+        var mockName = "vi.fn()";
 
         function mockFn() {
             var args = Array.prototype.slice.call(arguments);
@@ -866,14 +1538,33 @@ final class TestRunner {
         }
 
         mockFn.mock = { calls: [], results: [], lastCall: undefined };
+        mockFn._isMockFunction = true;
+        mockFn.getMockName = function() { return mockName; };
+        mockFn.mockName = function(n) { mockName = String(n); return mockFn; };
         mockFn.mockImplementation = function(fn) { impl = fn; return mockFn; };
         mockFn.mockImplementationOnce = function(fn) { onceQueue.push(fn); return mockFn; };
         mockFn.mockReturnValue = function(v) { impl = function() { return v; }; return mockFn; };
         mockFn.mockReturnValueOnce = function(v) { onceQueue.push(function() { return v; }); return mockFn; };
+        mockFn.mockReturnThis = function() { impl = function() { return this; }; return mockFn; };
         mockFn.mockResolvedValue = function(v) { impl = function() { return Promise.resolve(v); }; return mockFn; };
         mockFn.mockResolvedValueOnce = function(v) { onceQueue.push(function() { return Promise.resolve(v); }); return mockFn; };
         mockFn.mockRejectedValue = function(err) { impl = function() { return Promise.reject(err); }; return mockFn; };
         mockFn.mockRejectedValueOnce = function(err) { onceQueue.push(function() { return Promise.reject(err); }); return mockFn; };
+        mockFn.withImplementation = function(tempImpl, cb) {
+            var prev = impl;
+            impl = tempImpl;
+            try {
+                var res = cb();
+                if (res && typeof res.then === "function") {
+                    return res.finally(function() { impl = prev; });
+                }
+                impl = prev;
+                return res;
+            } catch (err) {
+                impl = prev;
+                throw err;
+            }
+        };
         mockFn.mockClear = function() {
             mockFn.mock.calls = [];
             mockFn.mock.results = [];
@@ -896,16 +1587,57 @@ final class TestRunner {
         return mockFn;
     }
 
-    function __vaSpyOn(obj, methodName) {
-        if (!obj || typeof obj[methodName] !== "function") {
+    function __vaAutoMockObject(actual) {
+        if (!actual || (typeof actual !== "object" && typeof actual !== "function")) return actual;
+        if (typeof actual === "function") return __vaCreateMockFn();
+        var out = {};
+        var keys = Object.keys(actual);
+        for (var i = 0; i < keys.length; i++) {
+            var k = keys[i];
+            var v = actual[k];
+            if (typeof v === "function") {
+                out[k] = __vaCreateMockFn().mockName(k);
+            } else {
+                out[k] = v;
+            }
+        }
+        return out;
+    }
+
+    function __vaSpyOn(obj, methodName, accessType) {
+        if (!obj || (typeof obj !== "object" && typeof obj !== "function")) {
+            throw new TypeError("Cannot spy on primitive or null target");
+        }
+        if (accessType === "get" || accessType === "set") {
+            var desc = Object.getOwnPropertyDescriptor(obj, methodName);
+            if (!desc || typeof desc[accessType] !== "function") {
+                throw new TypeError("Property '" + String(methodName) + "' does not have a " + accessType + "ter");
+            }
+            var origAcc = desc[accessType];
+            var spyAcc = __vaCreateMockFn(function() { return origAcc.apply(this, arguments); });
+            var newDesc = Object.assign({}, desc);
+            newDesc[accessType] = spyAcc;
+            Object.defineProperty(obj, methodName, newDesc);
+            spyAcc._setRestore(function() {
+                Object.defineProperty(obj, methodName, desc);
+            });
+            return spyAcc;
+        }
+        if (typeof obj[methodName] !== "function") {
             throw new TypeError("Cannot spy on non-function property '" + String(methodName) + "'");
         }
+        var hadOwn = Object.prototype.hasOwnProperty.call(obj, methodName);
+        var originalDesc = hadOwn ? Object.getOwnPropertyDescriptor(obj, methodName) : null;
         var original = obj[methodName];
         var spy = __vaCreateMockFn(function() {
             return original.apply(this, arguments);
         });
         spy._setRestore(function() {
-            obj[methodName] = original;
+            if (hadOwn && originalDesc) {
+                Object.defineProperty(obj, methodName, originalDesc);
+            } else {
+                delete obj[methodName];
+            }
         });
         obj[methodName] = spy;
         return spy;
@@ -922,19 +1654,167 @@ final class TestRunner {
         __vaClearModuleMocks();
     };
 
+    function __vaRequireFakeClock() {
+        if (!__vaActiveFakeClock) {
+            throw new Error("Fake timers are not enabled. Call vi.useFakeTimers() / jest.useFakeTimers() first.");
+        }
+        return __vaActiveFakeClock;
+    }
+
     var vi = {
         fn: __vaCreateMockFn,
         spyOn: __vaSpyOn,
-        mock: function(specifier, factory) { __vaRegisterModuleMock(String(specifier), factory); },
-        clearAllMocks: function() { for (var i = 0; i < __vaAllMocks.length; i++) __vaAllMocks[i].mockClear(); },
-        resetAllMocks: function() { for (var i = 0; i < __vaAllMocks.length; i++) __vaAllMocks[i].mockReset(); },
-        restoreAllMocks: function() { for (var i = 0; i < __vaAllMocks.length; i++) __vaAllMocks[i].mockRestore(); }
+        mock: function(specifier, factory) { __vaRegisterModuleMock(String(specifier), factory); return vi; },
+        doMock: function(specifier, factory) { __vaRegisterModuleMock(String(specifier), factory); return vi; },
+        unmock: function(specifier) { __vaUnregisterModuleMock(String(specifier)); return vi; },
+        doUnmock: function(specifier) { __vaUnregisterModuleMock(String(specifier)); return vi; },
+        resetModules: function() { __vaResetModules(); return vi; },
+        importActual: function(specifier) {
+            return Promise.resolve().then(function() { return __vaImportActual(String(specifier)); });
+        },
+        requireActual: function(specifier) {
+            return __vaImportActual(String(specifier));
+        },
+        importMock: function(specifier) {
+            return Promise.resolve().then(function() { return __vaImportMock(String(specifier)); });
+        },
+        requireMock: function(specifier) {
+            return __vaImportMock(String(specifier));
+        },
+        mocked: function(item) { return item; },
+        hoisted: function(fn) { return typeof fn === "function" ? fn() : fn; },
+        stubEnv: function(name, value) {
+            var key = String(name);
+            var envObj = (typeof process !== "undefined" && process.env) ? process.env : __vaEnv;
+            if (!__vaStubbedEnvs.has(key)) {
+                var existed = Object.prototype.hasOwnProperty.call(envObj, key);
+                __vaStubbedEnvs.set(key, { existed: existed, value: envObj[key] });
+            }
+            if (value === undefined) {
+                delete envObj[key];
+                if (__vaEnv && __vaEnv !== envObj) delete __vaEnv[key];
+            } else {
+                envObj[key] = String(value);
+                if (__vaEnv && __vaEnv !== envObj) __vaEnv[key] = String(value);
+            }
+            return vi;
+        },
+        unstubAllEnvs: function() {
+            var envObj = (typeof process !== "undefined" && process.env) ? process.env : __vaEnv;
+            __vaStubbedEnvs.forEach(function(saved, key) {
+                if (saved.existed) {
+                    envObj[key] = saved.value;
+                    if (__vaEnv && __vaEnv !== envObj) __vaEnv[key] = saved.value;
+                } else {
+                    delete envObj[key];
+                    if (__vaEnv && __vaEnv !== envObj) delete __vaEnv[key];
+                }
+            });
+            __vaStubbedEnvs.clear();
+            return vi;
+        },
+        stubGlobal: function(name, value) {
+            var key = String(name);
+            if (!__vaStubbedGlobals.has(key)) {
+                __vaStubbedGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+            }
+            Object.defineProperty(globalThis, key, {
+                value: value,
+                writable: true,
+                enumerable: true,
+                configurable: true
+            });
+            return vi;
+        },
+        unstubAllGlobals: function() {
+            __vaStubbedGlobals.forEach(function(desc, key) {
+                if (desc) {
+                    Object.defineProperty(globalThis, key, desc);
+                } else {
+                    delete globalThis[key];
+                }
+            });
+            __vaStubbedGlobals.clear();
+            return vi;
+        },
+        clearAllMocks: function() { for (var i = 0; i < __vaAllMocks.length; i++) __vaAllMocks[i].mockClear(); return vi; },
+        resetAllMocks: function() { for (var i = 0; i < __vaAllMocks.length; i++) __vaAllMocks[i].mockReset(); return vi; },
+        restoreAllMocks: function() { for (var i = 0; i < __vaAllMocks.length; i++) __vaAllMocks[i].mockRestore(); return vi; },
+        useFakeTimers: function(config) {
+            if (__vaActiveFakeClock) {
+                __vaActiveFakeClock.uninstall();
+                __vaActiveFakeClock = null;
+            }
+            if (!globalThis.__vibearborTestRuntime || typeof globalThis.__vibearborTestRuntime.createFakeTimers !== "function") {
+                throw new Error("Fake timers runtime (__vibearborTestRuntime) is not loaded");
+            }
+            __vaActiveFakeClock = globalThis.__vibearborTestRuntime.createFakeTimers(globalThis).install(config);
+            return vi;
+        },
+        useRealTimers: function() {
+            if (__vaActiveFakeClock) {
+                __vaActiveFakeClock.uninstall();
+                __vaActiveFakeClock = null;
+            }
+            return vi;
+        },
+        advanceTimersByTime: function(ms) {
+            __vaRequireFakeClock().tick(ms);
+            return vi;
+        },
+        advanceTimersByTimeAsync: function(ms) {
+            return __vaRequireFakeClock().tickAsync(ms).then(function() {
+                if (typeof globalThis.__vaDrainMicrotasks === "function") globalThis.__vaDrainMicrotasks();
+                return vi;
+            });
+        },
+        runAllTimers: function() {
+            __vaRequireFakeClock().runAll();
+            return vi;
+        },
+        runAllTimersAsync: function() {
+            return __vaRequireFakeClock().runAllAsync().then(function() {
+                if (typeof globalThis.__vaDrainMicrotasks === "function") globalThis.__vaDrainMicrotasks();
+                return vi;
+            });
+        },
+        runOnlyPendingTimers: function() {
+            __vaRequireFakeClock().runToLast();
+            return vi;
+        },
+        runOnlyPendingTimersAsync: function() {
+            return __vaRequireFakeClock().runToLastAsync().then(function() {
+                if (typeof globalThis.__vaDrainMicrotasks === "function") globalThis.__vaDrainMicrotasks();
+                return vi;
+            });
+        },
+        setSystemTime: function(now) {
+            var ts = now instanceof Date ? now.getTime() : now;
+            if (__vaActiveFakeClock) {
+                __vaActiveFakeClock.setSystemTime(ts);
+            } else {
+                vi.useFakeTimers({ now: ts });
+            }
+            return vi;
+        },
+        getTimerCount: function() {
+            return __vaActiveFakeClock ? __vaActiveFakeClock.countTimers() : 0;
+        },
+        getRealSystemTime: function() {
+            return Date.now();
+        }
     };
     var jest = vi;
 
-    // ---- Execution Plan Builder & Async Step Driver ----
+    // ---- Execution Plan Builder & Async Step / Concurrent Batch Driver ----
     var __vaPlan = [];
+    var __vaHasSkippedOrFiltered = false;
     var __vaStepState = { settled: true, error: null };
+    var __vaBatchState = [];
+
+    function __vaHasSkippedOrFilteredTests() {
+        return __vaHasSkippedOrFiltered;
+    }
 
     function __vaHasAnyOnly(suite) {
         if (suite.only) return true;
@@ -949,6 +1829,7 @@ final class TestRunner {
 
     function __vaBuildExecutionPlan(pattern) {
         __vaPlan = [];
+        __vaHasSkippedOrFiltered = false;
         var hasOnly = __vaHasAnyOnly(__vaRootSuite);
         var re = null;
         if (pattern && String(pattern).length > 0) {
@@ -983,17 +1864,24 @@ final class TestRunner {
             var mergedAfterEach = suite.afterEach.concat(ancestorAfterEach);
             var suiteHasRunnable = hasRunnableTests(suite, ancestorOnly);
 
-            // Determine if any descendant tests will actually run (not skipped / filtered out)
             var suiteSteps = [];
             for (var t = 0; t < suite.tests.length; t++) {
                 var tc = suite.tests[t];
                 var label = suite.fullName ? (suite.fullName + " > " + tc.name) : tc.name;
-                if (!matchesPattern(label)) continue;
+                if (!matchesPattern(label)) {
+                    __vaHasSkippedOrFiltered = true;
+                    continue;
+                }
                 var skipped = tc.skip || (hasOnly && !(suiteOnly || tc.only));
+                if (skipped) __vaHasSkippedOrFiltered = true;
                 suiteSteps.push({
                     kind: "test",
                     label: label,
                     skipped: skipped,
+                    concurrent: Boolean(tc.concurrent),
+                    fails: Boolean(tc.fails),
+                    passTestCtx: Boolean(tc.passTestCtx),
+                    suiteId: suite.id,
                     fn: tc.fn,
                     beforeEach: mergedBeforeEach.slice(),
                     afterEach: mergedAfterEach.slice()
@@ -1007,6 +1895,8 @@ final class TestRunner {
                         kind: "beforeAll",
                         label: suite.fullName || "root",
                         skipped: false,
+                        concurrent: false,
+                        suiteId: suite.id,
                         fn: suite.beforeAll[ba]
                     });
                 }
@@ -1029,6 +1919,8 @@ final class TestRunner {
                         kind: "afterAll",
                         label: suite.fullName || "root",
                         skipped: false,
+                        concurrent: false,
+                        suiteId: suite.id,
                         fn: suite.afterAll[aa]
                     });
                 }
@@ -1037,7 +1929,14 @@ final class TestRunner {
 
         visitSuite(__vaRootSuite, [], [], false);
         return __vaPlan.map(function(p) {
-            return { index: p.index, kind: p.kind, label: p.label, skipped: p.skipped };
+            return {
+                index: p.index,
+                kind: p.kind,
+                label: p.label,
+                skipped: p.skipped,
+                concurrent: Boolean(p.concurrent),
+                suiteId: p.suiteId || 0
+            };
         });
     }
 
@@ -1048,37 +1947,81 @@ final class TestRunner {
         return String(err);
     }
 
-    function __vaStartPlanStep(idx) {
-        var step = __vaPlan[idx];
-        __vaStepState = { settled: false, error: null };
-
-        function runChain(fns, pos) {
+    function __vaExecuteSinglePlanStep(step) {
+        function runChain(fns, pos, arg) {
             if (pos >= fns.length) return Promise.resolve();
-            return Promise.resolve().then(function() { return fns[pos](); }).then(function() {
-                return runChain(fns, pos + 1);
+            return Promise.resolve().then(function() { return fns[pos](arg); }).then(function() {
+                return runChain(fns, pos + 1, arg);
             });
         }
 
-        var p;
-        if (step.kind === "test") {
-            var capturedError = null;
-            p = runChain(step.beforeEach, 0)
-                .then(function() { return step.fn(); })
-                .then(
-                    function() { return runChain(step.afterEach, 0); },
-                    function(err) {
-                        capturedError = err;
-                        return runChain(step.afterEach, 0).then(
-                            function() { throw capturedError; },
-                            function() { throw capturedError; }
-                        );
-                    }
-                );
-        } else {
-            p = Promise.resolve().then(function() { return step.fn(); });
+        if (step.kind !== "test") {
+            return Promise.resolve().then(function() { return step.fn(); });
         }
 
-        p.then(
+        if (!step.concurrent) {
+            __vaSetActiveTestName(step.label);
+        }
+        var testCtx = {
+            task: { name: step.label },
+            expect: __vaCreateExpect(step.label),
+            onTestFinished: function(fn) {
+                if (typeof fn === "function") testCtx.onFinishedHooks.push(fn);
+            },
+            onFinishedHooks: []
+        };
+
+        var capturedError = null;
+        return runChain(step.beforeEach, 0)
+            .then(function() {
+                var prevCtx = __vaActiveTestContext;
+                __vaActiveTestContext = testCtx;
+                var res;
+                try {
+                    res = step.passTestCtx ? step.fn(testCtx) : step.fn();
+                } catch (syncErr) {
+                    if (__vaActiveTestContext === testCtx) {
+                        __vaActiveTestContext = prevCtx;
+                    }
+                    return Promise.reject(syncErr);
+                }
+                if (__vaActiveTestContext === testCtx) {
+                    __vaActiveTestContext = prevCtx;
+                }
+                return Promise.resolve(res);
+            })
+            .then(
+                function() {
+                    if (step.fails) {
+                        capturedError = new Error("Expected test marked with .fails to fail, but it passed");
+                    }
+                },
+                function(err) {
+                    if (!step.fails) {
+                        capturedError = err;
+                    }
+                }
+            )
+            .then(function() {
+                return runChain(step.afterEach, 0).catch(function(aeErr) {
+                    if (!capturedError) capturedError = aeErr;
+                });
+            })
+            .then(function() {
+                var hooks = testCtx.onFinishedHooks.slice().reverse();
+                return runChain(hooks, 0, { task: { name: step.label } }).catch(function(finErr) {
+                    if (!capturedError) capturedError = finErr;
+                });
+            })
+            .then(function() {
+                if (capturedError) throw capturedError;
+            });
+    }
+
+    function __vaStartPlanStep(idx) {
+        var step = __vaPlan[idx];
+        __vaStepState = { settled: false, error: null };
+        __vaExecuteSinglePlanStep(step).then(
             function() {
                 __vaStepState = { settled: true, error: null };
             },
@@ -1092,6 +2035,29 @@ final class TestRunner {
         return __vaStepState;
     }
 
+    function __vaStartPlanBatch(indices) {
+        __vaBatchState = [];
+        for (var i = 0; i < indices.length; i++) {
+            (function(slot, planIdx) {
+                var step = __vaPlan[planIdx];
+                var startMs = Date.now();
+                __vaBatchState[slot] = { settled: false, error: null, durationMs: 0 };
+                __vaExecuteSinglePlanStep(step).then(
+                    function() {
+                        __vaBatchState[slot] = { settled: true, error: null, durationMs: Date.now() - startMs };
+                    },
+                    function(err) {
+                        __vaBatchState[slot] = { settled: true, error: __vaFormatError(err), durationMs: Date.now() - startMs };
+                    }
+                );
+            })(i, indices[i]);
+        }
+    }
+
+    function __vaGetBatchState() {
+        return __vaBatchState;
+    }
+
     var __vaBunTestModule = {
         describe: describe,
         test: test,
@@ -1101,6 +2067,9 @@ final class TestRunner {
         afterAll: afterAll,
         beforeEach: beforeEach,
         afterEach: afterEach,
+        before: beforeAll,
+        after: afterAll,
+        onTestFinished: onTestFinished,
         mock: __vaMock,
         spyOn: __vaSpyOn,
         vi: vi,
@@ -1116,26 +2085,32 @@ final class TestRunner {
         afterAll: afterAll,
         beforeEach: beforeEach,
         afterEach: afterEach,
+        before: beforeAll,
+        after: afterAll,
+        onTestFinished: onTestFinished,
         vi: vi
     };
 
-    var __vaNodeTestMock = (function() {
-        var m = {
-            fn: function(impl) { return __vaMock(impl); },
-            method: function(obj, prop) { return __vaSpyOn(obj, prop); },
-            reset: function() {
-                for (var i = 0; i < __vaActiveSpies.length; i++) {
-                    __vaActiveSpies[i].mockReset();
-                }
-            },
-            restoreAll: function() {
-                for (var i = 0; i < __vaActiveSpies.length; i++) {
-                    __vaActiveSpies[i].mockRestore();
-                }
-            }
-        };
-        return m;
-    })();
+    var __vaJestGlobalsModule = {
+        describe: describe,
+        test: test,
+        it: it,
+        expect: expect,
+        beforeAll: beforeAll,
+        afterAll: afterAll,
+        beforeEach: beforeEach,
+        afterEach: afterEach,
+        before: beforeAll,
+        after: afterAll,
+        jest: jest
+    };
+
+    var __vaNodeTestMock = {
+        fn: function(impl) { return __vaMock(impl); },
+        method: function(obj, prop) { return __vaSpyOn(obj, prop); },
+        reset: function() { vi.resetAllMocks(); },
+        restoreAll: function() { vi.restoreAllMocks(); }
+    };
 
     var __vaNodeTestModule = (function() {
         function nodeTest(name, optsOrFn, fn) {

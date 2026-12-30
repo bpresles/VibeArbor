@@ -104,23 +104,34 @@ struct M15ToolchainFoundationTests {
         let runtime = VibeArborJSRuntime()
 
         let expectedStubs: [(tool: String, banner: String, milestone: String, subcmd: String)] = [
-            ("jest", "jest 30.5.2-vibearbor-m15-stub (runner in M19)\n", "M19", "--watch"),
             ("biome", "biome 2.6.12-vibearbor-m15-stub (engine in M20)\n", "M20", "check"),
             ("eslint", "eslint 10.17.0-vibearbor-m15-stub (engine in M20)\n", "M20", "src/"),
             ("prettier", "prettier 3.10.3-vibearbor-m15-stub (engine in M20)\n", "M20", "--check"),
         ]
 
-        // M17 & M18 graduated CLIs (`npm`, `pnpm`, `pnpx`, `rollup`, `rolldown`) return real version banners
+        // M17, M18 & M19 graduated CLIs (`npm`, `pnpm`, `pnpx`, `rollup`, `rolldown`, `jest`) return real version banners
         for (tool, expectedVersion) in [
             ("npm", "12.2.3-vibearbor-jsc\n"),
             ("pnpm", "12.31.0-vibearbor-jsc\n"),
             ("pnpx", "12.31.0-vibearbor-jsc\n"),
             ("rollup", "rollup 4.x-vibearbor (rolldown 1.6.0)\n"),
             ("rolldown", "rolldown 1.6.0-vibearbor\n"),
+            ("jest", "30.5.2-vibearbor-jsc\n"),
         ] {
-            let emptyRes = await runtime.executeAsync(argv: [tool], cwd: "/tmp", env: [:])
-            #expect(emptyRes.exitCode == 0)
-            #expect(emptyRes.stderr.isEmpty)
+            if tool != "jest" {
+                let emptyRes = await runtime.executeAsync(argv: [tool], cwd: "/tmp", env: [:])
+                #expect(emptyRes.exitCode == 0)
+                #expect(emptyRes.stderr.isEmpty)
+            } else {
+                let emptyDir = try! makeTempDirectory(prefix: "m15-jest-empty")
+                defer { try? FileManager.default.removeItem(at: emptyDir) }
+                let passEmpty = await runtime.executeAsync(
+                    argv: ["jest", "--passWithNoTests"],
+                    cwd: emptyDir.path,
+                    env: ["VIBEARBOR_SANDBOX_ROOT": emptyDir.path]
+                )
+                #expect(passEmpty.exitCode == 0)
+            }
             let longVerRes = await runtime.executeAsync(argv: [tool, "--version"], cwd: "/tmp", env: [:])
             #expect(longVerRes.exitCode == 0)
             #expect(longVerRes.stdout == expectedVersion)
