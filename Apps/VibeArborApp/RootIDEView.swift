@@ -2029,11 +2029,200 @@ struct RootIDEView: View {
                 } catch {
                     return .failure(error)
                 }
+            },
+            onDiscardFile: { [nativeGit] path, oldPath in
+                let allowed = await MainActor.run { self.entitlementGate.canMutate }
+                guard allowed else { return Self.readOnlyMutationMessage }
+
+                let (repoPath, isContainerRoot) = await MainActor.run {
+                    (self.selectedWorkspacePath, self.isContainerRootWorkspacePath(self.selectedWorkspacePath))
+                }
+                guard !isContainerRoot else { return Self.noRepositorySelectedMessage }
+
+                let statusResult = await Task.detached(priority: .userInitiated) {
+                    nativeGit.status(repoPath: repoPath)
+                }.value
+
+                let repoStatus: GitRepoStatus
+                switch statusResult {
+                case let .success(status):
+                    repoStatus = status
+                case let .failure(error):
+                    return error.localizedDescription
+                }
+
+                let hasHead = repoStatus.headOID != nil
+                let changes = repoStatus.changes.filter { $0.path == path }
+                let cliError: (GitCommandOutput) -> String = { output in
+                    let message = output.stderr.isEmpty ? output.stdout : output.stderr
+                    return message.isEmpty ? "Git command failed (exit \(output.exitCode))." : message
+                }
+
+                if let oldPath, !oldPath.isEmpty, oldPath != path {
+                    if hasHead {
+                        let restoreOld = await nativeGit.runCLIAsync(
+                            argv: ["restore", "--staged", "--worktree", "--source=HEAD", "--", oldPath],
+                            cwd: repoPath
+                        )
+                        if restoreOld.exitCode != 0 {
+                            return cliError(restoreOld)
+                        }
+                        let restoreNew = await nativeGit.runCLIAsync(
+                            argv: ["restore", "--staged", "--worktree", "--source=HEAD", "--", path],
+                            cwd: repoPath
+                        )
+                        if restoreNew.exitCode != 0 {
+                            _ = await nativeGit.runCLIAsync(
+                                argv: ["restore", "--staged", "--", path],
+                                cwd: repoPath
+                            )
+                            if let deleteError = Self.safeDeleteRepoRelativeFile(
+                                repoPath: repoPath,
+                                relativePath: path
+                            ) {
+                                return deleteError
+                            }
+                        }
+                    } else {
+                        _ = await nativeGit.runCLIAsync(
+                            argv: ["restore", "--staged", "--", oldPath],
+                            cwd: repoPath
+                        )
+                        _ = await nativeGit.runCLIAsync(
+                            argv: ["restore", "--staged", "--", path],
+                            cwd: repoPath
+                        )
+                        if let deleteError = Self.safeDeleteRepoRelativeFile(
+                            repoPath: repoPath,
+                            relativePath: path
+                        ) {
+                            return deleteError
+                        }
+                    }
+                } else if !changes.isEmpty && changes.allSatisfy({ $0.status == .untracked && !$0.staged }) {
+                    if let deleteError = Self.safeDeleteRepoRelativeFile(
+                        repoPath: repoPath,
+                        relativePath: path
+                    ) {
+                        return deleteError
+                    }
+                } else if !hasHead || changes.contains(where: { $0.staged && $0.status == .added }) {
+                    if changes.contains(where: { $0.staged }) {
+                        let unstageOut = await nativeGit.runCLIAsync(
+                            argv: ["restore", "--staged", "--", path],
+                            cwd: repoPath
+                        )
+                        if unstageOut.exitCode != 0 {
+                            return cliError(unstageOut)
+                        }
+                    }
+                    if let deleteError = Self.safeDeleteRepoRelativeFile(
+                        repoPath: repoPath,
+                        relativePath: path
+                    ) {
+                        return deleteError
+                    }
+                } else {
+                    let restoreOut = await nativeGit.runCLIAsync(
+                        argv: ["restore", "--staged", "--worktree", "--source=HEAD", "--", path],
+                        cwd: repoPath
+                    )
+                    if restoreOut.exitCode != 0 {
+                        let errMsg = cliError(restoreOut)
+                        if changes.contains(where: { $0.status == .conflicted })
+                            && errMsg.contains("did not match any file(s) known to git")
+                        {
+                            _ = await nativeGit.runCLIAsync(
+                                argv: ["restore", "--staged", "--", path],
+                                cwd: repoPath
+                            )
+                            if let deleteError = Self.safeDeleteRepoRelativeFile(
+                                repoPath: repoPath,
+                                relativePath: path
+                            ) {
+                                return deleteError
+                            }
+                        } else {
+                            return errMsg
+                        }
+                    }
+                }
+
+                await fileProviderSyncNotifier.scheduleWorkingSetSignal()
+                await MainActor.run {
+                    self.reloadWorkspacePackageScripts(for: repoPath)
+                }
+                return nil
             }
         )
     }
 
     // MARK: - Helpers & Shell / Git / Agent Orchestration
+
+    private nonisolated static func safeDeleteRepoRelativeFile(
+        repoPath: String,
+        relativePath: String
+    ) -> String? {
+        guard !relativePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !relativePath.hasPrefix("/")
+        else {
+            return "Refusing to delete invalid relative path '\(relativePath)'."
+        }
+        var normalizedRelative = relativePath
+        while normalizedRelative.hasPrefix("./") {
+            normalizedRelative.removeFirst(2)
+        }
+        let components = normalizedRelative
+            .split(separator: "/", omittingEmptySubsequences: false)
+            .map(String.init)
+        guard !components.isEmpty,
+              !components.contains(""),
+              !components.contains("."),
+              !components.contains(".."),
+              !components.contains(where: { $0.lowercased() == ".git" })
+        else {
+            return "Refusing to delete unsafe repository path '\(relativePath)'."
+        }
+
+        let canonRepoURL = URL(fileURLWithPath: repoPath)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+        let canonRepoPath = canonRepoURL.path
+        let targetURL = canonRepoURL.appendingPathComponent(normalizedRelative)
+        let canonParentURL = targetURL
+            .deletingLastPathComponent()
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+        let canonParentPath = canonParentURL.path
+
+        guard canonParentPath == canonRepoPath || canonParentPath.hasPrefix(canonRepoPath + "/") else {
+            return "Refusing to delete path outside repository '\(relativePath)'."
+        }
+
+        let resolvedTargetURL = canonParentURL.appendingPathComponent(targetURL.lastPathComponent)
+        guard resolvedTargetURL.path != canonRepoPath else {
+            return "Refusing to delete repository root."
+        }
+
+        var st = stat()
+        if lstat(resolvedTargetURL.path, &st) != 0 {
+            if errno == ENOENT {
+                return nil
+            }
+            return "Failed to inspect '\(relativePath)': \(String(cString: strerror(errno)))"
+        }
+
+        if (st.st_mode & S_IFMT) == S_IFDIR {
+            return "Refusing to delete directory '\(relativePath)'."
+        }
+
+        do {
+            try FileManager.default.removeItem(at: resolvedTargetURL)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
 
     private static func canonicalPath(_ path: String) -> String {
         URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path

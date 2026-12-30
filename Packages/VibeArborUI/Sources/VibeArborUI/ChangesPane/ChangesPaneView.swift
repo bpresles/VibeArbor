@@ -2,6 +2,28 @@ import Foundation
 import SwiftUI
 import VibeArborContracts
 
+/// Target metadata for confirming and executing a per-file discard action.
+public struct ChangesDiscardTarget: Identifiable, Hashable, Sendable {
+    public let path: String
+    public let oldPath: String?
+    public let isUntracked: Bool
+    public let isNewlyAdded: Bool
+
+    public var id: String { path }
+
+    public init(
+        path: String,
+        oldPath: String? = nil,
+        isUntracked: Bool,
+        isNewlyAdded: Bool
+    ) {
+        self.path = path
+        self.oldPath = oldPath
+        self.isUntracked = isUntracked
+        self.isNewlyAdded = isNewlyAdded
+    }
+}
+
 /// Snapshot of a `ChangesPaneView`'s git status, diffs, filter/collapse state, commit message, and PR banner.
 public struct ChangesPaneSavedState: Sendable {
     public var workspacePath: String
@@ -96,6 +118,7 @@ public struct ChangesPaneView: View {
     private let onCommit: @Sendable (_ message: String) async -> String?
     private let onPush: @Sendable () async -> String?
     private let onCreatePR: @Sendable (_ title: String, _ body: String, _ baseBranch: String) async -> Result<ForgePullRequest, Error>
+    private let onDiscardFile: (@Sendable (_ path: String, _ oldPath: String?) async -> String?)?
 
     @State private var status: GitRepoStatus?
     @State private var diffs: [GitDiffEntry] = []
@@ -108,6 +131,7 @@ public struct ChangesPaneView: View {
     @State private var statusBanner: String?
     @State private var errorBanner: String?
     @State private var createdPullRequest: ForgePullRequest?
+    @State private var pendingDiscardTarget: ChangesDiscardTarget?
 
     @State private var showCreatePRSheet: Bool = false
     @State private var prTitle: String = ""
@@ -129,7 +153,8 @@ public struct ChangesPaneView: View {
         onStageAll: @escaping @Sendable () async -> String?,
         onCommit: @escaping @Sendable (_ message: String) async -> String?,
         onPush: @escaping @Sendable () async -> String?,
-        onCreatePR: @escaping @Sendable (_ title: String, _ body: String, _ baseBranch: String) async -> Result<ForgePullRequest, Error>
+        onCreatePR: @escaping @Sendable (_ title: String, _ body: String, _ baseBranch: String) async -> Result<ForgePullRequest, Error>,
+        onDiscardFile: (@Sendable (_ path: String, _ oldPath: String?) async -> String?)? = nil
     ) {
         self.paneID = paneID
         self.stateStore = stateStore
@@ -143,6 +168,7 @@ public struct ChangesPaneView: View {
         self.onCommit = onCommit
         self.onPush = onPush
         self.onCreatePR = onCreatePR
+        self.onDiscardFile = onDiscardFile
         self._prBaseBranch = State(initialValue: defaultBaseBranch)
 
         if let paneID,
@@ -259,6 +285,28 @@ public struct ChangesPaneView: View {
         .sheet(isPresented: $showCreatePRSheet) {
             createPRSheet
         }
+        .alert(
+            "Discard Changes?",
+            isPresented: Binding(
+                get: { pendingDiscardTarget != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        pendingDiscardTarget = nil
+                    }
+                }
+            ),
+            presenting: pendingDiscardTarget
+        ) { target in
+            Button("Discard", role: .destructive) {
+                pendingDiscardTarget = nil
+                Task { await performDiscardFile(target) }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingDiscardTarget = nil
+            }
+        } message: { target in
+            Text(discardConfirmationMessage(for: target))
+        }
     }
 
     // MARK: - Header Toolbar
@@ -319,7 +367,7 @@ public struct ChangesPaneView: View {
         HStack(spacing: 8) {
             Image(systemName: "lock.fill")
                 .foregroundStyle(.orange)
-            Text("Read & Export Only — Git status and unified diffs remain viewable; stage, commit, push, and PR creation are disabled.")
+            Text("Read & Export Only — Git status and unified diffs remain viewable; stage, discard, commit, push, and PR creation are disabled.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Spacer()
@@ -475,6 +523,24 @@ public struct ChangesPaneView: View {
                         }
                         .buttonStyle(.plain)
                         .listRowBackground(selectedFilePath == path ? Color.accentColor.opacity(0.12) : Color.clear)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            if canDiscardFiles {
+                                Button(role: .destructive) {
+                                    pendingDiscardTarget = makeDiscardTarget(for: path, diff: diff)
+                                } label: {
+                                    Label("Discard", systemImage: "arrow.uturn.backward")
+                                }
+                            }
+                        }
+                        .contextMenu {
+                            if canDiscardFiles {
+                                Button(role: .destructive) {
+                                    pendingDiscardTarget = makeDiscardTarget(for: path, diff: diff)
+                                } label: {
+                                    Label("Discard Changes", systemImage: "arrow.uturn.backward")
+                                }
+                            }
+                        }
                     }
                 }
                 .listStyle(.plain)
@@ -591,7 +657,11 @@ public struct ChangesPaneView: View {
                                 } else {
                                     collapsedFilePaths.insert(entry.path)
                                 }
-                            }
+                            },
+                            onRequestDiscard: (onDiscardFile != nil && !isReadOnly) ? {
+                                pendingDiscardTarget = makeDiscardTarget(for: entry.path, diff: entry)
+                            } : nil,
+                            isDiscardDisabled: !canDiscardFiles
                         )
                     }
                 }
@@ -866,6 +936,50 @@ public struct ChangesPaneView: View {
         await performRefresh()
     }
 
+    private var canDiscardFiles: Bool {
+        onDiscardFile != nil && !isReadOnly && !isBusy
+    }
+
+    private func makeDiscardTarget(for path: String, diff: GitDiffEntry? = nil) -> ChangesDiscardTarget {
+        let matchingChanges = (status?.changes ?? []).filter { $0.path == path }
+        let resolvedDiff = diff ?? diffs.first(where: { $0.path == path })
+        let isUntracked = !matchingChanges.isEmpty && matchingChanges.allSatisfy {
+            $0.status == .untracked && !$0.staged
+        }
+        let isNewlyAdded = (status?.headOID == nil && !matchingChanges.isEmpty)
+            || matchingChanges.contains { $0.staged && $0.status == .added }
+        return ChangesDiscardTarget(
+            path: path,
+            oldPath: resolvedDiff?.oldPath,
+            isUntracked: isUntracked,
+            isNewlyAdded: isNewlyAdded
+        )
+    }
+
+    private func discardConfirmationMessage(for target: ChangesDiscardTarget) -> String {
+        if target.isUntracked || target.isNewlyAdded {
+            return "Permanently delete \"\(target.path)\"? This file is not tracked in HEAD and cannot be recovered."
+        }
+        if let oldPath = target.oldPath, oldPath != target.path {
+            return "Revert \"\(oldPath) -> \(target.path)\" to HEAD? All uncommitted changes to this file will be lost."
+        }
+        return "Revert \"\(target.path)\" to HEAD? All uncommitted changes to this file will be lost."
+    }
+
+    private func performDiscardFile(_ target: ChangesDiscardTarget) async {
+        guard !isReadOnly, let onDiscardFile, !isBusy else { return }
+        isBusy = true
+        if let error = await onDiscardFile(target.path, target.oldPath) {
+            errorBanner = error
+            isBusy = false
+            return
+        }
+        errorBanner = nil
+        statusBanner = "Discarded changes in \(target.path)"
+        isBusy = false
+        await performRefresh()
+    }
+
     private func performPush() async {
         guard !isReadOnly else { return }
         isBusy = true
@@ -906,44 +1020,62 @@ private struct DiffFileCard: View {
     let entry: GitDiffEntry
     let isCollapsed: Bool
     let onToggleCollapse: () -> Void
+    let onRequestDiscard: (() -> Void)?
+    let isDiscardDisabled: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Button(action: onToggleCollapse) {
-                HStack(spacing: 8) {
-                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 12)
-                    Image(systemName: "doc.plaintext")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    if let oldPath = entry.oldPath, oldPath != entry.path {
-                        Text("\(oldPath) -> \(entry.path)")
-                            .font(.caption.weight(.semibold).monospaced())
-                            .lineLimit(1)
-                    } else {
-                        Text(entry.path)
-                            .font(.caption.weight(.semibold).monospaced())
-                            .lineLimit(1)
+            HStack(spacing: 8) {
+                Button(action: onToggleCollapse) {
+                    HStack(spacing: 8) {
+                        Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 12)
+                        Image(systemName: "doc.plaintext")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if let oldPath = entry.oldPath, oldPath != entry.path {
+                            Text("\(oldPath) -> \(entry.path)")
+                                .font(.caption.weight(.semibold).monospaced())
+                                .lineLimit(1)
+                        } else {
+                            Text(entry.path)
+                                .font(.caption.weight(.semibold).monospaced())
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        HStack(spacing: 6) {
+                            Text("+\(entry.additions)")
+                                .foregroundStyle(.green)
+                            Text("-\(entry.deletions)")
+                                .foregroundStyle(.red)
+                        }
+                        .font(.caption2.weight(.semibold).monospacedDigit())
                     }
-                    Spacer()
-                    HStack(spacing: 6) {
-                        Text("+\(entry.additions)")
-                            .foregroundStyle(.green)
-                        Text("-\(entry.deletions)")
-                            .foregroundStyle(.red)
-                    }
-                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color(.secondarySystemBackground))
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .accessibilityLabel(isCollapsed ? "Expand \(entry.path)" : "Collapse \(entry.path)")
+                .accessibilityHint("Toggles unified diff visibility")
+
+                if let onRequestDiscard {
+                    Button(action: onRequestDiscard) {
+                        Image(systemName: "arrow.uturn.backward")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isDiscardDisabled)
+                    .help("Discard Changes")
+                    .accessibilityLabel("Discard changes in \(entry.path)")
+                }
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(isCollapsed ? "Expand \(entry.path)" : "Collapse \(entry.path)")
-            .accessibilityHint("Toggles unified diff visibility")
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color(.secondarySystemBackground))
 
             if !isCollapsed {
                 Divider()

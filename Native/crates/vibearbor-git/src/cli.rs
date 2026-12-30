@@ -2,11 +2,12 @@ use crate::models::{GitFileChangeStatus, GitRepoStatus};
 use crate::ops::{self, DiffMode};
 use crate::remote::{self, AuthConfig};
 use git2::{
-    build::RepoBuilder, BranchType, Commit, DiffOptions, ErrorCode, IndexAddOption, ObjectType,
-    Oid, Repository, RepositoryInitOptions, ResetType, Signature, StashFlags, StatusOptions,
+    build::RepoBuilder, BranchType, Commit, DiffOptions, ErrorCode, IndexAddOption, IndexEntry,
+    IndexTime, ObjectType, Oid, Pathspec, PathspecFlags, Repository, RepositoryInitOptions,
+    ResetType, Signature, StashFlags, StatusOptions, TreeWalkMode, TreeWalkResult,
 };
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct CliOutput {
@@ -112,6 +113,7 @@ pub fn execute_cli(args: &[String], cwd: &Path, auth: &AuthConfig) -> CliOutput 
         "branch" => cmd_branch(&effective_cwd, rest),
         "checkout" => cmd_checkout(&effective_cwd, rest),
         "switch" => cmd_switch(&effective_cwd, rest),
+        "restore" => cmd_restore(&effective_cwd, rest),
         "worktree" => cmd_worktree(&effective_cwd, rest),
         "remote" => cmd_remote(&effective_cwd, rest),
         "fetch" => cmd_fetch(&effective_cwd, rest, auth),
@@ -903,57 +905,576 @@ fn cmd_branch(cwd: &Path, args: &[String]) -> Result<String, String> {
     Ok(out)
 }
 
-fn cmd_checkout(cwd: &Path, args: &[String]) -> Result<String, String> {
-    let mut create_branch = false;
-    let mut target: Option<String> = None;
+fn clean_lexical_path(path: &Path) -> PathBuf {
+    let mut out: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match out.last() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                _ => out.push(Component::ParentDir),
+            },
+            other => out.push(other),
+        }
+    }
+    let mut pb = PathBuf::new();
+    for comp in out {
+        pb.push(comp.as_os_str());
+    }
+    pb
+}
 
-    for arg in args {
-        match arg.as_str() {
-            "-b" => create_branch = true,
-            "-B" => create_branch = true,
-            "--" => {}
-            s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
-            t => target = Some(t.to_string()),
+fn canonicalize_longest_existing_prefix(path: &Path) -> PathBuf {
+    let cleaned = clean_lexical_path(path);
+    let mut cur = cleaned.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut out = canon;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return clean_lexical_path(&out);
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return cleaned,
+        }
+    }
+}
+
+fn canonicalize_preserving_final_symlink(path: &Path) -> PathBuf {
+    let cleaned = clean_lexical_path(path);
+    let is_symlink = std::fs::symlink_metadata(&cleaned)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if is_symlink {
+        if let (Some(parent), Some(name)) = (cleaned.parent(), cleaned.file_name()) {
+            let canon_parent = canonicalize_longest_existing_prefix(parent);
+            return clean_lexical_path(&canon_parent.join(name));
+        }
+    }
+    canonicalize_longest_existing_prefix(&cleaned)
+}
+
+fn normalize_repo_pathspec(repo: &Repository, cwd: &Path, raw: &str) -> Result<String, String> {
+    let workdir = repo
+        .workdir()
+        .ok_or_else(|| "operation not supported in bare repository".to_string())?;
+    let canon_workdir = canonicalize_longest_existing_prefix(workdir);
+    let canon_cwd = canonicalize_longest_existing_prefix(cwd);
+
+    let raw_path = Path::new(raw);
+    let candidate = if raw_path.is_absolute() {
+        canonicalize_preserving_final_symlink(raw_path)
+    } else {
+        canonicalize_preserving_final_symlink(&canon_cwd.join(raw_path))
+    };
+
+    let rel = candidate
+        .strip_prefix(&canon_workdir)
+        .map_err(|_| format!("'{}' is outside repository", raw))?;
+
+    let parts: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    Ok(parts.join("/"))
+}
+
+fn collect_index_paths(repo: &Repository) -> Result<Vec<String>, String> {
+    let index = repo
+        .index()
+        .map_err(|e| format!("failed to open index: {}", e))?;
+    let mut paths = BTreeSet::new();
+    for entry in index.iter() {
+        let path = String::from_utf8_lossy(&entry.path).into_owned();
+        if !path.is_empty() {
+            paths.insert(path);
+        }
+    }
+    Ok(paths.into_iter().collect())
+}
+
+fn collect_tree_paths(tree: &git2::Tree<'_>) -> Result<Vec<String>, String> {
+    let mut paths = BTreeSet::new();
+    tree.walk(TreeWalkMode::PreOrder, |root, entry| {
+        if entry.kind() != Some(ObjectType::Tree) {
+            if let Ok(name) = entry.name() {
+                let full = if root.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{}{}", root, name)
+                };
+                paths.insert(full);
+            }
+        }
+        TreeWalkResult::Ok
+    })
+    .map_err(|e| format!("failed to walk tree: {}", e))?;
+    Ok(paths.into_iter().collect())
+}
+
+fn collect_tree_and_index_paths(
+    repo: &Repository,
+    source_tree: Option<&git2::Tree<'_>>,
+) -> Result<Vec<String>, String> {
+    let mut candidates = BTreeSet::new();
+    if let Some(tree) = source_tree {
+        for p in collect_tree_paths(tree)? {
+            candidates.insert(p);
+        }
+    }
+    for p in collect_index_paths(repo)? {
+        candidates.insert(p);
+    }
+    Ok(candidates.into_iter().collect())
+}
+
+fn match_pathspecs(
+    candidates: &[String],
+    specs: &[(String, String)],
+) -> Result<Vec<String>, String> {
+    let mut matched = BTreeSet::new();
+
+    for (raw, spec) in specs {
+        if spec.is_empty() {
+            for p in candidates {
+                matched.insert(p.clone());
+            }
+            continue;
+        }
+
+        let dir_prefix = format!("{}/", spec);
+        let mut local_matches: Vec<&String> = candidates
+            .iter()
+            .filter(|p| *p == spec || p.starts_with(&dir_prefix))
+            .collect();
+
+        if local_matches.is_empty()
+            && (spec.contains('*') || spec.contains('?') || spec.contains('['))
+        {
+            let ps = Pathspec::new([spec.as_str()])
+                .map_err(|e| format!("invalid pathspec '{}': {}", raw, e))?;
+            local_matches = candidates
+                .iter()
+                .filter(|p| ps.matches_path(Path::new(p), PathspecFlags::DEFAULT))
+                .collect();
+        }
+
+        if local_matches.is_empty() {
+            return Err(format!(
+                "error: pathspec '{}' did not match any file(s) known to git",
+                raw
+            ));
+        }
+
+        for p in local_matches {
+            matched.insert(p.clone());
         }
     }
 
-    let target = target.ok_or_else(|| "usage: git checkout [-b] <branch>".to_string())?;
-    checkout_or_switch(cwd, &target, create_branch)
+    Ok(matched.into_iter().collect())
+}
+
+fn update_index_paths_from_tree(
+    repo: &Repository,
+    source_tree: Option<&git2::Tree<'_>>,
+    paths: &[String],
+) -> Result<(), String> {
+    let mut index = repo
+        .index()
+        .map_err(|e| format!("failed to open index: {}", e))?;
+
+    for rel in paths {
+        let rel_path = Path::new(rel);
+        let _ = index.conflict_remove(rel_path);
+
+        let tree_entry = source_tree
+            .and_then(|tree| tree.get_path(rel_path).ok())
+            .filter(|entry| entry.kind() != Some(ObjectType::Tree));
+
+        if let Some(entry) = tree_entry {
+            let file_size = repo
+                .find_blob(entry.id())
+                .map(|b| b.size() as u32)
+                .unwrap_or(0);
+            let idx_entry = IndexEntry {
+                ctime: IndexTime::new(0, 0),
+                mtime: IndexTime::new(0, 0),
+                dev: 0,
+                ino: 0,
+                mode: entry.filemode() as u32,
+                uid: 0,
+                gid: 0,
+                file_size,
+                id: entry.id(),
+                flags: 0,
+                flags_extended: 0,
+                path: rel.as_bytes().to_vec(),
+            };
+            index
+                .add(&idx_entry)
+                .map_err(|e| format!("failed to update index for '{}': {}", rel, e))?;
+        } else {
+            let _ = index.remove_path(rel_path);
+        }
+    }
+
+    index
+        .write()
+        .map_err(|e| format!("failed to write index: {}", e))?;
+    Ok(())
+}
+
+fn checkout_exact_paths_from_index(repo: &Repository, paths: &[String]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut cb = git2::build::CheckoutBuilder::new();
+    cb.force().disable_pathspec_match(true);
+    for p in paths {
+        cb.path(p);
+    }
+    repo.checkout_index(None, Some(&mut cb))
+        .map_err(|e| format!("failed to checkout paths from index: {}", e))
+}
+
+fn checkout_exact_paths_from_tree(
+    repo: &Repository,
+    tree: &git2::Tree<'_>,
+    paths: &[String],
+) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut cb = git2::build::CheckoutBuilder::new();
+    cb.force().disable_pathspec_match(true).update_index(false);
+    for p in paths {
+        cb.path(p);
+    }
+    repo.checkout_tree(tree.as_object(), Some(&mut cb))
+        .map_err(|e| format!("failed to checkout paths from tree: {}", e))
+}
+
+fn normalize_pathspecs(
+    repo: &Repository,
+    cwd: &Path,
+    raw_paths: &[String],
+) -> Result<Vec<(String, String)>, String> {
+    raw_paths
+        .iter()
+        .map(|raw| {
+            let norm = normalize_repo_pathspec(repo, cwd, raw)?;
+            Ok((raw.clone(), norm))
+        })
+        .collect()
+}
+
+fn checkout_paths_from_index(
+    repo: &Repository,
+    cwd: &Path,
+    raw_paths: &[String],
+    quiet: bool,
+) -> Result<String, String> {
+    let specs = normalize_pathspecs(repo, cwd, raw_paths)?;
+    let candidates = collect_index_paths(repo)?;
+    let matched = match_pathspecs(&candidates, &specs)?;
+    checkout_exact_paths_from_index(repo, &matched)?;
+    if quiet {
+        Ok(String::new())
+    } else {
+        Ok(format!(
+            "Updated {} path(s) from the index\n",
+            matched.len()
+        ))
+    }
+}
+
+fn checkout_paths_from_tree_spec(
+    repo: &Repository,
+    cwd: &Path,
+    tree_spec: &str,
+    raw_paths: &[String],
+    quiet: bool,
+) -> Result<String, String> {
+    let obj = repo
+        .revparse_single(tree_spec)
+        .map_err(|e| format!("fatal: invalid reference: {} ({})", tree_spec, e))?;
+    let tree = obj
+        .peel_to_tree()
+        .map_err(|e| format!("fatal: '{}' is not a tree-ish: {}", tree_spec, e))?;
+    let oid_str = obj.id().to_string();
+    let short_oid = &oid_str[..oid_str.len().min(7)];
+    let specs = normalize_pathspecs(repo, cwd, raw_paths)?;
+    let candidates = collect_tree_paths(&tree)?;
+    let matched = match_pathspecs(&candidates, &specs)?;
+    update_index_paths_from_tree(repo, Some(&tree), &matched)?;
+    checkout_exact_paths_from_tree(repo, &tree, &matched)?;
+    if quiet {
+        Ok(String::new())
+    } else {
+        Ok(format!(
+            "Updated {} path(s) from {}\n",
+            matched.len(),
+            short_oid
+        ))
+    }
+}
+
+fn cmd_checkout(cwd: &Path, args: &[String]) -> Result<String, String> {
+    let mut create_branch = false;
+    let mut force_create = false;
+    let mut force = false;
+    let mut quiet = false;
+    let mut saw_dd = false;
+    let mut before_dd: Vec<String> = Vec::new();
+    let mut after_dd: Vec<String> = Vec::new();
+
+    for arg in args {
+        if saw_dd {
+            after_dd.push(arg.clone());
+            continue;
+        }
+        match arg.as_str() {
+            "-b" => {
+                create_branch = true;
+                force_create = false;
+            }
+            "-B" => {
+                create_branch = true;
+                force_create = true;
+            }
+            "-f" | "--force" => force = true,
+            "-q" | "--quiet" => quiet = true,
+            "--" => saw_dd = true,
+            s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
+            t => before_dd.push(t.to_string()),
+        }
+    }
+
+    if create_branch {
+        if !after_dd.is_empty() {
+            return Err("cannot specify pathspecs when creating a branch".to_string());
+        }
+        if before_dd.is_empty() || before_dd.len() > 2 {
+            return Err("usage: git checkout [-b|-B] <new-branch> [<start-point>]".to_string());
+        }
+        let target = &before_dd[0];
+        let start_point = before_dd.get(1).map(String::as_str);
+        return checkout_or_switch(cwd, target, true, force_create, start_point, force, quiet);
+    }
+
+    if saw_dd && !after_dd.is_empty() {
+        let repo = ops::open_repo(cwd)?;
+        return match before_dd.len() {
+            0 => checkout_paths_from_index(&repo, cwd, &after_dd, quiet),
+            1 => checkout_paths_from_tree_spec(&repo, cwd, &before_dd[0], &after_dd, quiet),
+            _ => Err("error: too many arguments before '--'".to_string()),
+        };
+    }
+
+    if saw_dd {
+        return match before_dd.len() {
+            1 => checkout_or_switch(cwd, &before_dd[0], false, false, None, force, quiet),
+            0 => Err(
+                "usage: git checkout [-b|-B] <branch> | git checkout [<tree-ish>] -- <path>..."
+                    .to_string(),
+            ),
+            _ => Err("error: too many arguments".to_string()),
+        };
+    }
+
+    match before_dd.len() {
+        0 => Err(
+            "usage: git checkout [-b|-B] <branch> | git checkout [<tree-ish>] -- <path>..."
+                .to_string(),
+        ),
+        1 => {
+            let arg = &before_dd[0];
+            let repo = ops::open_repo(cwd)?;
+            let is_branch_or_commit = repo.find_branch(arg, BranchType::Local).is_ok()
+                || repo
+                    .revparse_single(arg)
+                    .and_then(|o| o.peel_to_commit())
+                    .is_ok();
+            if is_branch_or_commit {
+                checkout_or_switch(cwd, arg, false, false, None, force, quiet)
+            } else {
+                checkout_paths_from_index(&repo, cwd, &before_dd, quiet)
+            }
+        }
+        _ => {
+            let first = &before_dd[0];
+            let rest = &before_dd[1..];
+            let repo = ops::open_repo(cwd)?;
+            let is_treeish = repo
+                .revparse_single(first)
+                .and_then(|o| o.peel_to_tree())
+                .is_ok();
+            let is_tracked_path = if let Ok(spec) = normalize_repo_pathspec(&repo, cwd, first) {
+                if spec.is_empty() {
+                    false
+                } else {
+                    let index_paths = collect_index_paths(&repo)?;
+                    let dir_prefix = format!("{}/", spec);
+                    index_paths
+                        .iter()
+                        .any(|p| p == &spec || p.starts_with(&dir_prefix))
+                }
+            } else {
+                false
+            };
+
+            if is_treeish && is_tracked_path {
+                Err(format!(
+                    "error: '{}' could be both a local file and a tree-ish; please use '--' to disambiguate",
+                    first
+                ))
+            } else if is_treeish {
+                checkout_paths_from_tree_spec(&repo, cwd, first, rest, quiet)
+            } else {
+                checkout_paths_from_index(&repo, cwd, &before_dd, quiet)
+            }
+        }
+    }
 }
 
 fn cmd_switch(cwd: &Path, args: &[String]) -> Result<String, String> {
     let mut create_branch = false;
-    let mut target: Option<String> = None;
+    let mut force_create = false;
+    let mut force = false;
+    let mut quiet = false;
+    let mut saw_dd = false;
+    let mut positional: Vec<String> = Vec::new();
 
     for arg in args {
-        match arg.as_str() {
-            "-c" | "-C" => create_branch = true,
-            "--" => {}
-            s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
-            t => target = Some(t.to_string()),
+        if !saw_dd {
+            match arg.as_str() {
+                "-c" => {
+                    create_branch = true;
+                    force_create = false;
+                    continue;
+                }
+                "-C" => {
+                    create_branch = true;
+                    force_create = true;
+                    continue;
+                }
+                "-f" | "--force" => {
+                    force = true;
+                    continue;
+                }
+                "-q" | "--quiet" => {
+                    quiet = true;
+                    continue;
+                }
+                "--" => {
+                    saw_dd = true;
+                    continue;
+                }
+                s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
+                _ => {}
+            }
         }
+        positional.push(arg.clone());
     }
 
-    let target = target.ok_or_else(|| "usage: git switch [-c] <branch>".to_string())?;
-    checkout_or_switch(cwd, &target, create_branch)
+    if create_branch {
+        if positional.is_empty() || positional.len() > 2 {
+            return Err("usage: git switch [-c|-C] <new-branch> [<start-point>]".to_string());
+        }
+        return checkout_or_switch(
+            cwd,
+            &positional[0],
+            true,
+            force_create,
+            positional.get(1).map(String::as_str),
+            force,
+            quiet,
+        );
+    }
+
+    if positional.len() != 1 {
+        return Err("usage: git switch [-c|-C] <branch> [<start-point>]".to_string());
+    }
+    checkout_or_switch(cwd, &positional[0], false, false, None, force, quiet)
 }
 
-fn checkout_or_switch(cwd: &Path, target: &str, create_branch: bool) -> Result<String, String> {
+fn checkout_or_switch(
+    cwd: &Path,
+    target: &str,
+    create_branch: bool,
+    force_create: bool,
+    start_point: Option<&str>,
+    force: bool,
+    quiet: bool,
+) -> Result<String, String> {
     let repo = ops::open_repo(cwd)?;
+    let make_checkout_builder = || {
+        let mut cb = git2::build::CheckoutBuilder::new();
+        if force {
+            cb.force();
+        } else {
+            cb.safe();
+        }
+        cb
+    };
+
     if create_branch {
-        let head_commit = repo.head().and_then(|h| h.peel_to_commit()).map_err(|e| {
-            format!(
-                "cannot create branch '{}' without HEAD commit: {}",
-                target, e
-            )
-        })?;
-        repo.branch(target, &head_commit, false)
-            .map_err(|e| format!("failed to create branch '{}': {}", target, e))?;
+        let start_commit = match start_point {
+            Some(sp) => repo
+                .revparse_single(sp)
+                .map_err(|e| format!("failed to resolve '{}': {}", sp, e))?
+                .peel_to_commit()
+                .map_err(|e| format!("'{}' is not a commit: {}", sp, e))?,
+            None => repo.head().and_then(|h| h.peel_to_commit()).map_err(|e| {
+                format!(
+                    "cannot create branch '{}' without HEAD commit: {}",
+                    target, e
+                )
+            })?,
+        };
+        let existed = repo.find_branch(target, BranchType::Local).is_ok();
+        if existed && !force_create {
+            return Err(format!("a branch named '{}' already exists", target));
+        }
         let refname = format!("refs/heads/{}", target);
-        repo.set_head(&refname)
-            .map_err(|e| format!("failed to set HEAD to '{}': {}", refname, e))?;
-        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().safe()))
+        let mut cb = make_checkout_builder();
+        repo.checkout_tree(start_commit.as_object(), Some(&mut cb))
             .map_err(|e| format!("failed to checkout '{}': {}", target, e))?;
+        let is_current_head = force_create
+            && existed
+            && repo
+                .head()
+                .ok()
+                .and_then(|h| h.name().ok().map(|n| n == refname))
+                .unwrap_or(false);
+        if is_current_head {
+            // Update the active branch ref directly so HEAD remains symbolic even on failure.
+            repo.reference(&refname, start_commit.id(), true, "checkout -B")
+                .map_err(|e| format!("failed to reset branch '{}': {}", target, e))?;
+        } else {
+            repo.branch(target, &start_commit, force_create)
+                .map_err(|e| format!("failed to create branch '{}': {}", target, e))?;
+            repo.set_head(&refname)
+                .map_err(|e| format!("failed to set HEAD to '{}': {}", refname, e))?;
+        }
+        if quiet {
+            return Ok(String::new());
+        }
+        if force_create && existed {
+            return Ok(format!("Switched to and reset branch '{}'\n", target));
+        }
         return Ok(format!("Switched to a new branch '{}'\n", target));
     }
 
@@ -967,11 +1488,16 @@ fn checkout_or_switch(cwd: &Path, target: &str, create_branch: bool) -> Result<S
             .get()
             .peel(ObjectType::Any)
             .map_err(|e| format!("failed to peel branch '{}': {}", target, e))?;
-        repo.checkout_tree(&obj, None)
+        let mut cb = make_checkout_builder();
+        repo.checkout_tree(&obj, Some(&mut cb))
             .map_err(|e| format!("failed to checkout '{}': {}", target, e))?;
         repo.set_head(&refname)
             .map_err(|e| format!("failed to update HEAD: {}", e))?;
-        return Ok(format!("Switched to branch '{}'\n", target));
+        return if quiet {
+            Ok(String::new())
+        } else {
+            Ok(format!("Switched to branch '{}'\n", target))
+        };
     }
 
     let obj = repo.revparse_single(target).map_err(|e| {
@@ -983,15 +1509,143 @@ fn checkout_or_switch(cwd: &Path, target: &str, create_branch: bool) -> Result<S
     let commit = obj
         .peel_to_commit()
         .map_err(|e| format!("'{}' is not a commit: {}", target, e))?;
-    repo.checkout_tree(commit.as_object(), None)
+    let mut cb = make_checkout_builder();
+    repo.checkout_tree(commit.as_object(), Some(&mut cb))
         .map_err(|e| format!("failed to checkout '{}': {}", target, e))?;
     repo.set_head_detached(commit.id())
         .map_err(|e| format!("failed to detach HEAD: {}", e))?;
-    Ok(format!(
-        "HEAD is now at {} {}\n",
-        &commit.id().to_string()[..7],
-        commit.summary().ok().flatten().unwrap_or("")
-    ))
+    if quiet {
+        Ok(String::new())
+    } else {
+        Ok(format!(
+            "HEAD is now at {} {}\n",
+            &commit.id().to_string()[..7],
+            commit.summary().ok().flatten().unwrap_or("")
+        ))
+    }
+}
+
+fn resolve_optional_tree<'repo>(
+    repo: &'repo Repository,
+    source: Option<&str>,
+    allow_unborn_head: bool,
+) -> Result<Option<git2::Tree<'repo>>, String> {
+    if let Some(src) = source {
+        if !(src == "HEAD" && allow_unborn_head) {
+            let obj = repo
+                .revparse_single(src)
+                .map_err(|e| format!("fatal: could not resolve '{}': {}", src, e))?;
+            let tree = obj
+                .peel_to_tree()
+                .map_err(|e| format!("fatal: '{}' is not a tree: {}", src, e))?;
+            return Ok(Some(tree));
+        }
+    }
+
+    match repo.head() {
+        Ok(head) => {
+            let tree = head
+                .peel_to_tree()
+                .map_err(|e| format!("fatal: failed to peel HEAD to tree: {}", e))?;
+            Ok(Some(tree))
+        }
+        Err(e) if e.code() == ErrorCode::UnbornBranch && allow_unborn_head => Ok(None),
+        Err(e) => Err(format!("fatal: could not resolve 'HEAD': {}", e)),
+    }
+}
+
+fn cmd_restore(cwd: &Path, args: &[String]) -> Result<String, String> {
+    let mut worktree = false;
+    let mut staged = false;
+    let mut source: Option<String> = None;
+    let mut saw_dd = false;
+    let mut raw_paths: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if saw_dd {
+            raw_paths.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "-W" | "--worktree" => worktree = true,
+            "-S" | "--staged" => staged = true,
+            "-s" | "--source" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| format!("option `{}' requires a value", arg))?;
+                source = Some(val.clone());
+            }
+            s if s.starts_with("--source=") => {
+                let val = s.strip_prefix("--source=").unwrap_or("");
+                if val.is_empty() {
+                    return Err("option `--source' requires a non-empty value".to_string());
+                }
+                source = Some(val.to_string());
+            }
+            // cmd_restore produces no stdout on success, so -q/--quiet is accepted as a no-op.
+            "-q" | "--quiet" => {}
+            "--" => saw_dd = true,
+            s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
+            p => raw_paths.push(p.to_string()),
+        }
+        i += 1;
+    }
+
+    if raw_paths.is_empty() {
+        return Err("error: you must specify path(s) to restore".to_string());
+    }
+
+    if !worktree && !staged {
+        worktree = true;
+        staged = false;
+    }
+
+    let repo = ops::open_repo(cwd)?;
+    let specs = normalize_pathspecs(&repo, cwd, &raw_paths)?;
+
+    // Validate both staged and worktree pathspecs before mutating the index or working tree.
+    let staged_plan = if staged {
+        let source_tree = resolve_optional_tree(&repo, source.as_deref(), source.is_none())?;
+        let candidates = collect_tree_and_index_paths(&repo, source_tree.as_ref())?;
+        let matched = match_pathspecs(&candidates, &specs)?;
+        Some((source_tree, matched))
+    } else {
+        None
+    };
+
+    let worktree_plan = if worktree {
+        if source.is_some() || staged {
+            let source_tree = resolve_optional_tree(&repo, source.as_deref(), false)?
+                .ok_or_else(|| "fatal: could not resolve source tree".to_string())?;
+            let candidates = collect_tree_paths(&source_tree)?;
+            let matched = match_pathspecs(&candidates, &specs)?;
+            Some((Some(source_tree), matched))
+        } else {
+            let candidates = collect_index_paths(&repo)?;
+            let matched = match_pathspecs(&candidates, &specs)?;
+            Some((None, matched))
+        }
+    } else {
+        None
+    };
+
+    if let Some((source_tree, matched)) = staged_plan {
+        update_index_paths_from_tree(&repo, source_tree.as_ref(), &matched)?;
+    }
+
+    if let Some((source_tree, matched)) = worktree_plan {
+        if let Some(ref tree) = source_tree {
+            checkout_exact_paths_from_tree(&repo, tree, &matched)?;
+        } else {
+            checkout_exact_paths_from_index(&repo, &matched)?;
+        }
+    }
+
+    Ok(String::new())
 }
 
 fn cmd_worktree(cwd: &Path, args: &[String]) -> Result<String, String> {
@@ -1483,20 +2137,71 @@ fn cmd_tag(cwd: &Path, args: &[String]) -> Result<String, String> {
 
 fn cmd_reset(cwd: &Path, args: &[String]) -> Result<String, String> {
     let mut mode = ResetType::Mixed;
-    let mut target: Option<String> = None;
+    let mut saw_dd = false;
+    let mut before_dd: Vec<String> = Vec::new();
+    let mut after_dd: Vec<String> = Vec::new();
 
     for arg in args {
+        if saw_dd {
+            after_dd.push(arg.clone());
+            continue;
+        }
         match arg.as_str() {
             "--soft" => mode = ResetType::Soft,
             "--mixed" => mode = ResetType::Mixed,
             "--hard" => mode = ResetType::Hard,
+            "--" => saw_dd = true,
             s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
-            t => target = Some(t.to_string()),
+            t => before_dd.push(t.to_string()),
         }
     }
 
     let repo = ops::open_repo(cwd)?;
-    let spec = target.as_deref().unwrap_or("HEAD");
+
+    let is_unborn_head = matches!(repo.head(), Err(ref e) if e.code() == ErrorCode::UnbornBranch);
+    let is_rev = |spec: &str| -> bool {
+        repo.revparse_single(spec).is_ok() || (spec == "HEAD" && is_unborn_head)
+    };
+
+    let pathspec_reset: Option<(Option<String>, Vec<String>)> = if saw_dd && !after_dd.is_empty() {
+        match before_dd.len() {
+            0 => Some((None, after_dd)),
+            1 => Some((Some(before_dd[0].clone()), after_dd)),
+            _ => return Err("error: too many arguments before '--'".to_string()),
+        }
+    } else if saw_dd {
+        if before_dd.len() > 1 {
+            return Err("error: too many arguments".to_string());
+        }
+        None
+    } else if before_dd.is_empty() {
+        None
+    } else if before_dd.len() == 1 {
+        if is_rev(&before_dd[0]) {
+            None
+        } else {
+            Some((None, before_dd.clone()))
+        }
+    } else if is_rev(&before_dd[0]) {
+        Some((Some(before_dd[0].clone()), before_dd[1..].to_vec()))
+    } else {
+        Some((None, before_dd.clone()))
+    };
+
+    if let Some((tree_spec, raw_paths)) = pathspec_reset {
+        if mode != ResetType::Mixed {
+            return Err("Cannot do soft/hard reset with paths.".to_string());
+        }
+        let allow_unborn = tree_spec.is_none() || tree_spec.as_deref() == Some("HEAD");
+        let source_tree = resolve_optional_tree(&repo, tree_spec.as_deref(), allow_unborn)?;
+        let specs = normalize_pathspecs(&repo, cwd, &raw_paths)?;
+        let candidates = collect_tree_and_index_paths(&repo, source_tree.as_ref())?;
+        let matched = match_pathspecs(&candidates, &specs)?;
+        update_index_paths_from_tree(&repo, source_tree.as_ref(), &matched)?;
+        return Ok(String::new());
+    }
+
+    let spec = before_dd.first().map(String::as_str).unwrap_or("HEAD");
     let obj = repo
         .revparse_single(spec)
         .map_err(|e| format!("failed to resolve '{}': {}", spec, e))?;
