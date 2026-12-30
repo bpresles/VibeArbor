@@ -28,6 +28,9 @@ let package = Package(
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v6),
+            ],
+            linkerSettings: [
+                .linkedLibrary("z"),
             ]
         ),
         .testTarget(

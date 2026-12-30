@@ -930,10 +930,77 @@ final class JSEventLoop: @unchecked Sendable {
     var global = globalThis;
     var self = globalThis;
 
+    var __vaAlsStack = [];
+    var __vaAlsNextId = 1;
+    var __vaAlsDisabled = Object.create(null);
+    var __vaAsyncIdCounter = 1;
+    var __vaCurrentAsyncId = 1;
+    var __vaCurrentTriggerAsyncId = 0;
+
+    function __vaAlsCapture() {
+        return __vaAlsStack.length > 0 ? __vaAlsStack[__vaAlsStack.length - 1] : null;
+    }
+    function __vaAlsGetActiveStoreMap() {
+        var cur = __vaAlsCapture();
+        return cur ? cur.stores : null;
+    }
+    function __vaAlsEnterFrame(stores, asyncId, triggerId) {
+        __vaAlsStack.push({
+            stores: stores,
+            asyncId: asyncId !== undefined ? asyncId : __vaCurrentAsyncId,
+            triggerId: triggerId !== undefined ? triggerId : __vaCurrentTriggerAsyncId
+        });
+        __vaCurrentAsyncId = __vaAlsStack[__vaAlsStack.length - 1].asyncId;
+        __vaCurrentTriggerAsyncId = __vaAlsStack[__vaAlsStack.length - 1].triggerId;
+    }
+    function __vaAlsExitFrame() {
+        __vaAlsStack.pop();
+        if (__vaAlsStack.length > 0) {
+            var top = __vaAlsStack[__vaAlsStack.length - 1];
+            __vaCurrentAsyncId = top.asyncId;
+            __vaCurrentTriggerAsyncId = top.triggerId;
+        } else {
+            __vaCurrentAsyncId = 1;
+            __vaCurrentTriggerAsyncId = 0;
+        }
+    }
+    function __vaAlsWrapCallback(fn, forcedFrame) {
+        if (typeof fn !== "function") return fn;
+        var parentFrame = forcedFrame !== undefined ? forcedFrame : __vaAlsCapture();
+        var parentAsyncId = parentFrame ? parentFrame.asyncId : __vaCurrentAsyncId;
+        var stores = parentFrame ? parentFrame.stores : null;
+        if (!stores && parentAsyncId === 1) return fn;
+        var childAsyncId = ++__vaAsyncIdCounter;
+        var captured = {
+            stores: stores,
+            asyncId: childAsyncId,
+            triggerId: parentAsyncId
+        };
+        return function() {
+            __vaAlsEnterFrame(captured.stores, captured.asyncId, captured.triggerId);
+            try {
+                return fn.apply(this, arguments);
+            } finally {
+                __vaAlsExitFrame();
+            }
+        };
+    }
+
+    (function() {
+        if (typeof Promise !== "function" || !Promise.prototype || Promise.prototype.__vaAlsWrapped) return;
+        var origThen = Promise.prototype.then;
+        Promise.prototype.then = function(onFulfilled, onRejected) {
+            var f = typeof onFulfilled === "function" ? __vaAlsWrapCallback(onFulfilled) : onFulfilled;
+            var r = typeof onRejected === "function" ? __vaAlsWrapCallback(onRejected) : onRejected;
+            return origThen.call(this, f, r);
+        };
+        Promise.prototype.__vaAlsWrapped = true;
+    })();
+
     var __vaMicrotasks = [];
     function queueMicrotask(fn) {
         if (typeof fn !== "function") throw new TypeError("queueMicrotask requires a function");
-        __vaMicrotasks.push(fn);
+        __vaMicrotasks.push(__vaAlsWrapCallback(fn));
     }
     function __vaDrainMicrotasks() {
         var guard = 0;
@@ -964,7 +1031,7 @@ final class JSEventLoop: @unchecked Sendable {
     function setTimeout(fn, delay) {
         if (typeof fn !== "function") throw new TypeError("setTimeout requires a function");
         var args = Array.prototype.slice.call(arguments, 2);
-        var id = __vaScheduleTimer(fn, Number(delay) || 0, args, false);
+        var id = __vaScheduleTimer(__vaAlsWrapCallback(fn), Number(delay) || 0, args, false);
         return new TimeoutHandle(id);
     }
     function clearTimeout(handle) {
@@ -975,7 +1042,7 @@ final class JSEventLoop: @unchecked Sendable {
     function setInterval(fn, delay) {
         if (typeof fn !== "function") throw new TypeError("setInterval requires a function");
         var args = Array.prototype.slice.call(arguments, 2);
-        var id = __vaScheduleTimer(fn, Number(delay) || 0, args, true);
+        var id = __vaScheduleTimer(__vaAlsWrapCallback(fn), Number(delay) || 0, args, true);
         return new TimeoutHandle(id);
     }
     function clearInterval(handle) {
@@ -984,7 +1051,7 @@ final class JSEventLoop: @unchecked Sendable {
     function setImmediate(fn) {
         if (typeof fn !== "function") throw new TypeError("setImmediate requires a function");
         var args = Array.prototype.slice.call(arguments, 1);
-        var id = __vaScheduleImmediate(fn, args);
+        var id = __vaScheduleImmediate(__vaAlsWrapCallback(fn), args);
         return { _id: id, ref: function() { return this; }, unref: function() { return this; } };
     }
     function clearImmediate(handle) {
@@ -1136,6 +1203,38 @@ final class JSEventLoop: @unchecked Sendable {
         }, ms);
         if (h && h.unref) h.unref();
         return c.signal;
+    };
+    AbortSignal.any = function(signals) {
+        var list = [];
+        if (signals && typeof signals[Symbol.iterator] === "function") {
+            var iter = signals[Symbol.iterator]();
+            while (true) {
+                var step = iter.next();
+                if (step.done) break;
+                list.push(step.value);
+            }
+        } else {
+            throw new TypeError("AbortSignal.any requires an iterable of AbortSignal objects");
+        }
+        var composite = new AbortSignal();
+        for (var i = 0; i < list.length; i++) {
+            var sig = list[i];
+            if (!(sig instanceof AbortSignal)) {
+                throw new TypeError("Failed to execute 'any' on 'AbortSignal': member is not of type AbortSignal.");
+            }
+            if (sig.aborted) {
+                composite._triggerAbort(sig.reason);
+                return composite;
+            }
+        }
+        for (var j = 0; j < list.length; j++) {
+            (function(s) {
+                s.addEventListener("abort", function() {
+                    composite._triggerAbort(s.reason);
+                });
+            })(list[j]);
+        }
+        return composite;
     };
 
     function AbortController() {
@@ -1317,11 +1416,219 @@ final class JSEventLoop: @unchecked Sendable {
         return Object.keys(selfMap).map(function(k) { return [k, selfMap[k]]; });
     };
 
+    function Blob(blobParts, options) {
+        options = options || {};
+        this.type = options.type !== undefined ? String(options.type).toLowerCase() : "";
+        var chunks = [];
+        var total = 0;
+        if (blobParts !== undefined && blobParts !== null) {
+            if (typeof blobParts[Symbol.iterator] !== "function") {
+                throw new TypeError("Blob constructor requires an iterable sequence");
+            }
+            var iter = blobParts[Symbol.iterator]();
+            while (true) {
+                var step = iter.next();
+                if (step.done) break;
+                var part = step.value;
+                var bytes;
+                if (part instanceof Blob) {
+                    bytes = part._bytes;
+                } else if (part instanceof ArrayBuffer) {
+                    bytes = new Uint8Array(part);
+                } else if (ArrayBuffer.isView(part)) {
+                    bytes = new Uint8Array(part.buffer, part.byteOffset, part.byteLength);
+                } else {
+                    bytes = __vaUTF8Encode(String(part));
+                }
+                chunks.push(bytes);
+                total += bytes.length;
+            }
+        }
+        var combined = new Uint8Array(total);
+        var offset = 0;
+        for (var i = 0; i < chunks.length; i++) {
+            combined.set(chunks[i], offset);
+            offset += chunks[i].length;
+        }
+        this._bytes = combined;
+        this.size = total;
+    }
+    Blob.prototype.text = function() {
+        return Promise.resolve(__vaUTF8Decode(this._bytes));
+    };
+    Blob.prototype.arrayBuffer = function() {
+        return Promise.resolve(this._bytes.slice().buffer);
+    };
+    Blob.prototype.bytes = function() {
+        return Promise.resolve(new Uint8Array(this._bytes));
+    };
+    Blob.prototype.slice = function(start, end, contentType) {
+        var len = this._bytes.length;
+        var s = start === undefined ? 0 : (start < 0 ? Math.max(len + start, 0) : Math.min(start, len));
+        var e = end === undefined ? len : (end < 0 ? Math.max(len + end, 0) : Math.min(end, len));
+        var sliced = e > s ? this._bytes.subarray(s, e) : new Uint8Array(0);
+        return new Blob([sliced], { type: contentType !== undefined ? String(contentType) : "" });
+    };
+    Blob.prototype.stream = function() {
+        var data = new Uint8Array(this._bytes);
+        if (typeof globalThis.ReadableStream === "function") {
+            return new globalThis.ReadableStream({
+                start: function(controller) {
+                    if (data.length > 0) controller.enqueue(data);
+                    controller.close();
+                }
+            });
+        }
+        return {
+            getReader: function() {
+                var done = false;
+                return {
+                    read: function() {
+                        if (done || data.length === 0) {
+                            done = true;
+                            return Promise.resolve({ done: true, value: undefined });
+                        }
+                        done = true;
+                        return Promise.resolve({ done: false, value: data });
+                    },
+                    releaseLock: function() {}
+                };
+            }
+        };
+    };
+
+    function File(fileBits, fileName, options) {
+        if (arguments.length < 2) {
+            throw new TypeError("Failed to construct 'File': 2 arguments required");
+        }
+        options = options || {};
+        Blob.call(this, fileBits, options);
+        this.name = String(fileName);
+        this.lastModified = options.lastModified !== undefined ? Number(options.lastModified) : Date.now();
+    }
+    File.prototype = Object.create(Blob.prototype);
+    File.prototype.constructor = File;
+
+    function FormData() {
+        this._entries = [];
+    }
+    FormData.prototype._normalizeValue = function(value, filename) {
+        if (value instanceof File) {
+            if (filename !== undefined) {
+                return new File([value._bytes], String(filename), { type: value.type, lastModified: value.lastModified });
+            }
+            return value;
+        }
+        if (value instanceof Blob) {
+            var name = filename !== undefined ? String(filename) : "blob";
+            return new File([value._bytes], name, { type: value.type });
+        }
+        return String(value);
+    };
+    FormData.prototype.append = function(name, value, filename) {
+        this._entries.push([String(name), this._normalizeValue(value, filename)]);
+    };
+    FormData.prototype.set = function(name, value, filename) {
+        var k = String(name);
+        var val = this._normalizeValue(value, filename);
+        var replaced = false;
+        var next = [];
+        for (var i = 0; i < this._entries.length; i++) {
+            if (this._entries[i][0] === k) {
+                if (!replaced) {
+                    next.push([k, val]);
+                    replaced = true;
+                }
+            } else {
+                next.push(this._entries[i]);
+            }
+        }
+        if (!replaced) next.push([k, val]);
+        this._entries = next;
+    };
+    FormData.prototype.delete = function(name) {
+        var k = String(name);
+        this._entries = this._entries.filter(function(e) { return e[0] !== k; });
+    };
+    FormData.prototype.get = function(name) {
+        var k = String(name);
+        for (var i = 0; i < this._entries.length; i++) {
+            if (this._entries[i][0] === k) return this._entries[i][1];
+        }
+        return null;
+    };
+    FormData.prototype.getAll = function(name) {
+        var k = String(name);
+        var out = [];
+        for (var i = 0; i < this._entries.length; i++) {
+            if (this._entries[i][0] === k) out.push(this._entries[i][1]);
+        }
+        return out;
+    };
+    FormData.prototype.has = function(name) {
+        return this.get(name) !== null;
+    };
+    FormData.prototype.forEach = function(cb, thisArg) {
+        for (var i = 0; i < this._entries.length; i++) {
+            cb.call(thisArg, this._entries[i][1], this._entries[i][0], this);
+        }
+    };
+    FormData.prototype.entries = function() {
+        return this._entries.slice()[Symbol.iterator]();
+    };
+    FormData.prototype.keys = function() {
+        return this._entries.map(function(e) { return e[0]; })[Symbol.iterator]();
+    };
+    FormData.prototype.values = function() {
+        return this._entries.map(function(e) { return e[1]; })[Symbol.iterator]();
+    };
+    FormData.prototype[Symbol.iterator] = function() {
+        return this.entries();
+    };
+
+    function __vaSerializeFormData(fd) {
+        var boundary = "----VibeArborFormBoundary" + Math.random().toString(16).slice(2);
+        var parts = [];
+        var total = 0;
+        function pushBytes(b) {
+            parts.push(b);
+            total += b.length;
+        }
+        for (var i = 0; i < fd._entries.length; i++) {
+            var name = fd._entries[i][0].replace(/["\\r\\n]/g, "_");
+            var val = fd._entries[i][1];
+            if (val instanceof Blob) {
+                var fname = (val.name || "blob").replace(/["\\r\\n]/g, "_");
+                var ctype = val.type || "application/octet-stream";
+                pushBytes(__vaUTF8Encode("--" + boundary + "\\r\\nContent-Disposition: form-data; name=\\"" + name + "\\"; filename=\\"" + fname + "\\"\\r\\nContent-Type: " + ctype + "\\r\\n\\r\\n"));
+                pushBytes(val._bytes);
+                pushBytes(__vaUTF8Encode("\\r\\n"));
+            } else {
+                pushBytes(__vaUTF8Encode("--" + boundary + "\\r\\nContent-Disposition: form-data; name=\\"" + name + "\\"\\r\\n\\r\\n" + String(val) + "\\r\\n"));
+            }
+        }
+        pushBytes(__vaUTF8Encode("--" + boundary + "--\\r\\n"));
+        var out = new Uint8Array(total);
+        var off = 0;
+        for (var j = 0; j < parts.length; j++) {
+            out.set(parts[j], off);
+            off += parts[j].length;
+        }
+        return { bytes: out, contentType: "multipart/form-data; boundary=" + boundary };
+    }
+
+    function __vaBodyToBytesWithContentType(body) {
+        if (body === null || body === undefined) return { bytes: new Uint8Array(0), contentType: null };
+        if (body instanceof FormData) return __vaSerializeFormData(body);
+        if (body instanceof Blob) return { bytes: new Uint8Array(body._bytes), contentType: body.type || null };
+        if (body instanceof URLSearchParams) return { bytes: __vaUTF8Encode(body.toString()), contentType: "application/x-www-form-urlencoded;charset=UTF-8" };
+        if (body instanceof Uint8Array) return { bytes: new Uint8Array(body), contentType: null };
+        if (body instanceof ArrayBuffer) return { bytes: new Uint8Array(body.slice(0)), contentType: null };
+        return { bytes: __vaUTF8Encode(String(body)), contentType: null };
+    }
+
     function __vaBodyToBytes(body) {
-        if (body === null || body === undefined) return new Uint8Array(0);
-        if (body instanceof Uint8Array) return new Uint8Array(body);
-        if (body instanceof ArrayBuffer) return new Uint8Array(body.slice(0));
-        return __vaUTF8Encode(String(body));
+        return __vaBodyToBytesWithContentType(body).bytes;
     }
 
     function Request(input, init) {
@@ -1330,14 +1637,30 @@ final class JSEventLoop: @unchecked Sendable {
             this.url = input.url;
             this.method = (init.method || input.method || "GET").toUpperCase();
             this.headers = new Headers(init.headers || input.headers);
-            this._bodyBytes = init.body !== undefined ? __vaBodyToBytes(init.body) : input._bodyBytes;
+            if (init.body !== undefined) {
+                var parsedBody = __vaBodyToBytesWithContentType(init.body);
+                this._bodyBytes = parsedBody.bytes;
+                if (parsedBody.contentType && !this.headers.has("content-type")) {
+                    this.headers.set("content-type", parsedBody.contentType);
+                }
+            } else {
+                this._bodyBytes = input._bodyBytes;
+            }
             this.signal = init.signal || input.signal || null;
             this.redirect = init.redirect || input.redirect || "follow";
         } else {
             this.url = String(input);
             this.method = (init.method || "GET").toUpperCase();
             this.headers = new Headers(init.headers);
-            this._bodyBytes = init.body !== undefined && init.body !== null ? __vaBodyToBytes(init.body) : null;
+            if (init.body !== undefined && init.body !== null) {
+                var parsedInitBody = __vaBodyToBytesWithContentType(init.body);
+                this._bodyBytes = parsedInitBody.bytes;
+                if (parsedInitBody.contentType && !this.headers.has("content-type")) {
+                    this.headers.set("content-type", parsedInitBody.contentType);
+                }
+            } else {
+                this._bodyBytes = null;
+            }
             this.signal = init.signal || null;
             this.redirect = init.redirect || "follow";
         }
@@ -1355,6 +1678,26 @@ final class JSEventLoop: @unchecked Sendable {
         var bytes = this._bodyBytes || new Uint8Array(0);
         return Promise.resolve(bytes.slice().buffer);
     };
+    Request.prototype.bytes = function() {
+        this.bodyUsed = true;
+        return Promise.resolve(this._bodyBytes ? new Uint8Array(this._bodyBytes) : new Uint8Array(0));
+    };
+    Request.prototype.blob = function() {
+        this.bodyUsed = true;
+        var bytes = this._bodyBytes || new Uint8Array(0);
+        return Promise.resolve(new Blob([bytes], { type: this.headers.get("content-type") || "" }));
+    };
+    Request.prototype.formData = function() {
+        var ctype = this.headers.get("content-type") || "";
+        return this.text().then(function(txt) {
+            var fd = new FormData();
+            if (ctype.indexOf("application/x-www-form-urlencoded") >= 0) {
+                var usp = new URLSearchParams(txt);
+                usp.forEach(function(v, k) { fd.append(k, v); });
+            }
+            return fd;
+        });
+    };
     Request.prototype.clone = function() {
         return new Request(this);
     };
@@ -1368,7 +1711,11 @@ final class JSEventLoop: @unchecked Sendable {
         this.url = init.url || "";
         this.redirected = Boolean(init.redirected);
         this.bodyUsed = false;
-        this._bodyBytes = __vaBodyToBytes(body);
+        var parsedBody = __vaBodyToBytesWithContentType(body);
+        this._bodyBytes = parsedBody.bytes;
+        if (parsedBody.contentType && !this.headers.has("content-type")) {
+            this.headers.set("content-type", parsedBody.contentType);
+        }
     }
     Response.prototype.text = function() {
         this.bodyUsed = true;
@@ -1384,6 +1731,21 @@ final class JSEventLoop: @unchecked Sendable {
     Response.prototype.bytes = function() {
         this.bodyUsed = true;
         return Promise.resolve(new Uint8Array(this._bodyBytes));
+    };
+    Response.prototype.blob = function() {
+        this.bodyUsed = true;
+        return Promise.resolve(new Blob([this._bodyBytes], { type: this.headers.get("content-type") || "" }));
+    };
+    Response.prototype.formData = function() {
+        var ctype = this.headers.get("content-type") || "";
+        return this.text().then(function(txt) {
+            var fd = new FormData();
+            if (ctype.indexOf("application/x-www-form-urlencoded") >= 0) {
+                var usp = new URLSearchParams(txt);
+                usp.forEach(function(v, k) { fd.append(k, v); });
+            }
+            return fd;
+        });
     };
     Response.prototype.clone = function() {
         return new Response(new Uint8Array(this._bodyBytes), {
@@ -1427,14 +1789,16 @@ final class JSEventLoop: @unchecked Sendable {
             return Promise.reject(req.signal.reason || new DOMException("The operation was aborted.", "AbortError"));
         }
         return new Promise(function(resolve, reject) {
+            var wrappedResolve = __vaAlsWrapCallback(resolve);
+            var wrappedReject = __vaAlsWrapCallback(reject);
             var fetchId = __vaStartFetch(
                 req.url,
                 req.method,
                 req.headers._toPairs(),
                 req._bodyBytes,
                 req.redirect || "follow",
-                resolve,
-                reject
+                wrappedResolve,
+                wrappedReject
             );
             if (fetchId >= 0 && req.signal && typeof req.signal.addEventListener === "function") {
                 req.signal.addEventListener("abort", function() {

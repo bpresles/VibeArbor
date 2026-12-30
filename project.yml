@@ -36,6 +36,9 @@ targets:
       - path: Native/build/BunRuntime
         type: folder
         buildPhase: resources
+      - path: Native/build/ToolingRuntime
+        type: folder
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(PRODUCT_BUNDLE_IDENTIFIER_PREFIX)

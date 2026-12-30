@@ -1,0 +1,15 @@
+{
+  "name": "@vibearbor/tooling-assets",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build-assets.ts"
+  },
+  "dependencies": {
+    "temporal-polyfill": "^0.3.0"
+  },
+  "devDependencies": {
+    "@types/bun": "1.5.0"
+  }
+}

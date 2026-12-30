@@ -45,6 +45,7 @@ struct ModuleMetadataJson {
     exports: Vec<String>,
     reexports: Vec<String>,
     dynamic_imports: Vec<String>,
+    has_top_level_await: bool,
 }
 
 static RESOLVER_CACHE: OnceLock<Mutex<HashMap<String, Arc<Resolver>>>> = OnceLock::new();
@@ -579,6 +580,45 @@ impl<'a> oxc_ast_visit::Visit<'a> for DynamicImportCollector {
     }
 }
 
+#[derive(Default)]
+struct TopLevelAwaitDetector {
+    found: bool,
+}
+
+impl<'a> oxc_ast_visit::Visit<'a> for TopLevelAwaitDetector {
+    fn visit_function(&mut self, _it: &Function<'a>, _flags: oxc_semantic::ScopeFlags) {
+        // Do not descend into function declarations/expressions/methods.
+    }
+
+    fn visit_arrow_function_expression(&mut self, _it: &ArrowFunctionExpression<'a>) {
+        // Do not descend into arrow function bodies.
+    }
+
+    fn visit_static_block(&mut self, _it: &StaticBlock<'a>) {
+        // Do not descend into class static initialization blocks.
+    }
+
+    fn visit_await_expression(&mut self, _it: &AwaitExpression<'a>) {
+        self.found = true;
+    }
+
+    fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
+        if it.r#await {
+            self.found = true;
+            return;
+        }
+        oxc_ast_visit::walk::walk_for_of_statement(self, it);
+    }
+
+    fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
+        if it.kind == VariableDeclarationKind::AwaitUsing {
+            self.found = true;
+            return;
+        }
+        oxc_ast_visit::walk::walk_variable_declaration(self, it);
+    }
+}
+
 fn collect_module_metadata(program: &Program<'_>) -> ModuleMetadataJson {
     let mut meta = ModuleMetadataJson::default();
     let mut seen_imports = BTreeSet::new();
@@ -671,6 +711,15 @@ fn collect_module_metadata(program: &Program<'_>) -> ModuleMetadataJson {
     };
     oxc_ast_visit::Visit::visit_program(&mut dyn_collector, program);
     meta.dynamic_imports = dyn_collector.items;
+
+    let mut tla_detector = TopLevelAwaitDetector::default();
+    for stmt in &program.body {
+        if tla_detector.found {
+            break;
+        }
+        oxc_ast_visit::Visit::visit_statement(&mut tla_detector, stmt);
+    }
+    meta.has_top_level_await = tla_detector.found;
 
     meta
 }
@@ -1745,5 +1794,85 @@ pub fn resolve_specifier(
         Err(err) => {
             serde_json::json!({ "error": err.to_string() }).to_string()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has_top_level_await_for(source: &str, filename: &str) -> bool {
+        let out = transform_module(source, filename, "worker_cjs", None);
+        assert_eq!(out.exit_code, 0, "transform failed: {:?}", out.error);
+        let json_str = out.exports_json.expect("expected exports_json");
+        let parsed: Value = serde_json::from_str(&json_str).expect("valid exports_json");
+        parsed
+            .get("hasTopLevelAwait")
+            .and_then(|v| v.as_bool())
+            .expect("expected boolean hasTopLevelAwait field")
+    }
+
+    #[test]
+    fn detects_top_level_await_expression() {
+        assert!(has_top_level_await_for(
+            "const val = await Promise.resolve(42);\nexport default val;",
+            "tla.mjs"
+        ));
+    }
+
+    #[test]
+    fn detects_top_level_for_await_of() {
+        assert!(has_top_level_await_for(
+            "export const items = [];\nfor await (const x of asyncIterable) { items.push(x); }",
+            "for_await.mjs"
+        ));
+    }
+
+    #[test]
+    fn ignores_await_inside_async_function() {
+        assert!(!has_top_level_await_for(
+            "export async function load() { return await Promise.resolve(1); }",
+            "async_fn.mjs"
+        ));
+    }
+
+    #[test]
+    fn ignores_await_inside_async_arrow_function() {
+        assert!(!has_top_level_await_for(
+            "export const load = async () => await Promise.resolve(2);",
+            "async_arrow.mjs"
+        ));
+    }
+
+    #[test]
+    fn ignores_await_inside_class_async_method() {
+        assert!(!has_top_level_await_for(
+            "export class Loader {\n  async run() { return await Promise.resolve(3); }\n}",
+            "async_method.mjs"
+        ));
+    }
+
+    #[test]
+    fn sync_esm_reports_has_top_level_await_false() {
+        assert!(!has_top_level_await_for(
+            "import { x } from './dep.mjs';\nexport const y = x + 1;",
+            "sync.mjs"
+        ));
+    }
+
+    #[test]
+    fn detects_top_level_await_using() {
+        assert!(has_top_level_await_for(
+            "await using res = getResource();\nexport const ok = true;",
+            "await_using.mjs"
+        ));
+    }
+
+    #[test]
+    fn ignores_await_using_inside_async_function() {
+        assert!(!has_top_level_await_for(
+            "export async function run() { await using res = getResource(); return res; }",
+            "async_fn_using.mjs"
+        ));
     }
 }

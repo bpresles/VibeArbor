@@ -355,8 +355,18 @@ final class JSSession: @unchecked Sendable {
     let sandbox: SandboxPolicy
     let urlSession: URLSession
     let moduleCompiler: any JSModuleCompiling
+    let invokedTool: String
+    let stripTypesEnabled: Bool
+    let resolveConditions: [String]?
+    let childDepth: Int
+    let threadId: Int
+    var isMainThread: Bool { threadId == 0 }
+    let workerDataJSON: String?
+    var workerPortSendHandler: (@Sendable (String) -> Void)?
     let onServeRequest: (@Sendable (BunServeRegistration) -> String?)?
     let onServeStop: (@Sendable (Int) -> Void)?
+    let onExternalCommand: (@Sendable (_ argv: [String], _ cwd: String, _ env: [String: String], _ stdin: String?) async -> JSExecutionResult)?
+    let onShellStep: (@Sendable (String, String, [String: String]) async -> JSExecutionResult)?
 
     private var _stdout: String = ""
     private var _stderr: String = ""
@@ -381,12 +391,18 @@ final class JSSession: @unchecked Sendable {
 
     var moduleLoader: ModuleLoader?
     var testRunnerBridge: TestRunner?
+    var workerPool: WorkerThreadPool?
+    private var cleanupHooks: [() -> Void] = []
 
     private let outputLock = NSLock()
     private let serveDispatchLock = NSLock()
     private var serveDispatchWaiters: [Int: ServeDispatchWaiter] = [:]
     private var nextServeDispatchID: Int = 1
     private var closed = false
+
+    var isClosed: Bool {
+        outputLock.withLock { closed }
+    }
 
     var hasActiveServeBridge: Bool {
         guard onServeRequest != nil else { return false }
@@ -403,8 +419,17 @@ final class JSSession: @unchecked Sendable {
         urlSession: URLSession,
         moduleCompiler: any JSModuleCompiling,
         cancelFlag: JSCancelFlag = JSCancelFlag(),
+        virtualMachine: JSVirtualMachine? = nil,
+        invokedTool: String = "bun",
+        stripTypesEnabled: Bool = true,
+        resolveConditions: [String]? = nil,
+        threadId: Int = 0,
+        workerDataJSON: String? = nil,
+        workerPortSendHandler: (@Sendable (String) -> Void)? = nil,
         onServeRequest: (@Sendable (BunServeRegistration) -> String?)? = nil,
-        onServeStop: (@Sendable (Int) -> Void)? = nil
+        onServeStop: (@Sendable (Int) -> Void)? = nil,
+        onExternalCommand: (@Sendable (_ argv: [String], _ cwd: String, _ env: [String: String], _ stdin: String?) async -> JSExecutionResult)? = nil,
+        onShellStep: (@Sendable (String, String, [String: String]) async -> JSExecutionResult)? = nil
     ) {
         self.cwd = (try? SandboxPolicy.normalize(cwd)) ?? cwd
         self.argv = argv
@@ -412,18 +437,36 @@ final class JSSession: @unchecked Sendable {
         self.sandbox = sandbox
         self.urlSession = urlSession
         self.moduleCompiler = moduleCompiler
+        self.invokedTool = invokedTool
+        self.stripTypesEnabled = stripTypesEnabled
+        self.resolveConditions = resolveConditions
+        self.childDepth = max(0, Int(env["VIBEARBOR_CHILD_DEPTH"] ?? "0") ?? 0)
+        self.threadId = threadId
+        self.workerDataJSON = workerDataJSON
+        self.workerPortSendHandler = workerPortSendHandler
         self.onServeRequest = onServeRequest
         self.onServeStop = onServeStop
+        self.onExternalCommand = onExternalCommand
+        self.onShellStep = onShellStep
         self.eventLoop = JSEventLoop(urlSession: urlSession, cancelFlag: cancelFlag)
 
         let created: Bool = eventLoop.performSync {
             autoreleasepool {
-                guard let ctx = JSContext() else {
+                let maybeCtx = virtualMachine.map { JSContext(virtualMachine: $0) } ?? JSContext()
+                guard let ctx = maybeCtx else {
                     return false
                 }
                 self.context = ctx
                 self.installCoreBindings()
                 self.eventLoop.installGlobals(on: ctx, session: self)
+                if let polyfills = ToolingAssetsLocator.shared.loadScript(
+                    named: "node26-polyfills.js",
+                    environment: ProcessInfo.processInfo.environment
+                ) {
+                    _ = ctx.evaluateScript(polyfills)
+                } else {
+                    _ = ctx.evaluateScript(ToolingAssetsLocator.minimalPolyfillFallbackJS)
+                }
                 NodeBuiltins.install(on: ctx, session: self)
                 return true
             }
@@ -490,6 +533,24 @@ final class JSSession: @unchecked Sendable {
         ctx.exception = JSValue(newErrorFromMessage: message, in: ctx)
     }
 
+    func throwJSError(_ message: String, code: String) {
+        guard let ctx = context else { return }
+        if let err = JSValue(newErrorFromMessage: message, in: ctx) {
+            err.setObject(code, forKeyedSubscript: "code" as NSString)
+            ctx.exception = err
+        } else {
+            ctx.exception = JSValue(newErrorFromMessage: message, in: ctx)
+        }
+    }
+
+    func registerCleanup(_ hook: @escaping () -> Void) {
+        outputLock.withLock {
+            if !closed {
+                cleanupHooks.append(hook)
+            }
+        }
+    }
+
     func closeAll() {
         let shouldClose: Bool = outputLock.withLock {
             if closed { return false }
@@ -499,6 +560,17 @@ final class JSSession: @unchecked Sendable {
         guard shouldClose else { return }
 
         failAllPendingServeRequests()
+        workerPool?.terminateAll()
+        workerPool = nil
+
+        let hooks = outputLock.withLock { () -> [() -> Void] in
+            let copy = cleanupHooks
+            cleanupHooks.removeAll()
+            return copy
+        }
+        for hook in hooks {
+            hook()
+        }
 
         let remainingServeIDs: [Int] = eventLoop.performSync {
             autoreleasepool {
@@ -513,6 +585,7 @@ final class JSSession: @unchecked Sendable {
                 self.moduleLoader?.clearCache()
                 self.moduleLoader = nil
                 self.testRunnerBridge = nil
+                self.workerPortSendHandler = nil
                 self.context?.exceptionHandler = nil
                 self.context = nil
                 return ids

@@ -62,6 +62,9 @@ final class TestRunner {
         if specifier == "vitest" {
             return context.objectForKeyedSubscript("__vaVitestModule")
         }
+        if specifier == "node:test" {
+            return context.objectForKeyedSubscript("__vaNodeTestModule")
+        }
         return context.objectForKeyedSubscript("__vaBunTestModule")
     }
 
@@ -108,6 +111,9 @@ final class TestRunner {
         sandbox: SandboxPolicy,
         urlSession: URLSession,
         moduleCompiler: any JSModuleCompiling,
+        invokedTool: String = "bun",
+        stripTypesEnabled: Bool = true,
+        resolveConditions: [String]? = nil,
         cancelCheck: (@Sendable () -> Bool)? = nil
     ) -> JSExecutionResult {
         let files: [String]
@@ -141,11 +147,14 @@ final class TestRunner {
             let fileResult: (pass: Int, fail: Int, skip: Int, out: String, err: String, cancelled: Bool) = autoreleasepool {
                 guard let session = JSSession(
                     cwd: cwd,
-                    argv: ["bun", "test", file],
+                    argv: [invokedTool, "test", file],
                     env: env,
                     sandbox: sandbox,
                     urlSession: urlSession,
-                    moduleCompiler: moduleCompiler
+                    moduleCompiler: moduleCompiler,
+                    invokedTool: invokedTool,
+                    stripTypesEnabled: stripTypesEnabled,
+                    resolveConditions: resolveConditions
                 ) else {
                     return (0, 1, 0, "", "error: failed to create JSContext for '\(file)'\n", false)
                 }
@@ -342,9 +351,11 @@ final class TestRunner {
                 if name.hasSuffix(".test.ts") || name.hasSuffix(".test.tsx")
                     || name.hasSuffix(".test.js") || name.hasSuffix(".test.jsx")
                     || name.hasSuffix(".test.mts") || name.hasSuffix(".test.mjs")
+                    || name.hasSuffix(".test.cts") || name.hasSuffix(".test.cjs")
                     || name.hasSuffix(".spec.ts") || name.hasSuffix(".spec.tsx")
                     || name.hasSuffix(".spec.js") || name.hasSuffix(".spec.jsx")
                     || name.hasSuffix(".spec.mts") || name.hasSuffix(".spec.mjs")
+                    || name.hasSuffix(".spec.cts") || name.hasSuffix(".spec.cjs")
                 {
                     let full = (root as NSString).appendingPathComponent(rel)
                     if case let .success(safePath) = sandbox.resolvePath(full, relativeTo: cwd) {
@@ -1107,5 +1118,47 @@ final class TestRunner {
         afterEach: afterEach,
         vi: vi
     };
+
+    var __vaNodeTestMock = (function() {
+        var m = {
+            fn: function(impl) { return __vaMock(impl); },
+            method: function(obj, prop) { return __vaSpyOn(obj, prop); },
+            reset: function() {
+                for (var i = 0; i < __vaActiveSpies.length; i++) {
+                    __vaActiveSpies[i].mockReset();
+                }
+            },
+            restoreAll: function() {
+                for (var i = 0; i < __vaActiveSpies.length; i++) {
+                    __vaActiveSpies[i].mockRestore();
+                }
+            }
+        };
+        return m;
+    })();
+
+    var __vaNodeTestModule = (function() {
+        function nodeTest(name, optsOrFn, fn) {
+            if (typeof optsOrFn === "object" && optsOrFn !== null && typeof fn === "function") {
+                if (optsOrFn.skip) return test.skip(name, fn);
+                if (optsOrFn.only) return test.only(name, fn);
+                return test(name, fn);
+            }
+            return test(name, optsOrFn);
+        }
+        nodeTest.describe = describe;
+        nodeTest.suite = describe;
+        nodeTest.it = it;
+        nodeTest.test = nodeTest;
+        nodeTest.skip = test.skip;
+        nodeTest.only = test.only;
+        nodeTest.before = beforeAll;
+        nodeTest.after = afterAll;
+        nodeTest.beforeEach = beforeEach;
+        nodeTest.afterEach = afterEach;
+        nodeTest.mock = __vaNodeTestMock;
+        nodeTest.default = nodeTest;
+        return nodeTest;
+    })();
     """
 }

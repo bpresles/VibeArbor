@@ -3,6 +3,21 @@ import Observation
 import VibeArborContracts
 import VibeArborCore
 
+private final class ExternalCommandHandlerBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: (@Sendable (_ argv: [String], _ cwd: String, _ env: [String: String], _ stdin: String?) async -> JSExecutionResult)?
+
+    func set(_ handler: (@Sendable (_ argv: [String], _ cwd: String, _ env: [String: String], _ stdin: String?) async -> JSExecutionResult)?) {
+        lock.withLock {
+            self.handler = handler
+        }
+    }
+
+    func get() -> (@Sendable (_ argv: [String], _ cwd: String, _ env: [String: String], _ stdin: String?) async -> JSExecutionResult)? {
+        lock.withLock { handler }
+    }
+}
+
 /// In-process high-memory Bun/JS/Vite runtime engine hosted directly inside `VibeArborApp`
 /// (leveraging the host app's extended memory limit while keeping `BunRuntimeWorker` intact for diagnostics/smoke).
 @MainActor
@@ -13,6 +28,7 @@ final class HostBunRuntimeEngine {
     private let ffiAdapter: RustRuntimeFFIAdapter
     private let coordinator: DevServerCoordinator
     private let jsRuntime: VibeArborJSRuntime
+    private let externalCommandBox = ExternalCommandHandlerBox()
     private let memoryPressureSource: DispatchSourceMemoryPressure
 
     private(set) var boundServerPort: UInt16?
@@ -36,6 +52,7 @@ final class HostBunRuntimeEngine {
         )
         self.ffiAdapter = adapter
         self.coordinator = devCoordinator
+        let cmdBox = self.externalCommandBox
         self.jsRuntime = VibeArborJSRuntime(
             moduleCompiler: adapter,
             archiveExtractor: adapter,
@@ -47,6 +64,13 @@ final class HostBunRuntimeEngine {
             },
             onStartDevServer: { request in
                 await devCoordinator.start(request: request)
+            },
+            onExternalCommand: { argv, cwd, env, stdin in
+                if let handler = cmdBox.get() {
+                    return await handler(argv, cwd, env, stdin)
+                }
+                let head = argv.first.map { URL(fileURLWithPath: $0).lastPathComponent.lowercased() } ?? ""
+                return JSExecutionResult(exitCode: 127, stdout: "", stderr: "spawn \(head) ENOENT\n")
             }
         )
         self.memoryPressureSource = DispatchSource.makeMemoryPressureSource(
@@ -73,8 +97,15 @@ final class HostBunRuntimeEngine {
     }
 
     deinit {
+        externalCommandBox.set(nil)
         memoryPressureSource.cancel()
         coordinator.stop()
+    }
+
+    func setExternalCommandHandler(
+        _ handler: (@Sendable (_ argv: [String], _ cwd: String, _ env: [String: String], _ stdin: String?) async -> JSExecutionResult)?
+    ) {
+        externalCommandBox.set(handler)
     }
 
     func runCommand(

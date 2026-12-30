@@ -19,10 +19,34 @@ enum NodeBuiltins {
         "node:process", "process",
         "node:os", "os",
         "node:events", "events",
-        "node:util", "util",
+        "node:util", "util", "node:util/types", "util/types",
         "node:assert", "assert", "node:assert/strict", "assert/strict",
         "node:module", "module",
         "node:child_process", "child_process",
+        "node:stream", "stream",
+        "node:stream/promises", "stream/promises",
+        "node:stream/web", "stream/web",
+        "node:http", "http",
+        "node:https", "https",
+        "node:net", "net",
+        "node:tls", "tls",
+        "node:zlib", "zlib",
+        "node:worker_threads", "worker_threads",
+        "node:async_hooks", "async_hooks",
+        "node:timers", "timers",
+        "node:timers/promises", "timers/promises",
+        "node:perf_hooks", "perf_hooks",
+        "node:diagnostics_channel", "diagnostics_channel",
+        "node:string_decoder", "string_decoder",
+        "node:querystring", "querystring",
+        "node:tty", "tty",
+        "node:readline", "readline",
+        "node:readline/promises", "readline/promises",
+        "node:dns", "dns",
+        "node:dns/promises", "dns/promises",
+        "node:v8", "v8",
+        "node:inspector", "inspector", "node:inspector/promises", "inspector/promises",
+        "node:test",
     ]
 
     static func install(on context: JSContext, session: JSSession) {
@@ -31,7 +55,16 @@ enum NodeBuiltins {
         installCryptoBindings(on: context)
         installSQLiteBindings(on: context, session: session)
         installBunBindings(on: context, session: session)
+        installModuleHelperBindings(on: context, session: session)
         _ = context.evaluateScript(builtinsJS)
+        installStreamBindings(on: context)
+        installZlibBindings(on: context, session: session)
+        installAsyncHooksBindings(on: context)
+        installNetHTTPBindings(on: context, session: session)
+        installWorkerThreadsBindings(on: context, session: session)
+        installChildProcessBindings(on: context, session: session)
+        installMiscBindings(on: context, session: session)
+        _ = context.evaluateScript(builtinDispatcherJS)
     }
 
     static func resolveBuiltinModule(
@@ -503,6 +536,8 @@ enum NodeBuiltins {
             switch normalized {
             case "sha256":
                 digestData = Data(SHA256.hash(data: input))
+            case "sha384":
+                digestData = Data(SHA384.hash(data: input))
             case "sha512":
                 digestData = Data(SHA512.hash(data: input))
             case "sha1":
@@ -526,6 +561,8 @@ enum NodeBuiltins {
             switch normalized {
             case "sha256":
                 macData = Data(HMAC<SHA256>.authenticationCode(for: input, using: key))
+            case "sha384":
+                macData = Data(HMAC<SHA384>.authenticationCode(for: input, using: key))
             case "sha512":
                 macData = Data(HMAC<SHA512>.authenticationCode(for: input, using: key))
             case "sha1":
@@ -539,9 +576,115 @@ enum NodeBuiltins {
             return JSEventLoop.makeUint8Array(from: macData, in: ctx)
         }
 
+        let verifyHmac: @convention(block) (String, JSValue, JSValue, JSValue) -> Bool = { [weak context] algo, keyVal, sigVal, dataVal in
+            guard let ctx = context else { return false }
+            let keyData = extractData(from: keyVal, in: ctx)
+            let sigData = extractData(from: sigVal, in: ctx)
+            let input = extractData(from: dataVal, in: ctx)
+            let key = SymmetricKey(data: keyData)
+            let normalized = algo.lowercased().replacingOccurrences(of: "-", with: "")
+            switch normalized {
+            case "sha256":
+                return HMAC<SHA256>.isValidAuthenticationCode(sigData, authenticating: input, using: key)
+            case "sha384":
+                return HMAC<SHA384>.isValidAuthenticationCode(sigData, authenticating: input, using: key)
+            case "sha512":
+                return HMAC<SHA512>.isValidAuthenticationCode(sigData, authenticating: input, using: key)
+            case "sha1":
+                return HMAC<Insecure.SHA1>.isValidAuthenticationCode(sigData, authenticating: input, using: key)
+            default:
+                return false
+            }
+        }
+
         context.setObject(randomBytes, forKeyedSubscript: "__vaCryptoRandomBytes" as NSString)
         context.setObject(digestHash, forKeyedSubscript: "__vaCryptoDigest" as NSString)
         context.setObject(digestHmac, forKeyedSubscript: "__vaCryptoHmac" as NSString)
+        context.setObject(verifyHmac, forKeyedSubscript: "__vaCryptoHmacVerify" as NSString)
+    }
+
+    private static func installModuleHelperBindings(on context: JSContext, session: JSSession) {
+        let stripTSTypes: @convention(block) (String, JSValue) -> Any = { [weak session] code, optsVal in
+            guard let session else { return code }
+            var mode = "strip"
+            if optsVal.isObject && !optsVal.isNull && !optsVal.isUndefined,
+               let m = optsVal.objectForKeyedSubscript("mode")?.toString(), !m.isEmpty
+            {
+                mode = m
+            }
+            let filename = mode == "transform" ? "strip.ts" : "strip.mts"
+            if !(session.moduleCompiler is NoOpJSModuleCompiler) {
+                let out = session.moduleCompiler.transform(source: code, filename: filename, mode: .browserESM)
+                if out.exitCode != 0 {
+                    session.throwJSError(out.error ?? "SyntaxError: Failed to strip TypeScript types", code: "ERR_PARSE_ERROR")
+                    return NSNull()
+                }
+                return out.code
+            }
+            return FallbackScriptTransformer.stripTypeScriptSyntax(code)
+        }
+
+        let findPkgJSON: @convention(block) (String, JSValue) -> Any = { [weak session] specifier, baseVal in
+            guard let session else { return NSNull() }
+            let baseRaw: String
+            if baseVal.isString, let b = baseVal.toString(), !b.isEmpty {
+                if b.hasPrefix("file://"), let url = URL(string: b) {
+                    baseRaw = url.path
+                } else {
+                    baseRaw = b
+                }
+            } else {
+                baseRaw = (session.cwd as NSString).appendingPathComponent("index.js")
+            }
+
+            let safeBase: String
+            switch session.sandbox.resolvePath(baseRaw, relativeTo: session.cwd) {
+            case let .success(p):
+                safeBase = p
+            case .failure:
+                return NSNull()
+            }
+
+            var isDir: ObjCBool = false
+            var dir = (FileManager.default.fileExists(atPath: safeBase, isDirectory: &isDir) && isDir.boolValue)
+                ? safeBase
+                : (safeBase as NSString).deletingLastPathComponent
+            let root = session.sandbox.resolvedRoot
+
+            if specifier.isEmpty || specifier == "." {
+                while true {
+                    let candidate = (dir as NSString).appendingPathComponent("package.json")
+                    if FileManager.default.fileExists(atPath: candidate) {
+                        return candidate
+                    }
+                    if dir == root || dir == "/" || dir.isEmpty { break }
+                    let parent = (dir as NSString).deletingLastPathComponent
+                    if parent == dir { break }
+                    dir = parent
+                }
+                return NSNull()
+            }
+
+            if let loader = session.moduleLoader,
+               let resolved = try? loader.resolveSpecifier(specifier, fromFile: safeBase)
+            {
+                var pkgDir = (resolved as NSString).deletingLastPathComponent
+                while true {
+                    let candidate = (pkgDir as NSString).appendingPathComponent("package.json")
+                    if FileManager.default.fileExists(atPath: candidate) {
+                        return candidate
+                    }
+                    if pkgDir == root || pkgDir == "/" || pkgDir.isEmpty { break }
+                    let parent = (pkgDir as NSString).deletingLastPathComponent
+                    if parent == pkgDir { break }
+                    pkgDir = parent
+                }
+            }
+            return NSNull()
+        }
+
+        context.setObject(stripTSTypes, forKeyedSubscript: "__vaStripTypeScriptTypes" as NSString)
+        context.setObject(findPkgJSON, forKeyedSubscript: "__vaFindPackageJSON" as NSString)
     }
 
     // MARK: - SQLite3 Bindings
@@ -1207,8 +1350,8 @@ enum NodeBuiltins {
         argv: __vaArgv,
         platform: "ios",
         arch: "arm64",
-        version: "v22.0.0",
-        versions: { node: "22.0.0", bun: "1.5.0", v8: "0.0.0" },
+        version: "v26.0.0",
+        versions: { node: "26.0.0", bun: "1.5.0", v8: "0.0.0" },
         pid: __vaPid,
         exit: function(code) { __vaProcessExit(code === undefined ? 0 : (code | 0)); },
         nextTick: function(fn) {
@@ -1698,10 +1841,86 @@ enum NodeBuiltins {
         };
         return obj;
     }
+    var __vaCryptoSubtle = {
+        digest: function(algorithm, data) {
+            var algoName = typeof algorithm === "string" ? algorithm : (algorithm && algorithm.name ? String(algorithm.name) : "");
+            return new Promise(function(resolve, reject) {
+                try {
+                    var bytes = data instanceof Uint8Array ? data : (data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+                    var out = __vaCryptoDigest(algoName, bytes);
+                    resolve(out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength));
+                } catch (e) {
+                    reject(e);
+                }
+            });
+        },
+        importKey: function(format, keyData, algorithm, extractable, keyUsages) {
+            return new Promise(function(resolve, reject) {
+                try {
+                    if (String(format).toLowerCase() !== "raw") {
+                        throw new DOMException("Only 'raw' key format is supported", "NotSupportedError");
+                    }
+                    var algoObj = typeof algorithm === "string" ? { name: algorithm } : Object.assign({}, algorithm);
+                    var rawBytes = keyData instanceof Uint8Array
+                        ? new Uint8Array(keyData)
+                        : (keyData instanceof ArrayBuffer ? new Uint8Array(keyData.slice(0)) : new Uint8Array(keyData.buffer, keyData.byteOffset, keyData.byteLength));
+                    resolve({
+                        type: "secret",
+                        extractable: Boolean(extractable),
+                        algorithm: algoObj,
+                        usages: Array.isArray(keyUsages) ? keyUsages.slice() : [],
+                        _rawKey: rawBytes
+                    });
+                } catch (e) {
+                    reject(e);
+                }
+            });
+        },
+        sign: function(algorithm, key, data) {
+            return new Promise(function(resolve, reject) {
+                try {
+                    var algoName = typeof algorithm === "string" ? algorithm : (algorithm && algorithm.name ? String(algorithm.name) : "");
+                    if (algoName.toUpperCase() !== "HMAC") {
+                        throw new DOMException("Unsupported subtle.sign algorithm: " + algoName, "NotSupportedError");
+                    }
+                    var hashObj = key && key.algorithm && key.algorithm.hash;
+                    var hashName = typeof hashObj === "string" ? hashObj : (hashObj && hashObj.name ? String(hashObj.name) : "SHA-256");
+                    var bytes = data instanceof Uint8Array ? data : (data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+                    var mac = __vaCryptoHmac(hashName, key._rawKey, bytes);
+                    resolve(mac.buffer.slice(mac.byteOffset, mac.byteOffset + mac.byteLength));
+                } catch (e) {
+                    reject(e);
+                }
+            });
+        },
+        verify: function(algorithm, key, signature, data) {
+            return new Promise(function(resolve, reject) {
+                try {
+                    var algoName = typeof algorithm === "string" ? algorithm : (algorithm && algorithm.name ? String(algorithm.name) : "");
+                    if (algoName.toUpperCase() !== "HMAC") {
+                        throw new DOMException("Unsupported subtle.verify algorithm: " + algoName, "NotSupportedError");
+                    }
+                    var hashObj = key && key.algorithm && key.algorithm.hash;
+                    var hashName = typeof hashObj === "string" ? hashObj : (hashObj && hashObj.name ? String(hashObj.name) : "SHA-256");
+                    var sigBytes = signature instanceof Uint8Array ? signature : (signature instanceof ArrayBuffer ? new Uint8Array(signature) : new Uint8Array(signature.buffer, signature.byteOffset, signature.byteLength));
+                    var dataBytes = data instanceof Uint8Array ? data : (data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+                    resolve(Boolean(__vaCryptoHmacVerify(hashName, key._rawKey, sigBytes, dataBytes)));
+                } catch (e) {
+                    reject(e);
+                }
+            });
+        }
+    };
+    if (typeof globalThis.crypto === "object" && globalThis.crypto) {
+        globalThis.crypto.subtle = __vaCryptoSubtle;
+    }
+
     var __vaCryptoModule = {
         randomUUID: function() { return __vaRandomUUID(); },
         randomBytes: function(size) { return Buffer.from(__vaCryptoRandomBytes(size | 0)); },
         getRandomValues: function(typedArray) { return __vaGetRandomValues(typedArray); },
+        subtle: __vaCryptoSubtle,
+        webcrypto: globalThis.crypto,
         createHash: function(algo) { return __vaHashObject(String(algo), undefined); },
         createHmac: function(algo, key) {
             var keyBuf = typeof key === "string" ? Buffer.from(key, "utf8") : Buffer.from(key);
@@ -1784,6 +2003,217 @@ enum NodeBuiltins {
     EventEmitter.default = EventEmitter;
 
     // ---- Util ----
+    var __vaUtilTypes = {
+        isDate: function(v) { return v instanceof Date; },
+        isRegExp: function(v) { return v instanceof RegExp; },
+        isPromise: function(v) { return v instanceof Promise; },
+        isUint8Array: function(v) { return v instanceof Uint8Array; },
+        isArrayBuffer: function(v) { return v instanceof ArrayBuffer; },
+        isArrayBufferView: function(v) { return ArrayBuffer.isView(v); },
+        isTypedArray: function(v) { return ArrayBuffer.isView(v) && !(v instanceof DataView); },
+        isDataView: function(v) { return v instanceof DataView; },
+        isAnyArrayBuffer: function(v) { return v instanceof ArrayBuffer || (typeof SharedArrayBuffer !== "undefined" && v instanceof SharedArrayBuffer); },
+        isMap: function(v) { return v instanceof Map; },
+        isSet: function(v) { return v instanceof Set; },
+        isWeakMap: function(v) { return v instanceof WeakMap; },
+        isWeakSet: function(v) { return v instanceof WeakSet; },
+        isNativeError: function(v) { return Error.isError ? Error.isError(v) : (v instanceof Error); },
+        isAsyncFunction: function(v) { return typeof v === "function" && Object.prototype.toString.call(v) === "[object AsyncFunction]"; },
+        isGeneratorFunction: function(v) { return typeof v === "function" && Object.prototype.toString.call(v) === "[object GeneratorFunction]"; },
+        isBoxedPrimitive: function(v) { return v instanceof Number || v instanceof String || v instanceof Boolean || v instanceof Symbol; }
+    };
+    __vaUtilTypes.default = __vaUtilTypes;
+
+    var __vaStyleCodes = {
+        reset: [0, 0],
+        bold: [1, 22], dim: [2, 22], italic: [3, 23], underline: [4, 24],
+        inverse: [7, 27], hidden: [8, 28], strikethrough: [9, 29],
+        black: [30, 39], red: [31, 39], green: [32, 39], yellow: [33, 39],
+        blue: [34, 39], magenta: [35, 39], cyan: [36, 39], white: [37, 39],
+        gray: [90, 39], grey: [90, 39],
+        blackBright: [90, 39], redBright: [91, 39], greenBright: [92, 39],
+        yellowBright: [93, 39], blueBright: [94, 39], magentaBright: [95, 39],
+        cyanBright: [96, 39], whiteBright: [97, 39],
+        bgBlack: [40, 49], bgRed: [41, 49], bgGreen: [42, 49], bgYellow: [43, 49],
+        bgBlue: [44, 49], bgMagenta: [45, 49], bgCyan: [46, 49], bgWhite: [47, 49],
+        bgGray: [100, 49], bgGrey: [100, 49]
+    };
+
+    function __vaStyleText(format, text, options) {
+        if (typeof text !== "string") {
+            throw new TypeError("The 'text' argument must be of type string");
+        }
+        if (options && options.validateStream === true && options.stream && options.stream.isTTY === false) {
+            return text;
+        }
+        if (__vaEnv && (__vaEnv.NO_COLOR || __vaEnv.NODE_DISABLE_COLORS)) {
+            return text;
+        }
+        var formats = Array.isArray(format) ? format : [format];
+        var out = text;
+        for (var i = formats.length - 1; i >= 0; i--) {
+            var code = __vaStyleCodes[String(formats[i])];
+            if (!code) {
+                var err = new TypeError("Invalid style format: " + formats[i]);
+                err.code = "ERR_INVALID_ARG_VALUE";
+                throw err;
+            }
+            out = "\\u001b[" + code[0] + "m" + out + "\\u001b[" + code[1] + "m";
+        }
+        return out;
+    }
+
+    function __vaParseArgs(config) {
+        config = config || {};
+        var rawArgs = Array.isArray(config.args) ? config.args.map(String) : process.argv.slice(2);
+        var options = config.options || Object.create(null);
+        var strict = config.strict !== undefined ? Boolean(config.strict) : true;
+        var allowPositionals = config.allowPositionals !== undefined ? Boolean(config.allowPositionals) : !strict;
+        var allowNegative = Boolean(config.allowNegative);
+        var returnTokens = Boolean(config.tokens);
+
+        var values = Object.create(null);
+        var positionals = [];
+        var tokens = [];
+        var shortToLong = Object.create(null);
+
+        var optKeys = Object.keys(options);
+        for (var k = 0; k < optKeys.length; k++) {
+            var longName = optKeys[k];
+            var def = options[longName] || {};
+            if (def.short) shortToLong[String(def.short)] = longName;
+            if (Object.prototype.hasOwnProperty.call(def, "default")) {
+                values[longName] = Array.isArray(def.default) ? def.default.slice() : def.default;
+            }
+        }
+
+        function setOptionValue(name, val) {
+            var def = options[name];
+            if (def && def.multiple) {
+                if (!Array.isArray(values[name])) values[name] = [];
+                values[name].push(val);
+            } else {
+                values[name] = val;
+            }
+        }
+
+        function makeParseError(msg, code) {
+            var e = new TypeError(msg);
+            e.code = code;
+            return e;
+        }
+
+        for (var i = 0; i < rawArgs.length; i++) {
+            var arg = rawArgs[i];
+            if (arg === "--") {
+                if (returnTokens) tokens.push({ kind: "option-terminator", index: i });
+                for (var r = i + 1; r < rawArgs.length; r++) {
+                    if (!allowPositionals && strict) {
+                        throw makeParseError("Unexpected argument '" + rawArgs[r] + "'. This command does not take positional arguments", "ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL");
+                    }
+                    positionals.push(rawArgs[r]);
+                    if (returnTokens) tokens.push({ kind: "positional", index: r, value: rawArgs[r] });
+                }
+                break;
+            }
+
+            if (arg.startsWith("--") && arg.length > 2) {
+                var eqIdx = arg.indexOf("=");
+                var rawOptName = eqIdx >= 0 ? arg.slice(2, eqIdx) : arg.slice(2);
+                var inlineVal = eqIdx >= 0 ? arg.slice(eqIdx + 1) : undefined;
+                var optName = rawOptName;
+                var isNegated = false;
+
+                if (!Object.prototype.hasOwnProperty.call(options, optName) && allowNegative && optName.startsWith("no-")) {
+                    var posName = optName.slice(3);
+                    if (Object.prototype.hasOwnProperty.call(options, posName) && options[posName].type === "boolean") {
+                        optName = posName;
+                        isNegated = true;
+                    }
+                }
+
+                var optDef = options[optName];
+                if (!optDef) {
+                    if (strict) {
+                        throw makeParseError("Unknown option '--" + rawOptName + "'", "ERR_PARSE_ARGS_UNKNOWN_OPTION");
+                    }
+                    if (inlineVal !== undefined) {
+                        setOptionValue(optName, inlineVal);
+                    } else {
+                        setOptionValue(optName, true);
+                    }
+                    if (returnTokens) tokens.push({ kind: "option", index: i, name: optName, rawName: "--" + rawOptName, value: inlineVal, inlineValue: inlineVal !== undefined });
+                    continue;
+                }
+
+                if (optDef.type === "string") {
+                    var strVal = inlineVal;
+                    if (strVal === undefined) {
+                        if (i + 1 >= rawArgs.length) {
+                            throw makeParseError("Option '--" + optName + " <value>' argument missing", "ERR_PARSE_ARGS_INVALID_OPTION_VALUE");
+                        }
+                        strVal = rawArgs[++i];
+                    }
+                    setOptionValue(optName, strVal);
+                    if (returnTokens) tokens.push({ kind: "option", index: i, name: optName, rawName: "--" + rawOptName, value: strVal, inlineValue: inlineVal !== undefined });
+                } else {
+                    if (inlineVal !== undefined && strict) {
+                        throw makeParseError("Option '--" + optName + "' does not take an argument", "ERR_PARSE_ARGS_INVALID_OPTION_VALUE");
+                    }
+                    var boolVal = !isNegated;
+                    setOptionValue(optName, boolVal);
+                    if (returnTokens) tokens.push({ kind: "option", index: i, name: optName, rawName: "--" + rawOptName, value: undefined, inlineValue: false });
+                }
+                continue;
+            }
+
+            if (arg.startsWith("-") && arg.length > 1) {
+                var chars = arg.slice(1);
+                for (var cIdx = 0; cIdx < chars.length; cIdx++) {
+                    var shortCh = chars[cIdx];
+                    var mappedLong = shortToLong[shortCh];
+                    if (!mappedLong) {
+                        if (strict) {
+                            throw makeParseError("Unknown option '-" + shortCh + "'", "ERR_PARSE_ARGS_UNKNOWN_OPTION");
+                        }
+                        setOptionValue(shortCh, true);
+                        if (returnTokens) tokens.push({ kind: "option", index: i, name: shortCh, rawName: "-" + shortCh, value: undefined, inlineValue: false });
+                        continue;
+                    }
+                    var sDef = options[mappedLong];
+                    if (sDef && sDef.type === "string") {
+                        var sVal;
+                        if (cIdx + 1 < chars.length) {
+                            sVal = chars.slice(cIdx + 1);
+                            cIdx = chars.length;
+                        } else {
+                            if (i + 1 >= rawArgs.length) {
+                                throw makeParseError("Option '-" + shortCh + ", --" + mappedLong + " <value>' argument missing", "ERR_PARSE_ARGS_INVALID_OPTION_VALUE");
+                            }
+                            sVal = rawArgs[++i];
+                        }
+                        setOptionValue(mappedLong, sVal);
+                        if (returnTokens) tokens.push({ kind: "option", index: i, name: mappedLong, rawName: "-" + shortCh, value: sVal, inlineValue: false });
+                    } else {
+                        setOptionValue(mappedLong, true);
+                        if (returnTokens) tokens.push({ kind: "option", index: i, name: mappedLong, rawName: "-" + shortCh, value: undefined, inlineValue: false });
+                    }
+                }
+                continue;
+            }
+
+            if (!allowPositionals && strict) {
+                throw makeParseError("Unexpected argument '" + arg + "'. This command does not take positional arguments", "ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL");
+            }
+            positionals.push(arg);
+            if (returnTokens) tokens.push({ kind: "positional", index: i, value: arg });
+        }
+
+        var result = { values: values, positionals: positionals };
+        if (returnTokens) result.tokens = tokens;
+        return result;
+    }
+
     var __vaUtilModule = {
         format: function(fmt) {
             var args = Array.prototype.slice.call(arguments);
@@ -1816,17 +2246,27 @@ enum NodeBuiltins {
                 });
             };
         },
+        callbackify: function(fn) {
+            if (typeof fn !== "function") throw new TypeError("The 'original' argument must be of type Function");
+            return function() {
+                var args = Array.prototype.slice.call(arguments);
+                var cb = args.pop();
+                if (typeof cb !== "function") throw new TypeError("The last argument must be of type Function");
+                Promise.resolve(fn.apply(this, args)).then(
+                    function(val) { cb(null, val); },
+                    function(err) { cb(err); }
+                );
+            };
+        },
+        deprecate: function(fn) { return fn; },
+        stripVTControlCharacters: function(str) {
+            return String(str).replace(/\\u001b\\[[0-9;?]*[ -/]*[@-~]/g, "");
+        },
+        parseArgs: __vaParseArgs,
+        styleText: __vaStyleText,
         TextEncoder: TextEncoder,
         TextDecoder: TextDecoder,
-        types: {
-            isDate: function(v) { return v instanceof Date; },
-            isRegExp: function(v) { return v instanceof RegExp; },
-            isPromise: function(v) { return v instanceof Promise; },
-            isUint8Array: function(v) { return v instanceof Uint8Array; },
-            isArrayBuffer: function(v) { return v instanceof ArrayBuffer; },
-            isMap: function(v) { return v instanceof Map; },
-            isSet: function(v) { return v instanceof Set; }
-        }
+        types: __vaUtilTypes
     };
     __vaUtilModule.default = __vaUtilModule;
 
@@ -2159,16 +2599,6 @@ enum NodeBuiltins {
         return new Error("Subprocess execution ('" + (bin || rawHead) + "') is not permitted inside the iPadOS sandbox runtime scope (App Store Guideline 2.5.2).");
     }
 
-    var __vaChildProcessModule = {
-        spawn: function(cmd) { throw __vaUnsupportedSubprocessError(cmd); },
-        spawnSync: function(cmd) { throw __vaUnsupportedSubprocessError(cmd); },
-        exec: function(cmd) { throw __vaUnsupportedSubprocessError(cmd); },
-        execSync: function(cmd) { throw __vaUnsupportedSubprocessError(cmd); },
-        execFile: function(file) { throw __vaUnsupportedSubprocessError(file); },
-        execFileSync: function(file) { throw __vaUnsupportedSubprocessError(file); },
-        fork: function(modulePath) { throw __vaUnsupportedSubprocessError(modulePath); }
-    };
-
     function __vaInvokeServeHandler(handler, reqID, method, url, headerPairs, bodyBytes) {
         try {
             var init = { method: method, headers: headerPairs };
@@ -2250,6 +2680,48 @@ enum NodeBuiltins {
         }
     }
     globalThis.__vaInvokeServeHandler = __vaInvokeServeHandler;
+    """
+
+    private static let builtinDispatcherJS = """
+    var __vaBuiltinNames = [
+        "assert", "assert/strict", "async_hooks", "buffer", "child_process",
+        "crypto", "diagnostics_channel", "dns", "dns/promises", "events",
+        "fs", "fs/promises", "http", "https", "inspector", "inspector/promises",
+        "module", "net", "node:sqlite", "node:test", "os", "path", "path/posix",
+        "perf_hooks", "process", "querystring", "readline", "readline/promises",
+        "stream", "stream/promises", "stream/web", "string_decoder",
+        "timers", "timers/promises", "tls", "tty", "url", "util", "util/types",
+        "v8", "worker_threads", "zlib"
+    ];
+    var __vaBuiltinNameSet = Object.create(null);
+    for (var __bi = 0; __bi < __vaBuiltinNames.length; __bi++) {
+        var __bn = __vaBuiltinNames[__bi];
+        __vaBuiltinNameSet[__bn] = true;
+        if (!__bn.startsWith("node:")) {
+            __vaBuiltinNameSet["node:" + __bn] = true;
+        }
+    }
+
+    var __vaModuleModule = {
+        builtinModules: __vaBuiltinNames.slice(),
+        isBuiltin: function(specifier) {
+            return Boolean(__vaBuiltinNameSet[String(specifier)]);
+        },
+        createRequire: function(filename) {
+            return __vaCreateRequireHook(String(filename));
+        },
+        stripTypeScriptTypes: function(code, options) {
+            if (typeof code !== "string") {
+                throw new TypeError("The 'code' argument must be of type string");
+            }
+            return __vaStripTypeScriptTypes(code, options || null);
+        },
+        findPackageJSON: function(specifier, base) {
+            var res = __vaFindPackageJSON(specifier === undefined ? "" : String(specifier), base || null);
+            return res === null ? undefined : res;
+        }
+    };
+    __vaModuleModule.default = __vaModuleModule;
 
     function __vaGetBuiltinModule(specifier) {
         switch (specifier) {
@@ -2293,6 +2765,9 @@ enum NodeBuiltins {
             case "node:util":
             case "util":
                 return __vaUtilModule;
+            case "node:util/types":
+            case "util/types":
+                return __vaUtilTypes;
             case "node:assert":
             case "assert":
             case "node:assert/strict":
@@ -2300,14 +2775,81 @@ enum NodeBuiltins {
                 return __vaAssert;
             case "node:module":
             case "module":
-                return {
-                    createRequire: function(filename) {
-                        return __vaCreateRequireHook(String(filename));
-                    }
-                };
+                return __vaModuleModule;
             case "node:child_process":
             case "child_process":
                 return __vaChildProcessModule;
+            case "node:stream":
+            case "stream":
+                return __vaStreamModule;
+            case "node:stream/promises":
+            case "stream/promises":
+                return __vaStreamPromisesModule;
+            case "node:stream/web":
+            case "stream/web":
+                return __vaStreamWebModule;
+            case "node:http":
+            case "http":
+                return __vaNetHTTP.http;
+            case "node:https":
+            case "https":
+                return __vaNetHTTP.https;
+            case "node:net":
+            case "net":
+                return __vaNetHTTP.net;
+            case "node:tls":
+            case "tls":
+                return __vaNetHTTP.tls;
+            case "node:zlib":
+            case "zlib":
+                return __vaZlibModule;
+            case "node:worker_threads":
+            case "worker_threads":
+                return __vaWorkerThreadsModule;
+            case "node:async_hooks":
+            case "async_hooks":
+                return __vaAsyncHooksModule;
+            case "node:timers":
+            case "timers":
+                return __vaTimersModule;
+            case "node:timers/promises":
+            case "timers/promises":
+                return __vaTimersPromisesModule;
+            case "node:perf_hooks":
+            case "perf_hooks":
+                return __vaPerfHooksModule;
+            case "node:diagnostics_channel":
+            case "diagnostics_channel":
+                return __vaDiagnosticsChannelModule;
+            case "node:string_decoder":
+            case "string_decoder":
+                return __vaStringDecoderModule;
+            case "node:querystring":
+            case "querystring":
+                return __vaQueryStringModule;
+            case "node:tty":
+            case "tty":
+                return __vaTTYModule;
+            case "node:readline":
+            case "readline":
+                return __vaReadlineModule;
+            case "node:readline/promises":
+            case "readline/promises":
+                return __vaReadlinePromisesModule;
+            case "node:dns":
+            case "dns":
+                return __vaDNSModule;
+            case "node:dns/promises":
+            case "dns/promises":
+                return __vaDNSPromisesModule;
+            case "node:v8":
+            case "v8":
+                return __vaV8Module;
+            case "node:inspector":
+            case "inspector":
+            case "node:inspector/promises":
+            case "inspector/promises":
+                return __vaInspectorModule;
             default:
                 return undefined;
         }

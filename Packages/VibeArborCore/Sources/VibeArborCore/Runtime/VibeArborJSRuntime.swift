@@ -19,6 +19,7 @@ public struct JSExecutionResult: Sendable, Equatable {
 /// Real Apple `JavaScriptCore` + `SQLite3` runtime powering `bun` / `node` / `vitest` commands on iPadOS without JIT.
 public final class VibeArborJSRuntime: @unchecked Sendable {
     public static let runtimeVersion = "1.5.0-vibearbor-jsc (Apple JavaScriptCore + SQLite3)"
+    public static let nodeVersion = "v26.0.0-vibearbor-jsc"
     public static let defaultScriptTimeoutSeconds: TimeInterval = 60.0
 
     public let moduleCompiler: any JSModuleCompiling
@@ -28,6 +29,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
     public let onServeStop: (@Sendable (Int) -> Void)?
     public let onStartDevServer: (@Sendable (DevServerLaunchRequest) async -> DevServerLaunchResult)?
     public let onShellStep: (@Sendable (String, String, [String: String]) async -> JSExecutionResult)?
+    public let onExternalCommand: (@Sendable (_ argv: [String], _ cwd: String, _ env: [String: String], _ stdin: String?) async -> JSExecutionResult)?
 
     public init(
         moduleCompiler: any JSModuleCompiling = NoOpJSModuleCompiler(),
@@ -36,7 +38,8 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         onServeRequest: (@Sendable (BunServeRegistration) -> String?)? = nil,
         onServeStop: (@Sendable (Int) -> Void)? = nil,
         onStartDevServer: (@Sendable (DevServerLaunchRequest) async -> DevServerLaunchResult)? = nil,
-        onShellStep: (@Sendable (String, String, [String: String]) async -> JSExecutionResult)? = nil
+        onShellStep: (@Sendable (String, String, [String: String]) async -> JSExecutionResult)? = nil,
+        onExternalCommand: (@Sendable (_ argv: [String], _ cwd: String, _ env: [String: String], _ stdin: String?) async -> JSExecutionResult)? = nil
     ) {
         self.moduleCompiler = moduleCompiler
         self.archiveExtractor = archiveExtractor
@@ -45,6 +48,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         self.onServeStop = onServeStop
         self.onStartDevServer = onStartDevServer
         self.onShellStep = onShellStep
+        self.onExternalCommand = onExternalCommand
     }
 
     public func execute(argv: [String], cwd: String, env: [String: String]) -> JSExecutionResult {
@@ -219,6 +223,16 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             if !isPackageRun {
                 return .syncResult(Self.executeM15ToolStub(tool: invokedTool, args: args))
             }
+        }
+
+        if invokedTool == "node" {
+            return parseNodeCommand(
+                args: args,
+                cwd: effectiveCwd,
+                env: env,
+                sandbox: sandbox,
+                cancelCheck: cancelCheck
+            )
         }
 
         // Parse global runtime flags (`--bun`, `--cwd <dir>`, `--preload <file>`, `-r <file>`)
@@ -544,7 +558,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         return lines.joined(separator: "\n") + "\n"
     }
 
-    private static func runFallbackShellStep(
+    static func runFallbackShellStep(
         command: String,
         cwd: String,
         sandbox: SandboxPolicy
@@ -671,6 +685,338 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         return box.value
     }
 
+    // MARK: - Node.js 26 CLI
+
+    private struct PreloadModule: Sendable {
+        let specifier: String
+        let isRequireContext: Bool
+    }
+
+    private func parseNodeCommand(
+        args rawArgs: [String],
+        cwd: String,
+        env: [String: String],
+        sandbox: SandboxPolicy,
+        cancelCheck: (@Sendable () -> Bool)?
+    ) -> ParsedExecution {
+        var stripTypesEnabled = true
+        var resolveConditions: [String] = []
+        var preloads: [PreloadModule] = []
+        var envFiles: [String] = []
+        var inputType: String? = nil
+        var evalCode: String? = nil
+        var printResult = false
+        var checkOnly = false
+        var runTestRunner = false
+        var testNamePattern: String? = nil
+        var showVersion = false
+        var targetFile: String? = nil
+        var scriptArgs: [String] = []
+        var testTargets: [String] = []
+
+        var i = 0
+        var stopFlagParsing = false
+        while i < rawArgs.count {
+            let tok = rawArgs[i]
+            if !stopFlagParsing && tok == "--" {
+                stopFlagParsing = true
+                i += 1
+                continue
+            }
+
+            if !stopFlagParsing && tok.hasPrefix("-") && tok.count > 1 {
+                if tok == "-v" || tok == "--version" {
+                    showVersion = true
+                    i += 1
+                    continue
+                }
+                if tok == "-e" || tok == "--eval" {
+                    if i + 1 < rawArgs.count {
+                        evalCode = rawArgs[i + 1]
+                        i += 2
+                        stopFlagParsing = true
+                        continue
+                    } else {
+                        return .syncResult(JSExecutionResult(exitCode: 9, stdout: "", stderr: "node: \(tok) requires an argument\n"))
+                    }
+                }
+                if tok.hasPrefix("--eval=") {
+                    evalCode = String(tok.dropFirst("--eval=".count))
+                    i += 1
+                    stopFlagParsing = true
+                    continue
+                }
+                if tok == "-p" || tok == "--print" {
+                    printResult = true
+                    if i + 1 < rawArgs.count {
+                        evalCode = rawArgs[i + 1]
+                        i += 2
+                        stopFlagParsing = true
+                        continue
+                    } else {
+                        return .syncResult(JSExecutionResult(exitCode: 9, stdout: "", stderr: "node: \(tok) requires an argument\n"))
+                    }
+                }
+                if tok.hasPrefix("--print=") {
+                    printResult = true
+                    evalCode = String(tok.dropFirst("--print=".count))
+                    i += 1
+                    stopFlagParsing = true
+                    continue
+                }
+                if tok == "-c" || tok == "--check" {
+                    checkOnly = true
+                    i += 1
+                    continue
+                }
+                if tok == "--test" {
+                    runTestRunner = true
+                    i += 1
+                    continue
+                }
+                if tok == "--test-name-pattern" && i + 1 < rawArgs.count {
+                    testNamePattern = rawArgs[i + 1]
+                    i += 2
+                    continue
+                }
+                if tok.hasPrefix("--test-name-pattern=") {
+                    testNamePattern = String(tok.dropFirst("--test-name-pattern=".count))
+                    i += 1
+                    continue
+                }
+                if tok == "--env-file" {
+                    if i + 1 < rawArgs.count {
+                        envFiles.append(rawArgs[i + 1])
+                        i += 2
+                        continue
+                    } else {
+                        return .syncResult(JSExecutionResult(exitCode: 9, stdout: "", stderr: "node: --env-file requires a path\n"))
+                    }
+                }
+                if tok.hasPrefix("--env-file=") {
+                    envFiles.append(String(tok.dropFirst("--env-file=".count)))
+                    i += 1
+                    continue
+                }
+                if tok == "--no-strip-types" {
+                    stripTypesEnabled = false
+                    i += 1
+                    continue
+                }
+                if tok == "--experimental-strip-types" || tok == "--experimental-transform-types" {
+                    stripTypesEnabled = true
+                    i += 1
+                    continue
+                }
+                if (tok == "--conditions" || tok == "-C") && i + 1 < rawArgs.count {
+                    resolveConditions.append(rawArgs[i + 1])
+                    i += 2
+                    continue
+                }
+                if tok.hasPrefix("--conditions=") {
+                    resolveConditions.append(String(tok.dropFirst("--conditions=".count)))
+                    i += 1
+                    continue
+                }
+                if (tok == "-r" || tok == "--require") && i + 1 < rawArgs.count {
+                    preloads.append(PreloadModule(specifier: rawArgs[i + 1], isRequireContext: true))
+                    i += 2
+                    continue
+                }
+                if tok.hasPrefix("--require=") {
+                    preloads.append(PreloadModule(specifier: String(tok.dropFirst("--require=".count)), isRequireContext: true))
+                    i += 1
+                    continue
+                }
+                if tok == "--import" && i + 1 < rawArgs.count {
+                    preloads.append(PreloadModule(specifier: rawArgs[i + 1], isRequireContext: false))
+                    i += 2
+                    continue
+                }
+                if tok.hasPrefix("--import=") {
+                    preloads.append(PreloadModule(specifier: String(tok.dropFirst("--import=".count)), isRequireContext: false))
+                    i += 1
+                    continue
+                }
+                if tok == "--input-type" && i + 1 < rawArgs.count {
+                    inputType = rawArgs[i + 1].lowercased()
+                    i += 2
+                    continue
+                }
+                if tok.hasPrefix("--input-type=") {
+                    inputType = String(tok.dropFirst("--input-type=".count)).lowercased()
+                    i += 1
+                    continue
+                }
+            }
+
+            if runTestRunner {
+                testTargets.append(tok)
+            } else if targetFile == nil && evalCode == nil {
+                targetFile = tok
+                stopFlagParsing = true
+            } else {
+                scriptArgs.append(tok)
+            }
+            i += 1
+        }
+
+        if showVersion {
+            return .syncResult(JSExecutionResult(exitCode: 0, stdout: "\(Self.nodeVersion)\n", stderr: ""))
+        }
+
+        var mergedEnv = env
+        for envFile in envFiles {
+            switch Self.loadEnvFile(path: envFile, cwd: cwd, sandbox: sandbox, into: &mergedEnv) {
+            case .success:
+                break
+            case let .failure(err):
+                return .syncResult(JSExecutionResult(exitCode: 1, stdout: "", stderr: "\(err.localizedDescription)\n"))
+            }
+        }
+
+        if runTestRunner {
+            let preloadPaths = preloads.map(\.specifier)
+            var opts = TestRunOptions()
+            opts.targets = testTargets
+            opts.testNamePattern = testNamePattern
+            opts.preloadFiles = preloadPaths
+            return .syncResult(
+                TestRunner.runTests(
+                    options: opts,
+                    cwd: cwd,
+                    env: mergedEnv,
+                    sandbox: sandbox,
+                    urlSession: urlSession,
+                    moduleCompiler: moduleCompiler,
+                    invokedTool: "node",
+                    stripTypesEnabled: stripTypesEnabled,
+                    resolveConditions: resolveConditions.isEmpty ? nil : resolveConditions,
+                    cancelCheck: cancelCheck
+                )
+            )
+        }
+
+        if checkOnly {
+            guard let targetFile else {
+                return .syncResult(JSExecutionResult(exitCode: 9, stdout: "", stderr: "usage: node -c <file>\n"))
+            }
+            return .syncResult(runCheck(path: targetFile, cwd: cwd, sandbox: sandbox))
+        }
+
+        if let evalCode {
+            let isESMInput = (inputType == "module")
+            let filename: String
+            switch inputType {
+            case "module":
+                filename = (cwd as NSString).appendingPathComponent("<eval>.mjs")
+            case "commonjs":
+                filename = (cwd as NSString).appendingPathComponent("<eval>.cjs")
+            default:
+                filename = (cwd as NSString).appendingPathComponent(stripTypesEnabled ? "<eval>.ts" : "<eval>.js")
+            }
+            return .syncResult(
+                runScript(
+                    source: evalCode,
+                    filename: filename,
+                    processArgv: ["node", filename] + scriptArgs,
+                    preloads: preloads,
+                    cwd: cwd,
+                    env: mergedEnv,
+                    sandbox: sandbox,
+                    invokedTool: "node",
+                    stripTypesEnabled: stripTypesEnabled,
+                    resolveConditions: resolveConditions.isEmpty ? nil : resolveConditions,
+                    isESMInput: isESMInput,
+                    printResult: printResult,
+                    cancelCheck: cancelCheck
+                )
+            )
+        }
+
+        if let targetFile {
+            return .syncResult(
+                runFile(
+                    path: targetFile,
+                    scriptArgs: scriptArgs,
+                    preloads: preloads,
+                    cwd: cwd,
+                    env: mergedEnv,
+                    sandbox: sandbox,
+                    invokedTool: "node",
+                    stripTypesEnabled: stripTypesEnabled,
+                    resolveConditions: resolveConditions.isEmpty ? nil : resolveConditions,
+                    cancelCheck: cancelCheck
+                )
+            )
+        }
+
+        return .syncResult(JSExecutionResult(exitCode: 0, stdout: "\(Self.nodeVersion)\n", stderr: ""))
+    }
+
+    private struct EnvFileError: Error, LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    private static func loadEnvFile(
+        path: String,
+        cwd: String,
+        sandbox: SandboxPolicy,
+        into env: inout [String: String]
+    ) -> Result<Void, EnvFileError> {
+        let resolved: String
+        switch sandbox.resolvePath(path, relativeTo: cwd) {
+        case let .success(safe):
+            resolved = safe
+        case let .failure(err):
+            return .failure(EnvFileError(message: err.localizedDescription))
+        }
+
+        guard let content = try? String(contentsOfFile: resolved, encoding: .utf8) else {
+            return .failure(EnvFileError(message: "node: --env-file '\(path)': no such file or directory"))
+        }
+
+        for rawLine in content.components(separatedBy: .newlines) {
+            var line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") {
+                continue
+            }
+            if line.hasPrefix("export ") {
+                line = String(line.dropFirst("export ".count)).trimmingCharacters(in: .whitespaces)
+            }
+            guard let eqIdx = line.firstIndex(of: "=") else {
+                continue
+            }
+            let key = String(line[..<eqIdx]).trimmingCharacters(in: .whitespaces)
+            guard !key.isEmpty else { continue }
+            if key == "VIBEARBOR_SANDBOX_ROOT"
+                || key == "VIBEARBOR_TOOLING_RUNTIME_DIR"
+                || key == "VIBEARBOR_CHILD_DEPTH"
+            {
+                continue
+            }
+
+            var rawVal = String(line[line.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
+            if rawVal.hasPrefix("\"") && rawVal.hasSuffix("\"") && rawVal.count >= 2 {
+                rawVal = String(rawVal.dropFirst().dropLast())
+                    .replacingOccurrences(of: "\\n", with: "\n")
+                    .replacingOccurrences(of: "\\r", with: "\r")
+                    .replacingOccurrences(of: "\\t", with: "\t")
+            } else if rawVal.hasPrefix("'") && rawVal.hasSuffix("'") && rawVal.count >= 2 {
+                rawVal = String(rawVal.dropFirst().dropLast())
+            } else if let hashRange = rawVal.range(of: #"\s+#"#, options: .regularExpression) {
+                rawVal = String(rawVal[..<hashRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+            }
+
+            if env[key] == nil {
+                env[key] = rawVal
+            }
+        }
+
+        return .success(())
+    }
+
     // MARK: - Subcommands
 
     private func runFile(
@@ -680,6 +1026,32 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         cwd: String,
         env: [String: String],
         sandbox: SandboxPolicy,
+        cancelCheck: (@Sendable () -> Bool)?
+    ) -> JSExecutionResult {
+        runFile(
+            path: path,
+            scriptArgs: scriptArgs,
+            preloads: preloads.map { PreloadModule(specifier: $0, isRequireContext: true) },
+            cwd: cwd,
+            env: env,
+            sandbox: sandbox,
+            invokedTool: "bun",
+            stripTypesEnabled: true,
+            resolveConditions: nil,
+            cancelCheck: cancelCheck
+        )
+    }
+
+    private func runFile(
+        path: String,
+        scriptArgs: [String],
+        preloads: [PreloadModule],
+        cwd: String,
+        env: [String: String],
+        sandbox: SandboxPolicy,
+        invokedTool: String,
+        stripTypesEnabled: Bool,
+        resolveConditions: [String]?,
         cancelCheck: (@Sendable () -> Bool)?
     ) -> JSExecutionResult {
         let resolved: String
@@ -694,7 +1066,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             return JSExecutionResult(exitCode: 1, stdout: "", stderr: "error: cannot read file '\(path)'\n")
         }
 
-        let processArgv = ["bun", resolved] + scriptArgs
+        let processArgv = [invokedTool, resolved] + scriptArgs
         return autoreleasepool {
             guard let session = JSSession(
                 cwd: cwd,
@@ -703,25 +1075,20 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                 sandbox: sandbox,
                 urlSession: urlSession,
                 moduleCompiler: moduleCompiler,
+                invokedTool: invokedTool,
+                stripTypesEnabled: stripTypesEnabled,
+                resolveConditions: resolveConditions,
                 onServeRequest: onServeRequest,
-                onServeStop: onServeStop
+                onServeStop: onServeStop,
+                onExternalCommand: onExternalCommand,
+                onShellStep: onShellStep
             ) else {
                 return JSExecutionResult(exitCode: 1, stdout: "", stderr: "error: failed to create JSContext\n")
             }
             defer { session.closeAll() }
 
-            for preload in preloads {
-                _ = session.eventLoop.performSync {
-                    session.moduleLoader?.loadEntry(filePath: preload)
-                }
-                if let code = session.exitCode {
-                    let snap = session.snapshotOutput()
-                    return JSExecutionResult(exitCode: code, stdout: snap.stdout, stderr: snap.stderr)
-                }
-                if let error = session.lastError {
-                    let snap = session.snapshotOutput()
-                    return JSExecutionResult(exitCode: 1, stdout: snap.stdout, stderr: "\(snap.stderr)\(error)\n")
-                }
+            if let preloadErr = loadPreloads(preloads, on: session, cwd: cwd) {
+                return preloadErr
             }
 
             _ = session.eventLoop.performSync {
@@ -742,6 +1109,38 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         sandbox: SandboxPolicy,
         cancelCheck: (@Sendable () -> Bool)?
     ) -> JSExecutionResult {
+        runScript(
+            source: source,
+            filename: filename,
+            processArgv: processArgv,
+            preloads: preloads.map { PreloadModule(specifier: $0, isRequireContext: true) },
+            cwd: cwd,
+            env: env,
+            sandbox: sandbox,
+            invokedTool: "bun",
+            stripTypesEnabled: true,
+            resolveConditions: nil,
+            isESMInput: false,
+            printResult: false,
+            cancelCheck: cancelCheck
+        )
+    }
+
+    private func runScript(
+        source: String,
+        filename: String,
+        processArgv: [String],
+        preloads: [PreloadModule],
+        cwd: String,
+        env: [String: String],
+        sandbox: SandboxPolicy,
+        invokedTool: String,
+        stripTypesEnabled: Bool,
+        resolveConditions: [String]?,
+        isESMInput: Bool,
+        printResult: Bool,
+        cancelCheck: (@Sendable () -> Bool)?
+    ) -> JSExecutionResult {
         autoreleasepool {
             guard let session = JSSession(
                 cwd: cwd,
@@ -750,33 +1149,71 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                 sandbox: sandbox,
                 urlSession: urlSession,
                 moduleCompiler: moduleCompiler,
+                invokedTool: invokedTool,
+                stripTypesEnabled: stripTypesEnabled,
+                resolveConditions: resolveConditions,
                 onServeRequest: onServeRequest,
-                onServeStop: onServeStop
+                onServeStop: onServeStop,
+                onExternalCommand: onExternalCommand,
+                onShellStep: onShellStep
             ) else {
                 return JSExecutionResult(exitCode: 1, stdout: "", stderr: "error: failed to create JSContext\n")
             }
             defer { session.closeAll() }
 
-            for preload in preloads {
-                _ = session.eventLoop.performSync {
-                    session.moduleLoader?.loadEntry(filePath: preload)
-                }
-                if let code = session.exitCode {
-                    let snap = session.snapshotOutput()
-                    return JSExecutionResult(exitCode: code, stdout: snap.stdout, stderr: snap.stderr)
-                }
-                if let error = session.lastError {
-                    let snap = session.snapshotOutput()
-                    return JSExecutionResult(exitCode: 1, stdout: snap.stdout, stderr: "\(snap.stderr)\(error)\n")
-                }
+            if let preloadErr = loadPreloads(preloads, on: session, cwd: cwd) {
+                return preloadErr
             }
 
             _ = session.eventLoop.performSync {
-                session.moduleLoader?.evalInlineScript(source: source, filename: filename)
+                session.moduleLoader?.evalInlineScript(
+                    source: source,
+                    filename: filename,
+                    isESMInput: isESMInput,
+                    printResult: printResult
+                )
             }
 
             return finalizeSession(session, cancelCheck: cancelCheck)
         }
+    }
+
+    private func loadPreloads(
+        _ preloads: [PreloadModule],
+        on session: JSSession,
+        cwd: String
+    ) -> JSExecutionResult? {
+        let fromFile = (cwd as NSString).appendingPathComponent("index.js")
+        for preload in preloads {
+            let isExistingLocalFile: Bool = {
+                if case let .success(safe) = session.sandbox.resolvePath(preload.specifier, relativeTo: cwd) {
+                    var isDir: ObjCBool = false
+                    return FileManager.default.fileExists(atPath: safe, isDirectory: &isDir) && !isDir.boolValue
+                }
+                return false
+            }()
+
+            _ = session.eventLoop.performSync {
+                if isExistingLocalFile || preload.specifier.hasPrefix("./") || preload.specifier.hasPrefix("../") || preload.specifier.hasPrefix("/") {
+                    session.moduleLoader?.loadEntry(filePath: preload.specifier)
+                } else {
+                    _ = session.moduleLoader?.require(
+                        specifier: preload.specifier,
+                        fromFile: fromFile,
+                        isRequireContext: preload.isRequireContext
+                    )
+                }
+            }
+            if let code = session.exitCode {
+                let snap = session.snapshotOutput()
+                return JSExecutionResult(exitCode: code, stdout: snap.stdout, stderr: snap.stderr)
+            }
+            if let error = session.lastError {
+                let snap = session.snapshotOutput()
+                return JSExecutionResult(exitCode: 1, stdout: snap.stdout, stderr: "\(snap.stderr)\(error)\n")
+            }
+        }
+        return nil
     }
 
     private func finalizeSession(

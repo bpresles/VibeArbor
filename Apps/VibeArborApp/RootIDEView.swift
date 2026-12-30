@@ -2640,9 +2640,12 @@ struct RootIDEView: View {
         let sharedNpmCacheDir = layout?.internalRoot
             .appendingPathComponent("bun/install/cache", isDirectory: true)
             .path
-        let executeHostBun: CompositeExternalCommandRouter.StreamingCommandHandler = { [hostBunRuntime, canExecute] argv, cwd, _, onStreamOutput in
+        let executeHostBun: CompositeExternalCommandRouter.StreamingCommandHandler = { [weak hostBunRuntime, canExecute] argv, cwd, _, onStreamOutput in
             guard await canExecute() else {
                 return (1, "", Self.readOnlyExecuteMessage)
+            }
+            guard let hostBunRuntime else {
+                return (1, "", "Host Bun runtime is no longer available.\n")
             }
 
             let scopedSandbox = await MainActor.run {
@@ -2726,6 +2729,10 @@ struct RootIDEView: View {
                 )
             }
         )
+        hostBunRuntime.setExternalCommandHandler { argv, cwd, _, stdin in
+            let res = await baseRouter.executeExternalCommand(argv: argv, cwd: cwd, stdin: stdin)
+            return JSExecutionResult(exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr)
+        }
 
         #if os(iOS)
         let rootRouter = RootExternalCommandRouter(

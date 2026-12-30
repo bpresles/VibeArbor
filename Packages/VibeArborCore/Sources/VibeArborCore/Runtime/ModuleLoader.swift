@@ -4,13 +4,25 @@ import VibeArborContracts
 
 /// Multi-file ESM/CJS module loader and resolver backed by `any JSModuleCompiling` and `SandboxPolicy`.
 final class ModuleLoader {
+    private final class LoadFrame {
+        let moduleObj: JSValue
+        var hasTLA: Bool = false
+        var childTLAPromises: [JSValue] = []
+
+        init(moduleObj: JSValue) {
+            self.moduleObj = moduleObj
+        }
+    }
+
     private unowned let session: JSSession
     private let compiler: any JSModuleCompiling
     private var moduleCache: [String: JSValue] = [:]
     private var moduleMocks: [String: JSValue] = [:]
+    private var resolutionCache: [String: String] = [:]
+    private var loadStack: [LoadFrame] = []
     private var entrypointPath: String?
 
-    private static let probeExtensions = [".ts", ".tsx", ".mts", ".js", ".jsx", ".mjs", ".cjs", ".json"]
+    private static let probeExtensions = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json"]
 
     init(session: JSSession, compiler: any JSModuleCompiling) {
         self.session = session
@@ -24,6 +36,8 @@ final class ModuleLoader {
     func clearCache() {
         moduleCache.removeAll()
         moduleMocks.removeAll()
+        resolutionCache.removeAll()
+        loadStack.removeAll()
     }
 
     func registerModuleMock(specifier: String, fromFile: String, factory: JSValue) {
@@ -42,7 +56,7 @@ final class ModuleLoader {
         let resolveHook: @convention(block) (String, String) -> String = { [weak self] specifier, fromFile in
             guard let self else { return specifier }
             do {
-                return try self.resolveSpecifier(specifier, fromFile: fromFile)
+                return try self.resolveSpecifier(specifier, fromFile: fromFile, isRequireContext: true)
             } catch {
                 self.session.throwJS(error.localizedDescription)
                 return ""
@@ -50,7 +64,10 @@ final class ModuleLoader {
         }
         context.setObject(resolveHook, forKeyedSubscript: "__vaResolveModule" as NSString)
 
-        let globalRequire = makeRequireFunction(fromFile: (session.cwd as NSString).appendingPathComponent("index.js"))
+        let globalRequire = makeRequireFunction(
+            fromFile: (session.cwd as NSString).appendingPathComponent("index.js"),
+            isRequireContext: true
+        )
         context.setObject(globalRequire, forKeyedSubscript: "require" as NSString)
     }
 
@@ -66,7 +83,7 @@ final class ModuleLoader {
             return nil
         }
         self.entrypointPath = resolved
-        let result = loadModule(atCanonicalPath: resolved)
+        let result = loadModule(atCanonicalPath: resolved, isRequireContext: false, isEntry: true)
         if let ctx = session.context, let exc = ctx.exception, session.lastError == nil, session.exitCode == nil {
             let msg = exc.toString() ?? "Unknown JavaScript exception"
             if !msg.contains(JSSession.processExitSentinelPrefix) {
@@ -77,13 +94,67 @@ final class ModuleLoader {
         return result
     }
 
-    func evalInlineScript(source: String, filename: String) -> JSValue? {
+    @discardableResult
+    func evalInlineScript(
+        source: String,
+        filename: String,
+        isESMInput: Bool = false,
+        printResult: Bool = false
+    ) -> JSValue? {
         guard let ctx = session.context else { return nil }
-        let transformed = compileToWorkerCJS(source: source, filename: filename)
-        guard let code = transformed else { return nil }
+        if !session.stripTypesEnabled && Self.isTypeScriptFilename(filename) {
+            session.throwJSError(
+                "TypeScript type stripping is disabled (--no-strip-types): cannot evaluate '\(filename)'",
+                code: "ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING"
+            )
+            return nil
+        }
+
+        if printResult {
+            let stripped = Self.isTypeScriptFilename(filename)
+                ? (compileToWorkerCJS(source: source, filename: filename)?.code ?? source)
+                : FallbackScriptTransformer.rewriteDynamicImportsAndMeta(source)
+            let dir = (filename as NSString).deletingLastPathComponent
+            let req = makeRequireFunction(fromFile: filename, isRequireContext: !isESMInput)
+            guard let moduleObj = JSValue(newObjectIn: ctx),
+                  let exportsObj = JSValue(newObjectIn: ctx)
+            else {
+                return nil
+            }
+            moduleObj.setObject(exportsObj, forKeyedSubscript: "exports" as NSString)
+            moduleObj.setObject(filename, forKeyedSubscript: "id" as NSString)
+            moduleObj.setObject(filename, forKeyedSubscript: "filename" as NSString)
+            moduleObj.setObject(true, forKeyedSubscript: "loaded" as NSString)
+            let importMeta = makeImportMeta(filename: filename, dirname: dir, isMain: true)
+            let dynamicImport = makeDynamicImport(fromFile: filename)
+
+            ctx.setObject(stripped, forKeyedSubscript: "__vaEvalPrintSrc" as NSString)
+            let wrappedPrint = """
+            (function(exports, require, module, __filename, __dirname, __vaImportMeta, __vaDynamicImport) {
+                var __vaPrintVal = eval(__vaEvalPrintSrc);
+                __vaStdout(__vaUtilModule.inspect(__vaPrintVal));
+                return __vaPrintVal;
+            })
+            """
+            let fn = ctx.evaluateScript(wrappedPrint, withSourceURL: URL(fileURLWithPath: filename))
+            let res = fn?.call(withArguments: [
+                exportsObj,
+                req,
+                moduleObj,
+                filename,
+                dir,
+                importMeta,
+                dynamicImport,
+            ])
+            ctx.setObject(JSValue(undefinedIn: ctx), forKeyedSubscript: "__vaEvalPrintSrc" as NSString)
+            return res
+        }
+
+        guard let compiled = compileToWorkerCJS(source: source, filename: filename) else { return nil }
+        let code = compiled.code
 
         let dir = (filename as NSString).deletingLastPathComponent
-        let req = makeRequireFunction(fromFile: filename)
+        let req = makeRequireFunction(fromFile: filename, isRequireContext: !isESMInput)
         guard let moduleObj = JSValue(newObjectIn: ctx),
               let exportsObj = JSValue(newObjectIn: ctx)
         else {
@@ -97,8 +168,10 @@ final class ModuleLoader {
         let importMeta = makeImportMeta(filename: filename, dirname: dir, isMain: true)
         let dynamicImport = makeDynamicImport(fromFile: filename)
 
-        let wrapped = "(function(exports, require, module, __filename, __dirname, __vaImportMeta, __vaDynamicImport) {\n\(code)\n})"
-        guard let fn = ctx.evaluateScript(wrapped, withSourceURL: URL(fileURLWithPath: filename)),
+        let fnHeader = compiled.hasTopLevelAwait
+            ? "(async function(exports, require, module, __filename, __dirname, __vaImportMeta, __vaDynamicImport) {\n\(code)\n})"
+            : "(function(exports, require, module, __filename, __dirname, __vaImportMeta, __vaDynamicImport) {\n\(code)\n})"
+        guard let fn = ctx.evaluateScript(fnHeader, withSourceURL: URL(fileURLWithPath: filename)),
               !fn.isUndefined
         else {
             return nil
@@ -113,11 +186,23 @@ final class ModuleLoader {
             importMeta,
             dynamicImport,
         ])
+        if compiled.hasTopLevelAwait, let result, !result.isUndefined {
+            ctx.setObject(result, forKeyedSubscript: "__vaLastTLAPromise" as NSString)
+            _ = ctx.evaluateScript("""
+            if (__vaLastTLAPromise && typeof __vaLastTLAPromise.then === "function") {
+                __vaLastTLAPromise.then(undefined, function(err) {
+                    __vaStderr(err && err.stack ? err.stack : String(err));
+                    __vaProcessExit(1);
+                });
+            }
+            """)
+            ctx.setObject(JSValue(undefinedIn: ctx), forKeyedSubscript: "__vaLastTLAPromise" as NSString)
+        }
         moduleObj.setObject(true, forKeyedSubscript: "loaded" as NSString)
         return result
     }
 
-    func require(specifier: String, fromFile: String) -> JSValue? {
+    func require(specifier: String, fromFile: String, isRequireContext: Bool = true) -> JSValue? {
         guard let ctx = session.context else { return nil }
 
         // Check DOM/Snapshot test warnings
@@ -131,15 +216,19 @@ final class ModuleLoader {
         }
 
         if let testRunner = session.testRunnerBridge,
-           specifier == "bun:test" || specifier == "vitest"
+           specifier == "bun:test" || specifier == "vitest" || specifier == "node:test"
         {
             return testRunner.testModuleExports(specifier: specifier, in: ctx)
         }
 
         if NodeBuiltins.builtinSpecifiers.contains(specifier) {
+            if specifier == "node:test" {
+                let runner = TestRunner.installStub(on: ctx, session: session)
+                return runner.testModuleExports(specifier: specifier, in: ctx)
+            }
             let createReq: @convention(block) (String) -> JSValue = { [weak self] targetFile in
                 guard let self else { return JSValue() }
-                return self.makeRequireFunction(fromFile: targetFile)
+                return self.makeRequireFunction(fromFile: targetFile, isRequireContext: true)
             }
             if let builtin = NodeBuiltins.resolveBuiltinModule(specifier: specifier, session: session, createRequireFn: createReq) {
                 return builtin
@@ -153,12 +242,12 @@ final class ModuleLoader {
 
         let canonicalPath: String
         do {
-            canonicalPath = try resolveSpecifier(specifier, fromFile: fromFile)
+            canonicalPath = try resolveSpecifier(specifier, fromFile: fromFile, isRequireContext: isRequireContext)
         } catch {
             if let scopeMessage = Self.unsupportedDesktopPackageMessage(for: specifier) {
                 session.throwJS(scopeMessage)
             } else {
-                session.throwJS(error.localizedDescription)
+                session.throwJSError(error.localizedDescription, code: "MODULE_NOT_FOUND")
             }
             return JSValue(undefinedIn: ctx)
         }
@@ -167,16 +256,68 @@ final class ModuleLoader {
             return evaluateMockFactory(mockFactory, cacheKey: canonicalPath, in: ctx)
         }
 
-        return loadModule(atCanonicalPath: canonicalPath)
+        return loadModule(atCanonicalPath: canonicalPath, isRequireContext: isRequireContext)
+    }
+
+    private func dynamicImportEntry(specifier: String, fromFile: String) -> JSValue? {
+        guard let ctx = session.context else { return nil }
+        guard let exportsVal = require(specifier: specifier, fromFile: fromFile, isRequireContext: false) else {
+            return nil
+        }
+        if ctx.exception != nil || session.lastError != nil {
+            return nil
+        }
+        var tlaPromise: JSValue?
+        if let canonical = try? resolveSpecifier(specifier, fromFile: fromFile, isRequireContext: false),
+           let modObj = moduleCache[canonical]
+        {
+            let p = modObj.objectForKeyedSubscript("_tlaPromise")
+            if let p, !p.isUndefined, !p.isNull {
+                tlaPromise = p
+            }
+        }
+        guard let entry = JSValue(newObjectIn: ctx) else { return exportsVal }
+        entry.setObject(exportsVal, forKeyedSubscript: "exports" as NSString)
+        if let tlaPromise {
+            entry.setObject(tlaPromise, forKeyedSubscript: "promise" as NSString)
+        }
+        return entry
     }
 
     // MARK: - Module Execution & Caching
 
-    private func loadModule(atCanonicalPath canonicalPath: String) -> JSValue? {
+    private func loadModule(atCanonicalPath canonicalPath: String, isRequireContext: Bool, isEntry: Bool = false) -> JSValue? {
         guard let ctx = session.context else { return nil }
 
         if let cached = moduleCache[canonicalPath] {
-            return cached.objectForKeyedSubscript("exports")
+            let cachedHasTLA = cached.objectForKeyedSubscript("_hasTLA")?.toBool() == true
+            if cachedHasTLA {
+                if isRequireContext {
+                    session.throwJSError(
+                        "ERR_REQUIRE_ASYNC_MODULE: require() cannot be used on an ESM graph with top-level await ('\(canonicalPath)')",
+                        code: "ERR_REQUIRE_ASYNC_MODULE"
+                    )
+                    return JSValue(undefinedIn: ctx)
+                }
+                if let parentFrame = loadStack.last {
+                    parentFrame.hasTLA = true
+                    if let cachedPromise = cached.objectForKeyedSubscript("_tlaPromise"),
+                       !cachedPromise.isUndefined, !cachedPromise.isNull
+                    {
+                        parentFrame.childTLAPromises.append(cachedPromise)
+                    }
+                }
+            }
+            let cachedExports = cached.objectForKeyedSubscript("exports")
+            return Self.unwrapModuleExportsIfPresent(cachedExports, isRequireContext: isRequireContext)
+        }
+
+        if !session.stripTypesEnabled && Self.isTypeScriptFilename(canonicalPath) {
+            session.throwJSError(
+                "TypeScript type stripping is disabled (--no-strip-types): cannot load '\(canonicalPath)'",
+                code: "ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING"
+            )
+            return JSValue(undefinedIn: ctx)
         }
 
         guard let moduleObj = JSValue(newObjectIn: ctx),
@@ -194,7 +335,7 @@ final class ModuleLoader {
 
         guard let source = try? String(contentsOfFile: canonicalPath, encoding: .utf8) else {
             moduleCache.removeValue(forKey: canonicalPath)
-            session.throwJS("Error: Cannot read module '\(canonicalPath)'")
+            session.throwJSError("Error: Cannot read module '\(canonicalPath)'", code: "ENOENT")
             return JSValue(undefinedIn: ctx)
         }
 
@@ -218,13 +359,31 @@ final class ModuleLoader {
             return parsed
         }
 
-        guard let compiledCode = compileToWorkerCJS(source: source, filename: canonicalPath) else {
+        guard let compiled = compileToWorkerCJS(source: source, filename: canonicalPath) else {
             moduleCache.removeValue(forKey: canonicalPath)
             return JSValue(undefinedIn: ctx)
         }
 
+        if compiled.hasTopLevelAwait {
+            moduleObj.setObject(true, forKeyedSubscript: "_hasTLA" as NSString)
+            if isRequireContext {
+                moduleCache.removeValue(forKey: canonicalPath)
+                session.throwJSError(
+                    "ERR_REQUIRE_ASYNC_MODULE: require() cannot be used on an ESM graph with top-level await ('\(canonicalPath)')",
+                    code: "ERR_REQUIRE_ASYNC_MODULE"
+                )
+                return JSValue(undefinedIn: ctx)
+            }
+        }
+
+        let compiledCode = compiled.code
+        let isESMFile = Self.isESMModule(
+            atPath: canonicalPath,
+            source: source,
+            sandboxRoot: session.sandbox.resolvedRoot
+        )
         let dirname = (canonicalPath as NSString).deletingLastPathComponent
-        let scopedRequire = makeRequireFunction(fromFile: canonicalPath)
+        let scopedRequire = makeRequireFunction(fromFile: canonicalPath, isRequireContext: !isESMFile)
         let importMeta = makeImportMeta(
             filename: canonicalPath,
             dirname: dirname,
@@ -232,7 +391,9 @@ final class ModuleLoader {
         )
         let dynamicImport = makeDynamicImport(fromFile: canonicalPath)
 
-        let wrapped = "(function(exports, require, module, __filename, __dirname, __vaImportMeta, __vaDynamicImport) {\n\(compiledCode)\n})"
+        let wrapped = compiled.hasTopLevelAwait
+            ? "(async function(exports, require, module, __filename, __dirname, __vaImportMeta, __vaDynamicImport) {\n\(compiledCode)\n})"
+            : "(function(exports, require, module, __filename, __dirname, __vaImportMeta, __vaDynamicImport) {\n\(compiledCode)\n})"
         let prevError = session.lastError
         session.lastError = nil
 
@@ -248,7 +409,11 @@ final class ModuleLoader {
             return JSValue(undefinedIn: ctx)
         }
 
-        _ = fn.call(withArguments: [
+        let frame = LoadFrame(moduleObj: moduleObj)
+        frame.hasTLA = compiled.hasTopLevelAwait
+        loadStack.append(frame)
+
+        let callResult = fn.call(withArguments: [
             exportsObj,
             scopedRequire,
             moduleObj,
@@ -257,6 +422,8 @@ final class ModuleLoader {
             importMeta,
             dynamicImport,
         ])
+
+        _ = loadStack.popLast()
 
         if let code = session.exitCode {
             moduleCache.removeValue(forKey: canonicalPath)
@@ -273,9 +440,107 @@ final class ModuleLoader {
             return JSValue(undefinedIn: ctx)
         }
 
+        var combinedPromises: [JSValue] = frame.childTLAPromises
+        if compiled.hasTopLevelAwait, let callResult, !callResult.isUndefined, !callResult.isNull {
+            combinedPromises.insert(callResult, at: 0)
+        }
+
+        var combinedTLAPromise: JSValue?
+        if !combinedPromises.isEmpty {
+            if combinedPromises.count == 1 {
+                combinedTLAPromise = combinedPromises[0]
+            } else if let promiseCtor = ctx.objectForKeyedSubscript("Promise"),
+                      let allFn = promiseCtor.objectForKeyedSubscript("all"),
+                      let jsArr = JSValue(newArrayIn: ctx)
+            {
+                for (idx, p) in combinedPromises.enumerated() {
+                    jsArr.setObject(p, atIndexedSubscript: idx)
+                }
+                combinedTLAPromise = allFn.call(withArguments: [jsArr])
+            }
+        }
+
+        if frame.hasTLA {
+            moduleObj.setObject(true, forKeyedSubscript: "_hasTLA" as NSString)
+            if let combinedTLAPromise {
+                moduleObj.setObject(combinedTLAPromise, forKeyedSubscript: "_tlaPromise" as NSString)
+            }
+            if isRequireContext {
+                moduleCache.removeValue(forKey: canonicalPath)
+                session.lastError = prevError
+                session.throwJSError(
+                    "ERR_REQUIRE_ASYNC_MODULE: require() cannot be used on an ESM graph with top-level await ('\(canonicalPath)')",
+                    code: "ERR_REQUIRE_ASYNC_MODULE"
+                )
+                return JSValue(undefinedIn: ctx)
+            }
+            if let parentFrame = loadStack.last {
+                parentFrame.hasTLA = true
+                if let combinedTLAPromise {
+                    parentFrame.childTLAPromises.append(combinedTLAPromise)
+                }
+            }
+            if isEntry, let combinedTLAPromise {
+                ctx.setObject(combinedTLAPromise, forKeyedSubscript: "__vaLastTLAPromise" as NSString)
+                _ = ctx.evaluateScript("""
+                if (__vaLastTLAPromise && typeof __vaLastTLAPromise.then === "function") {
+                    __vaLastTLAPromise.then(undefined, function(err) {
+                        __vaStderr(err && err.stack ? err.stack : String(err));
+                        __vaProcessExit(1);
+                    });
+                }
+                """)
+                ctx.setObject(JSValue(undefinedIn: ctx), forKeyedSubscript: "__vaLastTLAPromise" as NSString)
+            }
+        }
+
         session.lastError = prevError
         moduleObj.setObject(true, forKeyedSubscript: "loaded" as NSString)
-        return moduleObj.objectForKeyedSubscript("exports")
+        let finalExports = moduleObj.objectForKeyedSubscript("exports")
+        return Self.unwrapModuleExportsIfPresent(finalExports, isRequireContext: isRequireContext)
+    }
+
+    private static func unwrapModuleExportsIfPresent(_ exports: JSValue?, isRequireContext: Bool) -> JSValue? {
+        guard isRequireContext, let exports, exports.isObject, !exports.isNull, !exports.isUndefined else {
+            return exports
+        }
+        if exports.hasProperty("module.exports"),
+           let customExports = exports.objectForKeyedSubscript("module.exports"),
+           !customExports.isUndefined
+        {
+            return customExports
+        }
+        return exports
+    }
+
+    private static func isTypeScriptFilename(_ filename: String) -> Bool {
+        let lower = filename.lowercased()
+        return lower.hasSuffix(".ts") || lower.hasSuffix(".tsx") || lower.hasSuffix(".mts") || lower.hasSuffix(".cts")
+    }
+
+    private static func isESMModule(atPath path: String, source: String, sandboxRoot: String) -> Bool {
+        let lower = path.lowercased()
+        if lower.hasSuffix(".mjs") || lower.hasSuffix(".mts") { return true }
+        if lower.hasSuffix(".cjs") || lower.hasSuffix(".cts") { return false }
+        // Check nearest package.json `"type": "module"` within sandboxRoot
+        var dir = (path as NSString).deletingLastPathComponent
+        while true {
+            let pkgPath = (dir as NSString).appendingPathComponent("package.json")
+            if let data = FileManager.default.contents(atPath: pkgPath),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let typeVal = json["type"] as? String
+            {
+                if typeVal == "module" { return true }
+                if typeVal == "commonjs" { return false }
+                break
+            }
+            if dir == sandboxRoot || dir == "/" || dir.isEmpty { break }
+            let parent = (dir as NSString).deletingLastPathComponent
+            if parent == dir || parent.isEmpty { break }
+            dir = parent
+        }
+        // Heuristic for .js/.ts without explicit package.json type
+        return source.range(of: #"(?:^|\n)\s*(?:import\s+|export\s+)"#, options: .regularExpression) != nil
     }
 
     private func evaluateMockFactory(_ factory: JSValue, cacheKey: String, in ctx: JSContext) -> JSValue? {
@@ -291,7 +556,7 @@ final class ModuleLoader {
         return result
     }
 
-    private func compileToWorkerCJS(source: String, filename: String) -> String? {
+    private func compileToWorkerCJS(source: String, filename: String) -> (code: String, hasTopLevelAwait: Bool)? {
         let output = compiler.transform(source: source, filename: filename, mode: .workerCJS)
         if output.exitCode != 0 {
             let msg = output.error ?? "Transform failed for '\(filename)'"
@@ -299,25 +564,33 @@ final class ModuleLoader {
             return nil
         }
         if compiler is NoOpJSModuleCompiler {
-            return output.code
+            return (output.code, FallbackScriptTransformer.hasTopLevelAwait(source))
         }
-        return FallbackScriptTransformer.rewriteDynamicImportsAndMeta(output.code)
+        var hasTLA = false
+        if let exportsJSON = output.exportsJSON,
+           let data = exportsJSON.data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let flag = json["hasTopLevelAwait"] as? Bool
+        {
+            hasTLA = flag
+        }
+        return (FallbackScriptTransformer.rewriteDynamicImportsAndMeta(output.code), hasTLA)
     }
 
     // MARK: - Helpers
 
-    private func makeRequireFunction(fromFile: String) -> JSValue {
+    private func makeRequireFunction(fromFile: String, isRequireContext: Bool = true) -> JSValue {
         guard let ctx = session.context else { return JSValue() }
 
         let requireBlock: @convention(block) (String) -> JSValue = { [weak self] specifier in
             guard let self, let ctx = self.session.context else { return JSValue() }
-            return self.require(specifier: specifier, fromFile: fromFile) ?? JSValue(undefinedIn: ctx)
+            return self.require(specifier: specifier, fromFile: fromFile, isRequireContext: isRequireContext) ?? JSValue(undefinedIn: ctx)
         }
 
         let resolveBlock: @convention(block) (String) -> String = { [weak self] specifier in
             guard let self else { return specifier }
             do {
-                return try self.resolveSpecifier(specifier, fromFile: fromFile)
+                return try self.resolveSpecifier(specifier, fromFile: fromFile, isRequireContext: isRequireContext)
             } catch {
                 self.session.throwJS(error.localizedDescription)
                 return ""
@@ -347,20 +620,24 @@ final class ModuleLoader {
 
     private func makeDynamicImport(fromFile: String) -> JSValue {
         guard let ctx = session.context else { return JSValue() }
-        let req = makeRequireFunction(fromFile: fromFile)
-        guard let maker = ctx.objectForKeyedSubscript("__vaMakeDynamicImport"),
-              let dyn = maker.call(withArguments: [req])
-        else {
+        let dynBlock: @convention(block) (String) -> JSValue = { [weak self] specifier in
+            guard let self, let ctx = self.session.context else { return JSValue() }
+            return self.dynamicImportEntry(specifier: specifier, fromFile: fromFile) ?? JSValue(undefinedIn: ctx)
+        }
+        guard let maker = ctx.objectForKeyedSubscript("__vaMakeDynamicImport") else {
             return JSValue(undefinedIn: ctx) ?? JSValue()
         }
-        return dyn
+        ctx.setObject(dynBlock, forKeyedSubscript: "__vaTmpDynImpl" as NSString)
+        let dyn = maker.call(withArguments: [ctx.objectForKeyedSubscript("__vaTmpDynImpl") as Any])
+        ctx.setObject(JSValue(undefinedIn: ctx), forKeyedSubscript: "__vaTmpDynImpl" as NSString)
+        return dyn ?? JSValue(undefinedIn: ctx) ?? JSValue()
     }
 
     private func mockKey(for specifier: String, fromFile: String) -> String {
         if NodeBuiltins.builtinSpecifiers.contains(specifier) || specifier == "bun:test" || specifier == "vitest" {
             return specifier
         }
-        if let resolved = try? resolveSpecifier(specifier, fromFile: fromFile) {
+        if let resolved = try? resolveSpecifier(specifier, fromFile: fromFile, isRequireContext: true) {
             return resolved
         }
         return specifier
@@ -368,7 +645,21 @@ final class ModuleLoader {
 
     // MARK: - Module Resolution (FFI + Pure-Swift Fallback)
 
-    func resolveSpecifier(_ specifier: String, fromFile: String) throws -> String {
+    func resolveConditionsList(isRequireContext: Bool) -> [String] {
+        var base: [String] = []
+        if let extra = session.resolveConditions, !extra.isEmpty {
+            base.append(contentsOf: extra)
+        }
+        if session.invokedTool != "node" {
+            base.append("bun")
+        }
+        base.append("node")
+        base.append(isRequireContext ? "require" : "import")
+        base.append("default")
+        return base
+    }
+
+    func resolveSpecifier(_ specifier: String, fromFile: String, isRequireContext: Bool = true) throws -> String {
         if NodeBuiltins.builtinSpecifiers.contains(specifier) || specifier == "bun:test" || specifier == "vitest" {
             return specifier
         }
@@ -381,9 +672,16 @@ final class ModuleLoader {
             throw err
         }
 
+        let conditions = resolveConditionsList(isRequireContext: isRequireContext)
+        let fromDir = (safeFrom as NSString).deletingLastPathComponent
+        let cacheKey = "\(isRequireContext ? "req" : "imp")|\(fromDir)|\(conditions.joined(separator: ","))|\(specifier)"
+        if let cached = resolutionCache[cacheKey] {
+            return cached
+        }
+
         let tsconfigPath = findNearestTsconfig(fromFile: safeFrom)
         let options = JSResolveOptions(
-            conditions: ["bun", "node", "import", "require", "default"],
+            conditions: conditions,
             mainFields: ["module", "main"],
             extensions: Self.probeExtensions,
             tsconfigPath: tsconfigPath,
@@ -393,18 +691,25 @@ final class ModuleLoader {
         if let ffiResolved = compiler.resolve(specifier: specifier, fromFile: safeFrom, options: options) {
             switch session.sandbox.resolvePath(ffiResolved, relativeTo: session.cwd) {
             case let .success(safe):
+                resolutionCache[cacheKey] = safe
                 return safe
             case let .failure(err):
                 throw err
             }
         }
 
-        guard let fallback = fallbackResolve(specifier: specifier, fromFile: safeFrom, tsconfigPath: tsconfigPath) else {
+        guard let fallback = fallbackResolve(
+            specifier: specifier,
+            fromFile: safeFrom,
+            tsconfigPath: tsconfigPath,
+            conditions: conditions
+        ) else {
             throw ModuleResolutionError.notFound(specifier: specifier, fromFile: fromFile)
         }
 
         switch session.sandbox.resolvePath(fallback, relativeTo: session.cwd) {
         case let .success(safe):
+            resolutionCache[cacheKey] = safe
             return safe
         case let .failure(err):
             throw err
@@ -431,20 +736,38 @@ final class ModuleLoader {
         return nil
     }
 
-    private func fallbackResolve(specifier: String, fromFile: String, tsconfigPath: String?) -> String? {
+    private func fallbackResolve(
+        specifier: String,
+        fromFile: String,
+        tsconfigPath: String?,
+        conditions: [String]
+    ) -> String? {
         let fromDir = (fromFile as NSString).deletingLastPathComponent
+
+        // 0. package.json `#imports` subpath imports
+        if specifier.hasPrefix("#") {
+            if let matched = resolvePackageImports(
+                specifier: specifier,
+                fromDir: fromDir,
+                tsconfigPath: tsconfigPath,
+                conditions: conditions
+            ) {
+                return matched
+            }
+            return nil
+        }
 
         // 1. Relative or absolute file path
         if specifier.hasPrefix("./") || specifier.hasPrefix("../") || specifier.hasPrefix("/") {
             let basePath = specifier.hasPrefix("/")
                 ? specifier
                 : (fromDir as NSString).appendingPathComponent(specifier)
-            return probeFileOrDirectory(at: basePath)
+            return probeFileOrDirectory(at: basePath, conditions: conditions)
         }
 
         // 2. tsconfig.json paths aliases
         if let tsconfigPath,
-           let matched = resolveViaTsconfig(specifier: specifier, tsconfigPath: tsconfigPath)
+           let matched = resolveViaTsconfig(specifier: specifier, tsconfigPath: tsconfigPath, conditions: conditions)
         {
             return matched
         }
@@ -461,14 +784,14 @@ final class ModuleLoader {
             let nmDir = (searchDir as NSString).appendingPathComponent("node_modules")
             let pkgDir = (nmDir as NSString).appendingPathComponent(pkgName)
             if FileManager.default.fileExists(atPath: pkgDir) {
-                if let resolved = resolvePackageDirectory(pkgDir: pkgDir, subpath: subpath) {
+                if let resolved = resolvePackageDirectory(pkgDir: pkgDir, subpath: subpath, conditions: conditions) {
                     return resolved
                 }
             }
             let shimDir = ((nmDir as NSString).appendingPathComponent(".vibearbor-shims") as NSString)
                 .appendingPathComponent(safeShimName)
             if FileManager.default.fileExists(atPath: shimDir) {
-                if let resolved = resolvePackageDirectory(pkgDir: shimDir, subpath: subpath) {
+                if let resolved = resolvePackageDirectory(pkgDir: shimDir, subpath: subpath, conditions: conditions) {
                     return resolved
                 }
             }
@@ -484,7 +807,49 @@ final class ModuleLoader {
         return nil
     }
 
-    private func resolveViaTsconfig(specifier: String, tsconfigPath: String) -> String? {
+    private func resolvePackageImports(
+        specifier: String,
+        fromDir: String,
+        tsconfigPath: String?,
+        conditions: [String]
+    ) -> String? {
+        var searchDir = fromDir
+        let root = session.sandbox.resolvedRoot
+        while true {
+            let pkgJSONPath = (searchDir as NSString).appendingPathComponent("package.json")
+            if let data = FileManager.default.contents(atPath: pkgJSONPath),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            {
+                if let importsMap = json["imports"] {
+                    if let target = resolveExportsEntry(exports: importsMap, key: specifier, conditions: conditions) {
+                        if target.hasPrefix("./") || target.hasPrefix("../") || target.hasPrefix("/") {
+                            let full = (searchDir as NSString).appendingPathComponent(target)
+                            if let probed = probeFileOrDirectory(at: full, conditions: conditions) {
+                                return probed
+                            }
+                        } else {
+                            return fallbackResolve(
+                                specifier: target,
+                                fromFile: (searchDir as NSString).appendingPathComponent("package.json"),
+                                tsconfigPath: tsconfigPath,
+                                conditions: conditions
+                            )
+                        }
+                    }
+                    return nil
+                }
+            }
+            if searchDir == root || searchDir == "/" || searchDir.isEmpty {
+                break
+            }
+            let parent = (searchDir as NSString).deletingLastPathComponent
+            if parent == searchDir { break }
+            searchDir = parent
+        }
+        return nil
+    }
+
+    private func resolveViaTsconfig(specifier: String, tsconfigPath: String, conditions: [String]) -> String? {
         guard let raw = try? String(contentsOfFile: tsconfigPath, encoding: .utf8) else { return nil }
         let cleaned = Self.stripJSONCommentsAndTrailingCommas(raw)
         guard let data = cleaned.data(using: .utf8),
@@ -519,7 +884,7 @@ final class ModuleLoader {
                         for target in targets {
                             let expanded = target.replacingOccurrences(of: "*", with: matched)
                             let candidate = (baseDir as NSString).appendingPathComponent(expanded)
-                            if let resolved = probeFileOrDirectory(at: candidate) {
+                            if let resolved = probeFileOrDirectory(at: candidate, conditions: conditions) {
                                 return resolved
                             }
                         }
@@ -527,7 +892,7 @@ final class ModuleLoader {
                 } else if specifier == pattern {
                     for target in targets {
                         let candidate = (baseDir as NSString).appendingPathComponent(target)
-                        if let resolved = probeFileOrDirectory(at: candidate) {
+                        if let resolved = probeFileOrDirectory(at: candidate, conditions: conditions) {
                             return resolved
                         }
                     }
@@ -537,7 +902,7 @@ final class ModuleLoader {
 
         if baseURLRel != nil {
             let candidate = (baseDir as NSString).appendingPathComponent(specifier)
-            if let resolved = probeFileOrDirectory(at: candidate) {
+            if let resolved = probeFileOrDirectory(at: candidate, conditions: conditions) {
                 return resolved
             }
         }
@@ -545,16 +910,16 @@ final class ModuleLoader {
         return nil
     }
 
-    private func resolvePackageDirectory(pkgDir: String, subpath: String?) -> String? {
+    private func resolvePackageDirectory(pkgDir: String, subpath: String?, conditions: [String]) -> String? {
         let pkgJSONPath = (pkgDir as NSString).appendingPathComponent("package.json")
         if let data = FileManager.default.contents(atPath: pkgJSONPath),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         {
             if let exports = json["exports"] {
                 let key = subpath.map { "./\($0)" } ?? "."
-                if let target = resolveExportsEntry(exports: exports, key: key) {
+                if let target = resolveExportsEntry(exports: exports, key: key, conditions: conditions) {
                     let full = (pkgDir as NSString).appendingPathComponent(target)
-                    if let probed = probeFileOrDirectory(at: full) {
+                    if let probed = probeFileOrDirectory(at: full, conditions: conditions) {
                         return probed
                     }
                 }
@@ -564,7 +929,7 @@ final class ModuleLoader {
                 for field in ["module", "main"] {
                     if let entry = json[field] as? String, !entry.isEmpty {
                         let full = (pkgDir as NSString).appendingPathComponent(entry)
-                        if let probed = probeFileOrDirectory(at: full) {
+                        if let probed = probeFileOrDirectory(at: full, conditions: conditions) {
                             return probed
                         }
                     }
@@ -574,24 +939,28 @@ final class ModuleLoader {
 
         if let subpath {
             let full = (pkgDir as NSString).appendingPathComponent(subpath)
-            return probeFileOrDirectory(at: full)
+            return probeFileOrDirectory(at: full, conditions: conditions)
         }
-        return probeFileOrDirectory(at: pkgDir)
+        return probeFileOrDirectory(at: pkgDir, conditions: conditions)
     }
 
-    private func resolveExportsEntry(exports: Any, key: String) -> String? {
+    private func resolveExportsEntry(exports: Any, key: String, conditions: [String]) -> String? {
         if let str = exports as? String {
             return key == "." ? str : nil
         }
         guard let dict = exports as? [String: Any] else { return nil }
 
-        // If keys start with ".", treat as subpath map; otherwise condition map for "."
-        let isSubpathMap = dict.keys.contains { $0.hasPrefix(".") }
+        // If keys start with "." or "#", treat as subpath map; otherwise condition map for "."
+        let isSubpathMap = dict.keys.contains { $0.hasPrefix(".") || $0.hasPrefix("#") }
         if isSubpathMap {
             if let direct = dict[key] {
-                return resolveExportsCondition(direct)
+                return resolveExportsCondition(direct, conditions: conditions)
             }
-            for (pattern, val) in dict where pattern.contains("*") {
+            let wildcardPatterns = dict.keys
+                .filter { $0.contains("*") }
+                .sorted { $0.count > $1.count }
+            for pattern in wildcardPatterns {
+                guard let val = dict[pattern] else { continue }
                 if let starIdx = pattern.firstIndex(of: "*") {
                     let prefix = String(pattern[..<starIdx])
                     let suffix = String(pattern[pattern.index(after: starIdx)...])
@@ -599,7 +968,7 @@ final class ModuleLoader {
                         let start = key.index(key.startIndex, offsetBy: prefix.count)
                         let end = key.index(key.endIndex, offsetBy: -suffix.count)
                         let wildcard = String(key[start..<end])
-                        if let resolved = resolveExportsCondition(val) {
+                        if let resolved = resolveExportsCondition(val, conditions: conditions) {
                             return resolved.replacingOccurrences(of: "*", with: wildcard)
                         }
                     }
@@ -607,31 +976,31 @@ final class ModuleLoader {
             }
             return nil
         } else if key == "." {
-            return resolveExportsCondition(dict)
+            return resolveExportsCondition(dict, conditions: conditions)
         }
         return nil
     }
 
-    private func resolveExportsCondition(_ value: Any) -> String? {
+    private func resolveExportsCondition(_ value: Any, conditions: [String]) -> String? {
         if let str = value as? String {
             return str
         }
         if let arr = value as? [Any] {
             for item in arr {
-                if let hit = resolveExportsCondition(item) { return hit }
+                if let hit = resolveExportsCondition(item, conditions: conditions) { return hit }
             }
             return nil
         }
         guard let dict = value as? [String: Any] else { return nil }
-        for cond in ["bun", "node", "import", "require", "default"] {
-            if let entry = dict[cond], let resolved = resolveExportsCondition(entry) {
+        for cond in conditions {
+            if let entry = dict[cond], let resolved = resolveExportsCondition(entry, conditions: conditions) {
                 return resolved
             }
         }
         return nil
     }
 
-    private func probeFileOrDirectory(at rawPath: String) -> String? {
+    private func probeFileOrDirectory(at rawPath: String, conditions: [String]) -> String? {
         let fm = FileManager.default
         let normalized = (try? SandboxPolicy.normalize(rawPath)) ?? rawPath
 
@@ -673,7 +1042,7 @@ final class ModuleLoader {
         if fm.fileExists(atPath: normalized, isDirectory: &isDir), isDir.boolValue {
             let pkgJSON = (normalized as NSString).appendingPathComponent("package.json")
             if fm.fileExists(atPath: pkgJSON),
-               let fromPkg = resolvePackageDirectory(pkgDir: normalized, subpath: nil)
+               let fromPkg = resolvePackageDirectory(pkgDir: normalized, subpath: nil, conditions: conditions)
             {
                 return fromPkg
             }
@@ -762,11 +1131,20 @@ final class ModuleLoader {
         req.cache = {};
         return req;
     }
-    function __vaMakeDynamicImport(req) {
+    function __vaMakeDynamicImport(dynImpl) {
         return function(specifier) {
             return new Promise(function(resolve, reject) {
                 try {
-                    resolve(req(String(specifier)));
+                    var entry = dynImpl(String(specifier));
+                    if (entry && entry.promise && typeof entry.promise.then === "function") {
+                        entry.promise.then(function() {
+                            resolve(entry.exports);
+                        }, reject);
+                    } else if (entry && Object.prototype.hasOwnProperty.call(entry, "exports")) {
+                        resolve(entry.exports);
+                    } else {
+                        resolve(entry);
+                    }
                 } catch (err) {
                     reject(err);
                 }
@@ -815,6 +1193,134 @@ enum FallbackScriptTransformer {
         return rewriteDynamicImportsAndMeta(lowered)
     }
 
+    /// Pure-Swift top-level `await` detector matching `oxc_engine::TopLevelAwaitDetector` semantics
+    /// (does not descend into `function`, arrow functions, or class `static {}` blocks).
+    static func hasTopLevelAwait(_ source: String) -> Bool {
+        let chars = Array(source)
+        let n = chars.count
+        var i = 0
+        var braceDepth = 0
+        var parenDepth = 0
+        // Each entry records the braceDepth (or parenDepth for single-expr arrow) of a function/static scope.
+        var functionBraceScopes: [Int] = []
+        var arrowExprParenDepths: [Int] = []
+        var pendingFunctionHeader = false
+        var pendingArrowAfterCloseParen = false
+        var arrowPendingExprStart = false
+
+        while i < n {
+            if let skipped = skipLiteralOrComment(chars, at: i) {
+                arrowPendingExprStart = false
+                i = skipped
+                continue
+            }
+
+            let c = chars[i]
+            if c == "(" {
+                parenDepth += 1
+                arrowPendingExprStart = false
+                i += 1
+                continue
+            }
+            if c == ")" {
+                parenDepth = max(0, parenDepth - 1)
+                if pendingFunctionHeader {
+                    let nextIdx = skipWhitespace(chars, from: i + 1)
+                    if nextIdx < n && chars[nextIdx] == "{" {
+                        // handled at `{`
+                    } else if nextIdx + 1 < n && chars[nextIdx] == "=" && chars[nextIdx + 1] == ">" {
+                        pendingArrowAfterCloseParen = true
+                    }
+                }
+                while let topP = arrowExprParenDepths.last, parenDepth < topP {
+                    arrowExprParenDepths.removeLast()
+                }
+                arrowPendingExprStart = false
+                i += 1
+                continue
+            }
+            if c == "=" && i + 1 < n && chars[i + 1] == ">" {
+                let afterArrow = skipWhitespace(chars, from: i + 2)
+                if afterArrow < n && chars[afterArrow] == "{" {
+                    pendingFunctionHeader = true
+                    arrowPendingExprStart = false
+                } else {
+                    arrowExprParenDepths.append(parenDepth)
+                    arrowPendingExprStart = true
+                }
+                pendingArrowAfterCloseParen = false
+                i += 2
+                continue
+            }
+            if c == "{" {
+                braceDepth += 1
+                if pendingFunctionHeader || pendingArrowAfterCloseParen {
+                    functionBraceScopes.append(braceDepth)
+                    pendingFunctionHeader = false
+                    pendingArrowAfterCloseParen = false
+                }
+                arrowPendingExprStart = false
+                i += 1
+                continue
+            }
+            if c == "}" {
+                while let topB = functionBraceScopes.last, braceDepth <= topB {
+                    functionBraceScopes.removeLast()
+                }
+                braceDepth = max(0, braceDepth - 1)
+                while let topP = arrowExprParenDepths.last, parenDepth < topP {
+                    arrowExprParenDepths.removeLast()
+                }
+                arrowPendingExprStart = false
+                i += 1
+                continue
+            }
+            if (c == ";" || c == ",") && !arrowExprParenDepths.isEmpty {
+                arrowExprParenDepths.removeAll()
+                arrowPendingExprStart = false
+            } else if c == "\n" && !arrowExprParenDepths.isEmpty && !arrowPendingExprStart {
+                arrowExprParenDepths.removeAll()
+            } else if !c.isWhitespace {
+                arrowPendingExprStart = false
+            }
+
+            if isIdentStart(c) {
+                var j = i + 1
+                while j < n && isIdentCont(chars[j]) { j += 1 }
+                let word = String(chars[i..<j])
+                let prevDot = i > 0 && chars[i - 1] == "."
+
+                if !prevDot {
+                    if word == "function" {
+                        pendingFunctionHeader = true
+                    } else if word == "static" {
+                        let nextIdx = skipWhitespace(chars, from: j)
+                        if nextIdx < n && chars[nextIdx] == "{" {
+                            pendingFunctionHeader = true
+                        }
+                    } else if word == "async" {
+                        // `async name(...) {` or `async x => ...` or `async (...) => ...`
+                        let nextIdx = skipWhitespace(chars, from: j)
+                        if nextIdx < n && (isIdentStart(chars[nextIdx]) || chars[nextIdx] == "(") {
+                            pendingFunctionHeader = true
+                        }
+                    } else if word == "await", functionBraceScopes.isEmpty, arrowExprParenDepths.isEmpty {
+                        let nextIdx = skipWhitespace(chars, from: j)
+                        let isObjKey = nextIdx < n && chars[nextIdx] == ":"
+                        if !isObjKey {
+                            return true
+                        }
+                    }
+                }
+                i = j
+                continue
+            }
+
+            i += 1
+        }
+        return false
+    }
+
     /// Rewrites remaining `import(...)` and `import.meta` outside strings/comments to `__vaDynamicImport(...)` / `__vaImportMeta`.
     static func rewriteDynamicImportsAndMeta(_ source: String) -> String {
         let chars = Array(source)
@@ -857,7 +1363,7 @@ enum FallbackScriptTransformer {
 
     // MARK: - TypeScript Syntax Erasure
 
-    private static func stripTypeScriptSyntax(_ source: String) -> String {
+    static func stripTypeScriptSyntax(_ source: String) -> String {
         var result = stripTopLevelTypeDeclarations(source)
         result = stripInlineTypeAnnotations(result)
         return result
@@ -1499,7 +2005,8 @@ enum FallbackScriptTransformer {
                 if item.isEmpty || item.hasPrefix("type ") { continue }
                 let parts = item.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
                 if parts.count == 3 && parts[1] == "as" {
-                    getters.append((parts[2], parts[0]))
+                    let exported = parts[2].trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                    getters.append((exported, parts[0]))
                 } else if let name = parts.first {
                     getters.append((name, name))
                 }
