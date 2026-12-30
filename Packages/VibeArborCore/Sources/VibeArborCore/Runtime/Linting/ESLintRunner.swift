@@ -26,6 +26,7 @@ public final class ESLintRunner: @unchecked Sendable {
 
     private struct CachedWorkspaceSession {
         let sandboxRoot: String
+        let linterCwd: String
         let configPath: String?
         let configMtime: Date?
         let tsconfigMtime: Date?
@@ -389,19 +390,27 @@ public final class ESLintRunner: @unchecked Sendable {
             return (source, false, [], "Insufficient memory (< 700 MiB) for ESLint execution.")
         }
 
+        let safeCwd: String
+        switch sandbox.resolvePath(cwd, relativeTo: cwd) {
+        case let .success(c):
+            safeCwd = c
+        case let .failure(err):
+            return (source, false, [], err.localizedDescription)
+        }
+
         let safeFilePath: String
-        switch sandbox.resolvePath(filePath, relativeTo: cwd) {
+        switch sandbox.resolvePath(filePath, relativeTo: safeCwd) {
         case let .success(p):
             safeFilePath = p
         case let .failure(err):
             return (source, false, [], err.localizedDescription)
         }
 
-        let configPath = explicitConfigPath ?? Self.findFlatConfig(from: cwd, sandbox: sandbox)
+        let configPath = explicitConfigPath ?? Self.findFlatConfig(from: safeCwd, sandbox: sandbox)
 
         return lock.withLock {
             let sessionInit = ensureSessionLocked(
-                cwd: cwd,
+                cwd: safeCwd,
                 sandbox: sandbox,
                 configPath: configPath,
                 moduleCompiler: moduleCompiler
@@ -515,7 +524,9 @@ public final class ESLintRunner: @unchecked Sendable {
         configPath: String?,
         moduleCompiler: any JSModuleCompiling
     ) -> Result<(session: JSSession, isProjectMode: Bool), ESLintError> {
-        let tsconfigPath = (cwd as NSString).appendingPathComponent("tsconfig.json")
+        let configDir = configPath.map { ($0 as NSString).deletingLastPathComponent }
+        let linterCwd = configDir ?? cwd
+        let tsconfigPath = (linterCwd as NSString).appendingPathComponent("tsconfig.json")
         let configMtime = configPath.flatMap { Self.modificationDate(at: $0) }
         let tsconfigMtime = Self.modificationDate(at: tsconfigPath)
         let projectESLintDir = Self.findProjectESLintPackage(from: cwd, sandbox: sandbox)
@@ -523,6 +534,7 @@ public final class ESLintRunner: @unchecked Sendable {
 
         if let existing = cached,
            existing.sandboxRoot == sandbox.resolvedRoot,
+           existing.linterCwd == linterCwd,
            existing.configPath == configPath,
            existing.configMtime == configMtime,
            existing.tsconfigMtime == tsconfigMtime,
@@ -588,6 +600,8 @@ public final class ESLintRunner: @unchecked Sendable {
                 }
             }
 
+            ctx.setObject(linterCwd, forKeyedSubscript: "__vaEslintCwd" as NSString)
+
             var linterCtorLoaded = false
             if let projectESLintDir {
                 let entryPath = (projectESLintDir as NSString).appendingPathComponent("lib/linter/linter.js")
@@ -600,7 +614,7 @@ public final class ESLintRunner: @unchecked Sendable {
                         var m = globalThis.__vaProjectLinterMod;
                         var Ctor = (m && (m.Linter || (m.default && m.default.Linter))) || m;
                         if (typeof Ctor === "function") {
-                            globalThis.__vaEslintState = { linter: new Ctor({ configType: "flat" }), config: [] };
+                            globalThis.__vaEslintState = { linter: new Ctor({ configType: "flat", cwd: globalThis.__vaEslintCwd }), config: [] };
                             return true;
                         }
                         return false;
@@ -616,14 +630,16 @@ public final class ESLintRunner: @unchecked Sendable {
                     var s = globalThis.__vibearborESLintStandalone;
                     if (!s || typeof s.Linter !== "function") return false;
                     var defaultCfg = s.jsConfigs && s.jsConfigs.recommended ? [s.jsConfigs.recommended] : [];
-                    globalThis.__vaEslintState = { linter: new s.Linter({ configType: "flat" }), config: defaultCfg };
+                    globalThis.__vaEslintState = { linter: new s.Linter({ configType: "flat", cwd: globalThis.__vaEslintCwd }), config: defaultCfg };
                     return true;
                 })();
                 """)
                 if initStandalone?.toBool() != true {
+                    ctx.setObject(JSValue(undefinedIn: ctx), forKeyedSubscript: "__vaEslintCwd" as NSString)
                     return .failure(.runtimeUnavailable("ESLint runtime unavailable (neither node_modules/eslint nor ToolingRuntime/eslint-standalone.js could be loaded)."))
                 }
             }
+            ctx.setObject(JSValue(undefinedIn: ctx), forKeyedSubscript: "__vaEslintCwd" as NSString)
 
             if let configPath {
                 // Ensure `require` inside loaded config also falls back to standalone shims if needed.
@@ -657,6 +673,7 @@ public final class ESLintRunner: @unchecked Sendable {
         case let .success(usingProjectMode):
             cached = CachedWorkspaceSession(
                 sandboxRoot: sandbox.resolvedRoot,
+                linterCwd: linterCwd,
                 configPath: configPath,
                 configMtime: configMtime,
                 tsconfigMtime: tsconfigMtime,

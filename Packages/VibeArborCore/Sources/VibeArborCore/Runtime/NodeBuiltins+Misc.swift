@@ -80,8 +80,65 @@ extension NodeBuiltins {
             return 32 * 1024 * 1024
         }
 
+        let vmEvalInThisContext: @convention(block) (String, String) -> JSValue = { [weak context] code, filename in
+            guard let ctx = context else {
+                return JSValue(undefinedIn: JSContext.current())
+            }
+            // Swap exceptionHandler locally so caught VM exceptions (e.g. `try { vm.runInThisContext("{{{") } catch {}`)
+            // do not poison `session.lastError`, while still propagating into JS `try/catch`.
+            let prevHandler = ctx.exceptionHandler
+            var capturedException: JSValue?
+            ctx.exceptionHandler = { _, exc in
+                capturedException = exc
+            }
+            defer { ctx.exceptionHandler = prevHandler }
+
+            let result: JSValue?
+            if !filename.isEmpty {
+                let sourceURL: URL
+                if filename.hasPrefix("file://"), let parsed = URL(string: filename) {
+                    sourceURL = parsed
+                } else {
+                    sourceURL = URL(fileURLWithPath: filename)
+                }
+                result = ctx.evaluateScript(code, withSourceURL: sourceURL)
+            } else {
+                result = ctx.evaluateScript(code)
+            }
+            if let capturedException {
+                ctx.exception = capturedException
+                return JSValue(undefinedIn: ctx)
+            }
+            return result ?? JSValue(undefinedIn: ctx)
+        }
+
+        let vmCheckSyntax: @convention(block) (String, String) -> Bool = { [weak context] code, filename in
+            guard let ctx = context, let globalCtx = ctx.jsGlobalContextRef else {
+                return true
+            }
+            let utf16Code = Array(code.utf16)
+            let scriptStr = utf16Code.withUnsafeBufferPointer { buf in
+                JSStringCreateWithCharacters(buf.baseAddress, buf.count)
+            }
+            defer { if let scriptStr { JSStringRelease(scriptStr) } }
+            let utf16File = Array(filename.utf16)
+            let urlStr: JSStringRef? = filename.isEmpty ? nil : utf16File.withUnsafeBufferPointer { buf in
+                JSStringCreateWithCharacters(buf.baseAddress, buf.count)
+            }
+            defer { if let urlStr { JSStringRelease(urlStr) } }
+            var exceptionRef: JSValueRef?
+            let ok = JSCheckScriptSyntax(globalCtx, scriptStr, urlStr, 1, &exceptionRef)
+            if !ok, let exceptionRef {
+                ctx.exception = JSValue(jsValueRef: exceptionRef, in: ctx)
+                return false
+            }
+            return ok
+        }
+
         context.setObject(dnsLookupCheck, forKeyedSubscript: "__vaDNSLookup" as NSString)
         context.setObject(heapMemoryBytes, forKeyedSubscript: "__vaHeapBytes" as NSString)
+        context.setObject(vmEvalInThisContext, forKeyedSubscript: "__vaVMEvalInThisContext" as NSString)
+        context.setObject(vmCheckSyntax, forKeyedSubscript: "__vaVMCheckSyntax" as NSString)
         _ = session
         _ = context.evaluateScript(miscBuiltinsJS)
     }
@@ -792,6 +849,173 @@ extension NodeBuiltins {
             url: function() { return undefined; },
             waitForDebugger: function() {},
             Session: Session
+        };
+        mod.default = mod;
+        return mod;
+    })();
+
+    // ---- node:vm ----
+    var __vaVMModule = (function() {
+        var vmContexts = new WeakSet();
+
+        function extractFilename(options) {
+            if (typeof options === "string") return options;
+            if (options && typeof options === "object" && typeof options.filename === "string") {
+                return options.filename;
+            }
+            return "";
+        }
+
+        function createContext(sandbox) {
+            if (sandbox === undefined) {
+                sandbox = {};
+            }
+            if (sandbox === null || (typeof sandbox !== "object" && typeof sandbox !== "function")) {
+                throw new TypeError('The "contextObject" argument must be an object.');
+            }
+            vmContexts.add(sandbox);
+            return sandbox;
+        }
+
+        function isContext(obj) {
+            return Boolean(obj && (typeof obj === "object" || typeof obj === "function") && vmContexts.has(obj));
+        }
+
+        function appendSourceURL(code, filename) {
+            if (filename && filename.indexOf("\\n") === -1 && filename.indexOf("\\r") === -1) {
+                return code + "\\n//# sourceURL=" + filename;
+            }
+            return code;
+        }
+
+        function makeContextProxy(sandbox) {
+            var proxy = new Proxy(sandbox, {
+                has: function(_target, prop) {
+                    // Return false for Symbol.unscopables, direct eval, and arguments so lexical lookup
+                    // works inside `with`; return true for all other keys so sloppy assignments do not
+                    // leak onto host globalThis.
+                    if (prop === Symbol.unscopables || prop === "eval" || prop === "arguments") return false;
+                    return true;
+                },
+                get: function(target, prop) {
+                    if (prop in target) return Reflect.get(target, prop, target);
+                    if (prop === "globalThis" || prop === "global" || prop === "self") return proxy;
+                    return Reflect.get(globalThis, prop, globalThis);
+                },
+                set: function(target, prop, value) {
+                    return Reflect.set(target, prop, value, target);
+                },
+                deleteProperty: function(target, prop) {
+                    return Reflect.deleteProperty(target, prop);
+                }
+            });
+            return proxy;
+        }
+
+        function runInThisContext(code, options) {
+            if (typeof code !== "string") {
+                throw new TypeError('The "code" argument must be of type string.');
+            }
+            return __vaVMEvalInThisContext(code, extractFilename(options));
+        }
+
+        function runInContext(code, contextifiedObject, options) {
+            if (typeof code !== "string") {
+                throw new TypeError('The "code" argument must be of type string.');
+            }
+            if (!isContext(contextifiedObject)) {
+                throw new TypeError('The "contextifiedObject" argument must be an vm.Context.');
+            }
+            var filename = extractFilename(options);
+            __vaVMCheckSyntax(code, filename);
+            var proxy = makeContextProxy(contextifiedObject);
+            var runnerSrc = "(function(__vaProxy) { with (__vaProxy) { return eval(arguments[1]); } })";
+            var runner = filename
+                ? __vaVMEvalInThisContext(runnerSrc, filename)
+                : new Function("__vaProxy", "with (__vaProxy) { return eval(arguments[1]); }");
+            var codeToEval = appendSourceURL(code, filename);
+            return runner.call(proxy, proxy, codeToEval);
+        }
+
+        function runInNewContext(code, sandbox, options) {
+            return runInContext(code, createContext(sandbox === undefined ? {} : sandbox), options);
+        }
+
+        function Script(code, options) {
+            if (typeof code !== "string") {
+                throw new TypeError('The "code" argument must be of type string.');
+            }
+            var filename = extractFilename(options);
+            if (!__vaVMCheckSyntax(code, filename)) {
+                throw new SyntaxError("Invalid script syntax");
+            }
+            this._code = code;
+            this._filename = filename;
+        }
+        Script.prototype.runInThisContext = function(options) {
+            return runInThisContext(this._code, options !== undefined ? options : this._filename);
+        };
+        Script.prototype.runInContext = function(contextifiedObject, options) {
+            return runInContext(this._code, contextifiedObject, options !== undefined ? options : this._filename);
+        };
+        Script.prototype.runInNewContext = function(sandbox, options) {
+            return runInNewContext(this._code, sandbox, options !== undefined ? options : this._filename);
+        };
+        Script.prototype.createCachedData = function() {
+            return Buffer.alloc(0);
+        };
+
+        function compileFunction(code, params, options) {
+            if (typeof code !== "string") {
+                throw new TypeError('The "code" argument must be of type string.');
+            }
+            var paramList = Array.isArray(params) ? params.map(String) : [];
+            // Validate parameter list + function body natively via Function(...) before wrapping
+            // so crafted params or `}); ...` payloads cannot break out of `fnSource`.
+            Function.apply(null, paramList.concat([code]));
+            var opts = (options && typeof options === "object") ? options : {};
+            var filename = typeof opts.filename === "string" ? opts.filename : "";
+            if (opts.parsingContext !== undefined && !isContext(opts.parsingContext)) {
+                throw new TypeError('The "options.parsingContext" argument must be an vm.Context.');
+            }
+            var bodyWithSource = appendSourceURL(code, filename);
+            var fnSource = "(function(" + paramList.join(",") + "){" + bodyWithSource + "\\n})";
+            if (!__vaVMCheckSyntax(fnSource, filename)) {
+                throw new SyntaxError("Invalid function syntax");
+            }
+            if (opts.parsingContext !== undefined) {
+                var proxy = makeContextProxy(opts.parsingContext);
+                var factorySrc = "(function(__vaProxy) { with (__vaProxy) { return " + fnSource + "; } })";
+                var factory = filename
+                    ? __vaVMEvalInThisContext(factorySrc, filename)
+                    : new Function("__vaProxy", "with (__vaProxy) { return " + fnSource + "; }");
+                return factory(proxy);
+            }
+            return __vaVMEvalInThisContext(fnSource, filename);
+        }
+
+        function measureMemory() {
+            var bytes = __vaHeapBytes();
+            return Promise.resolve({
+                total: {
+                    jsMemoryEstimate: bytes,
+                    jsMemoryRange: [bytes, bytes]
+                }
+            });
+        }
+
+        var mod = {
+            Script: Script,
+            createContext: createContext,
+            isContext: isContext,
+            runInThisContext: runInThisContext,
+            runInContext: runInContext,
+            runInNewContext: runInNewContext,
+            compileFunction: compileFunction,
+            measureMemory: measureMemory,
+            constants: {
+                USE_MAIN_CONTEXT_DEFAULT_LOADER: Symbol("vm.USE_MAIN_CONTEXT_DEFAULT_LOADER")
+            }
         };
         mod.default = mod;
         return mod;

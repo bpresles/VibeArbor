@@ -450,7 +450,14 @@ final class ModuleLoader {
             return JSValue(undefinedIn: ctx)
         }
 
-        if compiled.hasTopLevelAwait {
+        let isESMFile = Self.isESMModule(
+            atPath: canonicalPath,
+            source: source,
+            sandboxRoot: session.sandbox.resolvedRoot
+        )
+        let effectiveHasTLA = isESMFile && compiled.hasTopLevelAwait
+
+        if effectiveHasTLA {
             moduleObj.setObject(true, forKeyedSubscript: "_hasTLA" as NSString)
             if isRequireContext {
                 moduleCache.removeValue(forKey: canonicalPath)
@@ -463,11 +470,6 @@ final class ModuleLoader {
         }
 
         let compiledCode = compiled.code
-        let isESMFile = Self.isESMModule(
-            atPath: canonicalPath,
-            source: source,
-            sandboxRoot: session.sandbox.resolvedRoot
-        )
         let dirname = (canonicalPath as NSString).deletingLastPathComponent
         let scopedRequire = makeRequireFunction(fromFile: canonicalPath, isRequireContext: !isESMFile)
         let importMeta = makeImportMeta(
@@ -477,7 +479,7 @@ final class ModuleLoader {
         )
         let dynamicImport = makeDynamicImport(fromFile: canonicalPath)
 
-        let wrapped = compiled.hasTopLevelAwait
+        let wrapped = effectiveHasTLA
             ? "(async function(exports, require, module, __filename, __dirname, __vaImportMeta, __vaDynamicImport) {\n\(compiledCode)\n})"
             : "(function(exports, require, module, __filename, __dirname, __vaImportMeta, __vaDynamicImport) {\n\(compiledCode)\n})"
         let prevError = session.lastError
@@ -496,7 +498,7 @@ final class ModuleLoader {
         }
 
         let frame = LoadFrame(moduleObj: moduleObj)
-        frame.hasTLA = compiled.hasTopLevelAwait
+        frame.hasTLA = effectiveHasTLA
         loadStack.append(frame)
 
         let callResult = fn.call(withArguments: [
@@ -599,7 +601,7 @@ final class ModuleLoader {
         return exports
     }
 
-    private static func isTypeScriptFilename(_ filename: String) -> Bool {
+    static func isTypeScriptFilename(_ filename: String) -> Bool {
         let lower = filename.lowercased()
         return lower.hasSuffix(".ts") || lower.hasSuffix(".tsx") || lower.hasSuffix(".mts") || lower.hasSuffix(".cts")
     }
@@ -901,7 +903,9 @@ final class ModuleLoader {
         }
 
         // 1. Relative or absolute file path
-        if specifier.hasPrefix("./") || specifier.hasPrefix("../") || specifier.hasPrefix("/") {
+        if specifier == "." || specifier == ".."
+            || specifier.hasPrefix("./") || specifier.hasPrefix("../") || specifier.hasPrefix("/")
+        {
             let basePath = specifier.hasPrefix("/")
                 ? specifier
                 : (fromDir as NSString).appendingPathComponent(specifier)
@@ -965,7 +969,9 @@ final class ModuleLoader {
             {
                 if let importsMap = json["imports"] {
                     if let target = resolveExportsEntry(exports: importsMap, key: specifier, conditions: conditions) {
-                        if target.hasPrefix("./") || target.hasPrefix("../") || target.hasPrefix("/") {
+                        if target == "." || target == ".."
+                            || target.hasPrefix("./") || target.hasPrefix("../") || target.hasPrefix("/")
+                        {
                             let full = (searchDir as NSString).appendingPathComponent(target)
                             if let probed = probeFileOrDirectory(at: full, conditions: conditions) {
                                 return probed
@@ -1053,26 +1059,41 @@ final class ModuleLoader {
         return nil
     }
 
-    private func resolvePackageDirectory(pkgDir: String, subpath: String?, conditions: [String]) -> String? {
-        let pkgJSONPath = (pkgDir as NSString).appendingPathComponent("package.json")
+    private func resolvePackageDirectory(
+        pkgDir: String,
+        subpath: String?,
+        conditions: [String],
+        visitedPkgDirs: Set<String> = []
+    ) -> String? {
+        let normalizedPkgDir = (try? SandboxPolicy.normalize(pkgDir)) ?? pkgDir
+        if subpath == nil, visitedPkgDirs.contains(normalizedPkgDir) {
+            return probeDirectoryIndexOnly(at: normalizedPkgDir)
+        }
+        var nextVisited = visitedPkgDirs
+        if subpath == nil {
+            nextVisited.insert(normalizedPkgDir)
+        }
+
+        let pkgJSONPath = (normalizedPkgDir as NSString).appendingPathComponent("package.json")
         if let data = FileManager.default.contents(atPath: pkgJSONPath),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         {
             if let exports = json["exports"] {
                 let key = subpath.map { "./\($0)" } ?? "."
                 if let target = resolveExportsEntry(exports: exports, key: key, conditions: conditions) {
-                    let full = (pkgDir as NSString).appendingPathComponent(target)
-                    if let probed = probeFileOrDirectory(at: full, conditions: conditions) {
+                    let full = (normalizedPkgDir as NSString).appendingPathComponent(target)
+                    if let probed = probeFileOrDirectory(at: full, conditions: conditions, visitedPkgDirs: nextVisited) {
                         return probed
                     }
                 }
             }
 
             if subpath == nil {
-                for field in ["module", "main"] {
+                let entryFields = conditions.contains("import") ? ["module", "main"] : ["main", "module"]
+                for field in entryFields {
                     if let entry = json[field] as? String, !entry.isEmpty {
-                        let full = (pkgDir as NSString).appendingPathComponent(entry)
-                        if let probed = probeFileOrDirectory(at: full, conditions: conditions) {
+                        let full = (normalizedPkgDir as NSString).appendingPathComponent(entry)
+                        if let probed = probeFileOrDirectory(at: full, conditions: conditions, visitedPkgDirs: nextVisited) {
                             return probed
                         }
                     }
@@ -1081,10 +1102,10 @@ final class ModuleLoader {
         }
 
         if let subpath {
-            let full = (pkgDir as NSString).appendingPathComponent(subpath)
-            return probeFileOrDirectory(at: full, conditions: conditions)
+            let full = (normalizedPkgDir as NSString).appendingPathComponent(subpath)
+            return probeFileOrDirectory(at: full, conditions: conditions, visitedPkgDirs: nextVisited)
         }
-        return probeFileOrDirectory(at: pkgDir, conditions: conditions)
+        return probeDirectoryIndexOnly(at: normalizedPkgDir)
     }
 
     private func resolveExportsEntry(exports: Any, key: String, conditions: [String]) -> String? {
@@ -1143,7 +1164,23 @@ final class ModuleLoader {
         return nil
     }
 
-    private func probeFileOrDirectory(at rawPath: String, conditions: [String]) -> String? {
+    private func probeDirectoryIndexOnly(at normalizedDir: String) -> String? {
+        let fm = FileManager.default
+        for ext in Self.probeExtensions {
+            let indexCandidate = (normalizedDir as NSString).appendingPathComponent("index" + ext)
+            var idxDir: ObjCBool = false
+            if fm.fileExists(atPath: indexCandidate, isDirectory: &idxDir), !idxDir.boolValue {
+                return indexCandidate
+            }
+        }
+        return nil
+    }
+
+    private func probeFileOrDirectory(
+        at rawPath: String,
+        conditions: [String],
+        visitedPkgDirs: Set<String> = []
+    ) -> String? {
         let fm = FileManager.default
         let normalized = (try? SandboxPolicy.normalize(rawPath)) ?? rawPath
 
@@ -1185,16 +1222,18 @@ final class ModuleLoader {
         if fm.fileExists(atPath: normalized, isDirectory: &isDir), isDir.boolValue {
             let pkgJSON = (normalized as NSString).appendingPathComponent("package.json")
             if fm.fileExists(atPath: pkgJSON),
-               let fromPkg = resolvePackageDirectory(pkgDir: normalized, subpath: nil, conditions: conditions)
+               !visitedPkgDirs.contains(normalized),
+               let fromPkg = resolvePackageDirectory(
+                   pkgDir: normalized,
+                   subpath: nil,
+                   conditions: conditions,
+                   visitedPkgDirs: visitedPkgDirs
+               )
             {
                 return fromPkg
             }
-            for ext in Self.probeExtensions {
-                let indexCandidate = (normalized as NSString).appendingPathComponent("index" + ext)
-                var idxDir: ObjCBool = false
-                if fm.fileExists(atPath: indexCandidate, isDirectory: &idxDir), !idxDir.boolValue {
-                    return indexCandidate
-                }
+            if let indexMatch = probeDirectoryIndexOnly(at: normalized) {
+                return indexMatch
             }
         }
 
@@ -1330,8 +1369,9 @@ enum ModuleResolutionError: Error, LocalizedError, Sendable {
 /// Pure-Swift TypeScript erasure and ESM-to-CJS live-binding transformer used when `VibeArborRuntimeFFI` (`oxc`) is not linked.
 enum FallbackScriptTransformer {
     static func transformToWorkerCJS(source: String, filename: String) -> String {
-        _ = filename
-        let tsStripped = stripTypeScriptSyntax(source)
+        let tsStripped = ModuleLoader.isTypeScriptFilename(filename)
+            ? stripTypeScriptSyntax(source)
+            : source
         let lowered = lowerESMToWorkerCJS(tsStripped)
         return rewriteDynamicImportsAndMeta(lowered)
     }
@@ -1347,7 +1387,7 @@ enum FallbackScriptTransformer {
         // Each entry records the braceDepth (or parenDepth for single-expr arrow) of a function/static scope.
         var functionBraceScopes: [Int] = []
         var arrowExprParenDepths: [Int] = []
-        var pendingFunctionHeader = false
+        var pendingFunctionParenDepths: [Int] = []
         var pendingArrowAfterCloseParen = false
         var arrowPendingExprStart = false
 
@@ -1367,12 +1407,16 @@ enum FallbackScriptTransformer {
             }
             if c == ")" {
                 parenDepth = max(0, parenDepth - 1)
-                if pendingFunctionHeader {
+                if let pendingDepth = pendingFunctionParenDepths.last, parenDepth == pendingDepth {
                     let nextIdx = skipWhitespace(chars, from: i + 1)
                     if nextIdx < n && chars[nextIdx] == "{" {
                         // handled at `{`
                     } else if nextIdx + 1 < n && chars[nextIdx] == "=" && chars[nextIdx + 1] == ">" {
                         pendingArrowAfterCloseParen = true
+                        pendingFunctionParenDepths.removeLast()
+                    } else {
+                        // Not a function/arrow header (e.g. `async(1); { await x; }`)
+                        pendingFunctionParenDepths.removeLast()
                     }
                 }
                 while let topP = arrowExprParenDepths.last, parenDepth < topP {
@@ -1385,7 +1429,9 @@ enum FallbackScriptTransformer {
             if c == "=" && i + 1 < n && chars[i + 1] == ">" {
                 let afterArrow = skipWhitespace(chars, from: i + 2)
                 if afterArrow < n && chars[afterArrow] == "{" {
-                    pendingFunctionHeader = true
+                    if pendingFunctionParenDepths.last != parenDepth {
+                        pendingFunctionParenDepths.append(parenDepth)
+                    }
                     arrowPendingExprStart = false
                 } else {
                     arrowExprParenDepths.append(parenDepth)
@@ -1397,9 +1443,11 @@ enum FallbackScriptTransformer {
             }
             if c == "{" {
                 braceDepth += 1
-                if pendingFunctionHeader || pendingArrowAfterCloseParen {
+                if pendingFunctionParenDepths.last == parenDepth || pendingArrowAfterCloseParen {
                     functionBraceScopes.append(braceDepth)
-                    pendingFunctionHeader = false
+                    if pendingFunctionParenDepths.last == parenDepth {
+                        pendingFunctionParenDepths.removeLast()
+                    }
                     pendingArrowAfterCloseParen = false
                 }
                 arrowPendingExprStart = false
@@ -1418,7 +1466,15 @@ enum FallbackScriptTransformer {
                 i += 1
                 continue
             }
-            if (c == ";" || c == ",") && !arrowExprParenDepths.isEmpty {
+            if c == ";" {
+                while let topPending = pendingFunctionParenDepths.last, topPending >= parenDepth {
+                    pendingFunctionParenDepths.removeLast()
+                }
+                if !arrowExprParenDepths.isEmpty {
+                    arrowExprParenDepths.removeAll()
+                    arrowPendingExprStart = false
+                }
+            } else if c == "," && !arrowExprParenDepths.isEmpty {
                 arrowExprParenDepths.removeAll()
                 arrowPendingExprStart = false
             } else if c == "\n" && !arrowExprParenDepths.isEmpty && !arrowPendingExprStart {
@@ -1435,17 +1491,23 @@ enum FallbackScriptTransformer {
 
                 if !prevDot {
                     if word == "function" {
-                        pendingFunctionHeader = true
+                        if pendingFunctionParenDepths.last != parenDepth {
+                            pendingFunctionParenDepths.append(parenDepth)
+                        }
                     } else if word == "static" {
                         let nextIdx = skipWhitespace(chars, from: j)
                         if nextIdx < n && chars[nextIdx] == "{" {
-                            pendingFunctionHeader = true
+                            if pendingFunctionParenDepths.last != parenDepth {
+                                pendingFunctionParenDepths.append(parenDepth)
+                            }
                         }
                     } else if word == "async" {
                         // `async name(...) {` or `async x => ...` or `async (...) => ...`
                         let nextIdx = skipWhitespace(chars, from: j)
                         if nextIdx < n && (isIdentStart(chars[nextIdx]) || chars[nextIdx] == "(") {
-                            pendingFunctionHeader = true
+                            if pendingFunctionParenDepths.last != parenDepth {
+                                pendingFunctionParenDepths.append(parenDepth)
+                            }
                         }
                     } else if word == "await", functionBraceScopes.isEmpty, arrowExprParenDepths.isEmpty {
                         let nextIdx = skipWhitespace(chars, from: j)
@@ -1624,8 +1686,8 @@ enum FallbackScriptTransformer {
     private static func stripInlineTypeAnnotations(_ source: String) -> String {
         var result = source
 
-        // Variable declarations: `(const|let|var) ident: Type =`
-        let varPattern = #"\b(const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*:\s*[^=;{}()\n]+(?==)"#
+        // Variable declarations: `(const|let|var) ident: Type (=|;|\n)`
+        let varPattern = #"\b(const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*:\s*[^=;{}()\r\n]+(?==(?!>)|[;\r\n]|$)"#
         result = replaceOutsideLiterals(in: result, pattern: varPattern) { match, ns in
             let full = ns.substring(with: match.range)
             if let colonIdx = full.firstIndex(of: ":") {
@@ -2046,7 +2108,8 @@ enum FallbackScriptTransformer {
             if !before.isEmpty && isSimpleIdent(before) {
                 bindings[before] = ImportBinding(tempVar: tmp, importedProp: "default")
             }
-            let inner = String(remainder[remainder.index(after: braceStart)..<braceEnd])
+            let rawInner = String(remainder[remainder.index(after: braceStart)..<braceEnd])
+            let inner = stripCommentsFromSpecifierList(rawInner)
             for rawSpec in inner.split(separator: ",") {
                 var item = rawSpec.trimmingCharacters(in: .whitespacesAndNewlines)
                 if item.isEmpty { continue }
@@ -2078,6 +2141,11 @@ enum FallbackScriptTransformer {
             bindings: bindings,
             needsToESM: true
         )
+    }
+
+    private static func stripCommentsFromSpecifierList(_ raw: String) -> String {
+        let withoutBlock = raw.replacingOccurrences(of: #"/\*[\s\S]*?\*/"#, with: " ", options: .regularExpression)
+        return withoutBlock.replacingOccurrences(of: #"//[^\r\n]*"#, with: "", options: .regularExpression)
     }
 
     struct ParsedExport {
@@ -2121,13 +2189,14 @@ enum FallbackScriptTransformer {
             counter += 1
             let lit = jsonStringLiteral(m[2]) ?? "\"\""
             var getters: [(String, String)] = []
-            for rawSpec in m[1].split(separator: ",") {
+            let cleanInner = stripCommentsFromSpecifierList(m[1])
+            for rawSpec in cleanInner.split(separator: ",") {
                 let item = rawSpec.trimmingCharacters(in: .whitespacesAndNewlines)
                 if item.isEmpty || item.hasPrefix("type ") { continue }
                 let parts = item.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
                 if parts.count == 3 && parts[1] == "as" {
                     getters.append((parts[2], "\(tmp).\(parts[0])"))
-                } else if let name = parts.first {
+                } else if parts.count == 1, let name = parts.first, isSimpleIdent(name) {
                     getters.append((name, "\(tmp).\(name)"))
                 }
             }
@@ -2143,14 +2212,15 @@ enum FallbackScriptTransformer {
         // `export { a, b as c };`
         if let m = matchRegex(#"^export\s+\{([\s\S]*?)\}\s*;?$"#, in: trimmed), m.count == 2 {
             var getters: [(String, String)] = []
-            for rawSpec in m[1].split(separator: ",") {
+            let cleanInner = stripCommentsFromSpecifierList(m[1])
+            for rawSpec in cleanInner.split(separator: ",") {
                 let item = rawSpec.trimmingCharacters(in: .whitespacesAndNewlines)
                 if item.isEmpty || item.hasPrefix("type ") { continue }
                 let parts = item.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
                 if parts.count == 3 && parts[1] == "as" {
                     let exported = parts[2].trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
                     getters.append((exported, parts[0]))
-                } else if let name = parts.first {
+                } else if parts.count == 1, let name = parts.first, isSimpleIdent(name) {
                     getters.append((name, name))
                 }
             }
@@ -2165,8 +2235,11 @@ enum FallbackScriptTransformer {
 
         // `export default ...`
         if trimmed.range(of: #"^export\s+default\b"#, options: .regularExpression) != nil {
-            let afterDefault = trimmed.replacingOccurrences(of: #"^export\s+default\s+"#, with: "", options: .regularExpression)
-            if let fnMatch = matchRegex(#"^(?:async\s+)?function\*?\s+([A-Za-z_$][A-Za-z0-9_$]*)"#, in: afterDefault), fnMatch.count == 2 {
+            let afterDefault = trimmed
+                .replacingOccurrences(of: #"^export\s+default\s+"#, with: "", options: .regularExpression)
+            let afterDefaultClean = afterDefault
+                .replacingOccurrences(of: #"^(?:(?:/\*[\s\S]*?\*/|//[^\r\n]*\r?\n|\s)+)"#, with: "", options: .regularExpression)
+            if let fnMatch = matchRegex(#"^(?:async\s+)?function\*?\s+([A-Za-z_$][A-Za-z0-9_$]*)"#, in: afterDefaultClean), fnMatch.count == 2 {
                 return ParsedExport(
                     importStmts: [],
                     getters: [("default", fnMatch[1])],
@@ -2175,7 +2248,7 @@ enum FallbackScriptTransformer {
                     needsExportStar: false
                 )
             }
-            if let clsMatch = matchRegex(#"^class\s+([A-Za-z_$][A-Za-z0-9_$]*)"#, in: afterDefault), clsMatch.count == 2 {
+            if let clsMatch = matchRegex(#"^class\s+([A-Za-z_$][A-Za-z0-9_$]*)"#, in: afterDefaultClean), clsMatch.count == 2 {
                 return ParsedExport(
                     importStmts: [],
                     getters: [("default", clsMatch[1])],
@@ -2185,8 +2258,8 @@ enum FallbackScriptTransformer {
                 )
             }
             let defaultName = "__vibearbor_default__"
-            if afterDefault.hasPrefix("function") {
-                let namedFn = afterDefault.replacingOccurrences(of: #"^function\s*\("#, with: "function \(defaultName)(", options: .regularExpression)
+            if afterDefaultClean.hasPrefix("function") {
+                let namedFn = afterDefaultClean.replacingOccurrences(of: #"^function\s*\("#, with: "function \(defaultName)(", options: .regularExpression)
                 return ParsedExport(
                     importStmts: [],
                     getters: [("default", defaultName)],
@@ -2206,7 +2279,9 @@ enum FallbackScriptTransformer {
 
         // `export function / async function / class / const / let / var`
         let strippedExport = raw.replacingOccurrences(of: #"^(\s*)export\s+"#, with: "$1", options: .regularExpression)
-        let afterExportTrimmed = trimmed.replacingOccurrences(of: #"^export\s+"#, with: "", options: .regularExpression)
+        let afterExportTrimmed = trimmed
+            .replacingOccurrences(of: #"^export\s+"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"^(?:(?:/\*[\s\S]*?\*/|//[^\r\n]*\r?\n|\s)+)"#, with: "", options: .regularExpression)
         var names: [String] = []
         if let fnMatch = matchRegex(#"^(?:async\s+)?function\*?\s+([A-Za-z_$][A-Za-z0-9_$]*)"#, in: afterExportTrimmed), fnMatch.count == 2 {
             names.append(fnMatch[1])
@@ -2243,60 +2318,343 @@ enum FallbackScriptTransformer {
         var out: [Character] = []
         var i = 0
 
+        var delimStack: [Character] = []
+        var braceDepth = 0
+        var parenDepth = 0
+        var shadowScopes: [(depth: Int, isFunc: Bool, names: Set<String>)] = [(0, true, [])]
+        var arrowExprShadows: [(parenDepth: Int, delimCount: Int, names: Set<String>)] = []
+        var parenIdentsStack: [[String]] = []
+        var parenIsParamListStack: [Bool] = []
+        var braceIsDestructuringParamStack: [Bool] = []
+        var pendingParamNames: Set<String> = []
+        var pendingFuncScopeOnNextBrace = false
+
+        var activeDeclKind: String? = nil // "var" | "let" | "const" | "function" | "class"
+        var activeDeclBaseDelimCount = 0
+        var lastCodeTail: [Character] = [] // non-whitespace, non-comment characters only
+
+        func pushCodeChar(_ ch: Character) {
+            lastCodeTail.append(ch)
+            if lastCodeTail.count > 4 {
+                lastCodeTail.removeFirst(lastCodeTail.count - 4)
+            }
+        }
+
+        func isMemberDot() -> Bool {
+            guard lastCodeTail.last == "." else { return false }
+            if lastCodeTail.suffix(3).elementsEqual([".", ".", "."]) {
+                return false
+            }
+            return true
+        }
+
+        func isShadowed(_ name: String) -> Bool {
+            for scope in shadowScopes where scope.names.contains(name) {
+                return true
+            }
+            for arrowScope in arrowExprShadows where arrowScope.names.contains(name) {
+                return true
+            }
+            return false
+        }
+
+        func addShadow(_ name: String, isVar: Bool) {
+            if isVar {
+                for idx in stride(from: shadowScopes.count - 1, through: 0, by: -1) {
+                    if shadowScopes[idx].isFunc {
+                        shadowScopes[idx].names.insert(name)
+                        return
+                    }
+                }
+            }
+            shadowScopes[shadowScopes.count - 1].names.insert(name)
+        }
+
+        let nonParamKeywords: Set<String> = [
+            "await", "break", "case", "catch", "class", "const", "continue", "debugger",
+            "default", "delete", "do", "else", "export", "extends", "false", "finally",
+            "for", "function", "if", "import", "in", "instanceof", "let", "new", "null",
+            "of", "return", "super", "switch", "this", "throw", "true", "try", "typeof",
+            "var", "void", "while", "with", "yield",
+        ]
+
         while i < n {
             if let skipped = skipLiteralOrComment(chars, at: i) {
+                let firstChar = chars[i]
+                let isComment = firstChar == "/" && i + 1 < n && (chars[i + 1] == "/" || chars[i + 1] == "*")
+                if !isComment {
+                    pushCodeChar("0")
+                }
                 out.append(contentsOf: chars[i..<skipped])
                 i = skipped
                 continue
             }
 
-            if isIdentStart(chars[i]) {
+            let c = chars[i]
+
+            if c == "(" {
+                parenDepth += 1
+                delimStack.append("(")
+                parenIdentsStack.append([])
+                var isParamParen = activeDeclKind == "function"
+                if !isParamParen, let closeIdx = findMatchingParen(chars, openIdx: i) {
+                    isParamParen = isParameterListParen(chars: chars, openIdx: i, closeIdx: closeIdx)
+                        || previousWord(chars: chars, before: i) == "catch"
+                }
+                parenIsParamListStack.append(isParamParen)
+                if activeDeclKind == "function" || activeDeclKind == "class" {
+                    activeDeclKind = nil
+                }
+                pushCodeChar(c)
+                out.append(c)
+                i += 1
+                continue
+            }
+
+            if c == ")" {
+                parenDepth = max(0, parenDepth - 1)
+                if delimStack.last == "(" { delimStack.removeLast() }
+                let groupIdents = parenIdentsStack.popLast() ?? []
+                _ = parenIsParamListStack.popLast()
+                while let topArrow = arrowExprShadows.last,
+                      parenDepth < topArrow.parenDepth || delimStack.count < topArrow.delimCount
+                {
+                    arrowExprShadows.removeLast()
+                }
+                let nextIdx = skipWhitespace(chars, from: i + 1)
+                if nextIdx + 1 < n && chars[nextIdx] == "=" && chars[nextIdx + 1] == ">" {
+                    pendingParamNames.formUnion(groupIdents)
+                    pendingFuncScopeOnNextBrace = true
+                } else if nextIdx < n && chars[nextIdx] == "{" {
+                    pendingParamNames.formUnion(groupIdents)
+                    pendingFuncScopeOnNextBrace = true
+                }
+                pushCodeChar(c)
+                out.append(c)
+                i += 1
+                continue
+            }
+
+            if c == "[" {
+                delimStack.append("[")
+                pushCodeChar(c)
+                out.append(c)
+                i += 1
+                continue
+            }
+
+            if c == "]" {
+                if delimStack.last == "[" { delimStack.removeLast() }
+                pushCodeChar(c)
+                out.append(c)
+                i += 1
+                continue
+            }
+
+            if c == "{" {
+                let enclosingIsDestructuringParam: Bool
+                if parenIsParamListStack.last == true {
+                    let prevCode = lastCodeTail.last
+                    if delimStack.last == "(" {
+                        enclosingIsDestructuringParam = (prevCode == "(" || prevCode == ",")
+                    } else if delimStack.last == "{" || delimStack.last == "[" {
+                        enclosingIsDestructuringParam = braceIsDestructuringParamStack.last == true && prevCode != "="
+                    } else {
+                        enclosingIsDestructuringParam = false
+                    }
+                } else {
+                    enclosingIsDestructuringParam = false
+                }
+                braceIsDestructuringParamStack.append(enclosingIsDestructuringParam)
+                delimStack.append("{")
+                braceDepth += 1
+                if activeDeclKind == "function" || activeDeclKind == "class" {
+                    activeDeclKind = nil
+                }
+                shadowScopes.append((depth: braceDepth, isFunc: pendingFuncScopeOnNextBrace, names: pendingParamNames))
+                pendingParamNames.removeAll()
+                pendingFuncScopeOnNextBrace = false
+                pushCodeChar(c)
+                out.append(c)
+                i += 1
+                continue
+            }
+
+            if c == "}" {
+                if delimStack.last == "{" { delimStack.removeLast() }
+                if !braceIsDestructuringParamStack.isEmpty { braceIsDestructuringParamStack.removeLast() }
+                if delimStack.count < activeDeclBaseDelimCount {
+                    activeDeclKind = nil
+                }
+                braceDepth = max(0, braceDepth - 1)
+                while let last = shadowScopes.last, last.depth > braceDepth {
+                    shadowScopes.removeLast()
+                }
+                while let topArrow = arrowExprShadows.last,
+                      parenDepth < topArrow.parenDepth || delimStack.count < topArrow.delimCount
+                {
+                    arrowExprShadows.removeLast()
+                }
+                pushCodeChar(c)
+                out.append(c)
+                i += 1
+                continue
+            }
+
+            if c == "=" && i + 1 < n && chars[i + 1] == ">" {
+                let afterArrow = skipWhitespace(chars, from: i + 2)
+                if afterArrow < n && chars[afterArrow] != "{" && !pendingParamNames.isEmpty {
+                    arrowExprShadows.append((
+                        parenDepth: parenDepth,
+                        delimCount: delimStack.count,
+                        names: pendingParamNames
+                    ))
+                    pendingParamNames.removeAll()
+                    pendingFuncScopeOnNextBrace = false
+                }
+                pushCodeChar("=")
+                pushCodeChar(">")
+                out.append("=")
+                out.append(">")
+                i += 2
+                continue
+            }
+
+            if c == "=" && delimStack.count == activeDeclBaseDelimCount {
+                let nextC = (i + 1 < n) ? chars[i + 1] : "\0"
+                let prevC = (i > 0) ? chars[i - 1] : "\0"
+                if nextC != "=" && nextC != ">" && prevC != "!" && prevC != "<" && prevC != ">" {
+                    activeDeclKind = nil
+                }
+            }
+
+            if c == ";" {
+                if delimStack.count <= activeDeclBaseDelimCount {
+                    activeDeclKind = nil
+                }
+                while let topArrow = arrowExprShadows.last, delimStack.count <= topArrow.delimCount {
+                    arrowExprShadows.removeLast()
+                }
+                pushCodeChar(c)
+                out.append(c)
+                i += 1
+                continue
+            }
+
+            if c == "\n", activeDeclKind != nil, delimStack.count == activeDeclBaseDelimCount {
+                let prev = lastCodeTail.last
+                if let prev, prev != ",", prev != "{", prev != "[", !endsWithDeclKeyword(out) {
+                    activeDeclKind = nil
+                }
+            }
+
+            if c == "," {
+                while let topArrow = arrowExprShadows.last, delimStack.count <= topArrow.delimCount {
+                    arrowExprShadows.removeLast()
+                }
+            }
+
+            if isIdentStart(c) {
                 var j = i + 1
                 while j < n && isIdentCont(chars[j]) { j += 1 }
                 let ident = String(chars[i..<j])
 
-                if let binding = bindings[ident] {
-                    // Skip member access `.ident`
-                    let prevNonWs = lastNonWhitespace(in: out)
-                    let isMemberProp = prevNonWs == "."
-                    // Check if object property key `ident:`
-                    let nextNonWsIdx = skipWhitespace(chars, from: j)
-                    let isObjectKey = nextNonWsIdx < n && chars[nextNonWsIdx] == ":"
-                    // Check if preceded by declaration keyword
-                    let precededByDecl = endsWithDeclKeyword(out)
+                let prevNonWs = lastCodeTail.last
+                let isMemberProp = isMemberDot()
+                let nextNonWsIdx = skipWhitespace(chars, from: j)
+                let isObjectKey = nextNonWsIdx < n && chars[nextNonWsIdx] == ":"
 
-                    if !isMemberProp && !isObjectKey && !precededByDecl {
+                if !isMemberProp && !isObjectKey {
+                    if ident == "var" || ident == "let" || ident == "const" || ident == "function" || ident == "class" {
+                        activeDeclKind = ident
+                        activeDeclBaseDelimCount = delimStack.count
+                        if ident == "function" {
+                            pendingFuncScopeOnNextBrace = true
+                        }
+                        pushCodeChar("a")
+                        out.append(contentsOf: ident)
+                        i = j
+                        continue
+                    }
+
+                    if (ident == "in" || ident == "of") && activeDeclKind != nil && delimStack.count == activeDeclBaseDelimCount {
+                        activeDeclKind = nil
+                    } else if let decl = activeDeclKind, !nonParamKeywords.contains(ident) {
+                        addShadow(ident, isVar: decl == "var")
+                        if decl == "function" || decl == "class" {
+                            activeDeclKind = nil
+                        }
+                        pushCodeChar("a")
+                        out.append(contentsOf: ident)
+                        i = j
+                        continue
+                    }
+
+                    if nextNonWsIdx + 1 < n && chars[nextNonWsIdx] == "=" && chars[nextNonWsIdx + 1] == ">" {
+                        pendingParamNames.insert(ident)
+                        pushCodeChar("a")
+                        out.append(contentsOf: ident)
+                        i = j
+                        continue
+                    }
+
+                    let inDestructuringParamBrace = braceIsDestructuringParamStack.last == true
+                    if !parenIdentsStack.isEmpty,
+                       parenIsParamListStack.last == true,
+                       !nonParamKeywords.contains(ident),
+                       (delimStack.last == "(" && (prevNonWs == "(" || prevNonWs == ","))
+                           || (inDestructuringParamBrace && (prevNonWs == "{" || prevNonWs == "[" || prevNonWs == "," || prevNonWs == ":"))
+                    {
+                        parenIdentsStack[parenIdentsStack.count - 1].append(ident)
+                        pushCodeChar("a")
+                        out.append(contentsOf: ident)
+                        i = j
+                        continue
+                    }
+
+                    if let binding = bindings[ident], !isShadowed(ident) {
                         let expr = bindingExpr(binding)
-                        // Check direct function call `ident(` -> `(0, imp.prop)(`
                         if nextNonWsIdx < n && chars[nextNonWsIdx] == "(", binding.importedProp != nil {
                             out.append(contentsOf: "(0, \(expr))")
-                        } else if isShorthandObjectProp(chars: chars, out: out, identEnd: j) {
+                        } else if !inDestructuringParamBrace,
+                                  isShorthandObjectProp(chars: chars, prevCodeChar: prevNonWs, identEnd: j, delimStack: delimStack)
+                        {
                             out.append(contentsOf: "\(ident): \(expr)")
                         } else {
                             out.append(contentsOf: expr)
                         }
+                        pushCodeChar("a")
                         i = j
                         continue
                     }
                 }
 
+                pushCodeChar("a")
                 out.append(contentsOf: ident)
                 i = j
                 continue
             }
 
-            out.append(chars[i])
+            if !c.isWhitespace {
+                pushCodeChar(c)
+            }
+            out.append(c)
             i += 1
         }
 
         return String(out)
     }
 
-    private static func isShorthandObjectProp(chars: [Character], out: [Character], identEnd: Int) -> Bool {
-        let prev = lastNonWhitespace(in: out)
+    private static func isShorthandObjectProp(
+        chars: [Character],
+        prevCodeChar: Character?,
+        identEnd: Int,
+        delimStack: [Character]
+    ) -> Bool {
+        guard delimStack.last == "{" else { return false }
         let nextIdx = skipWhitespace(chars, from: identEnd)
         let next: Character? = nextIdx < chars.count ? chars[nextIdx] : nil
-        return (prev == "{" || prev == ",") && (next == "," || next == "}")
+        return (prevCodeChar == "{" || prevCodeChar == ",") && (next == "," || next == "}")
     }
 
     private static func endsWithDeclKeyword(_ out: [Character]) -> Bool {

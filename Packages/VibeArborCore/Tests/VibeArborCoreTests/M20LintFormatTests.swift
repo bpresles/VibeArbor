@@ -667,4 +667,90 @@ struct M20LintFormatTests {
         #expect(reloaded.editorFormatter == .auto)
         #expect(reloaded.editorFormatOnSave == false)
     }
+
+    @Test("ESLintRunner supports eslint.config.js using Error.captureStackTrace/prepareStackTrace and passes configDir as Linter cwd")
+    func eslintRunnerStackTraceConfigAndLinterCwd() throws {
+        let root = try makeTempDirectory(prefix: "m20-eslint-cwd")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let subDir = root.appendingPathComponent("src", isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+
+        // Config simulates typescript-eslint's getTSConfigRootDirFromStack + relative files/ignores globs
+        try #"""
+        const path = require("node:path");
+        const { fileURLToPath } = require("node:url");
+
+        function getTSConfigRootDirFromStack() {
+          const prevLimit = Error.stackTraceLimit;
+          Error.stackTraceLimit = Infinity;
+          const prevPrep = Error.prepareStackTrace;
+          Error.prepareStackTrace = (_, s) => s;
+          const dummy = {};
+          Error.captureStackTrace(dummy, getTSConfigRootDirFromStack);
+          const stack = dummy.stack;
+          Error.prepareStackTrace = prevPrep;
+          Error.stackTraceLimit = prevLimit;
+          for (const cs of stack) {
+            const raw = cs.getFileName();
+            if (!raw) continue;
+            const p = raw.startsWith("file://") ? fileURLToPath(raw) : raw;
+            if (/^eslint\.config\.js$/.test(path.basename(p))) {
+              return path.dirname(p);
+            }
+          }
+          return undefined;
+        }
+
+        const detectedRoot = getTSConfigRootDirFromStack();
+        if (!detectedRoot) {
+          throw new Error("Failed to infer eslint.config.js root dir from stack");
+        }
+
+        module.exports = [
+          {
+            files: ["src/**/*.js"],
+            ignores: ["src/ignored.js"],
+            languageOptions: { ecmaVersion: 2024, sourceType: "module" },
+            rules: {
+              "no-var": "error"
+            }
+          }
+        ];
+        """#.write(to: root.appendingPathComponent("eslint.config.js"), atomically: true, encoding: .utf8)
+
+        try "var badInSrc = 1;\nexport default badInSrc;\n".write(
+            to: subDir.appendingPathComponent("active.js"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "var ignoredInSrc = 2;\nexport default ignoredInSrc;\n".write(
+            to: subDir.appendingPathComponent("ignored.js"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let sandbox = SandboxPolicy(sandboxRoot: root.path)
+        let runner = ESLintRunner()
+
+        // Invoke from `src/` subdirectory: Linter MUST still receive `configDir` (root.path) as `cwd`
+        // so `files: ["src/**/*.js"]` matches `src/active.js` and `ignores: ["src/ignored.js"]` skips `src/ignored.js`.
+        let activeRes = ESLintRunner.run(
+            args: ["--format", "json", "active.js"],
+            cwd: subDir.path,
+            sandbox: sandbox,
+            runner: runner
+        )
+        #expect(activeRes.exitCode == 1, "stdout: \(activeRes.stdout)\nstderr: \(activeRes.stderr)")
+        #expect(activeRes.stdout.contains("no-var"))
+
+        let ignoredRes = ESLintRunner.run(
+            args: ["--format", "json", "ignored.js"],
+            cwd: subDir.path,
+            sandbox: sandbox,
+            runner: runner
+        )
+        #expect(ignoredRes.exitCode == 0, "stdout: \(ignoredRes.stdout)\nstderr: \(ignoredRes.stderr)")
+        #expect(!ignoredRes.stdout.contains("no-var"))
+    }
 }

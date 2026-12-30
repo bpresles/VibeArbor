@@ -79,7 +79,8 @@ public enum TestConfigLoader {
         env: [String: String],
         sandbox: SandboxPolicy,
         urlSession: URLSession,
-        moduleCompiler: any JSModuleCompiling
+        moduleCompiler: any JSModuleCompiling,
+        invokedTool: String = "vitest"
     ) -> Result<TestProjectConfig, Error> {
         let fm = FileManager.default
 
@@ -102,6 +103,48 @@ public enum TestConfigLoader {
                     moduleCompiler: moduleCompiler
                 )
             }
+        }
+
+        let normalizedTool = invokedTool.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalizedTool == "bun" || normalizedTool == "node" {
+            // `bun test` and `node --test` never auto-load vite.config.*, vitest.config.*, or jest.config.*
+            // unless an explicit --config path was passed.
+            return .success(TestProjectConfig())
+        }
+
+        if normalizedTool == "jest" {
+            for candidate in jestConfigCandidates {
+                if case let .success(safePath) = sandbox.resolvePath(candidate, relativeTo: cwd),
+                   fm.fileExists(atPath: safePath)
+                {
+                    return evaluateConfigFile(
+                        at: safePath,
+                        isJestConfig: true,
+                        cwd: cwd,
+                        env: env,
+                        sandbox: sandbox,
+                        urlSession: urlSession,
+                        moduleCompiler: moduleCompiler
+                    )
+                }
+            }
+
+            if case let .success(pkgPath) = sandbox.resolvePath("package.json", relativeTo: cwd),
+               let data = fm.contents(atPath: pkgPath),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let jestDict = json["jest"] as? [String: Any]
+            {
+                return parseConfigDictionary(
+                    jestDict,
+                    rootDict: jestDict,
+                    configPath: pkgPath,
+                    isJestConfig: true,
+                    configDir: (pkgPath as NSString).deletingLastPathComponent,
+                    sandbox: sandbox
+                )
+            }
+
+            return .success(TestProjectConfig())
         }
 
         for candidate in vitestConfigCandidates {
@@ -136,37 +179,6 @@ public enum TestConfigLoader {
             }
         }
 
-        for candidate in jestConfigCandidates {
-            if case let .success(safePath) = sandbox.resolvePath(candidate, relativeTo: cwd),
-               fm.fileExists(atPath: safePath)
-            {
-                return evaluateConfigFile(
-                    at: safePath,
-                    isJestConfig: true,
-                    cwd: cwd,
-                    env: env,
-                    sandbox: sandbox,
-                    urlSession: urlSession,
-                    moduleCompiler: moduleCompiler
-                )
-            }
-        }
-
-        if case let .success(pkgPath) = sandbox.resolvePath("package.json", relativeTo: cwd),
-           let data = fm.contents(atPath: pkgPath),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let jestDict = json["jest"] as? [String: Any]
-        {
-            return parseConfigDictionary(
-                jestDict,
-                rootDict: jestDict,
-                configPath: pkgPath,
-                isJestConfig: true,
-                configDir: (pkgPath as NSString).deletingLastPathComponent,
-                sandbox: sandbox
-            )
-        }
-
         return .success(TestProjectConfig())
     }
 
@@ -198,14 +210,15 @@ public enum TestConfigLoader {
         }
 
         return autoreleasepool {
+            let toolName = isJestConfig ? "jest" : "vitest"
             guard let session = JSSession(
                 cwd: cwd,
-                argv: ["vitest", "--config", safePath],
+                argv: [toolName, "--config", safePath],
                 env: env,
                 sandbox: sandbox,
                 urlSession: urlSession,
                 moduleCompiler: moduleCompiler,
-                invokedTool: "vitest"
+                invokedTool: toolName
             ) else {
                 return .failure(TestConfigError.evaluationFailed(safePath, "Failed to allocate JSSession"))
             }
@@ -216,20 +229,53 @@ public enum TestConfigLoader {
                     return (nil, "JSContext unavailable")
                 }
 
-                // Install lightweight `vitest/config` and `vite` helpers so `defineConfig(...)` works cleanly.
-                _ = ctx.evaluateScript("""
-                var __vaConfigHelper = {
-                    defineConfig: function(cfg) {
-                        return typeof cfg === "function" ? cfg({ mode: "test", command: "serve" }) : cfg;
-                    },
-                    mergeConfig: function(a, b) {
-                        return Object.assign({}, a || {}, b || {});
+                // Install lightweight `vitest/config`, `vite`, and common Vite build plugin mocks
+                // so `defineConfig(...)` and `vite.config.*` evaluate cleanly without native/jiti deps.
+                if !isJestConfig {
+                    _ = ctx.evaluateScript("""
+                    var __vaConfigHelper = {
+                        defineConfig: function(cfg) {
+                            return typeof cfg === "function"
+                                ? cfg({ mode: "test", command: "serve", isSsrBuild: false, isPreview: false })
+                                : cfg;
+                        },
+                        mergeConfig: function(a, b) {
+                            return Object.assign({}, a || {}, b || {});
+                        },
+                        loadEnv: function(_mode, _envDir, _prefixes) {
+                            return {};
+                        },
+                        normalizePath: function(p) {
+                            return typeof p === "string" ? p.replace(/\\\\/g, "/") : String(p);
+                        },
+                        searchForWorkspaceRoot: function(d) {
+                            return d;
+                        }
+                    };
+                    var __vaMakeNoopVitePluginMock = function(pluginName) {
+                        return function() {
+                            var pluginFn = function() { return { name: pluginName }; };
+                            pluginFn.__esModule = true;
+                            pluginFn.default = pluginFn;
+                            return pluginFn;
+                        };
+                    };
+                    """)
+                    if let helper = ctx.objectForKeyedSubscript("__vaConfigHelper") {
+                        session.moduleLoader?.registerModuleMock(specifier: "vitest/config", fromFile: safePath, factory: helper)
+                        session.moduleLoader?.registerModuleMock(specifier: "vite", fromFile: safePath, factory: helper)
                     }
-                };
-                """)
-                if let helper = ctx.objectForKeyedSubscript("__vaConfigHelper") {
-                    session.moduleLoader?.registerModuleMock(specifier: "vitest/config", fromFile: safePath, factory: helper)
-                    session.moduleLoader?.registerModuleMock(specifier: "vite", fromFile: safePath, factory: helper)
+                    if let mockFactoryBuilder = ctx.objectForKeyedSubscript("__vaMakeNoopVitePluginMock") {
+                        for pluginSpecifier in ["@vitejs/plugin-react", "@vitejs/plugin-react-swc", "@tailwindcss/vite"] {
+                            if let factory = mockFactoryBuilder.call(withArguments: [pluginSpecifier]) {
+                                session.moduleLoader?.registerModuleMock(
+                                    specifier: pluginSpecifier,
+                                    fromFile: safePath,
+                                    factory: factory
+                                )
+                            }
+                        }
+                    }
                 }
 
                 let loaded = session.moduleLoader?.loadEntry(filePath: safePath)
@@ -248,8 +294,21 @@ public enum TestConfigLoader {
                     var raw = __vaLoadedConfig;
                     if (raw && raw.__esModule && raw.default !== undefined) raw = raw.default;
                     else if (raw && typeof raw === "object" && raw.default !== undefined && Object.keys(raw).length === 1) raw = raw.default;
-                    if (typeof raw === "function") raw = raw({ mode: "test", command: "serve" });
-                    return JSON.stringify(raw || {});
+                    if (typeof raw === "function") {
+                        raw = raw({ mode: "test", command: "serve", isSsrBuild: false, isPreview: false });
+                    }
+                    var ancestors = [];
+                    return JSON.stringify(raw || {}, function(_k, v) {
+                        if (typeof v === "bigint") return String(v);
+                        if (v && typeof v === "object") {
+                            while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== this) {
+                                ancestors.pop();
+                            }
+                            if (ancestors.indexOf(v) !== -1) return undefined;
+                            ancestors.push(v);
+                        }
+                        return v;
+                    });
                 })();
                 """)
                 ctx.setObject(JSValue(undefinedIn: ctx), forKeyedSubscript: "__vaLoadedConfig" as NSString)

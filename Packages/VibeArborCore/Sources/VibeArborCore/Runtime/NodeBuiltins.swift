@@ -45,6 +45,7 @@ enum NodeBuiltins {
         "node:dns", "dns",
         "node:dns/promises", "dns/promises",
         "node:v8", "v8",
+        "node:vm", "vm",
         "node:inspector", "inspector", "node:inspector/promises", "inspector/promises",
         "node:test",
     ]
@@ -1933,6 +1934,10 @@ enum NodeBuiltins {
     var __vaOSModule = {
         platform: function() { return "ios"; },
         arch: function() { return "arm64"; },
+        hostname: function() { return "vibearbor"; },
+        type: function() { return "Darwin"; },
+        release: function() { return "26.0.0"; },
+        endianness: function() { return "LE"; },
         tmpdir: function() { return __vaOSTmpdir(); },
         homedir: function() { return __vaSandboxRoot; },
         EOL: "\\n",
@@ -1943,7 +1948,23 @@ enum NodeBuiltins {
             return arr;
         },
         totalmem: function() { return __vaOSTotalmem(); },
-        freemem: function() { return __vaOSFreemem(); }
+        freemem: function() { return __vaOSFreemem(); },
+        constants: {
+            signals: {
+                SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5,
+                SIGABRT: 6, SIGEMT: 7, SIGFPE: 8, SIGKILL: 9, SIGBUS: 10,
+                SIGSEGV: 11, SIGSYS: 12, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15,
+                SIGURG: 16, SIGSTOP: 17, SIGTSTP: 18, SIGCONT: 19, SIGCHLD: 20,
+                SIGTTIN: 21, SIGTTOU: 22, SIGIO: 23, SIGXCPU: 24, SIGXFSZ: 25,
+                SIGVTALRM: 26, SIGPROF: 27, SIGWINCH: 28, SIGINFO: 29,
+                SIGUSR1: 30, SIGUSR2: 31
+            },
+            errno: {
+                EPERM: 1, ENOENT: 2, ESRCH: 3, EINTR: 4, EIO: 5,
+                EACCES: 13, EEXIST: 17, ENOTDIR: 20, EISDIR: 21, EINVAL: 22,
+                ENOSPC: 28, EPIPE: 32, EAGAIN: 35, ECONNREFUSED: 61, ETIMEDOUT: 60
+            }
+        }
     };
     __vaOSModule.default = __vaOSModule;
 
@@ -2266,6 +2287,7 @@ enum NodeBuiltins {
         styleText: __vaStyleText,
         TextEncoder: TextEncoder,
         TextDecoder: TextDecoder,
+        isDeepStrictEqual: function(a, b) { return __vaDeepStrictEqual(a, b); },
         types: __vaUtilTypes
     };
     __vaUtilModule.default = __vaUtilModule;
@@ -2691,7 +2713,7 @@ enum NodeBuiltins {
         "perf_hooks", "process", "querystring", "readline", "readline/promises",
         "stream", "stream/promises", "stream/web", "string_decoder",
         "timers", "timers/promises", "tls", "tty", "url", "util", "util/types",
-        "v8", "worker_threads", "zlib"
+        "v8", "vm", "worker_threads", "zlib"
     ];
     var __vaBuiltinNameSet = Object.create(null);
     for (var __bi = 0; __bi < __vaBuiltinNames.length; __bi++) {
@@ -2845,6 +2867,9 @@ enum NodeBuiltins {
             case "node:v8":
             case "v8":
                 return __vaV8Module;
+            case "node:vm":
+            case "vm":
+                return __vaVMModule;
             case "node:inspector":
             case "inspector":
             case "node:inspector/promises":

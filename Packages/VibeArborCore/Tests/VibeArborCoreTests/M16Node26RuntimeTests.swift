@@ -1,4 +1,5 @@
 import Foundation
+import JavaScriptCore
 import Testing
 @testable import VibeArborCore
 
@@ -1121,5 +1122,476 @@ struct M16Node26RuntimeTests {
         )
         #expect(printBindingsRes.exitCode == 0, "stderr: \(printBindingsRes.stderr)")
         #expect(printBindingsRes.stdout.contains("string:string"), "stdout: \(printBindingsRes.stdout)")
+    }
+
+    // MARK: - 10. V8-compatible Error.captureStackTrace / Error.prepareStackTrace / CallSite & node:vm
+
+    @Test("V8 Error.captureStackTrace, Error.prepareStackTrace, CallSite methods, and minimalPolyfillFallbackJS")
+    func v8ErrorCaptureStackTraceAndCallSite() throws {
+        let dir = try makeTempDir(prefix: "m16-stacktrace")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Verify full runtime (node26-polyfills.js) via node CLI
+        try """
+        const assert = require("node:assert/strict");
+        const path = require("node:path");
+        const { fileURLToPath } = require("node:url");
+
+        // Sentinel prevents double-wrapping, and native JSC captureStackTrace was wrapped
+        assert.strictEqual(Error.__vaV8PrepareStackTraceWrapped, true);
+        assert.strictEqual(Object.keys(Error).includes("__vaV8PrepareStackTraceWrapped"), false);
+
+        // Invalid targetObject throws TypeError
+        for (const bad of [null, undefined, 42, "str", true]) {
+            assert.throws(() => Error.captureStackTrace(bad), TypeError);
+        }
+
+        // Exact typescript-eslint getTSConfigRootDirFromStack pattern
+        function getTSConfigRootDirFromStack() {
+            function getStack() {
+                const savedLimit = Error.stackTraceLimit;
+                Error.stackTraceLimit = Infinity;
+                const savedPrep = Error.prepareStackTrace;
+                Error.prepareStackTrace = (_, structuredStackTrace) => structuredStackTrace;
+                const dummyObject = {};
+                Error.captureStackTrace(dummyObject, getTSConfigRootDirFromStack);
+                const rv = dummyObject.stack;
+                Error.prepareStackTrace = savedPrep;
+                Error.stackTraceLimit = savedLimit;
+                return rv;
+            }
+            const stack = getStack();
+            assert.ok(Array.isArray(stack) && stack.length >= 1);
+            // constructorOpt (getTSConfigRootDirFromStack) and getStack must both be stripped
+            for (const cs of stack) {
+                assert.notStrictEqual(cs.getFunctionName(), "getTSConfigRootDirFromStack");
+                assert.notStrictEqual(cs.getFunctionName(), "getStack");
+            }
+            for (const cs of stack) {
+                const raw = cs.getFileName();
+                if (!raw) continue;
+                const p = raw.startsWith("file://") ? fileURLToPath(raw) : raw;
+                if (/^eslint\\.config\\.js$/.test(path.basename(p))) {
+                    return path.dirname(p);
+                }
+            }
+            return undefined;
+        }
+
+        // Simulate eslint.config.js calling a getter that invokes getTSConfigRootDirFromStack
+        const cfgFile = path.join(__dirname, "eslint.config.js");
+        require("node:fs").writeFileSync(cfgFile, `
+            module.exports = globalThis.__testGetterHolder.recommended;
+        `);
+        globalThis.__testGetterHolder = {
+            get recommended() {
+                return { rootDir: getTSConfigRootDirFromStack() };
+            }
+        };
+        const loadedCfg = require(cfgFile);
+        assert.strictEqual(loadedCfg.rootDir, __dirname);
+
+        // Setter override, re-entrancy guard, and stackTraceLimit=0 / negative / NaN
+        const errObj = { name: "CustomErr", message: "boom" };
+        let reentrantReadType = null;
+        const prevPrep = Error.prepareStackTrace;
+        Error.prepareStackTrace = (err, sites) => {
+            reentrantReadType = typeof err.stack;
+            return "prepared:" + sites.length;
+        };
+        Error.captureStackTrace(errObj);
+        assert.ok(errObj.stack.startsWith("prepared:"));
+        assert.strictEqual(reentrantReadType, "string");
+        errObj.stack = "overridden";
+        assert.strictEqual(errObj.stack, "overridden");
+
+        for (const lim of [0, -5, NaN]) {
+            const saved = Error.stackTraceLimit;
+            Error.stackTraceLimit = lim;
+            const d = {};
+            Error.captureStackTrace(d);
+            Error.prepareStackTrace = (_, s) => s;
+            assert.strictEqual(d.stack.length, 0);
+            Error.stackTraceLimit = saved;
+        }
+        Error.prepareStackTrace = prevPrep;
+
+        console.log("STACK_OK");
+        """.write(to: dir.appendingPathComponent("stack-test.cjs"), atomically: true, encoding: .utf8)
+
+        let runtime = VibeArborJSRuntime()
+        let res = runtime.execute(
+            argv: ["node", "stack-test.cjs"],
+            cwd: dir.path,
+            env: ["VIBEARBOR_SANDBOX_ROOT": dir.path]
+        )
+        #expect(res.exitCode == 0, "stdout: \(res.stdout)\nstderr: \(res.stderr)")
+        #expect(res.stdout.contains("STACK_OK"))
+
+        // 2. Verify ToolingAssetsLocator.minimalPolyfillFallbackJS in a fresh JSContext
+        let ctx = try #require(JSContext())
+        var ctxErr: String?
+        ctx.exceptionHandler = { _, exc in ctxErr = exc?.toString() }
+        _ = ctx.evaluateScript(ToolingAssetsLocator.minimalPolyfillFallbackJS)
+        #expect(ctxErr == nil, "minimalPolyfillFallbackJS error: \(String(describing: ctxErr))")
+        let fallbackCheck = ctx.evaluateScript("""
+        (function() {
+            var d = {};
+            var prev = Error.prepareStackTrace;
+            Error.prepareStackTrace = function(_, s) { return s; };
+            function caller() {
+                function outer() {
+                    function inner() { Error.captureStackTrace(d, outer); }
+                    inner();
+                }
+                outer();
+            }
+            caller();
+            var captured = d.stack;
+            Error.prepareStackTrace = prev;
+            if (!Array.isArray(captured) || captured.length === 0) return "empty";
+            var cs = captured[0];
+            var methods = [
+                "getFileName", "getScriptNameOrSourceURL", "getFunctionName",
+                "getLineNumber", "getColumnNumber", "getTypeName", "getMethodName",
+                "getThis", "getFunction", "getEvalOrigin", "isToplevel", "isEval",
+                "isNative", "isConstructor", "isAsync", "isPromiseAll",
+                "getPromiseIndex", "toString"
+            ];
+            for (var i = 0; i < methods.length; i++) {
+                if (typeof cs[methods[i]] !== "function") return "missing:" + methods[i];
+            }
+            return "ok:" + cs.getFunctionName();
+        })();
+        """, withSourceURL: URL(fileURLWithPath: "/app/fallback-test.js"))?.toString()
+        #expect(fallbackCheck == "ok:caller", "fallbackCheck: \(String(describing: fallbackCheck))")
+
+        // 3. Test JSC + V8 frame parsing (file://, @scope, TypeName.methodName, [native code], global/module/eval, V8 at new/async)
+        let ctx2 = try #require(JSContext())
+        var ctx2Err: String?
+        ctx2.exceptionHandler = { _, exc in ctx2Err = exc?.toString() }
+        _ = ctx2.evaluateScript("""
+        Error.captureStackTrace = function() { throw new Error("force fallback"); };
+        """)
+        _ = ctx2.evaluateScript(ToolingAssetsLocator.minimalPolyfillFallbackJS)
+        let parseCheck = ctx2.evaluateScript("""
+        (function() {
+            var synthetic = [
+                "TypeName.methodName@file:///app/node_modules/@eslint/js/index.js:12:34",
+                "@file:///app/eslint.config.js:55:41",
+                "nativeFn@[native code]",
+                "global code@/app/cli.js:3",
+                "eval code@",
+                "    at async new MyCtor (/app/src/a.ts:9:4)",
+                "    at eval at outer (/app/b.js:1:2), <anonymous>:4:5"
+            ].join("\\n");
+            var Saved = Error;
+            globalThis.Error = function() { return { stack: synthetic }; };
+            globalThis.Error.prepareStackTrace = function(_, s) { return s; };
+            globalThis.Error.stackTraceLimit = 20;
+            var holder = {};
+            Saved.captureStackTrace(holder);
+            var sites = holder.stack;
+            globalThis.Error = Saved;
+
+            return JSON.stringify({
+                count: sites.length,
+                f0: { fn: sites[0].getFunctionName(), type: sites[0].getTypeName(), meth: sites[0].getMethodName(), file: sites[0].getFileName(), line: sites[0].getLineNumber(), col: sites[0].getColumnNumber(), str: sites[0].toString() },
+                f1: { fn: sites[1].getFunctionName(), file: sites[1].getFileName(), top: sites[1].isToplevel(), line: sites[1].getLineNumber(), col: sites[1].getColumnNumber() },
+                f2: { fn: sites[2].getFunctionName(), nat: sites[2].isNative(), file: sites[2].getFileName() },
+                f3: { fn: sites[3].getFunctionName(), top: sites[3].isToplevel(), line: sites[3].getLineNumber(), col: sites[3].getColumnNumber() },
+                f4: { ev: sites[4].isEval(), org: sites[4].getEvalOrigin() },
+                f5: { fn: sites[5].getFunctionName(), asyn: sites[5].isAsync(), ctor: sites[5].isConstructor(), file: sites[5].getFileName(), line: sites[5].getLineNumber(), col: sites[5].getColumnNumber() },
+                f6: { ev: sites[6].isEval(), org: sites[6].getEvalOrigin(), line: sites[6].getLineNumber(), col: sites[6].getColumnNumber() }
+            });
+        })();
+        """)?.toString() ?? ""
+        #expect(ctx2Err == nil, "ctx2Err: \(String(describing: ctx2Err))")
+        #expect(parseCheck.contains(#""count":7"#), "parseCheck: \(parseCheck)")
+        #expect(parseCheck.contains(#""type":"TypeName""#), "parseCheck: \(parseCheck)")
+        #expect(parseCheck.contains(#""meth":"methodName""#), "parseCheck: \(parseCheck)")
+        #expect(parseCheck.contains(#""file":"file:///app/node_modules/@eslint/js/index.js""#), "parseCheck: \(parseCheck)")
+        #expect(parseCheck.contains(#""file":"file:///app/eslint.config.js""#), "parseCheck: \(parseCheck)")
+        #expect(parseCheck.contains(#""nat":true"#), "parseCheck: \(parseCheck)")
+        #expect(parseCheck.contains(#""top":true"#), "parseCheck: \(parseCheck)")
+        #expect(parseCheck.contains(#""ev":true"#), "parseCheck: \(parseCheck)")
+        #expect(parseCheck.contains(#""asyn":true"#), "parseCheck: \(parseCheck)")
+        #expect(parseCheck.contains(#""ctor":true"#), "parseCheck: \(parseCheck)")
+        #expect(parseCheck.contains(#""file":"/app/src/a.ts""#), "parseCheck: \(parseCheck)")
+    }
+
+    @Test("node:vm builtin supports runInThisContext, createContext/runInContext/runInNewContext, Script, compileFunction, and caught SyntaxError without poisoning session.lastError")
+    func nodeVMBuiltin() throws {
+        let dir = try makeTempDir(prefix: "m16-vm")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Verify caught SyntaxError in vm.runInThisContext does NOT poison session.lastError
+        let sandbox = SandboxPolicy(sandboxRoot: dir.path)
+        let session = try #require(JSSession(
+            cwd: dir.path,
+            argv: ["node"],
+            env: [:],
+            sandbox: sandbox,
+            urlSession: .shared,
+            moduleCompiler: NoOpJSModuleCompiler()
+        ))
+        defer { session.closeAll() }
+
+        let vmRes = session.evaluateScript("""
+        (function() {
+            const vm = require("node:vm");
+            let caughtErr = null;
+            try {
+                vm.runInThisContext("const bad = {{{;", { filename: "/app/broken-vm.js" });
+            } catch (e) {
+                caughtErr = e.name;
+            }
+            let runtimeStack = "";
+            try {
+                vm.runInThisContext("throw new Error('vm-boom');", { filename: "/app/vm-trace.js" });
+            } catch (e) {
+                runtimeStack = String(e.stack || "");
+            }
+            return JSON.stringify({ caughtErr, hasFilenameInStack: runtimeStack.includes("vm-trace.js") });
+        })();
+        """)?.toString() ?? ""
+        #expect(session.lastError == nil, "session.lastError was poisoned: \(String(describing: session.lastError))")
+        #expect(vmRes.contains(#""caughtErr":"SyntaxError""#), "vmRes: \(vmRes)")
+        #expect(vmRes.contains(#""hasFilenameInStack":true"#), "vmRes: \(vmRes)")
+
+        // 2. Full node:vm contract test via runtime.execute
+        let runtime = VibeArborJSRuntime()
+        let script = """
+        const assert = require("node:assert/strict");
+        const vm = require("vm");
+
+        // createContext / isContext / runInContext isolation
+        const sb = { x: 10 };
+        assert.strictEqual(vm.isContext(sb), false);
+        const ctx = vm.createContext(sb);
+        assert.strictEqual(ctx, sb);
+        assert.strictEqual(vm.isContext(ctx), true);
+        assert.throws(() => vm.runInContext("1 + 1", {}), TypeError);
+
+        const out1 = vm.runInContext("x = x + 5; y = 20; this.viaThis = 99; x + y", ctx);
+        assert.strictEqual(out1, 35);
+        assert.strictEqual(sb.x, 15);
+        assert.strictEqual(sb.y, 20);
+        assert.strictEqual(sb.viaThis, 99);
+        assert.strictEqual(typeof globalThis.y, "undefined");
+        assert.strictEqual(typeof globalThis.viaThis, "undefined");
+
+        // runInContext preserves options.filename in runtime error stacks
+        let ctxTrace = "";
+        try {
+            vm.runInContext("throw new Error('ctx-boom');", ctx, { filename: "/app/vm-context-file.js" });
+        } catch (e) {
+            ctxTrace = String(e.stack || "");
+        }
+        assert.ok(ctxTrace.includes("vm-context-file.js"), "expected vm-context-file.js in stack: " + ctxTrace);
+
+        // runInNewContext
+        const sb2 = { base: 3 };
+        const out2 = vm.runInNewContext("res = base * 7; res", sb2);
+        assert.strictEqual(out2, 21);
+        assert.strictEqual(sb2.res, 21);
+
+        // vm.Script
+        assert.throws(() => new vm.Script("function bad({{{"), SyntaxError);
+        const s = new vm.Script("a + b");
+        assert.strictEqual(s.runInNewContext({ a: 4, b: 8 }), 12);
+        assert.ok(Buffer.isBuffer(s.createCachedData()));
+
+        // vm.compileFunction (including parsingContext, filename in stack, and breakout rejection)
+        const fn = vm.compileFunction("return a * b + factor;", ["a", "b"], {
+            parsingContext: vm.createContext({ factor: 2 }),
+            filename: "/app/compiled-fn.js"
+        });
+        assert.strictEqual(fn(3, 5), 17);
+
+        let fnTrace = "";
+        const throwingFn = vm.compileFunction("throw new Error('fn-boom');", [], {
+            parsingContext: vm.createContext({}),
+            filename: "/app/compiled-fn-trace.js"
+        });
+        try {
+            throwingFn();
+        } catch (e) {
+            fnTrace = String(e.stack || "");
+        }
+        assert.ok(fnTrace.includes("compiled-fn-trace.js"), "expected compiled-fn-trace.js in stack: " + fnTrace);
+
+        globalThis.__vaBreakoutRan = false;
+        assert.throws(() => vm.compileFunction("}); globalThis.__vaBreakoutRan = true; (function(){", [], {
+            parsingContext: vm.createContext({})
+        }), SyntaxError);
+        assert.throws(() => vm.compileFunction("return 1;", ["a){ globalThis.__vaBreakoutRan = true; } (function("], {
+            parsingContext: vm.createContext({})
+        }), SyntaxError);
+        assert.strictEqual(globalThis.__vaBreakoutRan, false);
+
+        console.log("VM_ALL_OK");
+        """
+        let execRes = runtime.execute(
+            argv: ["node", "-e", script],
+            cwd: dir.path,
+            env: ["VIBEARBOR_SANDBOX_ROOT": dir.path]
+        )
+        #expect(execRes.exitCode == 0, "stdout: \(execRes.stdout)\nstderr: \(execRes.stderr)")
+        #expect(execRes.stdout.contains("VM_ALL_OK"))
+    }
+
+    @Test("ModuleLoader & FallbackScriptTransformer handle cyclic package.json, '.', '..', CJS/ESM entry priority, TLA, and scoped identifier rewriting")
+    func moduleLoaderAndFallbackTransformerHardening() throws {
+        let dir = try makeTempDir(prefix: "m16-loader-hardening")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. resolvePackageDirectory infinite recursion guard ("main": "." and "exports": { ".": "." })
+        let cyclicPkgDir = dir.appendingPathComponent("node_modules/cyclic-pkg", isDirectory: true)
+        try FileManager.default.createDirectory(at: cyclicPkgDir, withIntermediateDirectories: true)
+        try #"{"name":"cyclic-pkg","main":".","exports":{".":"."}}"#.write(
+            to: cyclicPkgDir.appendingPathComponent("package.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "module.exports = { cyclicOk: true };".write(
+            to: cyclicPkgDir.appendingPathComponent("index.js"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        // 2. "." and ".." relative specifier resolution
+        let subDir = dir.appendingPathComponent("rel/sub", isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+        try "module.exports = { fromParent: 'parent-ok' };".write(
+            to: dir.appendingPathComponent("rel/index.js"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "module.exports = { fromDot: 'dot-ok' };".write(
+            to: subDir.appendingPathComponent("index.js"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "module.exports = { dot: require('.'), parent: require('..') };".write(
+            to: subDir.appendingPathComponent("caller.js"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        // 3. CJS (`main` before `module`) vs ESM (`module` before `main`) priority
+        let dualEntryDir = dir.appendingPathComponent("node_modules/dual-entry", isDirectory: true)
+        try FileManager.default.createDirectory(at: dualEntryDir, withIntermediateDirectories: true)
+        try #"{"name":"dual-entry","main":"./cjs.js","module":"./esm.mjs"}"#.write(
+            to: dualEntryDir.appendingPathComponent("package.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "module.exports = { kind: 'main-cjs' };".write(
+            to: dualEntryDir.appendingPathComponent("cjs.js"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "export const kind = 'module-esm'; export default { kind };".write(
+            to: dualEntryDir.appendingPathComponent("esm.mjs"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        // 4. CJS file with `async` + `await` inside default-param method is NOT treated as TLA
+        try """
+        class Helper {
+          async normalize(ctx = {}) {
+            return await Promise.resolve(ctx.v || 7);
+          }
+        }
+        module.exports = new Helper();
+        """.write(to: dir.appendingPathComponent("cjs-async.cjs"), atomically: true, encoding: .utf8)
+
+        // 5. FallbackScriptTransformer.hasTopLevelAwait edge cases
+        #expect(FallbackScriptTransformer.hasTopLevelAwait("async function f(opts = {}) { await x; }") == false)
+        #expect(FallbackScriptTransformer.hasTopLevelAwait("async function outer(cb = async () => {}) { await x; }") == false)
+        #expect(FallbackScriptTransformer.hasTopLevelAwait("async(1); { await x; }") == true)
+
+        // 6. FallbackScriptTransformer varPattern without initializer, comments in exports/imports, and scoped rewriteImportedIdentifiers
+        let tsNoInit = FallbackScriptTransformer.stripTypeScriptSyntax("let token: string;\ntoken = 'ok';")
+        #expect(tsNoInit.contains("let token;"), "tsNoInit: \(tsNoInit)")
+
+        let helperMod = dir.appendingPathComponent("helper-mod.mjs")
+        try """
+        export /*@__NO_SIDE_EFFECTS__*/ function makeVal(v) { return v * 2; }
+        const _orig = 5;
+        export {
+          /* deprecated comment */
+          _orig as origVal,
+        };
+        """.write(to: helperMod, atomically: true, encoding: .utf8)
+
+        let esmConsumer = dir.appendingPathComponent("esm-consumer.mjs")
+        try """
+        import {
+          /* comment in import */
+          makeVal,
+          origVal,
+        } from "./helper-mod.mjs";
+        import * as util from "./helper-mod.mjs";
+
+        function pair(a, b) { return [a, b]; }
+        const arrowCall = makeVal => pair(makeVal, makeVal);
+        const arrowObj = origVal => ({ a: origVal, b: origVal });
+        function destructParam({ makeVal }) { return makeVal + 1; }
+        function defaultValParam(a = { makeVal }) { return a.makeVal(3); }
+        // English comment ending with a period.
+        const fromCommentLine = util.origVal;
+
+        export const summary = {
+          arrowCall: arrowCall(9),
+          arrowObj: arrowObj(4),
+          destructParam: destructParam({ makeVal: 10 }),
+          defaultValParam: defaultValParam(),
+          fromCommentLine,
+          direct: makeVal(origVal),
+        };
+        """.write(to: esmConsumer, atomically: true, encoding: .utf8)
+
+        try """
+        const cyclic = require("cyclic-pkg");
+        const rel = require("./rel/sub/caller.js");
+        const reqDual = require("dual-entry");
+        const cjsAsync = require("./cjs-async.cjs");
+        const esmConsumer = require("./esm-consumer.mjs");
+
+        Promise.all([import("dual-entry"), cjsAsync.normalize({ v: 11 })]).then(([impDual, normVal]) => {
+          console.log(JSON.stringify({
+            cyclicOk: cyclic.cyclicOk,
+            dot: rel.dot.fromDot,
+            parent: rel.parent.fromParent,
+            reqDual: reqDual.kind,
+            impDual: impDual.kind,
+            normVal,
+            summary: esmConsumer.summary,
+          }));
+        });
+        """.write(to: dir.appendingPathComponent("verify-loader.cjs"), atomically: true, encoding: .utf8)
+
+        let runtime = VibeArborJSRuntime()
+        let res = runtime.execute(
+            argv: ["node", "verify-loader.cjs"],
+            cwd: dir.path,
+            env: ["VIBEARBOR_SANDBOX_ROOT": dir.path]
+        )
+        #expect(res.exitCode == 0, "stdout: \(res.stdout)\nstderr: \(res.stderr)")
+        #expect(res.stdout.contains(#""cyclicOk":true"#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""dot":"dot-ok""#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""parent":"parent-ok""#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""reqDual":"main-cjs""#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""impDual":"module-esm""#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""normVal":11"#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""arrowCall":[9,9]"#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""arrowObj":{"a":4,"b":4}"#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""destructParam":11"#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""defaultValParam":6"#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""fromCommentLine":5"#), "stdout: \(res.stdout)")
+        #expect(res.stdout.contains(#""direct":10"#), "stdout: \(res.stdout)")
     }
 }

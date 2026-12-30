@@ -1944,6 +1944,87 @@ struct NpmInstallerTests {
         #expect(!res.stdout.contains("\u{1B}["))
     }
 
+    @Test("Resilient AbbreviatedPackageMetadata and PackageManifest decoding tolerates legacy punycode arrays/objects and corrupt entries")
+    func resilientRegistryAndManifestDecoding() throws {
+        // 1. punycode-style registry metadata: legacy array engines, object license, string os, bool bin, plus a corrupt version
+        let registryJSON = """
+        {
+          "name": "punycode",
+          "dist-tags": { "latest": "2.3.1", "legacy": null },
+          "versions": {
+            "0.0.1337": {
+              "name": "punycode",
+              "version": "0.0.1337",
+              "engines": ["node", "rhino"],
+              "license": { "type": "MIT" },
+              "os": "linux",
+              "bin": false,
+              "dist": { "tarball": "https://registry.npmjs.org/punycode/-/punycode-0.0.1337.tgz" }
+            },
+            "corrupt-no-version": {
+              "name": "punycode"
+            },
+            "2.3.1": {
+              "name": "punycode",
+              "version": "2.3.1",
+              "engines": { "node": ">=6" },
+              "license": "MIT",
+              "dist": {
+                "tarball": "https://registry.npmjs.org/punycode/-/punycode-2.3.1.tgz",
+                "integrity": "sha512-dummy=="
+              }
+            }
+          }
+        }
+        """
+        let metadata = try JSONDecoder().decode(AbbreviatedPackageMetadata.self, from: Data(registryJSON.utf8))
+        #expect(metadata.distTags["latest"] == "2.3.1")
+        #expect(metadata.versions["0.0.1337"]?.version == "0.0.1337")
+        #expect(metadata.versions["0.0.1337"]?.license == "MIT")
+        #expect(metadata.versions["0.0.1337"]?.os == ["linux"])
+        #expect(metadata.versions["0.0.1337"]?.engines == nil)
+        #expect(metadata.versions["corrupt-no-version"] == nil)
+        #expect(metadata.versions["2.3.1"]?.version == "2.3.1")
+
+        let selected = NpmInstaller.selectBestVersion(in: metadata, spec: "^2.1.0")
+        #expect(selected?.version == "2.3.1")
+
+        // 2. PackageManifest tolerates legacy engines/license/bin/os while non-object JSON still throws invalidPackageJSON
+        let legacyManifestJSON = """
+        {
+          "name": "legacy-app",
+          "version": "1.0.0",
+          "engines": ["node"],
+          "license": { "type": "MIT" },
+          "bin": false,
+          "os": "darwin",
+          "dependencies": { "punycode": "^2.1.0", "bad": null }
+        }
+        """
+        let manifest = try JSONDecoder().decode(PackageManifest.self, from: Data(legacyManifestJSON.utf8))
+        #expect(manifest.name == "legacy-app")
+        #expect(manifest.license == "MIT")
+        #expect(manifest.os == ["darwin"])
+        #expect(manifest.engines == nil)
+        #expect(manifest.dependencies?["punycode"] == "^2.1.0")
+        #expect(manifest.dependencies?["bad"] == nil)
+
+        let tmpDir = makeTempDirectory(prefix: "npm-bad-manifest")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let badPkgURL = tmpDir.appendingPathComponent("package.json")
+        try "[1, 2, 3]".write(to: badPkgURL, atomically: true, encoding: .utf8)
+        do {
+            _ = try NpmInstaller.loadPackageManifest(at: badPkgURL)
+            Issue.record("Expected NpmInstallerError.invalidPackageJSON for non-object JSON")
+        } catch let err as NpmInstallerError {
+            if case .invalidPackageJSON = err {
+                // expected
+            } else {
+                Issue.record("Expected invalidPackageJSON, got \(err)")
+            }
+        }
+    }
+
     // MARK: - Helpers
 
     private func makeTempDirectory(prefix: String) -> URL {

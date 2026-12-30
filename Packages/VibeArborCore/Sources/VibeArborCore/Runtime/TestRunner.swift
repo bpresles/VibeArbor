@@ -325,7 +325,8 @@ final class TestRunner {
             env: env,
             sandbox: sandbox,
             urlSession: urlSession,
-            moduleCompiler: moduleCompiler
+            moduleCompiler: moduleCompiler,
+            invokedTool: invokedTool
         ) {
         case let .success(cfg):
             projectConfig = cfg

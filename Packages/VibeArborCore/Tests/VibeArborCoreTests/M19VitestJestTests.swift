@@ -991,4 +991,83 @@ struct M19VitestJestTests {
         #expect(res.exitCode == 0, "stderr: \(res.stderr)\nstdout: \(res.stdout)")
         #expect(res.stdout.contains("1 pass"))
     }
+
+    @Test("bun test does not auto-load sibling vite.config.ts while vitest evaluates vite.config.ts with React/Tailwind plugin mocks")
+    func toolScopedConfigDiscoveryAndVitePluginMocks() throws {
+        let root = try makeTempDirectory(prefix: "m19-tool-scoped-cfg")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try """
+        import react from "@vitejs/plugin-react";
+        import tailwindcss from "@tailwindcss/vite";
+        import { defineConfig } from "vite";
+
+        const sharedAlias = {
+            "@app": "./src",
+        };
+
+        export default defineConfig(({ isSsrBuild }) => ({
+            plugins: [react(), tailwindcss()],
+            resolve: {
+                alias: sharedAlias,
+            },
+            test: {
+                alias: sharedAlias,
+                globals: !isSsrBuild,
+                environment: "node",
+            },
+        }));
+        """.write(to: root.appendingPathComponent("vite.config.ts"), atomically: true, encoding: .utf8)
+
+        let srcDir = root.appendingPathComponent("src", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try "export const value = 42;\n".write(to: srcDir.appendingPathComponent("val.ts"), atomically: true, encoding: .utf8)
+
+        try """
+        import { expect, test } from "bun:test";
+        test("runs cleanly without vite.config.ts", () => {
+            expect(1 + 1).toBe(2);
+        });
+        """.write(to: root.appendingPathComponent("sample.test.ts"), atomically: true, encoding: .utf8)
+
+        let sandbox = SandboxPolicy(sandboxRoot: root.path)
+
+        // 1. bun test skips vite.config.ts
+        let bunCfg = try TestConfigLoader.loadConfig(
+            cwd: root.path,
+            explicitConfigPath: nil,
+            env: [:],
+            sandbox: sandbox,
+            urlSession: .shared,
+            moduleCompiler: NoOpJSModuleCompiler(),
+            invokedTool: "bun"
+        ).get()
+        #expect(bunCfg.configPath == nil)
+        #expect(bunCfg.globals == false)
+
+        // Even if vite.config.ts would throw at runtime, bun test must NOT evaluate it
+        let runtime = VibeArborJSRuntime()
+        let bunTestRes = runtime.execute(
+            argv: ["bun", "test", "sample.test.ts"],
+            cwd: root.path,
+            env: ["VIBEARBOR_SANDBOX_ROOT": root.path]
+        )
+        #expect(bunTestRes.exitCode == 0, "stderr: \(bunTestRes.stderr)\nstdout: \(bunTestRes.stdout)")
+        #expect(bunTestRes.stdout.contains("1 pass"))
+
+        // 2. vitest evaluates vite.config.ts with plugin mocks & defineConfig callback
+        let vitestCfg = try TestConfigLoader.loadConfig(
+            cwd: root.path,
+            explicitConfigPath: nil,
+            env: [:],
+            sandbox: sandbox,
+            urlSession: .shared,
+            moduleCompiler: NoOpJSModuleCompiler(),
+            invokedTool: "vitest"
+        ).get()
+        #expect(vitestCfg.configPath?.hasSuffix("/vite.config.ts") == true)
+        #expect(vitestCfg.globals == true)
+        #expect(vitestCfg.environment == "node")
+        #expect(vitestCfg.alias["@app"]?.hasSuffix("/src") == true)
+    }
 }

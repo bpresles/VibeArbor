@@ -1594,6 +1594,82 @@ struct WorkspaceManifest: Sendable {
     let manifest: PackageManifest
 }
 
+private struct DynamicCodingKey: CodingKey {
+    var stringValue: String
+    var intValue: Int?
+
+    init(stringValue: String) {
+        self.stringValue = stringValue
+        self.intValue = nil
+    }
+
+    init?(intValue: Int) {
+        self.stringValue = String(intValue)
+        self.intValue = intValue
+    }
+}
+
+private enum ResilientJSONDecode {
+    static func decodeStringMap<K: CodingKey>(
+        from container: KeyedDecodingContainer<K>,
+        forKey key: K
+    ) -> [String: String]? {
+        if let direct = try? container.decodeIfPresent([String: String].self, forKey: key) {
+            return direct
+        }
+        guard let nested = try? container.nestedContainer(keyedBy: DynamicCodingKey.self, forKey: key) else {
+            return nil
+        }
+        var out: [String: String] = [:]
+        for k in nested.allKeys {
+            if let str = try? nested.decode(String.self, forKey: k) {
+                out[k.stringValue] = str
+            }
+        }
+        return out
+    }
+
+    static func decodeStringArray<K: CodingKey>(
+        from container: KeyedDecodingContainer<K>,
+        forKey key: K
+    ) -> [String]? {
+        if let arr = try? container.decodeIfPresent([String].self, forKey: key) {
+            return arr
+        }
+        if let single = try? container.decodeIfPresent(String.self, forKey: key) {
+            return [single]
+        }
+        return nil
+    }
+
+    static func decodeEnginesMap<K: CodingKey>(
+        from container: KeyedDecodingContainer<K>,
+        forKey key: K
+    ) -> [String: String]? {
+        if let map = decodeStringMap(from: container, forKey: key) {
+            return map
+        }
+        // Legacy packages (e.g. punycode 0.0.1337..1.2.4) store `"engines": ["node", "rhino"]`.
+        // Tolerate array or unexpected forms by returning nil without failing version decoding.
+        return nil
+    }
+
+    static func decodeLicenseString<K: CodingKey>(
+        from container: KeyedDecodingContainer<K>,
+        forKey key: K
+    ) -> String? {
+        if let str = try? container.decodeIfPresent(String.self, forKey: key) {
+            return str
+        }
+        if let nested = try? container.nestedContainer(keyedBy: DynamicCodingKey.self, forKey: key),
+           let typeStr = try? nested.decode(String.self, forKey: DynamicCodingKey(stringValue: "type"))
+        {
+            return typeStr
+        }
+        return nil
+    }
+}
+
 struct PnpmManifestSection: Codable, Sendable {
     let onlyBuiltDependencies: [String]?
 }
@@ -1613,6 +1689,29 @@ struct PackageManifest: Codable, Sendable {
     let cpu: [String]?
     let license: String?
     let pnpm: PnpmManifestSection?
+
+    enum CodingKeys: String, CodingKey {
+        case name, version, dependencies, devDependencies, optionalDependencies, peerDependencies
+        case workspaces, scripts, bin, engines, os, cpu, license, pnpm
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try? c.decodeIfPresent(String.self, forKey: .name)
+        self.version = try? c.decodeIfPresent(String.self, forKey: .version)
+        self.dependencies = ResilientJSONDecode.decodeStringMap(from: c, forKey: .dependencies)
+        self.devDependencies = ResilientJSONDecode.decodeStringMap(from: c, forKey: .devDependencies)
+        self.optionalDependencies = ResilientJSONDecode.decodeStringMap(from: c, forKey: .optionalDependencies)
+        self.peerDependencies = ResilientJSONDecode.decodeStringMap(from: c, forKey: .peerDependencies)
+        self.workspaces = try? c.decodeIfPresent(WorkspacesField.self, forKey: .workspaces)
+        self.scripts = ResilientJSONDecode.decodeStringMap(from: c, forKey: .scripts)
+        self.bin = try? c.decodeIfPresent(BinField.self, forKey: .bin)
+        self.engines = ResilientJSONDecode.decodeEnginesMap(from: c, forKey: .engines)
+        self.os = ResilientJSONDecode.decodeStringArray(from: c, forKey: .os)
+        self.cpu = ResilientJSONDecode.decodeStringArray(from: c, forKey: .cpu)
+        self.license = ResilientJSONDecode.decodeLicenseString(from: c, forKey: .license)
+        self.pnpm = try? c.decodeIfPresent(PnpmManifestSection.self, forKey: .pnpm)
+    }
 }
 
 enum WorkspacesField: Codable, Sendable {
@@ -1733,9 +1832,18 @@ struct AbbreviatedPackageMetadata: Codable, Sendable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.name = try c.decodeIfPresent(String.self, forKey: .name)
-        self.distTags = (try? c.decodeIfPresent([String: String].self, forKey: .distTags)) ?? [:]
-        self.versions = (try? c.decodeIfPresent([String: AbbreviatedVersion].self, forKey: .versions)) ?? [:]
+        self.name = try? c.decodeIfPresent(String.self, forKey: .name)
+        self.distTags = ResilientJSONDecode.decodeStringMap(from: c, forKey: .distTags) ?? [:]
+
+        var decodedVersions: [String: AbbreviatedVersion] = [:]
+        if let versionsContainer = try? c.nestedContainer(keyedBy: DynamicCodingKey.self, forKey: .versions) {
+            for key in versionsContainer.allKeys {
+                if let versionObj = try? versionsContainer.decode(AbbreviatedVersion.self, forKey: key) {
+                    decodedVersions[key.stringValue] = versionObj
+                }
+            }
+        }
+        self.versions = decodedVersions
     }
 }
 
@@ -1754,6 +1862,39 @@ struct AbbreviatedVersion: Codable, Sendable {
     let dist: DistMetadata?
     let engines: [String: String]?
     let license: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name, version, dependencies, optionalDependencies, peerDependencies
+        case peerDependenciesMeta, os, cpu, libc, scripts, bin, dist, engines, license
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try c.decode(String.self, forKey: .version)
+        self.name = try? c.decodeIfPresent(String.self, forKey: .name)
+        self.dependencies = ResilientJSONDecode.decodeStringMap(from: c, forKey: .dependencies)
+        self.optionalDependencies = ResilientJSONDecode.decodeStringMap(from: c, forKey: .optionalDependencies)
+        self.peerDependencies = ResilientJSONDecode.decodeStringMap(from: c, forKey: .peerDependencies)
+        if let metaContainer = try? c.nestedContainer(keyedBy: DynamicCodingKey.self, forKey: .peerDependenciesMeta) {
+            var metaMap: [String: PeerMeta] = [:]
+            for k in metaContainer.allKeys {
+                if let entry = try? metaContainer.decode(PeerMeta.self, forKey: k) {
+                    metaMap[k.stringValue] = entry
+                }
+            }
+            self.peerDependenciesMeta = metaMap
+        } else {
+            self.peerDependenciesMeta = nil
+        }
+        self.os = ResilientJSONDecode.decodeStringArray(from: c, forKey: .os)
+        self.cpu = ResilientJSONDecode.decodeStringArray(from: c, forKey: .cpu)
+        self.libc = ResilientJSONDecode.decodeStringArray(from: c, forKey: .libc)
+        self.scripts = ResilientJSONDecode.decodeStringMap(from: c, forKey: .scripts)
+        self.bin = try? c.decodeIfPresent(BinField.self, forKey: .bin)
+        self.dist = try? c.decodeIfPresent(DistMetadata.self, forKey: .dist)
+        self.engines = ResilientJSONDecode.decodeEnginesMap(from: c, forKey: .engines)
+        self.license = ResilientJSONDecode.decodeLicenseString(from: c, forKey: .license)
+    }
 
     init(
         name: String? = nil,
