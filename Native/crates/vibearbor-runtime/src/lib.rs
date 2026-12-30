@@ -10,6 +10,8 @@ pub mod tar_extract;
 #[cfg(feature = "full-tooling")]
 pub mod test_hoist;
 pub mod vite_server;
+#[cfg(feature = "full-tooling")]
+pub mod wasm_engine;
 pub mod watcher;
 mod ws;
 
@@ -858,6 +860,345 @@ pub unsafe extern "C" fn vibearbor_runtime_transform_module_ex(
     }));
 
     result.unwrap_or_else(|_| make_transform_error("vibearbor-runtime: internal panic"))
+}
+
+// ---------------------------------------------------------------------------
+// M21 Full-Tooling WebAssembly C ABI Functions (`wasmi 2.0.6`)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "full-tooling")]
+pub use wasm_engine::{
+    VibeArborWasmHostCallFn, VibeArborWasmMemoryView, VibeArborWasmModule, VibeArborWasmStore,
+    VibeArborWasmVal,
+};
+
+/// Creates a new isolated `VibeArborWasmStore` bound to the calling thread.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_store_new(
+    options_json: *const c_char,
+    out_error_utf8: *mut *mut c_char,
+) -> *mut VibeArborWasmStore {
+    unsafe { wasm_engine::store_new(options_json, out_error_utf8) }
+}
+
+/// Frees a `VibeArborWasmStore` previously created by `vibearbor_wasm_store_new`.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_store_free(store: *mut VibeArborWasmStore) {
+    unsafe { wasm_engine::store_free(store) }
+}
+
+/// Frees a byte buffer allocated by the WebAssembly runtime.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_bytes_free(ptr: *mut u8, len: usize) {
+    unsafe { wasm_engine::bytes_free(ptr, len) }
+}
+
+/// Validates a WebAssembly binary module.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_validate(
+    bytes: *const u8,
+    len: usize,
+    out_error_utf8: *mut *mut c_char,
+) -> i32 {
+    unsafe { wasm_engine::validate(bytes, len, out_error_utf8) }
+}
+
+/// Compiles a WebAssembly binary module inside `store`.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_module_compile(
+    store: *mut VibeArborWasmStore,
+    bytes: *const u8,
+    len: usize,
+    out_error_utf8: *mut *mut c_char,
+) -> *mut VibeArborWasmModule {
+    unsafe { wasm_engine::module_compile(store, bytes, len, out_error_utf8) }
+}
+
+/// Frees a `VibeArborWasmModule`.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_module_free(module: *mut VibeArborWasmModule) {
+    unsafe { wasm_engine::module_free(module) }
+}
+
+/// Returns a JSON array describing the module's imports (caller frees via `vibearbor_runtime_string_free`).
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_module_imports_json(
+    module: *const VibeArborWasmModule,
+) -> *mut c_char {
+    unsafe { wasm_engine::module_imports_json(module) }
+}
+
+/// Returns a JSON array describing the module's exports (caller frees via `vibearbor_runtime_string_free`).
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_module_exports_json(
+    module: *const VibeArborWasmModule,
+) -> *mut c_char {
+    unsafe { wasm_engine::module_exports_json(module) }
+}
+
+/// Returns a JSON array of base64-encoded custom section payloads matching `section_name`.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_module_custom_sections_json(
+    module: *const VibeArborWasmModule,
+    section_name: *const c_char,
+) -> *mut c_char {
+    unsafe { wasm_engine::module_custom_sections_json(module, section_name) }
+}
+
+/// Instantiates a compiled module inside `store`.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_instantiate(
+    store: *mut VibeArborWasmStore,
+    module: *const VibeArborWasmModule,
+    imports_manifest_json: *const c_char,
+    host_call_cb: VibeArborWasmHostCallFn,
+    free_cb: VibeArborMemoryFreeFn,
+    cb_ctx: *mut c_void,
+    out_exports_json: *mut *mut c_char,
+    out_error_utf8: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        wasm_engine::instantiate(
+            store,
+            module,
+            imports_manifest_json,
+            host_call_cb,
+            free_cb,
+            cb_ctx,
+            out_exports_json,
+            out_error_utf8,
+        )
+    }
+}
+
+/// Invokes a WebAssembly function by `func_id`.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_func_call(
+    store: *mut VibeArborWasmStore,
+    func_id: u64,
+    args: *const VibeArborWasmVal,
+    args_len: usize,
+    out_results: *mut VibeArborWasmVal,
+    results_cap: usize,
+    out_results_len: *mut usize,
+    out_error_utf8: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        wasm_engine::func_call(
+            store,
+            func_id,
+            args,
+            args_len,
+            out_results,
+            results_cap,
+            out_results_len,
+            out_error_utf8,
+        )
+    }
+}
+
+/// Returns a JSON object `{"params":[...],"results":[...]}` for `func_id`.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_func_type_json(
+    store: *mut VibeArborWasmStore,
+    func_id: u64,
+) -> *mut c_char {
+    unsafe { wasm_engine::func_type_json(store, func_id) }
+}
+
+/// Allocates a new linear memory inside `store`.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_memory_new(
+    store: *mut VibeArborWasmStore,
+    initial_pages: u32,
+    max_pages: i64,
+    shared: u8,
+    out_mem_id: *mut u64,
+    out_error_utf8: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        wasm_engine::memory_new(
+            store,
+            initial_pages,
+            max_pages,
+            shared,
+            out_mem_id,
+            out_error_utf8,
+        )
+    }
+}
+
+/// Reads the current linear memory pointer, size, and growth generation.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_memory_view(
+    store: *mut VibeArborWasmStore,
+    mem_id: u64,
+    out_view: *mut VibeArborWasmMemoryView,
+    out_error_utf8: *mut *mut c_char,
+) -> i32 {
+    unsafe { wasm_engine::memory_view(store, mem_id, out_view, out_error_utf8) }
+}
+
+/// Grows a linear memory by `delta_pages`.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_memory_grow(
+    store: *mut VibeArborWasmStore,
+    mem_id: u64,
+    delta_pages: u32,
+    out_prev_pages: *mut i32,
+    out_error_utf8: *mut *mut c_char,
+) -> i32 {
+    unsafe { wasm_engine::memory_grow(store, mem_id, delta_pages, out_prev_pages, out_error_utf8) }
+}
+
+/// Allocates a new WebAssembly table inside `store`.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_table_new(
+    store: *mut VibeArborWasmStore,
+    elem_kind: i32,
+    initial_len: u32,
+    max_len: i64,
+    init_val: VibeArborWasmVal,
+    out_table_id: *mut u64,
+    out_error_utf8: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        wasm_engine::table_new(
+            store,
+            elem_kind,
+            initial_len,
+            max_len,
+            init_val,
+            out_table_id,
+            out_error_utf8,
+        )
+    }
+}
+
+/// Returns the current element count of a table.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_table_size(
+    store: *mut VibeArborWasmStore,
+    table_id: u64,
+    out_size: *mut u32,
+    out_error_utf8: *mut *mut c_char,
+) -> i32 {
+    unsafe { wasm_engine::table_size(store, table_id, out_size, out_error_utf8) }
+}
+
+/// Gets the element at `index` from a table.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_table_get(
+    store: *mut VibeArborWasmStore,
+    table_id: u64,
+    index: u32,
+    out_val: *mut VibeArborWasmVal,
+    out_error_utf8: *mut *mut c_char,
+) -> i32 {
+    unsafe { wasm_engine::table_get(store, table_id, index, out_val, out_error_utf8) }
+}
+
+/// Sets the element at `index` in a table.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_table_set(
+    store: *mut VibeArborWasmStore,
+    table_id: u64,
+    index: u32,
+    val: VibeArborWasmVal,
+    out_error_utf8: *mut *mut c_char,
+) -> i32 {
+    unsafe { wasm_engine::table_set(store, table_id, index, val, out_error_utf8) }
+}
+
+/// Grows a table by `delta` elements initialized to `init_val`.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_table_grow(
+    store: *mut VibeArborWasmStore,
+    table_id: u64,
+    delta: u32,
+    init_val: VibeArborWasmVal,
+    out_prev_size: *mut i32,
+    out_error_utf8: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        wasm_engine::table_grow(
+            store,
+            table_id,
+            delta,
+            init_val,
+            out_prev_size,
+            out_error_utf8,
+        )
+    }
+}
+
+/// Creates a new WebAssembly global inside `store`.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_global_new(
+    store: *mut VibeArborWasmStore,
+    init_val: VibeArborWasmVal,
+    is_mutable: u8,
+    out_global_id: *mut u64,
+    out_error_utf8: *mut *mut c_char,
+) -> i32 {
+    unsafe { wasm_engine::global_new(store, init_val, is_mutable, out_global_id, out_error_utf8) }
+}
+
+/// Gets the current value of a WebAssembly global.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_global_get(
+    store: *mut VibeArborWasmStore,
+    global_id: u64,
+    out_val: *mut VibeArborWasmVal,
+    out_error_utf8: *mut *mut c_char,
+) -> i32 {
+    unsafe { wasm_engine::global_get(store, global_id, out_val, out_error_utf8) }
+}
+
+/// Sets the value of a mutable WebAssembly global.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_global_set(
+    store: *mut VibeArborWasmStore,
+    global_id: u64,
+    val: VibeArborWasmVal,
+    out_error_utf8: *mut *mut c_char,
+) -> i32 {
+    unsafe { wasm_engine::global_set(store, global_id, val, out_error_utf8) }
+}
+
+/// Drains dropped `externref` IDs from `store` for JS table cleanup.
+#[cfg(feature = "full-tooling")]
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_wasm_store_drain_dropped_externrefs(
+    store: *mut VibeArborWasmStore,
+    out_ids: *mut u64,
+    cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    unsafe { wasm_engine::store_drain_dropped_externrefs(store, out_ids, cap, out_len) }
 }
 
 /// Frees a heap-allocated C string returned by `vibearbor_runtime_*` functions.

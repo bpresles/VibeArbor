@@ -90,6 +90,7 @@ struct VibeArborMacCLI {
             productionBundler: rustRuntime,
             candidateScanner: rustRuntime,
             biomeEngine: rustBiome,
+            wasmEngine: rustRuntime,
             tailwindAssetsURL: defaultBunRuntime
         )
 

@@ -612,7 +612,7 @@ public enum TestConfigLoader {
 
     private static func globMatch(pattern: String, path: String) -> Bool {
         // Simple substring check for Jest-style regex strings or ignore fragments like "node_modules"
-        if !pattern.contains("*") && !pattern.contains("?") && !pattern.contains("{") {
+        if !pattern.contains("*") && !pattern.contains("?") && !pattern.contains("{") && !pattern.contains("[") {
             return path.contains(pattern)
         }
         var regexStr = "^"
@@ -637,6 +637,41 @@ public enum TestConfigLoader {
                 }
             } else if c == "?" {
                 regexStr += "[^/]"
+            } else if c == "[" {
+                var j = pattern.index(after: i)
+                var classBody = ""
+                if j < pattern.endIndex && (pattern[j] == "!" || pattern[j] == "^") {
+                    classBody += "^"
+                    j = pattern.index(after: j)
+                }
+                var closed = false
+                var firstInClass = true
+                while j < pattern.endIndex {
+                    let ch = pattern[j]
+                    if ch == "]" && !firstInClass {
+                        closed = true
+                        break
+                    }
+                    firstInClass = false
+                    if ch == "\\" {
+                        let next = pattern.index(after: j)
+                        if next < pattern.endIndex {
+                            classBody += "\\\(pattern[next])"
+                            j = pattern.index(after: next)
+                            continue
+                        }
+                        classBody += "\\\\"
+                    } else if ch != "/" {
+                        classBody += String(ch)
+                    }
+                    j = pattern.index(after: j)
+                }
+                if closed && !classBody.isEmpty && classBody != "^" {
+                    regexStr += "[\(classBody)]"
+                    i = pattern.index(after: j)
+                    continue
+                }
+                regexStr += "\\["
             } else if c == "{" {
                 if let close = pattern[i...].firstIndex(of: "}") {
                     let inner = pattern[pattern.index(after: i)..<close]

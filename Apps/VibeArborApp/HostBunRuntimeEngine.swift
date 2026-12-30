@@ -60,6 +60,7 @@ final class HostBunRuntimeEngine {
             productionBundler: adapter,
             candidateScanner: adapter,
             biomeEngine: biomeAdapter,
+            wasmEngine: adapter,
             tailwindAssetsURL: Bundle.main.url(forResource: "BunRuntime", withExtension: nil),
             onServeRequest: { registration in
                 devCoordinator.startBunServe(registration: registration)

@@ -356,6 +356,7 @@ final class JSSession: @unchecked Sendable {
     let sandbox: SandboxPolicy
     let urlSession: URLSession
     let moduleCompiler: any JSModuleCompiling
+    let wasmEngine: any WebAssemblyEngineProviding
     let invokedTool: String
     let stripTypesEnabled: Bool
     let resolveConditions: [String]?
@@ -393,6 +394,7 @@ final class JSSession: @unchecked Sendable {
     var moduleLoader: ModuleLoader?
     var testRunnerBridge: TestRunner?
     var workerPool: WorkerThreadPool?
+    var wasmBridge: WebAssemblyBridge?
     var testAliases: [String: String] = [:]
     var isDOMEnvironmentActive: Bool = false
     var activeDOMKind: String? = nil
@@ -422,6 +424,7 @@ final class JSSession: @unchecked Sendable {
         sandbox: SandboxPolicy,
         urlSession: URLSession,
         moduleCompiler: any JSModuleCompiling,
+        wasmEngine: any WebAssemblyEngineProviding = NoOpWebAssemblyEngine(),
         cancelFlag: JSCancelFlag = JSCancelFlag(),
         virtualMachine: JSVirtualMachine? = nil,
         invokedTool: String = "bun",
@@ -441,6 +444,7 @@ final class JSSession: @unchecked Sendable {
         self.sandbox = sandbox
         self.urlSession = urlSession
         self.moduleCompiler = moduleCompiler
+        self.wasmEngine = wasmEngine
         self.invokedTool = invokedTool
         self.stripTypesEnabled = stripTypesEnabled
         self.resolveConditions = resolveConditions
@@ -466,6 +470,11 @@ final class JSSession: @unchecked Sendable {
                 self.context = ctx
                 self.installCoreBindings()
                 self.eventLoop.installGlobals(on: ctx, session: self)
+                if self.wasmEngine.isAvailable {
+                    let bridge = WebAssemblyBridge(session: self, engine: self.wasmEngine)
+                    bridge.install(on: ctx)
+                    self.wasmBridge = bridge
+                }
                 if let polyfills = ToolingAssetsLocator.shared.loadScript(
                     named: "node26-polyfills.js",
                     environment: ProcessInfo.processInfo.environment
@@ -591,6 +600,8 @@ final class JSSession: @unchecked Sendable {
                 self.eventLoop.setActiveServeCountOnWorkerThread(0)
                 self.moduleLoader?.clearCache()
                 self.moduleLoader = nil
+                self.wasmBridge?.dispose()
+                self.wasmBridge = nil
                 self.testRunnerBridge = nil
                 self.workerPortSendHandler = nil
                 self.context?.exceptionHandler = nil

@@ -8,8 +8,8 @@ import VibeArborRuntimeFullFFI
 import VibeArborRuntimeLiteFFI
 #endif
 
-/// In-process Rust (`oxc`, `oxc_resolver`, `tar`/`flate2`, Tailwind scanner, Vite/Bun dev server, and full-only Rolldown) FFI adapter for `BunRuntimeWorker` and `VibeArborApp`.
-struct RustRuntimeFFIAdapter: JSModuleCompiling, ProductionBundling, TailwindCandidateScanning, PackageArchiveExtracting, Sendable {
+/// In-process Rust (`oxc`, `oxc_resolver`, `tar`/`flate2`, Tailwind scanner, Vite/Bun dev server, and full-only Rolldown / wasmi) FFI adapter for `BunRuntimeWorker` and `VibeArborApp`.
+struct RustRuntimeFFIAdapter: JSModuleCompiling, ProductionBundling, TailwindCandidateScanning, PackageArchiveExtracting, WebAssemblyEngineProviding, Sendable {
     func transform(
         source: String,
         filename: String,
@@ -372,6 +372,55 @@ struct RustRuntimeFFIAdapter: JSModuleCompiling, ProductionBundling, TailwindCan
         vibearbor_runtime_evict_caches()
     }
 
+    // MARK: - WebAssemblyEngineProviding (M21, VibeArborRuntimeFull only)
+
+    var isAvailable: Bool {
+        #if VIBEARBOR_RUNTIME_FULL
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    func validate(_ bytes: Data) -> Result<Void, WasmEngineError> {
+        #if VIBEARBOR_RUNTIME_FULL
+        var errPtr: UnsafeMutablePointer<CChar>?
+        let rc: Int32 = bytes.withUnsafeBytes { raw in
+            let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+            return vibearbor_wasm_validate(ptr, bytes.count, &errPtr)
+        }
+        defer { vibearbor_runtime_string_free(errPtr) }
+        if rc == 0 {
+            return .success(())
+        }
+        let status = WasmStatus(rawValue: rc) ?? .compile
+        let msg = errPtr.map { String(cString: $0) } ?? "Invalid WebAssembly module"
+        return .failure(WasmEngineError(status: status, message: msg))
+        #else
+        _ = bytes
+        return .failure(WasmEngineError(status: .runtime, message: NoOpWebAssemblyEngine.unavailableMessage))
+        #endif
+    }
+
+    func makeStoreSession(options: WasmStoreOptions) -> Result<any WebAssemblyStoreSession, WasmEngineError> {
+        #if VIBEARBOR_RUNTIME_FULL
+        let optionsJSON: String? = (try? JSONEncoder().encode(options)).flatMap { String(data: $0, encoding: .utf8) }
+        var errPtr: UnsafeMutablePointer<CChar>?
+        let storePtr: OpaquePointer? = Self.withOptionalCString(optionsJSON) { optPtr in
+            vibearbor_wasm_store_new(optPtr, &errPtr)
+        }
+        defer { vibearbor_runtime_string_free(errPtr) }
+        guard let storePtr else {
+            let msg = errPtr.map { String(cString: $0) } ?? "Failed to create WebAssembly store"
+            return .failure(WasmEngineError(status: .runtime, message: msg))
+        }
+        return .success(RustWasmStoreSession(storePtr: storePtr))
+        #else
+        _ = options
+        return .failure(WasmEngineError(status: .runtime, message: NoOpWebAssemblyEngine.unavailableMessage))
+        #endif
+    }
+
     // MARK: - ProductionBundling (M18, VibeArborRuntimeFull only)
 
     func buildBundle(
@@ -654,3 +703,527 @@ private final class BundlerPluginCallbackBox: @unchecked Sendable {
         self.handler = handler
     }
 }
+
+#if VIBEARBOR_RUNTIME_FULL
+private final class WasmHostCallBox: @unchecked Sendable {
+    let handler: WasmHostCallHandler?
+
+    init(handler: WasmHostCallHandler?) {
+        self.handler = handler
+    }
+}
+
+private final class RustWasmCompiledModule: WebAssemblyCompiledModule, @unchecked Sendable {
+    private var modulePtr: OpaquePointer?
+
+    init(modulePtr: OpaquePointer) {
+        self.modulePtr = modulePtr
+    }
+
+    deinit {
+        if let ptr = modulePtr {
+            vibearbor_wasm_module_free(ptr)
+            modulePtr = nil
+        }
+    }
+
+    var rawPointer: OpaquePointer? { modulePtr }
+
+    func imports() -> [WasmImportDescriptor] {
+        guard let ptr = modulePtr,
+              let jsonPtr = vibearbor_wasm_module_imports_json(ptr)
+        else { return [] }
+        defer { vibearbor_runtime_string_free(jsonPtr) }
+        let json = String(cString: jsonPtr)
+        guard let data = json.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([WasmImportDescriptor].self, from: data)
+        else { return [] }
+        return decoded
+    }
+
+    func exports() -> [WasmExportDescriptor] {
+        guard let ptr = modulePtr,
+              let jsonPtr = vibearbor_wasm_module_exports_json(ptr)
+        else { return [] }
+        defer { vibearbor_runtime_string_free(jsonPtr) }
+        let json = String(cString: jsonPtr)
+        guard let data = json.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([WasmExportDescriptor].self, from: data)
+        else { return [] }
+        return decoded
+    }
+
+    func customSections(named name: String) -> [Data] {
+        guard let ptr = modulePtr else { return [] }
+        let jsonPtr: UnsafeMutablePointer<CChar>? = name.withCString { namePtr in
+            vibearbor_wasm_module_custom_sections_json(ptr, namePtr)
+        }
+        guard let jsonPtr else { return [] }
+        defer { vibearbor_runtime_string_free(jsonPtr) }
+        let json = String(cString: jsonPtr)
+        guard let data = json.data(using: .utf8),
+              let b64Strings = try? JSONDecoder().decode([String].self, from: data)
+        else { return [] }
+        return b64Strings.compactMap { Data(base64Encoded: $0) }
+    }
+}
+
+private final class RustWasmStoreSession: WebAssemblyStoreSession, @unchecked Sendable {
+    private var storePtr: OpaquePointer?
+    private var retainedHostBoxes: [Unmanaged<WasmHostCallBox>] = []
+
+    init(storePtr: OpaquePointer) {
+        self.storePtr = storePtr
+    }
+
+    deinit {
+        dispose()
+    }
+
+    func dispose() {
+        if let ptr = storePtr {
+            vibearbor_wasm_store_free(ptr)
+            storePtr = nil
+        }
+        for box in retainedHostBoxes {
+            box.release()
+        }
+        retainedHostBoxes.removeAll()
+    }
+
+    func compileModule(_ bytes: Data) -> Result<any WebAssemblyCompiledModule, WasmEngineError> {
+        guard let storePtr else {
+            return .failure(WasmEngineError(status: .runtime, message: "WebAssembly store disposed"))
+        }
+        var errPtr: UnsafeMutablePointer<CChar>?
+        let modPtr: OpaquePointer? = bytes.withUnsafeBytes { raw in
+            let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+            return vibearbor_wasm_module_compile(storePtr, ptr, bytes.count, &errPtr)
+        }
+        defer { vibearbor_runtime_string_free(errPtr) }
+        guard let modPtr else {
+            let msg = errPtr.map { String(cString: $0) } ?? "Failed to compile WebAssembly module"
+            return .failure(WasmEngineError(status: .compile, message: msg))
+        }
+        return .success(RustWasmCompiledModule(modulePtr: modPtr))
+    }
+
+    func instantiate(
+        module: any WebAssemblyCompiledModule,
+        imports: [WasmImportBinding],
+        hostCallHandler: WasmHostCallHandler?
+    ) -> Result<[WasmInstantiatedExport], WasmEngineError> {
+        guard let storePtr else {
+            return .failure(WasmEngineError(status: .runtime, message: "WebAssembly store disposed"))
+        }
+        guard let rustMod = module as? RustWasmCompiledModule, let modPtr = rustMod.rawPointer else {
+            return .failure(WasmEngineError(status: .runtime, message: "Invalid WebAssembly module handle"))
+        }
+        let manifestJSON: String? = (try? JSONEncoder().encode(imports)).flatMap { String(data: $0, encoding: .utf8) }
+
+        let cbCtx: UnsafeMutableRawPointer?
+        let hostCallCb: VibeArborWasmHostCallFn?
+        let freeCb: VibeArborMemoryFreeFn?
+        if let hostCallHandler {
+            let box = WasmHostCallBox(handler: hostCallHandler)
+            let retained = Unmanaged.passRetained(box)
+            retainedHostBoxes.append(retained)
+            cbCtx = retained.toOpaque()
+            hostCallCb = { ctx, importId, argsPtr, argsLen, outResultsPtr, resultsCap, outErrPtr in
+                guard let ctx else { return Int32(VIBEARBOR_WASM_ERR_RUNTIME.rawValue) }
+                let box = Unmanaged<WasmHostCallBox>.fromOpaque(ctx).takeUnretainedValue()
+                guard let handler = box.handler else { return Int32(VIBEARBOR_WASM_ERR_RUNTIME.rawValue) }
+                var args: [WasmValue] = []
+                if argsLen > 0, let argsPtr {
+                    args.reserveCapacity(argsLen)
+                    for i in 0..<argsLen {
+                        args.append(RustWasmStoreSession.fromC(argsPtr[i]))
+                    }
+                }
+                switch handler(importId, args) {
+                case let .success(results):
+                    let count = min(results.count, resultsCap)
+                    if count > 0, let outResultsPtr {
+                        for i in 0..<count {
+                            outResultsPtr[i] = RustWasmStoreSession.toC(results[i])
+                        }
+                    }
+                    return Int32(VIBEARBOR_WASM_OK.rawValue)
+                case let .failure(err):
+                    if let outErrPtr {
+                        outErrPtr.pointee = strdup(err.message)
+                    }
+                    return err.status.rawValue
+                }
+            }
+            freeCb = { ptr in
+                Darwin.free(ptr)
+            }
+        } else {
+            cbCtx = nil
+            hostCallCb = nil
+            freeCb = nil
+        }
+
+        var exportsPtr: UnsafeMutablePointer<CChar>?
+        var errPtr: UnsafeMutablePointer<CChar>?
+        let rc: Int32 = {
+            if let manifestJSON {
+                return manifestJSON.withCString { mPtr in
+                    vibearbor_wasm_instantiate(
+                        storePtr,
+                        modPtr,
+                        mPtr,
+                        hostCallCb ?? nil,
+                        freeCb ?? nil,
+                        cbCtx,
+                        &exportsPtr,
+                        &errPtr
+                    )
+                }
+            }
+            return vibearbor_wasm_instantiate(
+                storePtr,
+                modPtr,
+                nil,
+                hostCallCb ?? nil,
+                freeCb ?? nil,
+                cbCtx,
+                &exportsPtr,
+                &errPtr
+            )
+        }()
+        defer {
+            vibearbor_runtime_string_free(exportsPtr)
+            vibearbor_runtime_string_free(errPtr)
+        }
+
+        if rc != 0 {
+            let status = WasmStatus(rawValue: rc) ?? .link
+            let msg = errPtr.map { String(cString: $0) } ?? "WebAssembly instantiation failed"
+            return .failure(WasmEngineError(status: status, message: msg))
+        }
+
+        guard let exportsPtr,
+              let data = String(cString: exportsPtr).data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([WasmInstantiatedExport].self, from: data)
+        else {
+            return .success([])
+        }
+        return .success(decoded)
+    }
+
+    func callFunction(
+        funcId: UInt64,
+        args: [WasmValue],
+        resultCount: Int
+    ) -> Result<[WasmValue], WasmEngineError> {
+        guard let storePtr else {
+            return .failure(WasmEngineError(status: .runtime, message: "WebAssembly store disposed"))
+        }
+        let cArgs = args.map(Self.toC)
+        var cResults = [VibeArborWasmVal](repeating: VibeArborWasmVal(), count: max(1, resultCount))
+        var outLen: Int = 0
+        var errPtr: UnsafeMutablePointer<CChar>?
+
+        let rc: Int32 = cArgs.withUnsafeBufferPointer { argsBuf in
+            cResults.withUnsafeMutableBufferPointer { resBuf in
+                vibearbor_wasm_func_call(
+                    storePtr,
+                    funcId,
+                    argsBuf.baseAddress,
+                    argsBuf.count,
+                    resBuf.baseAddress,
+                    resultCount,
+                    &outLen,
+                    &errPtr
+                )
+            }
+        }
+        defer { vibearbor_runtime_string_free(errPtr) }
+
+        if rc != 0 {
+            let status = WasmStatus(rawValue: rc) ?? .runtime
+            let msg = errPtr.map { String(cString: $0) } ?? "WebAssembly function call failed"
+            return .failure(WasmEngineError(status: status, message: msg))
+        }
+
+        var out: [WasmValue] = []
+        out.reserveCapacity(outLen)
+        for i in 0..<outLen {
+            out.append(Self.fromC(cResults[i]))
+        }
+        return .success(out)
+    }
+
+    func functionSignature(funcId: UInt64) -> WasmFuncSignature? {
+        guard let storePtr,
+              let jsonPtr = vibearbor_wasm_func_type_json(storePtr, funcId)
+        else { return nil }
+        defer { vibearbor_runtime_string_free(jsonPtr) }
+        guard let data = String(cString: jsonPtr).data(using: .utf8),
+              let sig = try? JSONDecoder().decode(WasmFuncSignature.self, from: data)
+        else { return nil }
+        return sig
+    }
+
+    func createMemory(initialPages: UInt32, maxPages: UInt32?, shared: Bool) -> Result<UInt64, WasmEngineError> {
+        guard let storePtr else {
+            return .failure(WasmEngineError(status: .runtime, message: "WebAssembly store disposed"))
+        }
+        var memId: UInt64 = 0
+        var errPtr: UnsafeMutablePointer<CChar>?
+        let maxC: Int64 = maxPages.map(Int64.init) ?? -1
+        let rc = vibearbor_wasm_memory_new(storePtr, initialPages, maxC, shared ? 1 : 0, &memId, &errPtr)
+        defer { vibearbor_runtime_string_free(errPtr) }
+        if rc != 0 {
+            let status = WasmStatus(rawValue: rc) ?? .range
+            let msg = errPtr.map { String(cString: $0) } ?? "Failed to create WebAssembly.Memory"
+            return .failure(WasmEngineError(status: status, message: msg))
+        }
+        return .success(memId)
+    }
+
+    func memoryView(memId: UInt64) -> Result<WasmMemoryView, WasmEngineError> {
+        guard let storePtr else {
+            return .failure(WasmEngineError(status: .runtime, message: "WebAssembly store disposed"))
+        }
+        var view = VibeArborWasmMemoryView()
+        var errPtr: UnsafeMutablePointer<CChar>?
+        let rc = vibearbor_wasm_memory_view(storePtr, memId, &view, &errPtr)
+        defer { vibearbor_runtime_string_free(errPtr) }
+        if rc != 0 {
+            let status = WasmStatus(rawValue: rc) ?? .range
+            let msg = errPtr.map { String(cString: $0) } ?? "Failed to read WebAssembly.Memory"
+            return .failure(WasmEngineError(status: status, message: msg))
+        }
+        return .success(WasmMemoryView(
+            data: view.data,
+            byteLength: view.byte_len,
+            currentPages: view.current_pages,
+            maxPages: view.max_pages,
+            generation: view.generation
+        ))
+    }
+
+    func growMemory(memId: UInt64, deltaPages: UInt32) -> Result<Int32, WasmEngineError> {
+        guard let storePtr else {
+            return .failure(WasmEngineError(status: .runtime, message: "WebAssembly store disposed"))
+        }
+        var prev: Int32 = -1
+        var errPtr: UnsafeMutablePointer<CChar>?
+        let rc = vibearbor_wasm_memory_grow(storePtr, memId, deltaPages, &prev, &errPtr)
+        defer { vibearbor_runtime_string_free(errPtr) }
+        if rc != 0 {
+            let status = WasmStatus(rawValue: rc) ?? .range
+            let msg = errPtr.map { String(cString: $0) } ?? "Failed to grow WebAssembly.Memory"
+            return .failure(WasmEngineError(status: status, message: msg))
+        }
+        return .success(prev)
+    }
+
+    func createTable(
+        elementKind: WasmValueKind,
+        initialLength: UInt32,
+        maxLength: UInt32?,
+        initialValue: WasmValue
+    ) -> Result<UInt64, WasmEngineError> {
+        guard let storePtr else {
+            return .failure(WasmEngineError(status: .runtime, message: "WebAssembly store disposed"))
+        }
+        var tableId: UInt64 = 0
+        var errPtr: UnsafeMutablePointer<CChar>?
+        let maxC: Int64 = maxLength.map(Int64.init) ?? -1
+        let rc = vibearbor_wasm_table_new(
+            storePtr,
+            elementKind.rawValue,
+            initialLength,
+            maxC,
+            Self.toC(initialValue),
+            &tableId,
+            &errPtr
+        )
+        defer { vibearbor_runtime_string_free(errPtr) }
+        if rc != 0 {
+            let status = WasmStatus(rawValue: rc) ?? .range
+            let msg = errPtr.map { String(cString: $0) } ?? "Failed to create WebAssembly.Table"
+            return .failure(WasmEngineError(status: status, message: msg))
+        }
+        return .success(tableId)
+    }
+
+    func tableSize(tableId: UInt64) -> Result<UInt32, WasmEngineError> {
+        guard let storePtr else {
+            return .failure(WasmEngineError(status: .runtime, message: "WebAssembly store disposed"))
+        }
+        var sz: UInt32 = 0
+        var errPtr: UnsafeMutablePointer<CChar>?
+        let rc = vibearbor_wasm_table_size(storePtr, tableId, &sz, &errPtr)
+        defer { vibearbor_runtime_string_free(errPtr) }
+        if rc != 0 {
+            let status = WasmStatus(rawValue: rc) ?? .range
+            let msg = errPtr.map { String(cString: $0) } ?? "Failed to query WebAssembly.Table size"
+            return .failure(WasmEngineError(status: status, message: msg))
+        }
+        return .success(sz)
+    }
+
+    func tableGet(tableId: UInt64, index: UInt32) -> Result<WasmValue, WasmEngineError> {
+        guard let storePtr else {
+            return .failure(WasmEngineError(status: .runtime, message: "WebAssembly store disposed"))
+        }
+        var cVal = VibeArborWasmVal()
+        var errPtr: UnsafeMutablePointer<CChar>?
+        let rc = vibearbor_wasm_table_get(storePtr, tableId, index, &cVal, &errPtr)
+        defer { vibearbor_runtime_string_free(errPtr) }
+        if rc != 0 {
+            let status = WasmStatus(rawValue: rc) ?? .range
+            let msg = errPtr.map { String(cString: $0) } ?? "WebAssembly.Table get out of bounds"
+            return .failure(WasmEngineError(status: status, message: msg))
+        }
+        return .success(Self.fromC(cVal))
+    }
+
+    func tableSet(tableId: UInt64, index: UInt32, value: WasmValue) -> Result<Void, WasmEngineError> {
+        guard let storePtr else {
+            return .failure(WasmEngineError(status: .runtime, message: "WebAssembly store disposed"))
+        }
+        var errPtr: UnsafeMutablePointer<CChar>?
+        let rc = vibearbor_wasm_table_set(storePtr, tableId, index, Self.toC(value), &errPtr)
+        defer { vibearbor_runtime_string_free(errPtr) }
+        if rc != 0 {
+            let status = WasmStatus(rawValue: rc) ?? .range
+            let msg = errPtr.map { String(cString: $0) } ?? "WebAssembly.Table set failed"
+            return .failure(WasmEngineError(status: status, message: msg))
+        }
+        return .success(())
+    }
+
+    func tableGrow(tableId: UInt64, delta: UInt32, initialValue: WasmValue) -> Result<Int32, WasmEngineError> {
+        guard let storePtr else {
+            return .failure(WasmEngineError(status: .runtime, message: "WebAssembly store disposed"))
+        }
+        var prev: Int32 = -1
+        var errPtr: UnsafeMutablePointer<CChar>?
+        let rc = vibearbor_wasm_table_grow(storePtr, tableId, delta, Self.toC(initialValue), &prev, &errPtr)
+        defer { vibearbor_runtime_string_free(errPtr) }
+        if rc != 0 {
+            let status = WasmStatus(rawValue: rc) ?? .range
+            let msg = errPtr.map { String(cString: $0) } ?? "WebAssembly.Table grow failed"
+            return .failure(WasmEngineError(status: status, message: msg))
+        }
+        return .success(prev)
+    }
+
+    func createGlobal(initialValue: WasmValue, mutable: Bool) -> Result<UInt64, WasmEngineError> {
+        guard let storePtr else {
+            return .failure(WasmEngineError(status: .runtime, message: "WebAssembly store disposed"))
+        }
+        var globalId: UInt64 = 0
+        var errPtr: UnsafeMutablePointer<CChar>?
+        let rc = vibearbor_wasm_global_new(storePtr, Self.toC(initialValue), mutable ? 1 : 0, &globalId, &errPtr)
+        defer { vibearbor_runtime_string_free(errPtr) }
+        if rc != 0 {
+            let status = WasmStatus(rawValue: rc) ?? .type
+            let msg = errPtr.map { String(cString: $0) } ?? "Failed to create WebAssembly.Global"
+            return .failure(WasmEngineError(status: status, message: msg))
+        }
+        return .success(globalId)
+    }
+
+    func globalGet(globalId: UInt64) -> Result<WasmValue, WasmEngineError> {
+        guard let storePtr else {
+            return .failure(WasmEngineError(status: .runtime, message: "WebAssembly store disposed"))
+        }
+        var cVal = VibeArborWasmVal()
+        var errPtr: UnsafeMutablePointer<CChar>?
+        let rc = vibearbor_wasm_global_get(storePtr, globalId, &cVal, &errPtr)
+        defer { vibearbor_runtime_string_free(errPtr) }
+        if rc != 0 {
+            let status = WasmStatus(rawValue: rc) ?? .range
+            let msg = errPtr.map { String(cString: $0) } ?? "Failed to read WebAssembly.Global"
+            return .failure(WasmEngineError(status: status, message: msg))
+        }
+        return .success(Self.fromC(cVal))
+    }
+
+    func globalSet(globalId: UInt64, value: WasmValue) -> Result<Void, WasmEngineError> {
+        guard let storePtr else {
+            return .failure(WasmEngineError(status: .runtime, message: "WebAssembly store disposed"))
+        }
+        var errPtr: UnsafeMutablePointer<CChar>?
+        let rc = vibearbor_wasm_global_set(storePtr, globalId, Self.toC(value), &errPtr)
+        defer { vibearbor_runtime_string_free(errPtr) }
+        if rc != 0 {
+            let status = WasmStatus(rawValue: rc) ?? .type
+            let msg = errPtr.map { String(cString: $0) } ?? "Failed to write WebAssembly.Global"
+            return .failure(WasmEngineError(status: status, message: msg))
+        }
+        return .success(())
+    }
+
+    func drainDroppedExternRefs() -> [UInt64] {
+        guard let storePtr else { return [] }
+        var collected: [UInt64] = []
+        var buf = [UInt64](repeating: 0, count: 256)
+        while true {
+            var count: Int = 0
+            let rc = buf.withUnsafeMutableBufferPointer { ptr in
+                vibearbor_wasm_store_drain_dropped_externrefs(storePtr, ptr.baseAddress, ptr.count, &count)
+            }
+            if rc != 0 || count == 0 {
+                break
+            }
+            collected.append(contentsOf: buf.prefix(count))
+            if count < buf.count {
+                break
+            }
+        }
+        return collected
+    }
+
+    private static func toC(_ val: WasmValue) -> VibeArborWasmVal {
+        var out = VibeArborWasmVal()
+        switch val {
+        case let .i32(v):
+            out.kind = Int32(VIBEARBOR_WASM_VAL_I32.rawValue)
+            out.i32_val = v
+        case let .i64(v):
+            out.kind = Int32(VIBEARBOR_WASM_VAL_I64.rawValue)
+            out.i64_val = v
+        case let .f32(v):
+            out.kind = Int32(VIBEARBOR_WASM_VAL_F32.rawValue)
+            out.f32_val = v
+        case let .f64(v):
+            out.kind = Int32(VIBEARBOR_WASM_VAL_F64.rawValue)
+            out.f64_val = v
+        case let .funcRef(id):
+            out.kind = Int32(VIBEARBOR_WASM_VAL_FUNCREF.rawValue)
+            out.ref_id = id
+        case let .externRef(id):
+            out.kind = Int32(VIBEARBOR_WASM_VAL_EXTERNREF.rawValue)
+            out.ref_id = id
+        }
+        return out
+    }
+
+    private static func fromC(_ cVal: VibeArborWasmVal) -> WasmValue {
+        switch cVal.kind {
+        case Int32(VIBEARBOR_WASM_VAL_I32.rawValue):
+            return .i32(cVal.i32_val)
+        case Int32(VIBEARBOR_WASM_VAL_I64.rawValue):
+            return .i64(cVal.i64_val)
+        case Int32(VIBEARBOR_WASM_VAL_F32.rawValue):
+            return .f32(cVal.f32_val)
+        case Int32(VIBEARBOR_WASM_VAL_F64.rawValue):
+            return .f64(cVal.f64_val)
+        case Int32(VIBEARBOR_WASM_VAL_FUNCREF.rawValue):
+            return .funcRef(cVal.ref_id)
+        case Int32(VIBEARBOR_WASM_VAL_EXTERNREF.rawValue):
+            return .externRef(cVal.ref_id)
+        default:
+            return .i32(0)
+        }
+    }
+}
+#endif

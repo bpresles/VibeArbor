@@ -194,6 +194,7 @@ final class WorkerThreadPool: @unchecked Sendable {
         let sandbox = parentSession.sandbox
         let urlSession = parentSession.urlSession
         let moduleCompiler = parentSession.moduleCompiler
+        let wasmEngine = parentSession.wasmEngine
         let invokedTool = parentSession.invokedTool
         let stripTypesEnabled = parentSession.stripTypesEnabled
         let resolveConditions = parentSession.resolveConditions
@@ -220,6 +221,7 @@ final class WorkerThreadPool: @unchecked Sendable {
                     sandbox: sandbox,
                     urlSession: urlSession,
                     moduleCompiler: moduleCompiler,
+                    wasmEngine: wasmEngine,
                     cancelFlag: handle.cancellationFlag,
                     virtualMachine: activeVM,
                     invokedTool: invokedTool,

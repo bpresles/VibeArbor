@@ -12,7 +12,7 @@ crate-type = ["staticlib", "rlib"]
 
 [features]
 default = []
-full-tooling = ["dep:oxc_minifier", "dep:rolldown", "dep:tokio"]
+full-tooling = ["dep:oxc_minifier", "dep:rolldown", "dep:tokio", "dep:wasmi"]
 
 [dependencies]
 oxc_allocator = { version = "0.164.0", default-features = false }
@@ -30,6 +30,7 @@ oxc_resolver = { version = "11.25.1", default-features = false }
 oxc_minifier = { version = "0.164.0", default-features = false, optional = true }
 rolldown = { version = "1.6.0", optional = true }
 tokio = { version = "1", default-features = false, features = ["rt"], optional = true }
+wasmi = { version = "2.0.6", default-features = false, features = ["std", "validate", "portable-dispatch"], optional = true }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 tar = { version = "0.4", default-features = false }
 serde = { version = "1", features = ["derive"] }
@@ -39,6 +40,15 @@ serde_json = "1"
 opt-level = "s"
 lto = "thin"
 strip = "debuginfo"
+
+[profile.release.package.wasmi]
+opt-level = 3
+
+[profile.release.package.wasmi_core]
+opt-level = 3
+
+[profile.release.package.wasmi_ir]
+opt-level = 3
 
 [patch.crates-io]
 oxc-browserslist = { path = "../../patches/oxc-browserslist-ios" }

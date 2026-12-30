@@ -1068,6 +1068,17 @@ public final class PrettierRunner: @unchecked Sendable {
         ignoreUnknown: Bool,
         parserOverride: String?
     ) -> Result<[String], PrettierError> {
+        let globChars: Set<Character> = ["*", "?", "[", "{"]
+        if rawTarget.contains(where: { globChars.contains($0) }) {
+            return collectGlobTargetFiles(
+                rawTarget: rawTarget,
+                cwd: cwd,
+                sandbox: sandbox,
+                ignorePatterns: ignorePatterns,
+                parserOverride: parserOverride
+            )
+        }
+
         let resolved: String
         switch sandbox.resolvePath(rawTarget, relativeTo: cwd) {
         case let .success(safe):
@@ -1094,25 +1105,127 @@ public final class PrettierRunner: @unchecked Sendable {
             return .success([resolved])
         }
 
-        var collected: [String] = []
-        guard let enumerator = fm.enumerator(atPath: resolved) else {
+        return .success(enumerateFiles(
+            under: resolved,
+            cwd: cwd,
+            sandbox: sandbox,
+            ignorePatterns: ignorePatterns,
+            parserOverride: parserOverride,
+            matchFilter: nil
+        ))
+    }
+
+    private static func collectGlobTargetFiles(
+        rawTarget: String,
+        cwd: String,
+        sandbox: SandboxPolicy,
+        ignorePatterns: [String],
+        parserOverride: String?
+    ) -> Result<[String], PrettierError> {
+        let globChars: Set<Character> = ["*", "?", "[", "{"]
+        let normalizedTarget = rawTarget.replacingOccurrences(of: "\\", with: "/")
+        let isAbsolute = normalizedTarget.hasPrefix("/")
+        let parts = normalizedTarget.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+
+        var prefixParts: [String] = []
+        var globParts: [String] = []
+        var hitGlob = false
+        for part in parts {
+            if !hitGlob && !part.contains(where: { globChars.contains($0) }) {
+                prefixParts.append(part)
+            } else {
+                hitGlob = true
+                globParts.append(part)
+            }
+        }
+
+        let rawPrefix: String
+        if prefixParts.isEmpty {
+            rawPrefix = isAbsolute ? "/" : "."
+        } else {
+            let joined = prefixParts.joined(separator: "/")
+            rawPrefix = isAbsolute ? "/" + joined : joined
+        }
+
+        let resolvedPrefix: String
+        switch sandbox.resolvePath(rawPrefix, relativeTo: cwd) {
+        case let .success(safe):
+            resolvedPrefix = safe
+        case let .failure(err):
+            return .failure(.executionFailed(err.localizedDescription))
+        }
+
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: resolvedPrefix, isDirectory: &isDir) else {
+            return .failure(.executionFailed("prettier: path not found: '\(rawTarget)'"))
+        }
+
+        let globTail = globParts.joined(separator: "/")
+        if !isDir.boolValue {
+            if !globParts.isEmpty {
+                return .success([])
+            }
+            let rel = relativeDisplayPath(resolvedPrefix, root: cwd)
+            if isIgnored(relativePath: rel, patterns: ignorePatterns) {
+                return .success([])
+            }
+            if parserOverride != nil || inferParser(for: resolvedPrefix) != nil {
+                return .success([resolvedPrefix])
+            }
             return .success([])
+        }
+
+        let files = enumerateFiles(
+            under: resolvedPrefix,
+            cwd: cwd,
+            sandbox: sandbox,
+            ignorePatterns: ignorePatterns,
+            parserOverride: parserOverride,
+            matchFilter: { safeFile in
+                if globTail.isEmpty { return true }
+                let relFromPrefix = relativeDisplayPath(safeFile, root: resolvedPrefix)
+                return TestConfigLoader.matchesGlobs(
+                    relativePath: relFromPrefix,
+                    include: [globTail],
+                    exclude: []
+                )
+            }
+        )
+        return .success(files)
+    }
+
+    private static func enumerateFiles(
+        under directory: String,
+        cwd: String,
+        sandbox: SandboxPolicy,
+        ignorePatterns: [String],
+        parserOverride: String?,
+        matchFilter: ((String) -> Bool)?
+    ) -> [String] {
+        let fm = FileManager.default
+        var collected: [String] = []
+        guard let enumerator = fm.enumerator(atPath: directory) else {
+            return []
         }
         while let rel = enumerator.nextObject() as? String {
             let lower = rel.lowercased()
-            if lower == ".git" || lower.hasPrefix(".git/") || lower == "node_modules" || lower.hasPrefix("node_modules/")
-                || lower.contains("/.git/") || lower.contains("/node_modules/")
+            if lower == ".git" || lower.hasPrefix(".git/") || lower.hasSuffix("/.git") || lower.contains("/.git/")
+                || lower == "node_modules" || lower.hasPrefix("node_modules/") || lower.hasSuffix("/node_modules") || lower.contains("/node_modules/")
                 || lower.contains("vibearborinternal.noindex/db")
             {
                 enumerator.skipDescendants()
                 continue
             }
-            let full = (resolved as NSString).appendingPathComponent(rel)
-            guard case let .success(safeFile) = sandbox.resolvePath(full, relativeTo: resolved) else {
+            let full = (directory as NSString).appendingPathComponent(rel)
+            guard case let .success(safeFile) = sandbox.resolvePath(full, relativeTo: directory) else {
                 continue
             }
             var subIsDir: ObjCBool = false
             guard fm.fileExists(atPath: safeFile, isDirectory: &subIsDir), !subIsDir.boolValue else {
+                continue
+            }
+            if let matchFilter, !matchFilter(safeFile) {
                 continue
             }
             let relFromCwd = relativeDisplayPath(safeFile, root: cwd)
@@ -1123,7 +1236,7 @@ public final class PrettierRunner: @unchecked Sendable {
                 collected.append(safeFile)
             }
         }
-        return .success(collected)
+        return collected
     }
 
     private static func relativeDisplayPath(_ path: String, root: String) -> String {

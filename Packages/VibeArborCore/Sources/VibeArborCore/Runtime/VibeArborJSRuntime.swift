@@ -27,6 +27,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
     public let productionBundler: (any ProductionBundling)?
     public let candidateScanner: (any TailwindCandidateScanning)?
     public let biomeEngine: any BiomeEngineProviding
+    public let wasmEngine: any WebAssemblyEngineProviding
     public let tailwindAssetsURL: URL?
     public let urlSession: URLSession
     public let onServeRequest: (@Sendable (BunServeRegistration) -> String?)?
@@ -41,6 +42,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         productionBundler: (any ProductionBundling)? = nil,
         candidateScanner: (any TailwindCandidateScanning)? = nil,
         biomeEngine: any BiomeEngineProviding = NoOpBiomeEngine(),
+        wasmEngine: any WebAssemblyEngineProviding = NoOpWebAssemblyEngine(),
         tailwindAssetsURL: URL? = nil,
         urlSession: URLSession = NpmInstaller.makeDefaultURLSession(),
         onServeRequest: (@Sendable (BunServeRegistration) -> String?)? = nil,
@@ -54,6 +56,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         self.productionBundler = productionBundler
         self.candidateScanner = candidateScanner
         self.biomeEngine = biomeEngine
+        self.wasmEngine = wasmEngine
         self.tailwindAssetsURL = tailwindAssetsURL
         self.urlSession = urlSession
         self.onServeRequest = onServeRequest
@@ -483,6 +486,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                     sandbox: sandbox,
                     urlSession: urlSession,
                     moduleCompiler: moduleCompiler,
+                    wasmEngine: wasmEngine,
                     cancelCheck: cancelCheck,
                     onStreamOutput: onStreamOutput
                 )
@@ -645,6 +649,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             sandbox: sandbox,
             urlSession: urlSession,
             moduleCompiler: moduleCompiler,
+            wasmEngine: wasmEngine,
             invokedTool: tool,
             cancelCheck: cancelCheck,
             onStreamOutput: onStreamOutput
@@ -1060,6 +1065,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                     sandbox: sandbox,
                     urlSession: urlSession,
                     moduleCompiler: moduleCompiler,
+                    wasmEngine: wasmEngine,
                     cancelCheck: cancelCheck,
                     onStreamOutput: onStreamOutput
                 )
@@ -1262,6 +1268,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                     sandbox: sandbox,
                     urlSession: urlSession,
                     moduleCompiler: moduleCompiler,
+                    wasmEngine: wasmEngine,
                     cancelCheck: cancelCheck,
                     onStreamOutput: onStreamOutput
                 )
@@ -1897,6 +1904,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                     sandbox: sandbox,
                     urlSession: urlSession,
                     moduleCompiler: moduleCompiler,
+                    wasmEngine: wasmEngine,
                     invokedTool: "node",
                     stripTypesEnabled: stripTypesEnabled,
                     resolveConditions: resolveConditions.isEmpty ? nil : resolveConditions,
@@ -2086,6 +2094,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                 sandbox: sandbox,
                 urlSession: urlSession,
                 moduleCompiler: moduleCompiler,
+                wasmEngine: wasmEngine,
                 invokedTool: invokedTool,
                 stripTypesEnabled: stripTypesEnabled,
                 resolveConditions: resolveConditions,
@@ -2160,6 +2169,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                 sandbox: sandbox,
                 urlSession: urlSession,
                 moduleCompiler: moduleCompiler,
+                wasmEngine: wasmEngine,
                 invokedTool: invokedTool,
                 stripTypesEnabled: stripTypesEnabled,
                 resolveConditions: resolveConditions,

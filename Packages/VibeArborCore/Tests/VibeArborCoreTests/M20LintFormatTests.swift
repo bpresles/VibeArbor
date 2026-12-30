@@ -930,6 +930,68 @@ struct M20LintFormatTests {
         #expect(syntaxOutcome.syntaxError != nil)
         #expect(syntaxOutcome.formatted == nil)
     }
+
+    @Test("PrettierRunner expands glob targets like src/**/*.ts while respecting .prettierignore and sandbox confinement")
+    func prettierRunnerGlobExpansion() throws {
+        let root = try makeTempDirectory(prefix: "m20-prettier-glob")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let srcDir = root.appendingPathComponent("src", isDirectory: true)
+        let nestedDir = srcDir.appendingPathComponent("nested", isDirectory: true)
+        let otherDir = root.appendingPathComponent("other", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: otherDir, withIntermediateDirectories: true)
+
+        try "src/nested/ignored.ts\n".write(to: root.appendingPathComponent(".prettierignore"), atomically: true, encoding: .utf8)
+        try "export const a = 1;\n".write(to: srcDir.appendingPathComponent("a.ts"), atomically: true, encoding: .utf8)
+        try "export const   b   =   2;\n".write(to: nestedDir.appendingPathComponent("b.ts"), atomically: true, encoding: .utf8)
+        try "export const   ignored   =   3;\n".write(to: nestedDir.appendingPathComponent("ignored.ts"), atomically: true, encoding: .utf8)
+        try "export const   outsideGlob   =   4;\n".write(to: otherDir.appendingPathComponent("c.ts"), atomically: true, encoding: .utf8)
+
+        let sandbox = SandboxPolicy(sandboxRoot: root.path)
+        let runner = PrettierRunner()
+
+        // 1. Check finds only src/nested/b.ts (ignores src/nested/ignored.ts and skips other/c.ts)
+        let checkDirty = PrettierRunner.run(args: ["--check", "src/**/*.ts"], cwd: root.path, sandbox: sandbox, runner: runner)
+        #expect(checkDirty.exitCode == 1, "stdout: \(checkDirty.stdout)\nstderr: \(checkDirty.stderr)")
+        #expect(checkDirty.stdout.contains("src/nested/b.ts"))
+        #expect(!checkDirty.stdout.contains("ignored.ts"))
+        #expect(!checkDirty.stdout.contains("other/c.ts"))
+
+        // 2. Write formats only matched files in src/**/*.ts (leaves other/c.ts untouched)
+        let writeRes = PrettierRunner.run(args: ["--write", "src/**/*.ts"], cwd: root.path, sandbox: sandbox, runner: runner)
+        #expect(writeRes.exitCode == 0, "stderr: \(writeRes.stderr)")
+        #expect(try String(contentsOf: nestedDir.appendingPathComponent("b.ts"), encoding: .utf8) == "export const b = 2;\n")
+        #expect(try String(contentsOf: otherDir.appendingPathComponent("c.ts"), encoding: .utf8) == "export const   outsideGlob   =   4;\n")
+
+        // 3. Re-check passes cleanly
+        let checkClean = PrettierRunner.run(args: ["--check", "src/**/*.ts"], cwd: root.path, sandbox: sandbox, runner: runner)
+        #expect(checkClean.exitCode == 0)
+        #expect(checkClean.stdout.contains("All matched files use Prettier code style."))
+
+        // 4. Escaping glob prefix fails with sandbox error
+        let escapeGlob = PrettierRunner.run(args: ["--check", "../../**/*.ts"], cwd: root.path, sandbox: sandbox, runner: runner)
+        #expect(escapeGlob.exitCode == 1)
+        #expect(escapeGlob.stderr.contains("sandbox error"))
+
+        // 5. File-as-prefix glob ("src/a.ts/*.ts") returns empty cleanly without formatting prefix file
+        let filePrefixGlob = PrettierRunner.run(args: ["--check", "src/a.ts/*.ts"], cwd: root.path, sandbox: sandbox, runner: runner)
+        #expect(filePrefixGlob.exitCode == 0)
+
+        // 6. Nested node_modules directory is pruned cleanly even if dirty
+        let nestedNm = srcDir.appendingPathComponent("sub/node_modules/pkg", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedNm, withIntermediateDirectories: true)
+        try "export const   dirtyNm   =   1;\n".write(to: nestedNm.appendingPathComponent("dirty.ts"), atomically: true, encoding: .utf8)
+        let nestedNmCheck = PrettierRunner.run(args: ["--check", "src/**/*.ts"], cwd: root.path, sandbox: sandbox, runner: runner)
+        #expect(nestedNmCheck.exitCode == 0, "stdout: \(nestedNmCheck.stdout)\nstderr: \(nestedNmCheck.stderr)")
+
+        // 7. Character-class glob [ab] matches cleanly
+        try "export const   charClassDirty   =   1;\n".write(to: srcDir.appendingPathComponent("b.ts"), atomically: true, encoding: .utf8)
+        let charClassCheck = PrettierRunner.run(args: ["--check", "src/[bc].ts"], cwd: root.path, sandbox: sandbox, runner: runner)
+        #expect(charClassCheck.exitCode == 1)
+        #expect(charClassCheck.stdout.contains("src/b.ts"))
+        #expect(!charClassCheck.stdout.contains("src/a.ts"))
+    }
 }
 
 private final class M20LockedChunks: @unchecked Sendable {
