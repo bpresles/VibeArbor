@@ -181,8 +181,10 @@ public final class OmpStatsServer: @unchecked Sendable {
         }
 
         // Bind strictly to 127.0.0.1 — never 0.0.0.0.
+        // Omit acceptLocalOnly because iOS Simulator WebKit.Networking XPC connections to 127.0.0.1
+        // get reset with ECONNRESET when acceptLocalOnly is enabled on NWListener.
         parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: nwPort)
-        parameters.acceptLocalOnly = true
+        parameters.allowLocalEndpointReuse = true
 
         let candidate = try NWListener(using: parameters)
 
@@ -313,6 +315,7 @@ public final class OmpStatsServer: @unchecked Sendable {
                 contentType: result.contentType,
                 extraHeaders: result.extraHeaders,
                 body: result.body,
+                includeBody: request.method != "HEAD",
                 closeAfter: request.wantsClose,
                 on: connection
             )
@@ -325,6 +328,7 @@ public final class OmpStatsServer: @unchecked Sendable {
             reason: Self.reasonPhrase(for: staticResult.status),
             contentType: staticResult.contentType,
             body: staticResult.body,
+            includeBody: request.method != "HEAD",
             closeAfter: request.wantsClose,
             on: connection
         )
@@ -679,6 +683,7 @@ public final class OmpStatsServer: @unchecked Sendable {
         contentType: String,
         extraHeaders: [(String, String)] = [],
         body: Data,
+        includeBody: Bool = true,
         closeAfter: Bool,
         on connection: ClientConnection
     ) async {
@@ -699,7 +704,7 @@ public final class OmpStatsServer: @unchecked Sendable {
         lines.append("")
 
         var payload = Data(lines.joined(separator: "\r\n").utf8)
-        if status != 304 && status != 204 && !body.isEmpty {
+        if includeBody && status != 304 && status != 204 && !body.isEmpty {
             payload.append(body)
         }
         connection.sendRaw(payload, closeAfter: closeAfter)
@@ -795,6 +800,7 @@ private final class ClientConnection: @unchecked Sendable {
     private var isSSE = false
     private var closed = false
     private var processingRequest = false
+    private var sawPeerEOF = false
 
     var onRequest: (@Sendable (ClientConnection, HTTPRequestData) -> Void)?
     var onClose: (@Sendable (ClientConnection) -> Void)?
@@ -835,7 +841,8 @@ private final class ClientConnection: @unchecked Sendable {
 
         connection.send(content: data, completion: .contentProcessed { [weak self] error in
             guard let self else { return }
-            if error != nil || closeAfter {
+            let shouldClose = closeAfter || self.lock.withLock { self.sawPeerEOF }
+            if error != nil || shouldClose {
                 self.close()
             } else {
                 let resumeRead = self.lock.withLock { () -> Bool in
@@ -877,7 +884,10 @@ private final class ClientConnection: @unchecked Sendable {
                 self.tryParseBufferedRequest()
             }
             if error != nil || isComplete {
-                let shouldClose = self.lock.withLock { self.isSSE || !self.processingRequest }
+                let shouldClose = self.lock.withLock {
+                    self.sawPeerEOF = true
+                    return self.isSSE || !self.processingRequest
+                }
                 if shouldClose {
                     self.close()
                 }

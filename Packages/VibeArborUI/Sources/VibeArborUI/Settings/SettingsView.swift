@@ -82,6 +82,7 @@ public enum SettingsCategory: String, CaseIterable, Identifiable, Hashable, Send
             return [
                 "theme", "dark", "light", "appearance", "screen", "awake",
                 "font", "terminal", "editor", "size", "hack", "menlo", "sf mono",
+                "format", "formatter", "biome", "prettier", "format on save",
             ]
         case .gitAndForges:
             return [
@@ -301,6 +302,7 @@ public struct SettingsView: View {
                             ForEach(items) { category in
                                 sidebarRow(for: category)
                                     .tag(category)
+                                    .accessibilityIdentifier(VibeArborAccessibilityID.Settings.categoryRow(id: category.rawValue))
                             }
                         }
                     }
@@ -309,7 +311,38 @@ public struct SettingsView: View {
         }
         .listStyle(.sidebar)
         .navigationTitle("Settings")
-        .searchable(text: $searchText, placement: .sidebar, prompt: "Search Settings")
+        .safeAreaInset(edge: .top, spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                    .font(.subheadline)
+                TextField("Search Settings", text: $searchText)
+                    .textFieldStyle(.plain)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .autocorrectionDisabled(true)
+                    .accessibilityIdentifier(VibeArborAccessibilityID.Settings.searchField)
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear Search")
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(.tertiarySystemFill))
+            )
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+        }
     }
 
     private func sidebarRow(for category: SettingsCategory) -> some View {
@@ -466,6 +499,7 @@ public struct SettingsView: View {
                         dismiss()
                         onDismiss()
                     }
+                    .accessibilityIdentifier(VibeArborAccessibilityID.Settings.doneButton)
                 }
             }
         }
