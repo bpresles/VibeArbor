@@ -1117,7 +1117,7 @@ export async function copyGitObjects(_isolationRoot: string, _sourceRoot: string
 	throw vcsError("Unsupported", "copyGitObjects is unavailable on iPadOS");
 }
 
-/** Hard no-op on iPadOS (App Store sandbox): never executes arbitrary repository hook scripts. */
+/** Hard no-op on iPadOS: never executes arbitrary repository hook scripts. */
 export async function runPostCheckoutHook(
 	_worktreeRoot: string,
 	_head: string,
@@ -1125,7 +1125,7 @@ export async function runPostCheckoutHook(
 	return {
 		exitCode: 1,
 		stdout: new Uint8Array(0),
-		stderr: textEncoder.encode("post-checkout hooks are disabled on iPadOS (App Store sandbox)"),
+		stderr: textEncoder.encode("post-checkout hooks are disabled on iPadOS"),
 	};
 }
 

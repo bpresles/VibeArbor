@@ -254,9 +254,11 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
         dark: Bool,
         modelID: String,
         worktreeRoot: String,
-        files: [String]
+        files: [String],
+        approvalMode: OmpApprovalMode? = nil,
+        isApprovalModeOverride: Bool = false
     ) async -> Bool {
-        let args: [String: Any] = [
+        var args: [String: Any] = [
             "columns": columns,
             "rows": rows,
             "dark": dark,
@@ -264,6 +266,10 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
             "worktreeRoot": worktreeRoot,
             "files": files,
         ]
+        if let approvalMode {
+            args["approvalMode"] = approvalMode.rawValue
+            args["isApprovalModeOverride"] = isApprovalModeOverride
+        }
         do {
             let result = try await webView.callAsyncJavaScript(
                 """
@@ -308,6 +314,17 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
         _ = try? await webView.callAsyncJavaScript(
             "return await window.__vaOmp?.stopTUI()",
             arguments: [:],
+            in: nil,
+            contentWorld: .page
+        )
+    }
+
+    /// Applies or clears a transient per-session approval mode override in `OmpAgentRuntime`.
+    public func setApprovalModeOverride(_ mode: OmpApprovalMode?) async {
+        let argValue: Any = mode.map { $0.rawValue as Any } ?? NSNull()
+        _ = try? await webView.callAsyncJavaScript(
+            "window.__vaOmp?.setApprovalModeOverride?.(mode)",
+            arguments: ["mode": argValue],
             in: nil,
             contentWorld: .page
         )

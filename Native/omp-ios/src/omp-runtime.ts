@@ -47,6 +47,7 @@ import {
 	type AgentsResult,
 	type HostProviderEntry,
 	type HostTransport,
+	type OmpApprovalMode,
 	type OmpComposerShape,
 	type OmpConfigSyncPayload,
 	type OmpModelOverrideCost,
@@ -146,6 +147,7 @@ import {
 	cfgTaskAgentSoftRequestBudget,
 	cfgTaskDisabledAgents,
 } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { cfgToolsApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { ApprovalDialog } from "@oh-my-pi/pi-coding-agent/ui/overlays/panels/approval-dialog";
 import { singleNode } from "@oh-my-pi/pi-coding-agent/ui/extensions/render-output";
 import { setSymbolPreset, setTheme, setThemeSlot } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
@@ -435,9 +437,9 @@ export function capToolOutput(text: string, maxChars: number = DEFAULT_TOOL_OUTP
 }
 
 const DESKTOP_ONLY_COMMANDS: Readonly<Record<string, string>> = {
-	ssh: "/ssh is unavailable on iPadOS (App Store sandbox — no outbound SSH subprocesses).",
+	ssh: "/ssh is unavailable on iPadOS (outbound SSH subprocesses are not supported).",
 	live: "/live realtime voice mode is unavailable on iPadOS.",
-	browser: "/browser automation is unavailable on iPadOS (App Store sandbox).",
+	browser: "/browser automation is unavailable on iPadOS.",
 	collab: "/collab session sharing is unavailable on iPadOS.",
 	restart: "/restart is unavailable on iPadOS; your session stays warm in place.",
 	computer: "/computer desktop automation is unavailable on iPadOS.",
@@ -489,6 +491,10 @@ function normalizeOptionalPositiveLimit(value: unknown): number | null {
 
 function isValidSymbolPreset(value: unknown): value is "unicode" | "nerd" | "ascii" {
 	return value === "unicode" || value === "nerd" || value === "ascii";
+}
+
+function isValidApprovalMode(value: unknown): value is OmpApprovalMode {
+	return value === "always-ask" || value === "always-ask-cached" || value === "write" || value === "yolo";
 }
 
 function isValidComposerShape(value: unknown): value is OmpComposerShape {
@@ -831,6 +837,7 @@ export class OmpAgentRuntime {
 		openRouterMonthlyLimitUSD: null,
 	};
 	#lastOmpConfig: OmpConfigSyncPayload | null = null;
+	#pendingApprovalModeOverride: OmpApprovalMode | null | undefined = undefined;
 	#configSyncQueue: Promise<void> = Promise.resolve();
 	#discoveryGeneration = 0;
 	#disposed = false;
@@ -1081,6 +1088,18 @@ export class OmpAgentRuntime {
 		if (this.#lastOmpConfig) {
 			await this.applyOmpConfig({ ...this.#lastOmpConfig, reloadDiscovery: false });
 		}
+		if (this.settings) {
+			if (cfgToolsApprovalMode.provenance(this.settings) === "default") {
+				applyGlobalSetting(this.settings, cfgToolsApprovalMode, "write");
+			}
+			if (this.#pendingApprovalModeOverride !== undefined) {
+				if (this.#pendingApprovalModeOverride === null) {
+					cfgToolsApprovalMode.clearOverride(this.settings);
+				} else {
+					cfgToolsApprovalMode.override(this.settings, this.#pendingApprovalModeOverride);
+				}
+			}
+		}
 		return session;
 	}
 
@@ -1233,6 +1252,9 @@ export class OmpAgentRuntime {
 			if ("disabledAgents" in config && config.disabledAgents !== undefined) {
 				applyGlobalSetting(s, cfgTaskDisabledAgents, sanitizeStringArray(config.disabledAgents));
 			}
+			if (isValidApprovalMode(config.approvalMode)) {
+				applyGlobalSetting(s, cfgToolsApprovalMode, config.approvalMode);
+			}
 		}
 
 		// Re-sync the currently selected model onto session/agent so overridden fields (e.g. contextWindow) take effect immediately.
@@ -1371,6 +1393,11 @@ export class OmpAgentRuntime {
 			disabledAgents: s
 				? [...cfgTaskDisabledAgents.get(s)]
 				: sanitizeStringArray(this.#lastOmpConfig?.disabledAgents),
+			approvalMode: s
+				? cfgToolsApprovalMode.get(s)
+				: (isValidApprovalMode(this.#pendingApprovalModeOverride)
+					? this.#pendingApprovalModeOverride
+					: (isValidApprovalMode(this.#lastOmpConfig?.approvalMode) ? this.#lastOmpConfig.approvalMode : "write")),
 			selectedModelContextWindow: selectedModel?.contextWindow ?? null,
 			skillCount: this.skills.length,
 			statuslineLines: this.#pastelStatusline?.getLastRenderedLines() ?? [],
@@ -1573,15 +1600,40 @@ export class OmpAgentRuntime {
 	}
 
 	async startTUI(
-		args: { columns?: number; rows?: number; dark?: boolean; modelId?: string; worktreeRoot?: string; files?: string[] } = {},
+		args: {
+			columns?: number;
+			rows?: number;
+			dark?: boolean;
+			modelId?: string;
+			worktreeRoot?: string;
+			files?: string[];
+			approvalMode?: string;
+			isApprovalModeOverride?: boolean;
+		} = {},
 	): Promise<void> {
 		return this.#enqueueTuiTransition(() => this.#startTuiImpl(args));
 	}
 
 	async #startTuiImpl(
-		args: { columns?: number; rows?: number; dark?: boolean; modelId?: string; worktreeRoot?: string; files?: string[] } = {},
+		args: {
+			columns?: number;
+			rows?: number;
+			dark?: boolean;
+			modelId?: string;
+			worktreeRoot?: string;
+			files?: string[];
+			approvalMode?: string;
+			isApprovalModeOverride?: boolean;
+		} = {},
 	): Promise<void> {
 		const session = await this.#ensureSession();
+		if (this.settings && isValidApprovalMode(args.approvalMode)) {
+			if (args.isApprovalModeOverride) {
+				cfgToolsApprovalMode.override(this.settings, args.approvalMode);
+			} else {
+				applyGlobalSetting(this.settings, cfgToolsApprovalMode, args.approvalMode);
+			}
+		}
 		if (typeof args.columns === "number") this.#columns = Math.max(20, Math.floor(args.columns));
 		if (typeof args.rows === "number") this.#rows = Math.max(6, Math.floor(args.rows));
 		if (typeof args.dark === "boolean") this.#dark = args.dark;
@@ -2135,11 +2187,31 @@ export class OmpAgentRuntime {
 		}
 	}
 
+	setApprovalModeOverride(mode: string | null): void {
+		if (mode === null) {
+			this.#pendingApprovalModeOverride = null;
+			if (this.settings) {
+				cfgToolsApprovalMode.clearOverride(this.settings);
+			}
+		} else if (isValidApprovalMode(mode)) {
+			this.#pendingApprovalModeOverride = mode;
+			if (this.settings) {
+				cfgToolsApprovalMode.override(this.settings, mode);
+			}
+		}
+		this.mode?.statusLine.refresh();
+		this.#pastelStatusline?.refresh(true);
+	}
+
 	async stopTUI(emitExit = false): Promise<void> {
 		return this.#enqueueTuiTransition(() => this.#stopTuiImpl(emitExit));
 	}
 
 	async #stopTuiImpl(emitExit = false): Promise<void> {
+		this.#pendingApprovalModeOverride = undefined;
+		if (this.settings) {
+			cfgToolsApprovalMode.clearOverride(this.settings);
+		}
 		const wasActive =
 			this.#tuiRunning || this.mode !== null || this.frame !== null || this.driver !== null;
 		this.#tuiRunning = false;
@@ -2457,6 +2529,7 @@ function attachGlobalRuntime(): void {
 		selectModel: (providerId: string, modelId: string) => modelRegistryShim.selectModel(providerId, modelId),
 		getEffectiveConfig: () => runtime.getEffectiveConfig(),
 		applyOmpConfig: (config: OmpConfigSyncPayload) => runtime.applyOmpConfig(config),
+		setApprovalModeOverride: (mode: string | null) => runtime.setApprovalModeOverride(mode),
 		getVcsSnapshot,
 		refreshVcsSnapshot,
 		agentsList: (params?: Record<string, unknown>) => runtime.bridge.agentsList(params),
@@ -2552,6 +2625,7 @@ export {
 	type HostTransport,
 	type ModelConfigInput,
 	type NormalizedModelOverride,
+	type OmpApprovalMode,
 	type OmpConfigSyncPayload,
 	type OmpModelOverrideCost,
 	type OmpModelOverrideEntry,

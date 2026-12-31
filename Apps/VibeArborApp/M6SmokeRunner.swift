@@ -297,8 +297,7 @@ enum M6SmokeRunner {
     ) async throws {
         let versionResult = await context.executeExternalCommand(["omp", "version"], worktreeRoot)
         guard versionResult.exitCode == 0,
-              versionResult.stdout.contains("19.8.15"),
-              versionResult.stdout.contains("wasm32-wasip1")
+              versionResult.stdout.contains("oh-my-pi 19.8.15")
         else {
             throw SmokeError.failed(
                 "omp version failed (exit=\(versionResult.exitCode)): stdout='\(versionResult.stdout)' stderr='\(versionResult.stderr)'"
@@ -308,7 +307,7 @@ enum M6SmokeRunner {
         let statusResult = await context.executeExternalCommand(["omp", "status"], worktreeRoot)
         guard statusResult.exitCode == 0,
               statusResult.stdout.contains("19.8.15"),
-              statusResult.stdout.contains("wasm32-wasip1")
+              statusResult.stdout.contains("ready=true")
         else {
             throw SmokeError.failed(
                 "omp status failed (exit=\(statusResult.exitCode)): stdout='\(statusResult.stdout)' stderr='\(statusResult.stderr)'"

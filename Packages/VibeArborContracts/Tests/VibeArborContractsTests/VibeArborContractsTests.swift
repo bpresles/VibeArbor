@@ -902,4 +902,129 @@ struct VibeArborContractsTests {
         #expect(protocol_isEqual(clientInterface.protocol, BunWorkerClientXPCProtocol.self))
         #expect(NSStringFromProtocol(clientInterface.protocol) == "VABunWorkerClientXPCProtocol")
     }
+
+    @Test("OmpApprovalMode cases, CLI args, TUI launch parsing, flag extraction, and snapshot decoding")
+    func ompApprovalModeContracts() throws {
+        #expect(OmpApprovalMode.defaultMode == .write)
+        #expect(OmpApprovalMode.alwaysAsk.rawValue == "always-ask")
+        #expect(OmpApprovalMode.alwaysAskCached.rawValue == "always-ask-cached")
+        #expect(OmpApprovalMode.write.rawValue == "write")
+        #expect(OmpApprovalMode.yolo.rawValue == "yolo")
+        #expect(OmpApprovalMode.allCases == [.alwaysAsk, .alwaysAskCached, .write, .yolo])
+
+        #expect(OmpApprovalMode.alwaysAsk.launchCommandLine == "omp --approval-mode always-ask")
+        #expect(OmpApprovalMode.alwaysAskCached.launchCommandLine == "omp --approval-mode always-ask-cached")
+        #expect(OmpApprovalMode.write.launchCommandLine == "omp --approval-mode write")
+        #expect(OmpApprovalMode.yolo.launchCommandLine == "omp --yolo")
+
+        for mode in OmpApprovalMode.allCases {
+            #expect(!mode.displayName.isEmpty)
+            #expect(!mode.shortDescription.isEmpty)
+            #expect(mode.id == mode.rawValue)
+        }
+
+        // TUI launch command parsing
+        #expect(OmpApprovalMode.parseTUILaunchCommand("omp") == .launch(approvalModeOverride: nil))
+        #expect(OmpApprovalMode.parseTUILaunchCommand("  omp   tui ") == .launch(approvalModeOverride: nil))
+        #expect(OmpApprovalMode.parseTUILaunchCommand("omp --yolo") == .launch(approvalModeOverride: .yolo))
+        #expect(OmpApprovalMode.parseTUILaunchCommand("omp tui --yolo") == .launch(approvalModeOverride: .yolo))
+        #expect(OmpApprovalMode.parseTUILaunchCommand("omp --approval-mode always-ask") == .launch(approvalModeOverride: .alwaysAsk))
+        #expect(OmpApprovalMode.parseTUILaunchCommand("omp tui --approval-mode=always-ask-cached") == .launch(approvalModeOverride: .alwaysAskCached))
+        #expect(OmpApprovalMode.parseTUILaunchCommand("omp --yolo --approval-mode write") == .launch(approvalModeOverride: .write))
+        #expect(OmpApprovalMode.parseTUILaunchCommand("omp --approval-mode always-ask --yolo") == .launch(approvalModeOverride: .yolo))
+
+        // Non-TUI commands and compound shell commands
+        #expect(OmpApprovalMode.parseTUILaunchCommand("") == .notTUILaunch)
+        #expect(OmpApprovalMode.parseTUILaunchCommand("ls -la") == .notTUILaunch)
+        #expect(OmpApprovalMode.parseTUILaunchCommand("omp status") == .notTUILaunch)
+        #expect(OmpApprovalMode.parseTUILaunchCommand("omp --help") == .notTUILaunch)
+        #expect(OmpApprovalMode.parseTUILaunchCommand("omp -v") == .notTUILaunch)
+        #expect(OmpApprovalMode.parseTUILaunchCommand("omp -p \"hello\"") == .notTUILaunch)
+        #expect(OmpApprovalMode.parseTUILaunchCommand("omp --yolo -p \"hello\"") == .notTUILaunch)
+        #expect(OmpApprovalMode.parseTUILaunchCommand("omp ask \"hello\"") == .notTUILaunch)
+        #expect(OmpApprovalMode.parseTUILaunchCommand("omp; ls") == .notTUILaunch)
+        #expect(OmpApprovalMode.parseTUILaunchCommand("omp && echo hi") == .notTUILaunch)
+        #expect(OmpApprovalMode.parseTUILaunchCommand("omp || echo fail") == .notTUILaunch)
+        #expect(OmpApprovalMode.parseTUILaunchCommand("omp | cat") == .notTUILaunch)
+        #expect(OmpApprovalMode.parseTUILaunchCommand("omp > out.txt") == .notTUILaunch)
+        #expect(OmpApprovalMode.parseTUILaunchCommand("omp < in.txt") == .notTUILaunch)
+
+        // Invalid usage
+        if case let .invalidUsage(msg) = OmpApprovalMode.parseTUILaunchCommand("omp --approval-mode") {
+            #expect(msg.contains("always-ask"))
+            #expect(msg.contains("yolo"))
+        } else {
+            Issue.record("Expected .invalidUsage for missing --approval-mode value")
+        }
+        if case let .invalidUsage(msg) = OmpApprovalMode.parseTUILaunchCommand("omp tui --approval-mode=bogus") {
+            #expect(msg.contains("bogus"))
+            #expect(msg.contains("always-ask-cached"))
+        } else {
+            Issue.record("Expected .invalidUsage for invalid --approval-mode=bogus")
+        }
+        if case .invalidUsage = OmpApprovalMode.parseTUILaunchCommand("omp --unknown-flag") {} else {
+            Issue.record("Expected .invalidUsage for unknown flag on omp")
+        }
+        if case .invalidUsage = OmpApprovalMode.parseTUILaunchCommand("omp tui extra") {} else {
+            Issue.record("Expected .invalidUsage for extra arg on omp tui")
+        }
+
+        // extractApprovalModeFlags
+        let extracted1 = try OmpApprovalMode.extractApprovalModeFlags(from: ["--yolo", "-p", "hi"]).get()
+        #expect(extracted1.modeOverride == .yolo)
+        #expect(extracted1.remainingArgs == ["-p", "hi"])
+
+        let extracted2 = try OmpApprovalMode.extractApprovalModeFlags(from: ["ask", "--approval-mode", "always-ask", "hi"]).get()
+        #expect(extracted2.modeOverride == .alwaysAsk)
+        #expect(extracted2.remainingArgs == ["ask", "hi"])
+
+        let extracted3 = try OmpApprovalMode.extractApprovalModeFlags(from: ["--yolo", "--approval-mode=always-ask-cached", "status"]).get()
+        #expect(extracted3.modeOverride == .alwaysAskCached)
+        #expect(extracted3.remainingArgs == ["status"])
+
+        let extractedEmpty = try OmpApprovalMode.extractApprovalModeFlags(from: ["status"]).get()
+        #expect(extractedEmpty.modeOverride == nil)
+        #expect(extractedEmpty.remainingArgs == ["status"])
+
+        if case let .failure(err) = OmpApprovalMode.extractApprovalModeFlags(from: ["-p", "--approval-mode"]) {
+            #expect(err.message.contains("always-ask"))
+        } else {
+            Issue.record("Expected failure for missing --approval-mode argument")
+        }
+        if case let .failure(err) = OmpApprovalMode.extractApprovalModeFlags(from: ["--approval-mode=nope"]) {
+            #expect(err.message.contains("nope"))
+        } else {
+            Issue.record("Expected failure for invalid --approval-mode value")
+        }
+
+        // Backward-compatible decoding when approvalMode is absent from JSON
+        let legacyJSON = Data("""
+        {
+          "modelRoles": [],
+          "enabledModels": [],
+          "modelProviderOrder": [],
+          "modelOverrides": [],
+          "agents": [],
+          "skills": [],
+          "prompts": [],
+          "appearance": {
+            "statuslinePreset": "pastelOpenRouter",
+            "darkTheme": "titanium",
+            "lightTheme": "light",
+            "symbolPreset": "nerd",
+            "hideThinkingBlock": false
+          },
+          "approvalRules": []
+        }
+        """.utf8)
+        let decodedLegacy = try JSONDecoder().decode(OmpConfigurationSnapshot.self, from: legacyJSON)
+        #expect(decodedLegacy.approvalMode == .write)
+
+        var customSnapshot = OmpConfigurationSnapshot(approvalMode: .yolo)
+        let encoded = try JSONEncoder().encode(customSnapshot)
+        let decodedCustom = try JSONDecoder().decode(OmpConfigurationSnapshot.self, from: encoded)
+        #expect(decodedCustom.approvalMode == .yolo)
+        customSnapshot.approvalMode = .alwaysAskCached
+        #expect(customSnapshot.approvalMode == .alwaysAskCached)
+    }
 }

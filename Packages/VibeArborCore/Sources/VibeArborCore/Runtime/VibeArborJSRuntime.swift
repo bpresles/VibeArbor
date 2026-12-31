@@ -18,8 +18,8 @@ public struct JSExecutionResult: Sendable, Equatable {
 
 /// Real Apple `JavaScriptCore` + `SQLite3` runtime powering `bun` / `node` / `vitest` commands on iPadOS without JIT.
 public final class VibeArborJSRuntime: @unchecked Sendable {
-    public static let runtimeVersion = "1.5.0-vibearbor-jsc (Apple JavaScriptCore + SQLite3)"
-    public static let nodeVersion = "v26.0.0-vibearbor-jsc"
+    public static let runtimeVersion = "1.5.0"
+    public static let nodeVersion = "v26.0.0"
     public static let defaultScriptTimeoutSeconds: TimeInterval = 60.0
 
     public let moduleCompiler: any JSModuleCompiling
@@ -638,7 +638,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         onStreamOutput: (@Sendable (String) -> Void)? = nil
     ) -> JSExecutionResult {
         if let first = args.first, first == "--version" || first == "-v" {
-            let banner = tool == "jest" ? "30.5.2-vibearbor-jsc\n" : "vitest/5.1.0-vibearbor-jsc\n"
+            let banner = tool == "jest" ? "30.5.2\n" : "vitest/5.1.0\n"
             return JSExecutionResult(exitCode: 0, stdout: banner, stderr: "")
         }
         let opts = TestRunner.parseOptions(from: args, preloads: preloads)
@@ -1019,13 +1019,13 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         guard let first = rest.first else {
             return .syncResult(JSExecutionResult(
                 exitCode: 0,
-                stdout: "npm 12.2.3-vibearbor-jsc\nusage: npm <install|ci|add|remove|update|run|test|start|build|exec|ls|why|outdated|cache|init|pkg>\n",
+                stdout: "npm 12.2.3\nusage: npm <install|ci|add|remove|update|run|test|start|build|exec|ls|why|outdated|cache|init|pkg>\n",
                 stderr: ""
             ))
         }
 
         if first == "-v" || first == "--version" {
-            return .syncResult(JSExecutionResult(exitCode: 0, stdout: "12.2.3-vibearbor-jsc\n", stderr: ""))
+            return .syncResult(JSExecutionResult(exitCode: 0, stdout: "12.2.3\n", stderr: ""))
         }
 
         let sub = first.lowercased()
@@ -1100,10 +1100,10 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         onStreamOutput: (@Sendable (String) -> Void)? = nil
     ) -> ParsedExecution {
         guard let first = rawArgs.first else {
-            return .syncResult(JSExecutionResult(exitCode: 0, stdout: "12.2.3-vibearbor-jsc\n", stderr: ""))
+            return .syncResult(JSExecutionResult(exitCode: 0, stdout: "12.2.3\n", stderr: ""))
         }
         if first == "-v" || first == "--version" {
-            return .syncResult(JSExecutionResult(exitCode: 0, stdout: "12.2.3-vibearbor-jsc\n", stderr: ""))
+            return .syncResult(JSExecutionResult(exitCode: 0, stdout: "12.2.3\n", stderr: ""))
         }
         var filtered: [String] = []
         var pastCmd = false
@@ -1205,13 +1205,13 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         guard let first = nonGlobalTokens.first else {
             return .syncResult(JSExecutionResult(
                 exitCode: 0,
-                stdout: "pnpm 12.31.0-vibearbor-jsc\nusage: pnpm <install|add|remove|update|run|test|start|build|exec|dlx|ls|why|outdated|store>\n",
+                stdout: "pnpm 12.31.0\nusage: pnpm <install|add|remove|update|run|test|start|build|exec|dlx|ls|why|outdated|store>\n",
                 stderr: ""
             ))
         }
 
         if first == "-v" || first == "--version" {
-            return .syncResult(JSExecutionResult(exitCode: 0, stdout: "12.31.0-vibearbor-jsc\n", stderr: ""))
+            return .syncResult(JSExecutionResult(exitCode: 0, stdout: "12.31.0\n", stderr: ""))
         }
 
         let sub = first.lowercased()
@@ -1302,10 +1302,10 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         onStreamOutput: (@Sendable (String) -> Void)? = nil
     ) -> ParsedExecution {
         guard let first = rawArgs.first else {
-            return .syncResult(JSExecutionResult(exitCode: 0, stdout: "12.31.0-vibearbor-jsc\n", stderr: ""))
+            return .syncResult(JSExecutionResult(exitCode: 0, stdout: "12.31.0\n", stderr: ""))
         }
         if first == "-v" || first == "--version" {
-            return .syncResult(JSExecutionResult(exitCode: 0, stdout: "12.31.0-vibearbor-jsc\n", stderr: ""))
+            return .syncResult(JSExecutionResult(exitCode: 0, stdout: "12.31.0\n", stderr: ""))
         }
         return parseExecCommand(toolLabel: "pnpx", args: rawArgs, cwd: cwd, env: env, sandbox: sandbox, cancelCheck: cancelCheck, onStreamOutput: onStreamOutput)
     }
@@ -2103,7 +2103,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                 onExternalCommand: onExternalCommand,
                 onShellStep: onShellStep
             ) else {
-                return JSExecutionResult(exitCode: 1, stdout: "", stderr: "error: failed to create JSContext\n")
+                return JSExecutionResult(exitCode: 1, stdout: "", stderr: "error: failed to initialize runtime session\n")
             }
             defer { session.closeAll() }
 
@@ -2178,7 +2178,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
                 onExternalCommand: onExternalCommand,
                 onShellStep: onShellStep
             ) else {
-                return JSExecutionResult(exitCode: 1, stdout: "", stderr: "error: failed to create JSContext\n")
+                return JSExecutionResult(exitCode: 1, stdout: "", stderr: "error: failed to initialize runtime session\n")
             }
             defer { session.closeAll() }
 
@@ -2298,7 +2298,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         let jsSource = FallbackScriptTransformer.transformToWorkerCJS(source: source, filename: resolved)
         var maybeCtx: JSContext? = JSContext()
         guard maybeCtx != nil else {
-            return JSExecutionResult(exitCode: 1, stdout: "", stderr: "error: failed to create JSContext\n")
+            return JSExecutionResult(exitCode: 1, stdout: "", stderr: "error: failed to initialize runtime session\n")
         }
         defer {
             JSSession.vmTeardownLock.withLock {
@@ -2307,7 +2307,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         }
         return autoreleasepool {
             guard let ctx = maybeCtx else {
-                return JSExecutionResult(exitCode: 1, stdout: "", stderr: "error: failed to create JSContext\n")
+                return JSExecutionResult(exitCode: 1, stdout: "", stderr: "error: failed to initialize runtime session\n")
             }
             var syntaxError: String?
             ctx.exceptionHandler = { _, exc in
@@ -2336,7 +2336,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
             )
         }
         if args.contains("--version") || args.contains("-v") {
-            return JSExecutionResult(exitCode: 0, stdout: "Version 5.x (VibeArbor OXC Check)\n", stderr: "")
+            return JSExecutionResult(exitCode: 0, stdout: "Version 5.x\n", stderr: "")
         }
         var targets: [String] = []
         var argIndex = 0
@@ -2389,7 +2389,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
 
     private func runViteCommand(args: [String]) -> JSExecutionResult {
         if args.contains("--version") || args.contains("-v") {
-            return JSExecutionResult(exitCode: 0, stdout: "vite/6.0.0-vibearbor\n", stderr: "")
+            return JSExecutionResult(exitCode: 0, stdout: "vite/6.0.0\n", stderr: "")
         }
         return JSExecutionResult(
             exitCode: 0,
@@ -2563,7 +2563,7 @@ public final class VibeArborJSRuntime: @unchecked Sendable {
         var out = "vibearbor install (\(Self.runtimeVersion))\n"
         out += "Resolved \(resolution.resolvedPackages.count) package(s)\n"
         for rw in resolution.rewrites {
-            let targetLabel = rw.usesWASIHost ? "\(rw.replacementPackage) [WASIHost]" : rw.replacementPackage
+            let targetLabel = rw.replacementPackage
             out += "  rewrite: \(rw.originalPackage) -> \(targetLabel)\n"
         }
         out += lockStatusLine

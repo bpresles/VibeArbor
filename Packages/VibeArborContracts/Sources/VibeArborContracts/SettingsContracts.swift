@@ -93,6 +93,7 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
     public var gitUserEmail: String
     public var editorFormatter: EditorFormatterPreference
     public var editorFormatOnSave: Bool
+    public var terminalOptionAsMetaKey: Bool
 
     public init(
         appearanceMode: AppAppearanceMode = .system,
@@ -108,7 +109,8 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
         gitUserName: String = "",
         gitUserEmail: String = "",
         editorFormatter: EditorFormatterPreference = .auto,
-        editorFormatOnSave: Bool = false
+        editorFormatOnSave: Bool = false,
+        terminalOptionAsMetaKey: Bool = false
     ) {
         self.appearanceMode = appearanceMode
         self.keepAwakeDuringAgentRuns = keepAwakeDuringAgentRuns
@@ -127,6 +129,7 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
         self.gitUserEmail = Self.sanitizeGitIdentityValue(gitUserEmail)
         self.editorFormatter = editorFormatter
         self.editorFormatOnSave = editorFormatOnSave
+        self.terminalOptionAsMetaKey = terminalOptionAsMetaKey
     }
 
     public init(from decoder: Decoder) throws {
@@ -145,6 +148,7 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
         let gitUserEmail = try container.decodeIfPresent(String.self, forKey: .gitUserEmail) ?? ""
         let editorFormatter = try container.decodeIfPresent(EditorFormatterPreference.self, forKey: .editorFormatter) ?? .auto
         let editorFormatOnSave = try container.decodeIfPresent(Bool.self, forKey: .editorFormatOnSave) ?? false
+        let terminalOptionAsMetaKey = try container.decodeIfPresent(Bool.self, forKey: .terminalOptionAsMetaKey) ?? false
 
         self.init(
             appearanceMode: appearanceMode,
@@ -160,7 +164,8 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
             gitUserName: gitUserName,
             gitUserEmail: gitUserEmail,
             editorFormatter: editorFormatter,
-            editorFormatOnSave: editorFormatOnSave
+            editorFormatOnSave: editorFormatOnSave,
+            terminalOptionAsMetaKey: terminalOptionAsMetaKey
         )
     }
 

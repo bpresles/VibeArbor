@@ -129,7 +129,7 @@ public enum TypeScriptCheckerRunner: Sendable {
     ) -> JSExecutionResult {
         var maybeCtx: JSContext? = JSContext()
         guard maybeCtx != nil else {
-            return JSExecutionResult(exitCode: 1, stdout: "", stderr: "error: failed to create disposable JSContext for tsc\n")
+            return JSExecutionResult(exitCode: 1, stdout: "", stderr: "error: failed to create runtime context for tsc\n")
         }
         let injectedGlobalKeys = [
             "__vaTscStdout",
@@ -166,7 +166,7 @@ public enum TypeScriptCheckerRunner: Sendable {
         }
         return autoreleasepool {
         guard let ctx = maybeCtx else {
-            return JSExecutionResult(exitCode: 1, stdout: "", stderr: "error: failed to create disposable JSContext for tsc\n")
+            return JSExecutionResult(exitCode: 1, stdout: "", stderr: "error: failed to create runtime context for tsc\n")
         }
         defer {
             for key in injectedGlobalKeys {

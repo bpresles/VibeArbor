@@ -21,6 +21,7 @@ public final class AppPreferencesBacking: @unchecked Sendable {
         public static let gitUserEmail = "\(keyPrefix)gitUserEmail"
         public static let editorFormatter = "\(keyPrefix)editorFormatter"
         public static let editorFormatOnSave = "\(keyPrefix)editorFormatOnSave"
+        public static let terminalOptionAsMetaKey = "\(keyPrefix)terminalOptionAsMetaKey"
         public static let lastSelectedProviderID = "\(keyPrefix)lastSelectedProviderID"
         public static let lastSelectedModelID = "\(keyPrefix)lastSelectedModelID"
         public static let rightSidebarWidthFraction = "\(keyPrefix)rightSidebarWidthFraction"
@@ -41,6 +42,7 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             gitUserEmail,
             editorFormatter,
             editorFormatOnSave,
+            terminalOptionAsMetaKey,
             lastSelectedProviderID,
             lastSelectedModelID,
             rightSidebarWidthFraction,
@@ -76,7 +78,8 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             gitUserName: snapshot.gitUserName,
             gitUserEmail: snapshot.gitUserEmail,
             editorFormatter: snapshot.editorFormatter,
-            editorFormatOnSave: snapshot.editorFormatOnSave
+            editorFormatOnSave: snapshot.editorFormatOnSave,
+            terminalOptionAsMetaKey: snapshot.terminalOptionAsMetaKey
         )
 
         lock.withLock {
@@ -94,6 +97,7 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             defaults.set(clamped.gitUserEmail, forKey: Keys.gitUserEmail)
             defaults.set(clamped.editorFormatter.rawValue, forKey: Keys.editorFormatter)
             defaults.set(clamped.editorFormatOnSave, forKey: Keys.editorFormatOnSave)
+            defaults.set(clamped.terminalOptionAsMetaKey, forKey: Keys.terminalOptionAsMetaKey)
         }
     }
 
@@ -224,6 +228,12 @@ public final class AppPreferencesBacking: @unchecked Sendable {
     public func setEditorFormatOnSave(_ enabled: Bool) {
         lock.withLock {
             defaults.set(enabled, forKey: Keys.editorFormatOnSave)
+        }
+    }
+
+    public func setTerminalOptionAsMetaKey(_ enabled: Bool) {
+        lock.withLock {
+            defaults.set(enabled, forKey: Keys.terminalOptionAsMetaKey)
         }
     }
 
@@ -377,7 +387,8 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             gitUserName: defaults.string(forKey: Keys.gitUserName) ?? defaultsSnap.gitUserName,
             gitUserEmail: defaults.string(forKey: Keys.gitUserEmail) ?? defaultsSnap.gitUserEmail,
             editorFormatter: editorFormatter,
-            editorFormatOnSave: readBool(forKey: Keys.editorFormatOnSave, default: defaultsSnap.editorFormatOnSave)
+            editorFormatOnSave: readBool(forKey: Keys.editorFormatOnSave, default: defaultsSnap.editorFormatOnSave),
+            terminalOptionAsMetaKey: readBool(forKey: Keys.terminalOptionAsMetaKey, default: defaultsSnap.terminalOptionAsMetaKey)
         )
     }
 
@@ -519,6 +530,13 @@ public final class AppPreferencesStore {
         }
     }
 
+    public var terminalOptionAsMetaKey: Bool {
+        didSet {
+            guard !isSynchronizing else { return }
+            backing.setTerminalOptionAsMetaKey(terminalOptionAsMetaKey)
+        }
+    }
+
     public var lastSelectedProviderID: String? {
         didSet {
             guard !isSynchronizing else { return }
@@ -582,6 +600,7 @@ public final class AppPreferencesStore {
         self.gitUserEmail = initial.gitUserEmail
         self.editorFormatter = initial.editorFormatter
         self.editorFormatOnSave = initial.editorFormatOnSave
+        self.terminalOptionAsMetaKey = initial.terminalOptionAsMetaKey
         self.lastSelectedProviderID = backing.lastSelectedProviderID()
         self.lastSelectedModelID = backing.lastSelectedModelID()
         self.rightSidebarWidthFraction = backing.rightSidebarWidthFraction()
@@ -607,7 +626,8 @@ public final class AppPreferencesStore {
             gitUserName: gitUserName,
             gitUserEmail: gitUserEmail,
             editorFormatter: editorFormatter,
-            editorFormatOnSave: editorFormatOnSave
+            editorFormatOnSave: editorFormatOnSave,
+            terminalOptionAsMetaKey: terminalOptionAsMetaKey
         )
     }
 
@@ -628,6 +648,7 @@ public final class AppPreferencesStore {
             gitUserEmail = defaults.gitUserEmail
             editorFormatter = defaults.editorFormatter
             editorFormatOnSave = defaults.editorFormatOnSave
+            terminalOptionAsMetaKey = defaults.terminalOptionAsMetaKey
             lastSelectedProviderID = nil
             lastSelectedModelID = nil
             rightSidebarWidthFraction = SplitPaneTreeEngine.defaultSidebarWidthFraction

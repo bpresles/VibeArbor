@@ -51,12 +51,12 @@ struct RootIDEView: View {
     private let llmProviderStore: LLMProviderStore
     private let providerModelCatalogService: ProviderModelCatalogService
     private let mcpServerStore: MCPServerStore
-    private let ompConfigStore: OmpConfigurationStore
+    @State private var ompConfigStore: OmpConfigurationStore
     private let runtimeMaintenanceService: RuntimeMaintenanceService
     private let llmClient: UnifiedLLMClient
     private let webFetchService = WebFetchService()
     private let networkAuditLog = NetworkAuditLog()
-    private let permissionPolicy: ACPPermissionPolicy
+    @State private var permissionPolicy: ACPPermissionPolicy
     private let liveOrchestratorBox: LiveOrchestratorBox
     private let githubClient = GitHubForgeClient()
     private let gitlabClient = GitLabForgeClient()
@@ -215,17 +215,24 @@ struct RootIDEView: View {
             ompConfigRoot: ompConfigRoot
         )
         #if os(iOS)
-        let vfsBridge = OmpVfsBridge(appGroupContainer: container)
+        let vfsBridge = OmpVfsBridge(appGroupContainer: container, permissionPolicy: policy)
         let host = OmpWebKitHost(llmClient: resolvedLLMClient, vfsBridge: vfsBridge)
         self._ompHost = State(initialValue: host)
-        self.ompConfigStore = OmpConfigurationStore(ompConfigRoot: host.vfsBridge.ompConfigRoot)
+        let resolvedOmpConfigStore = OmpConfigurationStore(ompConfigRoot: host.vfsBridge.ompConfigRoot)
+        self._ompConfigStore = State(initialValue: resolvedOmpConfigStore)
         #else
-        self.ompConfigStore = OmpConfigurationStore(ompConfigRoot: ompConfigRoot)
+        let resolvedOmpConfigStore = OmpConfigurationStore(ompConfigRoot: ompConfigRoot)
+        self._ompConfigStore = State(initialValue: resolvedOmpConfigStore)
         #endif
+        if let initialApprovalMode = try? resolvedOmpConfigStore.loadApprovalMode() {
+            policy.setApprovalMode(initialApprovalMode)
+        } else {
+            policy.setApprovalMode(.defaultMode)
+        }
         self.runtimeMaintenanceService = RuntimeMaintenanceService(appGroupContainer: container)
         self._webSearchStore = State(initialValue: searchStore)
         self._webSearchService = State(initialValue: WebSearchService(configStore: searchStore))
-        self.permissionPolicy = policy
+        self._permissionPolicy = State(initialValue: policy)
         self.telemetryStore = telemetryStore
 
         let initialOrchestrator = ACPOrchestrator(
@@ -480,6 +487,11 @@ struct RootIDEView: View {
             _ = await fileProviderSyncNotifier.registerDomainIfNeeded()
             if (try? ompConfigStore.loadRawConfigFiles()["config.yml"]) != nil {
                 syncPreferencesFromOmpConfigStore()
+            }
+            if let mode = try? ompConfigStore.loadApprovalMode() {
+                permissionPolicy.setApprovalMode(mode)
+            } else {
+                permissionPolicy.setApprovalMode(.defaultMode)
             }
             if let rules = try? ompConfigStore.loadApprovalRules() {
                 permissionPolicy.setCustomRules(rules)
@@ -1525,6 +1537,7 @@ struct RootIDEView: View {
                         tuiBridge: tuiBridge,
                         fontChoice: preferencesStore.terminalFont,
                         fontSize: CGFloat(preferencesStore.terminalFontSize),
+                        optionAsMetaKey: preferencesStore.terminalOptionAsMetaKey,
                         isFocused: isFocused,
                         initialCommand: initialCommand,
                         sessionKey: sessionKey,
@@ -2577,6 +2590,9 @@ struct RootIDEView: View {
     private func syncOmpConfigurationToRuntime(reloadDiscovery: Bool, rehydrateVFS: Bool) async {
         ompConfigSyncGeneration &+= 1
         let generation = ompConfigSyncGeneration
+        let approvalMode = (try? ompConfigStore.loadApprovalMode()) ?? .defaultMode
+        permissionPolicy.setApprovalMode(approvalMode)
+        permissionPolicy.setSessionApprovalModeOverride(nil)
         if let rules = try? ompConfigStore.loadApprovalRules() {
             permissionPolicy.setCustomRules(rules)
         }
@@ -2595,9 +2611,11 @@ struct RootIDEView: View {
 
     @MainActor
     private func syncPreferencesFromOmpConfigStore() {
-        guard let loaded = try? ompConfigStore.loadSnapshot().appearance else {
+        guard let snapshot = try? ompConfigStore.loadSnapshot() else {
             return
         }
+        permissionPolicy.setApprovalMode(snapshot.approvalMode)
+        let loaded = snapshot.appearance
         let maxCost = AppSettingsSnapshot.clampSessionCostUSD(max(0, loaded.sessionMaxCostUSD ?? 0), fallback: 0)
         let rawWarn = AppSettingsSnapshot.clampSessionCostUSD(max(0, loaded.sessionWarnCostUSD ?? 0), fallback: 0)
         let clampedWarn = maxCost > 0 ? min(rawWarn, maxCost) : rawWarn
@@ -3058,7 +3076,9 @@ struct RootIDEView: View {
             return JSExecutionResult(exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr)
         }
 
+        let policy = permissionPolicy
         #if os(iOS)
+        let hostForRouter = ompHost
         let rootRouter = RootExternalCommandRouter(
             composite: baseRouter,
             agentWorkerHost: agentWorkerHost,
@@ -3070,7 +3090,14 @@ struct RootIDEView: View {
                 return (provider, apiKey)
             },
             activeModelResolver: { activeModelID },
-            canExecute: canExecute
+            canExecute: canExecute,
+            configuredApprovalMode: { policy.approvalMode() },
+            effectiveApprovalMode: { policy.effectiveApprovalMode() },
+            setSessionOverride: { mode in
+                policy.setSessionApprovalModeOverride(mode)
+                await hostForRouter.setApprovalModeOverride(mode)
+            },
+            currentSessionOverride: { policy.sessionApprovalModeOverride() }
         )
         #else
         let rootRouter = RootExternalCommandRouter(
@@ -3083,7 +3110,13 @@ struct RootIDEView: View {
                 return (provider, apiKey)
             },
             activeModelResolver: { activeModelID },
-            canExecute: canExecute
+            canExecute: canExecute,
+            configuredApprovalMode: { policy.approvalMode() },
+            effectiveApprovalMode: { policy.effectiveApprovalMode() },
+            setSessionOverride: { mode in
+                policy.setSessionApprovalModeOverride(mode)
+            },
+            currentSessionOverride: { policy.sessionApprovalModeOverride() }
         )
         #endif
         externalCommandRouter = rootRouter
@@ -3288,6 +3321,17 @@ struct RootIDEView: View {
                                     response: .approveForWorktree,
                                     worktreeRoot: worktreeRoot,
                                     host: curlHost
+                                )
+                            } else if action.toolKind == .readFile
+                                || action.toolKind == .searchFiles
+                                || action.toolKind == .writeFile
+                                || action.toolKind == .editFileHashline
+                            {
+                                permissionPolicy.recordApproval(
+                                    for: action.toolKind,
+                                    response: .approveForWorktree,
+                                    worktreeRoot: worktreeRoot,
+                                    targetPath: evaluation.resolvedTargetPath ?? action.targetPath
                                 )
                             } else {
                                 permissionPolicy.recordApproval(
@@ -3906,32 +3950,43 @@ struct RootIDEView: View {
         let token = UUID()
         return TerminalTUIBridge(
             isDedicatedTUI: isDedicatedTUI,
-            start: { cols, rows, dark, onOutput, onExit in
+            start: { cols, rows, dark, approvalModeOverride, onOutput, onExit in
                 guard entitlementGate.canExecute, !Task.isCancelled else {
+                    permissionPolicy.setSessionApprovalModeOverride(nil)
                     return false
                 }
                 let ready = ompHost.isReady ? true : await ompHost.waitUntilReady(timeoutSeconds: 15)
                 guard ready, !Task.isCancelled else {
+                    permissionPolicy.setSessionApprovalModeOverride(nil)
                     return false
                 }
                 let worktreeRoot = currentOmpWorktreeRoot()
                 let files = await Self.listWorkspaceRelativeFiles(at: worktreeRoot)
                 guard !Task.isCancelled else {
+                    permissionPolicy.setSessionApprovalModeOverride(nil)
                     return false
+                }
+                let wrappedOnExit: @MainActor () -> Void = { [permissionPolicy] in
+                    permissionPolicy.setSessionApprovalModeOverride(nil)
+                    onExit()
                 }
                 if isDedicatedTUI {
                     tuiRoutingSink.registerDedicated(
                         token: token,
                         onOutput: onOutput,
-                        onExit: onExit
+                        onExit: wrappedOnExit
                     )
                 } else {
                     tuiRoutingSink.registerShell(
                         token: token,
                         onOutput: onOutput,
-                        onExit: onExit
+                        onExit: wrappedOnExit
                     )
                 }
+                let configuredMode = (try? ompConfigStore.loadApprovalMode()) ?? .defaultMode
+                let effectiveMode = approvalModeOverride ?? configuredMode
+                permissionPolicy.setApprovalMode(configuredMode)
+                permissionPolicy.setSessionApprovalModeOverride(approvalModeOverride)
                 let provider = llmProviders.first { $0.id == selectedProviderID } ?? llmProviders.first
                 let modelID = activeModelID ?? provider?.defaultModel ?? "unconfigured"
                 let started = await ompHost.startTUI(
@@ -3940,15 +3995,19 @@ struct RootIDEView: View {
                     dark: dark,
                     modelID: modelID,
                     worktreeRoot: worktreeRoot,
-                    files: files
+                    files: files,
+                    approvalMode: effectiveMode,
+                    isApprovalModeOverride: approvalModeOverride != nil
                 )
                 if !started {
                     _ = tuiRoutingSink.unregister(isDedicated: isDedicatedTUI, token: token)
+                    permissionPolicy.setSessionApprovalModeOverride(nil)
                     return false
                 }
                 if Task.isCancelled {
                     let shouldStop = tuiRoutingSink.unregister(isDedicated: isDedicatedTUI, token: token)
                     if shouldStop {
+                        permissionPolicy.setSessionApprovalModeOverride(nil)
                         await ompHost.stopTUI()
                     }
                     return false
@@ -3973,6 +4032,7 @@ struct RootIDEView: View {
             stop: {
                 let shouldStopBackend = tuiRoutingSink.unregister(isDedicated: isDedicatedTUI, token: token)
                 if shouldStopBackend {
+                    permissionPolicy.setSessionApprovalModeOverride(nil)
                     Task {
                         await ompHost.stopTUI()
                     }
@@ -8286,6 +8346,10 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
     let providerResolver: @MainActor @Sendable () -> (LLMProviderConfig?, String?)
     let activeModelResolver: @MainActor @Sendable () -> String?
     let canExecute: @Sendable () async -> Bool
+    let configuredApprovalMode: @Sendable () -> OmpApprovalMode
+    let effectiveApprovalMode: @Sendable () -> OmpApprovalMode
+    let setSessionOverride: @Sendable (OmpApprovalMode?) async -> Void
+    let currentSessionOverride: @Sendable () -> OmpApprovalMode?
 
     func executeExternalCommand(
         argv: [String],
@@ -8309,26 +8373,42 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
         }
 
         if command == "omp" {
-            let args = Array(argv.dropFirst())
+            let rawArgs = Array(argv.dropFirst())
+            let extracted: (modeOverride: OmpApprovalMode?, remainingArgs: [String])
+            switch OmpApprovalMode.extractApprovalModeFlags(from: rawArgs) {
+            case let .success(ok):
+                extracted = ok
+            case let .failure(err):
+                return (1, "", err.message + "\n")
+            }
+
+            let args = extracted.remainingArgs
             let sub = args.first?.lowercased() ?? ""
             switch sub {
             case "version", "--version", "-v":
-                return (0, "oh-my-pi 19.8.15 (pi_natives wasm32-wasip1, VibeArbor B2)\n", "")
+                return (0, "oh-my-pi 19.8.15\n", "")
 
             case "--help", "-h", "help":
                 let usage = """
-                oh-my-pi 19.8.15 (VibeArbor B2)
+                oh-my-pi 19.8.15
                 Usage:
-                  omp                    Launch interactive oh-my-pi TUI in Terminal
-                  omp tui                Launch interactive oh-my-pi TUI in Terminal
-                  omp -p "<prompt>"      Run a prompt turn via oh-my-pi
-                  omp ask "<prompt>"     Run a prompt turn via oh-my-pi
-                  omp status             Show oh-my-pi Wasm/WKWebView & session status
-                  omp version            Show oh-my-pi version
+                  omp [--yolo | --approval-mode <mode>]                    Launch interactive oh-my-pi TUI in Terminal
+                  omp tui [--yolo | --approval-mode <mode>]                Launch interactive oh-my-pi TUI in Terminal
+                  omp -p|--print|ask [--yolo | --approval-mode <mode>] "<prompt>"
+                                                                           Run a prompt turn via oh-my-pi
+                  omp status                                               Show oh-my-pi runtime & session status
+                  omp version                                              Show oh-my-pi version
+
+                Approval modes:
+                  always-ask          Always ask — auto-approve read-only tools; ask for write & exec
+                  always-ask-cached   Ask and remember — cache file/folder grants for this session
+                  write               Write (default) — auto-approve reads & writes; ask for exec
+                  yolo                Yolo (--yolo) — auto-approve reads, writes & exec (guards still apply)
                 """ + "\n"
                 return (0, usage, "")
 
             case "status":
+                let effectiveMode = extracted.modeOverride ?? effectiveApprovalMode()
                 let (state, mode, messageCount) = await MainActor.run {
                     let orch = orchestratorBox.current
                     return (orch.state, orch.mode, orch.messages.count)
@@ -8341,14 +8421,13 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
                 let ompVersion = "19.8.15"
                 let wasmLoaded = false
                 #endif
-                let targetTag = wasmLoaded ? "wasm32-wasip1" : "unloaded"
                 return (
                     0,
-                    "ompVersion=\(ompVersion) wasmLoaded=\(wasmLoaded) wasmTarget=\(targetTag) engine=WKWebView JIT session=\(state.rawValue) mode=\(mode.rawValue) messages=\(messageCount)\n",
+                    "ompVersion=\(ompVersion) ready=\(wasmLoaded) session=\(state.rawValue) mode=\(mode.rawValue) approvalMode=\(effectiveMode.rawValue) launchCommand=\"\(effectiveMode.launchCommandLine)\" messages=\(messageCount)\n",
                     ""
                 )
 
-            case "-p", "ask":
+            case "-p", "--print", "ask":
                 guard await canExecute() else {
                     return (1, "", RootIDEView.readOnlyExecuteMessage)
                 }
@@ -8356,7 +8435,7 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
                     .joined(separator: " ")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !prompt.isEmpty else {
-                    return (1, "", "Usage: omp \(sub) \"<prompt>\"\n")
+                    return (1, "", "Usage: omp \(sub) [--yolo | --approval-mode <mode>] \"<prompt>\"\n")
                 }
                 let (provider, _) = await providerResolver()
                 guard let provider else {
@@ -8369,6 +8448,12 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
                 if !isReady {
                     _ = await ompHost.waitUntilReady(timeoutSeconds: 15)
                 }
+                let previousOverride = currentSessionOverride()
+                let hasOverride = extracted.modeOverride != nil
+                if let modeOverride = extracted.modeOverride {
+                    await setSessionOverride(modeOverride)
+                }
+                let result: (exitCode: Int32, stdout: String, stderr: String)
                 do {
                     let reply = try await ompHost.sendPrompt(
                         prompt: prompt,
@@ -8378,19 +8463,27 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
                         systemPrompt: nil
                     )
                     let output = (reply?.isEmpty == false ? reply! : "No text response.") + "\n"
-                    return (0, output, "")
+                    result = (0, output, "")
                 } catch {
-                    return (1, "", "omp error: \(error.localizedDescription)\n")
+                    result = (1, "", "omp error: \(error.localizedDescription)\n")
                 }
+                if hasOverride {
+                    await setSessionOverride(previousOverride)
+                }
+                return result
                 #else
-                return (1, "", "oh-my-pi WKWebView runtime is only available on iOS/iPadOS.\n")
+                return (1, "", "oh-my-pi runtime is only available on iOS/iPadOS.\n")
                 #endif
 
             case "", "tui":
-                return (0, "Run 'omp tui' in Terminal or switch to Agent → Terminal TUI (oh-my-pi 19.8.15 wasm32-wasip1).\n", "")
+                let mode = extracted.modeOverride ?? configuredApprovalMode()
+                return (0, "Run '\(mode.launchCommandLine)' in Terminal or switch to Agent → Terminal TUI (oh-my-pi 19.8.15).\n", "")
 
             default:
-                return (0, "Run 'omp tui' in Terminal or switch to Agent → Terminal TUI (oh-my-pi 19.8.15 wasm32-wasip1).\n", "")
+                if sub.hasPrefix("-") {
+                    return (1, "", "Unknown option '\(sub)'. Run 'omp --help' for usage.\n")
+                }
+                return (0, "Run 'omp tui' in Terminal or switch to Agent → Terminal TUI (oh-my-pi 19.8.15).\n", "")
             }
         }
         return await composite.executeExternalCommand(

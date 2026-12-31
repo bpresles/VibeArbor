@@ -107,7 +107,7 @@ public enum NpmInstallerError: Error, LocalizedError, Sendable, Equatable {
             return "Missing tarball integrity metadata for '\(package)'."
         case let .blockedNativeBinary(package, files, reason):
             let fileList = files.isEmpty ? package : files.joined(separator: ", ")
-            return "Blocked native binary in '\(package)' [\(fileList)] (App Store Guideline 2.5.2): \(reason)"
+            return "Blocked native binary in '\(package)' [\(fileList)]: \(reason)"
         case let .extractionFailed(package, reason):
             return "Failed to extract '\(package)': \(reason)"
         case let .frozenLockfileViolation(reason):
@@ -753,9 +753,9 @@ public final class NpmInstaller: Sendable {
         if details.summary.skippedLifecycleScriptCount > 0 {
             let count = details.summary.skippedLifecycleScriptCount
             if isInteractive {
-                out += "\u{1B}[2m  note: skipped \(count) lifecycle script(s) (App Store Guideline 2.5.2)\u{1B}[0m\n"
+                out += "\u{1B}[2m  note: skipped \(count) lifecycle script(s)\u{1B}[0m\n"
             } else {
-                out += "  note: skipped \(count) lifecycle script(s) (App Store Guideline 2.5.2)\n"
+                out += "  note: skipped \(count) lifecycle script(s)\n"
             }
         }
         for warning in details.summary.warnings {
@@ -2531,7 +2531,7 @@ extension NpmInstaller {
             throw NpmInstallerError.blockedNativeBinary(
                 package: packageName,
                 files: extractResult.blockedFiles,
-                reason: extractResult.reason ?? "Native executable binary blocked by App Store Guideline 2.5.2."
+                reason: extractResult.reason ?? "Native executable binaries are not supported on iPadOS."
             )
         default:
             if isOptional {
@@ -3138,7 +3138,7 @@ private actor InstallSessionState {
         var allWarnings = initialWarnings + warnings
         if skippedLifecycleScriptCount > 0 {
             allWarnings.append(
-                "Skipped \(skippedLifecycleScriptCount) lifecycle script(s) (App Store Guideline 2.5.2)."
+                "Skipped \(skippedLifecycleScriptCount) lifecycle script(s)."
             )
         }
 

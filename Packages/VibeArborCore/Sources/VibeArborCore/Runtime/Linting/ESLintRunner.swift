@@ -8,7 +8,7 @@ import VibeArborContracts
 ///    and guarded by the 700 MiB available memory threshold).
 /// 2. Standalone fallback: loads `ToolingRuntime/eslint-standalone.js` when `node_modules/eslint` is absent.
 public final class ESLintRunner: @unchecked Sendable {
-    public static let versionBanner = "10.17.0-vibearbor-jsc\n"
+    public static let versionBanner = "10.17.0\n"
     public static let shared = ESLintRunner()
 
     private static let supportedExtensions: Set<String> = [
@@ -507,7 +507,7 @@ public final class ESLintRunner: @unchecked Sendable {
 
             let execResult = session.eventLoop.performSync { () -> (String, Bool, [EditorDiagnostic], String?) in
                 guard let ctx = session.context else {
-                    return (source, false, [], "ESLint JSContext closed.")
+                    return (source, false, [], "ESLint runtime session closed.")
                 }
                 ctx.setObject(evalSource, forKeyedSubscript: "__vaEslintSource" as NSString)
                 ctx.setObject(effectiveFilename, forKeyedSubscript: "__vaEslintFilename" as NSString)
@@ -646,7 +646,7 @@ public final class ESLintRunner: @unchecked Sendable {
             urlSession: .shared,
             moduleCompiler: moduleCompiler
         ) else {
-            return .failure(.runtimeUnavailable("Failed to initialize ESLint JavaScriptCore session."))
+            return .failure(.runtimeUnavailable("Failed to initialize ESLint runtime session."))
         }
 
         // Always load standalone asset if available as fallback / module shim.
@@ -660,7 +660,7 @@ public final class ESLintRunner: @unchecked Sendable {
 
         let setupResult = session.eventLoop.performSync { () -> Result<(usingProject: Bool, globalIgnores: [String]), ESLintError> in
             guard let ctx = session.context else {
-                return .failure(.runtimeUnavailable("ESLint JSContext closed."))
+                return .failure(.runtimeUnavailable("ESLint runtime session closed."))
             }
 
             // Register standalone fallbacks in ModuleLoader so `node_modules` takes priority,
@@ -759,7 +759,7 @@ public final class ESLintRunner: @unchecked Sendable {
                                 return res.formatted;
                             };
                         }
-                        throw new Error("synckit.createSyncFn requires SharedArrayBuffer worker threads (unsupported in iOS JSContext)");
+                        throw new Error("synckit.createSyncFn requires SharedArrayBuffer worker threads (unsupported on iPadOS)");
                     }
                     function runAsWorker() {}
                     var mod = {
@@ -1175,7 +1175,7 @@ public final class ESLintRunner: @unchecked Sendable {
     }
 
     private static let helpText = """
-    ESLint v10.17.0 (vibearbor-jsc)
+    ESLint v10.17.0
     Usage: eslint [options] [file.js ...]
 
     Options:

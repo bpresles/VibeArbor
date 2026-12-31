@@ -2138,7 +2138,54 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 		const preInitEff = preInitRuntime.getEffectiveConfig();
 		assert.equal(preInitEff.darkTheme, "custom-dark");
 		assert.equal(preInitEff.lightTheme, "custom-light");
+		assert.equal(preInitEff.approvalMode, "write");
 		preInitRuntime.dispose();
+
+		// Cold-start unset config resolves to "write" (not upstream "yolo"), and pre-init setApprovalModeOverride persists across init()
+		{
+			resetVfsForTest();
+			const coldDefaultRuntime = new OmpAgentRuntime({ transport: () => {} });
+			setDefaultHostBridge(coldDefaultRuntime.bridge);
+			await coldDefaultRuntime.init(wasmBytes);
+			assert.equal(coldDefaultRuntime.getEffectiveConfig().approvalMode, "write");
+			coldDefaultRuntime.dispose();
+
+			resetVfsForTest();
+			const coldOverrideRuntime = new OmpAgentRuntime({ transport: () => {} });
+			setDefaultHostBridge(coldOverrideRuntime.bridge);
+			coldOverrideRuntime.setApprovalModeOverride("always-ask");
+			assert.equal(coldOverrideRuntime.getEffectiveConfig().approvalMode, "always-ask");
+			await coldOverrideRuntime.init(wasmBytes);
+			assert.equal(coldOverrideRuntime.getEffectiveConfig().approvalMode, "always-ask");
+			coldOverrideRuntime.dispose();
+		}
+
+		// Approval mode sync & session override on live runtime
+		await runtime.applyOmpConfig({ approvalMode: "always-ask" });
+		assert.equal(runtime.getEffectiveConfig().approvalMode, "always-ask");
+		await runtime.applyOmpConfig({ approvalMode: "yolo" });
+		assert.equal(runtime.getEffectiveConfig().approvalMode, "yolo");
+		runtime.setApprovalModeOverride("always-ask-cached");
+		assert.equal(runtime.getEffectiveConfig().approvalMode, "always-ask-cached");
+		runtime.setApprovalModeOverride(null);
+		assert.equal(runtime.getEffectiveConfig().approvalMode, "yolo");
+
+		// Hardened tools-desktop-stub approval grants, trailing-slash folder keys, and unshared undefined-session stores
+		const toolsStub = await import("./shims/stubs/tools-desktop-stub.ts");
+		assert.equal(toolsStub.approvalDirectoryKey("/workspace/src"), "/workspace/src/");
+		assert.equal(toolsStub.approvalDirectoryKey("/workspace/src/"), "/workspace/src/");
+		const grants = toolsStub.getApprovalGrants("/workspace/.omp/agent", "sess-1");
+		grants.record("read\0/workspace/src/a.ts", "read", "session");
+		assert.equal(grants.present(["read\0/workspace/src/a.ts", "write\0/workspace/src/a.ts"]).has("read\0/workspace/src/a.ts"), true);
+		assert.equal(grants.present(["write\0/workspace/src/a.ts"]).size, 0);
+		grants.clear();
+		assert.equal(grants.present(["read\0/workspace/src/a.ts"]).size, 0);
+
+		const ephemeralA = toolsStub.getApprovalGrants("/agent", undefined);
+		const ephemeralB = toolsStub.getApprovalGrants("/agent", undefined);
+		ephemeralA.record("read\0/workspace/x.ts", "read", "session");
+		assert.equal(ephemeralA.present(["read\0/workspace/x.ts"]).has("read\0/workspace/x.ts"), true);
+		assert.equal(ephemeralB.present(["read\0/workspace/x.ts"]).size, 0);
 
 		await runtime.stopTUI();
 		runtime.dispose();

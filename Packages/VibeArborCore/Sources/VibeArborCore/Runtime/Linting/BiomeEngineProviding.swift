@@ -165,7 +165,7 @@ public struct NoOpBiomeEngine: BiomeEngineProviding {
         "Native Biome engine (VibeArborBiome.xcframework) is only linked in the VibeArborApp host runtime."
 
     public var isAvailable: Bool { false }
-    public var version: String { "2.6.12-vibearbor-native" }
+    public var version: String { "2.6.12" }
 
     public init() {}
 

@@ -788,7 +788,7 @@ struct M17PackageManagersTests {
         // `pnpx` version & local bin execution
         let pnpxVer = await runtime.executeAsync(argv: ["pnpx", "-v"], cwd: proj.path, env: ["VIBEARBOR_SANDBOX_ROOT": proj.path])
         #expect(pnpxVer.exitCode == 0)
-        #expect(pnpxVer.stdout == "12.31.0-vibearbor-jsc\n")
+        #expect(pnpxVer.stdout == "12.31.0\n")
     }
 
     // MARK: - 8. Guideline 2.5.2 Lifecycle Script & Native .node Blocking
@@ -842,7 +842,7 @@ struct M17PackageManagersTests {
             if bytes == nativeTar {
                 return ArchiveExtractResult(
                     status: "blocked_native",
-                    reason: "Native .node binary blocked by App Store Guideline 2.5.2.",
+                    reason: "Native .node binaries are not supported on iPadOS.",
                     blockedFiles: ["build/Release/addon.node"]
                 )
             }

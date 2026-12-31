@@ -109,6 +109,49 @@ struct M10SettingsTests {
         #expect(afterReset.snapshot() == AppSettingsSnapshot())
     }
 
+    @Test("AppSettingsSnapshot and AppPreferencesStore default terminalOptionAsMetaKey to false, decode legacy JSON, persist, and reset")
+    @MainActor
+    func terminalOptionAsMetaKeyLifecycle() throws {
+        let defaultsSnap = AppSettingsSnapshot()
+        #expect(defaultsSnap.terminalOptionAsMetaKey == false)
+
+        let legacyJSON = Data("""
+        {
+          "appearanceMode": "system",
+          "keepAwakeDuringAgentRuns": true,
+          "terminalFont": "hackNerdFont",
+          "terminalFontSize": 13.5,
+          "editorFontSize": 13.5,
+          "defaultDevServerAllowLAN": false,
+          "ompStatuslineEnabled": true,
+          "ompShowThinkingBlocks": true,
+          "ompSessionWarnCostUSD": 5.0,
+          "ompSessionMaxCostUSD": 25.0,
+          "gitUserName": "",
+          "gitUserEmail": "",
+          "editorFormatter": "auto",
+          "editorFormatOnSave": false
+        }
+        """.utf8)
+        let decodedLegacy = try JSONDecoder().decode(AppSettingsSnapshot.self, from: legacyJSON)
+        #expect(decodedLegacy.terminalOptionAsMetaKey == false)
+
+        let (defaults, suiteName) = makeIsolatedUserDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = AppPreferencesStore(defaults: defaults)
+        #expect(store.terminalOptionAsMetaKey == false)
+        store.terminalOptionAsMetaKey = true
+        #expect(store.snapshot().terminalOptionAsMetaKey == true)
+
+        let reloaded = AppPreferencesStore(defaults: defaults)
+        #expect(reloaded.terminalOptionAsMetaKey == true)
+
+        reloaded.resetToDefaults()
+        #expect(reloaded.terminalOptionAsMetaKey == false)
+        #expect(AppPreferencesStore(defaults: defaults).terminalOptionAsMetaKey == false)
+    }
+
     // MARK: - GitIdentityInjector
 
     @Test("GitIdentityInjector injects only for commit/tag commands and respects argv and repo/worktree config")

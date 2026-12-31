@@ -150,6 +150,8 @@ export interface OmpModelOverrideEntry {
 
 export type OmpStatuslinePreset = "pastelOpenRouter" | "compactIPadSplit" | "minimal" | "hidden";
 
+export type OmpApprovalMode = "always-ask" | "always-ask-cached" | "write" | "yolo";
+
 export type OmpComposerShape =
 	| "band"
 	| "box"
@@ -182,6 +184,7 @@ export interface OmpConfigSyncPayload {
 	sessionMaxCost?: number | null;
 	agentSoftRequestBudget?: Record<string, number>;
 	disabledAgents?: string[];
+	approvalMode?: OmpApprovalMode | string;
 	statusline?: OmpStatuslineConfigPayload;
 	reloadDiscovery?: boolean;
 }

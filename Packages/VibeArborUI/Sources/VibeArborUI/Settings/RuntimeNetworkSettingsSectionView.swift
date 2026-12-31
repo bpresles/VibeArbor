@@ -22,7 +22,7 @@ public struct RuntimeNetworkSettingsSectionView: View {
     @State private var errorBanner: String?
 
     private static let bundledShims: [(name: String, detail: String)] = [
-        ("@electric-sql/pglite", "In-process PostgreSQL WASM runtime (routes `pg` driver via WASIHost)"),
+        ("@electric-sql/pglite", "In-process PostgreSQL runtime (routes `pg` driver automatically)"),
         ("oxc", "Fast JS/TS parser, transformer & resolver compiled for iPadOS runtime"),
         ("Tailwind CSS v4 / v3", "Bundled CSS engine shim for local Vite & dev server previews"),
     ]

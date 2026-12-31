@@ -105,15 +105,15 @@ struct M15ToolchainFoundationTests {
 
         // All M17, M18, M19 & M20 graduated CLIs return real version banners (zero remaining M15 stubs!)
         for (tool, expectedVersion) in [
-            ("npm", "12.2.3-vibearbor-jsc\n"),
-            ("pnpm", "12.31.0-vibearbor-jsc\n"),
-            ("pnpx", "12.31.0-vibearbor-jsc\n"),
-            ("rollup", "rollup 4.x-vibearbor (rolldown 1.6.0)\n"),
-            ("rolldown", "rolldown 1.6.0-vibearbor\n"),
-            ("jest", "30.5.2-vibearbor-jsc\n"),
-            ("biome", "2.6.12-vibearbor-native\n"),
-            ("eslint", "10.17.0-vibearbor-jsc\n"),
-            ("prettier", "3.10.3-vibearbor-jsc\n"),
+            ("npm", "12.2.3\n"),
+            ("pnpm", "12.31.0\n"),
+            ("pnpx", "12.31.0\n"),
+            ("rollup", "rollup 4.x\n"),
+            ("rolldown", "rolldown 1.6.0\n"),
+            ("jest", "30.5.2\n"),
+            ("biome", "2.6.12\n"),
+            ("eslint", "10.17.0\n"),
+            ("prettier", "3.10.3\n"),
         ] {
             if tool != "jest" {
                 let emptyRes = await runtime.executeAsync(argv: [tool], cwd: "/tmp", env: [:])
@@ -351,11 +351,11 @@ struct M15ToolchainFoundationTests {
         // 3. Uppercase and path-prefixed invocations in VibeArborJSRuntime
         let upperNpm = await runtime.executeAsync(argv: ["NPM", "--version"], cwd: root.path, env: env)
         #expect(upperNpm.exitCode == 0)
-        #expect(upperNpm.stdout == "12.2.3-vibearbor-jsc\n")
+        #expect(upperNpm.stdout == "12.2.3\n")
 
         let pathNpm = await runtime.executeAsync(argv: ["/usr/local/bin/npm", "-v"], cwd: root.path, env: env)
         #expect(pathNpm.exitCode == 0)
-        #expect(pathNpm.stdout == "12.2.3-vibearbor-jsc\n")
+        #expect(pathNpm.stdout == "12.2.3\n")
 
         let bunUpperBuild = await runtime.executeAsync(argv: ["bun", "BUILD"], cwd: root.path, env: env)
         #expect(bunUpperBuild.exitCode == 1)
@@ -363,7 +363,7 @@ struct M15ToolchainFoundationTests {
 
         let bunUpperEslint = await runtime.executeAsync(argv: ["bun", "ESLINT", "--version"], cwd: root.path, env: env)
         #expect(bunUpperEslint.exitCode == 0)
-        #expect(bunUpperEslint.stdout == "10.17.0-vibearbor-jsc\n")
+        #expect(bunUpperEslint.stdout == "10.17.0\n")
 
         // 4. Uppercase and path-prefixed invocations in CompositeExternalCommandRouter
         let recorded = M15RecordedInvocations()

@@ -611,6 +611,224 @@ public struct VibeArborOmpProfileExtension: Codable, Sendable, Equatable {
     }
 }
 
+/// Tool approval mode governing `oh-my-pi` default launch and `ACPPermissionPolicy` behavior.
+public enum OmpApprovalMode: String, Codable, Sendable, CaseIterable, Identifiable {
+    case alwaysAsk = "always-ask"
+    case alwaysAskCached = "always-ask-cached"
+    case write = "write"
+    case yolo = "yolo"
+
+    public var id: String { rawValue }
+
+    public static let defaultMode: OmpApprovalMode = .write
+
+    public var displayName: String {
+        switch self {
+        case .alwaysAsk:
+            return "Always ask"
+        case .alwaysAskCached:
+            return "Ask and remember"
+        case .write:
+            return "Write"
+        case .yolo:
+            return "Yolo"
+        }
+    }
+
+    public var shortDescription: String {
+        switch self {
+        case .alwaysAsk:
+            return "Auto-approve read-only tools; require confirmation for write and exec tools."
+        case .alwaysAskCached:
+            return "Ask before reading or writing a file, remembering the file or its folder for this session; require confirmation for exec tools."
+        case .write:
+            return "Auto-approve read-only and write tools; require confirmation for exec tools."
+        case .yolo:
+            return "Auto-approve read, write, and exec tools. Sandbox guards and custom Deny/Ask rules still apply."
+        }
+    }
+
+    public var cliArguments: [String] {
+        switch self {
+        case .yolo:
+            return ["--yolo"]
+        case .alwaysAsk, .alwaysAskCached, .write:
+            return ["--approval-mode", rawValue]
+        }
+    }
+
+    public var launchCommandLine: String {
+        "omp " + cliArguments.joined(separator: " ")
+    }
+
+    public enum OmpTUILaunchParseResult: Sendable, Equatable {
+        case notTUILaunch
+        case launch(approvalModeOverride: OmpApprovalMode?)
+        case invalidUsage(message: String)
+    }
+
+    public struct OmpApprovalModeParseError: Error, Sendable, Equatable {
+        public let message: String
+
+        public init(message: String) {
+            self.message = message
+        }
+    }
+
+    private static let validModesDescription = "always-ask, always-ask-cached, write, yolo"
+    private static let nonTUISubcommands: Set<String> = [
+        "-h", "--help", "help",
+        "-v", "--version", "version",
+        "status",
+        "-p", "--print", "ask",
+    ]
+    private static let shellOperators: [String] = [";", "&&", "||", "|", ">", "<"]
+
+    public static func parseTUILaunchCommand(_ rawCommand: String) -> OmpTUILaunchParseResult {
+        let trimmed = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .notTUILaunch }
+
+        let tokens = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard tokens.first == "omp" else { return .notTUILaunch }
+
+        for token in tokens {
+            if shellOperators.contains(where: { token.contains($0) }) {
+                return .notTUILaunch
+            }
+        }
+
+        var index = 1
+        var hasTuiSubcommand = false
+        if index < tokens.count {
+            let second = tokens[index]
+            if second == "tui" {
+                hasTuiSubcommand = true
+                index += 1
+            } else if nonTUISubcommands.contains(second.lowercased()) {
+                return .notTUILaunch
+            }
+        }
+
+        let remaining = Array(tokens[index...])
+        if remaining.isEmpty {
+            return .launch(approvalModeOverride: nil)
+        }
+
+        if !hasTuiSubcommand {
+            // Check whether approval mode flags precede a known non-TUI subcommand (e.g. `omp --yolo -p "hi"`).
+            if case let .success((_, afterFlags)) = extractApprovalModeFlags(from: remaining),
+               let firstNonFlag = afterFlags.first?.lowercased(),
+               nonTUISubcommands.contains(firstNonFlag)
+            {
+                return .notTUILaunch
+            }
+        }
+
+        var modeOverride: OmpApprovalMode?
+        var i = 0
+        while i < remaining.count {
+            let token = remaining[i]
+            if token == "--yolo" {
+                modeOverride = .yolo
+                i += 1
+            } else if token == "--approval-mode" {
+                i += 1
+                guard i < remaining.count else {
+                    return .invalidUsage(
+                        message: "Missing value for --approval-mode. Valid modes: \(validModesDescription)."
+                    )
+                }
+                let rawValue = remaining[i]
+                guard let parsed = OmpApprovalMode(rawValue: rawValue.lowercased()) else {
+                    return .invalidUsage(
+                        message: "Invalid approval mode '\(rawValue)'. Valid modes: \(validModesDescription)."
+                    )
+                }
+                modeOverride = parsed
+                i += 1
+            } else if token.hasPrefix("--approval-mode=") {
+                let rawValue = String(token.dropFirst("--approval-mode=".count))
+                guard !rawValue.isEmpty else {
+                    return .invalidUsage(
+                        message: "Missing value for --approval-mode. Valid modes: \(validModesDescription)."
+                    )
+                }
+                guard let parsed = OmpApprovalMode(rawValue: rawValue.lowercased()) else {
+                    return .invalidUsage(
+                        message: "Invalid approval mode '\(rawValue)'. Valid modes: \(validModesDescription)."
+                    )
+                }
+                modeOverride = parsed
+                i += 1
+            } else if hasTuiSubcommand || token.hasPrefix("--") || token.hasPrefix("-") {
+                return .invalidUsage(
+                    message: "Unknown option '\(token)' for 'omp\(hasTuiSubcommand ? " tui" : "")'. Usage: omp [tui] [--yolo | --approval-mode <\(validModesDescription)>]"
+                )
+            } else {
+                return .notTUILaunch
+            }
+        }
+
+        return .launch(approvalModeOverride: modeOverride)
+    }
+
+    public static func extractApprovalModeFlags(
+        from args: [String]
+    ) -> Result<(modeOverride: OmpApprovalMode?, remainingArgs: [String]), OmpApprovalModeParseError> {
+        var modeOverride: OmpApprovalMode?
+        var remaining: [String] = []
+        var i = 0
+        while i < args.count {
+            let token = args[i]
+            if token == "--yolo" {
+                modeOverride = .yolo
+                i += 1
+            } else if token == "--approval-mode" {
+                i += 1
+                guard i < args.count else {
+                    return .failure(
+                        OmpApprovalModeParseError(
+                            message: "Missing value for --approval-mode. Valid modes: \(validModesDescription)."
+                        )
+                    )
+                }
+                let rawValue = args[i]
+                guard let parsed = OmpApprovalMode(rawValue: rawValue.lowercased()) else {
+                    return .failure(
+                        OmpApprovalModeParseError(
+                            message: "Invalid approval mode '\(rawValue)'. Valid modes: \(validModesDescription)."
+                        )
+                    )
+                }
+                modeOverride = parsed
+                i += 1
+            } else if token.hasPrefix("--approval-mode=") {
+                let rawValue = String(token.dropFirst("--approval-mode=".count))
+                guard !rawValue.isEmpty else {
+                    return .failure(
+                        OmpApprovalModeParseError(
+                            message: "Missing value for --approval-mode. Valid modes: \(validModesDescription)."
+                        )
+                    )
+                }
+                guard let parsed = OmpApprovalMode(rawValue: rawValue.lowercased()) else {
+                    return .failure(
+                        OmpApprovalModeParseError(
+                            message: "Invalid approval mode '\(rawValue)'. Valid modes: \(validModesDescription)."
+                        )
+                    )
+                }
+                modeOverride = parsed
+                i += 1
+            } else {
+                remaining.append(token)
+                i += 1
+            }
+        }
+        return .success((modeOverride: modeOverride, remainingArgs: remaining))
+    }
+}
+
 /// Unified in-memory snapshot of all `oh-my-pi` configuration files under `<ompConfigRoot>/agent/`.
 public struct OmpConfigurationSnapshot: Codable, Sendable, Equatable {
     public var modelRoles: [OmpModelRoleAssignment]
@@ -622,6 +840,7 @@ public struct OmpConfigurationSnapshot: Codable, Sendable, Equatable {
     public var prompts: [OmpPromptTemplateDocument]
     public var appearance: OmpTUIAppearanceConfig
     public var approvalRules: [OmpApprovalRule]
+    public var approvalMode: OmpApprovalMode
 
     public init(
         modelRoles: [OmpModelRoleAssignment] = [],
@@ -632,7 +851,8 @@ public struct OmpConfigurationSnapshot: Codable, Sendable, Equatable {
         skills: [OmpSkillDocument] = [],
         prompts: [OmpPromptTemplateDocument] = [],
         appearance: OmpTUIAppearanceConfig = OmpTUIAppearanceConfig(),
-        approvalRules: [OmpApprovalRule] = []
+        approvalRules: [OmpApprovalRule] = [],
+        approvalMode: OmpApprovalMode = .defaultMode
     ) {
         self.modelRoles = modelRoles
         self.enabledModels = enabledModels
@@ -643,6 +863,34 @@ public struct OmpConfigurationSnapshot: Codable, Sendable, Equatable {
         self.prompts = prompts
         self.appearance = appearance
         self.approvalRules = approvalRules
+        self.approvalMode = approvalMode
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case modelRoles
+        case enabledModels
+        case modelProviderOrder
+        case modelOverrides
+        case agents
+        case skills
+        case prompts
+        case appearance
+        case approvalRules
+        case approvalMode
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.modelRoles = try container.decode([OmpModelRoleAssignment].self, forKey: .modelRoles)
+        self.enabledModels = try container.decode([String].self, forKey: .enabledModels)
+        self.modelProviderOrder = try container.decode([String].self, forKey: .modelProviderOrder)
+        self.modelOverrides = try container.decode([OmpModelOverride].self, forKey: .modelOverrides)
+        self.agents = try container.decode([OmpCustomAgentSpec].self, forKey: .agents)
+        self.skills = try container.decode([OmpSkillDocument].self, forKey: .skills)
+        self.prompts = try container.decode([OmpPromptTemplateDocument].self, forKey: .prompts)
+        self.appearance = try container.decode(OmpTUIAppearanceConfig.self, forKey: .appearance)
+        self.approvalRules = try container.decode([OmpApprovalRule].self, forKey: .approvalRules)
+        self.approvalMode = try container.decodeIfPresent(OmpApprovalMode.self, forKey: .approvalMode) ?? .defaultMode
     }
 }
 

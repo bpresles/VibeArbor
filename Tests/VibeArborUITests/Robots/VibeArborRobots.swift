@@ -27,6 +27,10 @@ struct SidebarRobot {
 
     func openSettings() {
         testCase.tapWhenReady(settingsButton)
+        let done = app.buttons[VibeArborAccessibilityID.Settings.doneButton].firstMatch
+        if !done.waitForExistence(timeout: 6), settingsButton.exists && settingsButton.isHittable {
+            testCase.tapWhenReady(settingsButton)
+        }
     }
 
     func openChanges() {
@@ -361,6 +365,7 @@ struct TerminalRobot {
     var accessoryCtrl: XCUIElement { app.buttons[VibeArborAccessibilityID.Terminal.accessoryCtrl].firstMatch }
     var accessoryCtrlC: XCUIElement { app.buttons[VibeArborAccessibilityID.Terminal.accessoryCtrlC].firstMatch }
     var accessoryPaste: XCUIElement { app.buttons[VibeArborAccessibilityID.Terminal.accessoryPaste].firstMatch }
+    var accessoryOptionAsMeta: XCUIElement { app.buttons[VibeArborAccessibilityID.Terminal.accessoryOptionAsMeta].firstMatch }
     var cwdLabel: XCUIElement { app.staticTexts[VibeArborAccessibilityID.Terminal.cwdLabel].firstMatch }
 
     func currentText(on surface: XCUIElement) -> String {
@@ -445,6 +450,7 @@ struct SettingsRobot {
     var keepAwakeToggle: XCUIElement { app.switches[VibeArborAccessibilityID.Settings.keepAwakeToggle].firstMatch }
     var terminalFontSizeStepper: XCUIElement { testCase.element(VibeArborAccessibilityID.Settings.terminalFontSizeStepper) }
     var formatOnSaveToggle: XCUIElement { app.switches[VibeArborAccessibilityID.Settings.formatOnSaveToggle].firstMatch }
+    var terminalOptionAsMetaToggle: XCUIElement { app.switches[VibeArborAccessibilityID.Settings.terminalOptionAsMetaToggle].firstMatch }
     var resetGeneralButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Settings.resetGeneralButton].firstMatch }
     var gitUserNameField: XCUIElement { app.textFields[VibeArborAccessibilityID.Settings.gitUserNameField].firstMatch }
     var gitUserEmailField: XCUIElement { app.textFields[VibeArborAccessibilityID.Settings.gitUserEmailField].firstMatch }
@@ -454,6 +460,8 @@ struct SettingsRobot {
     var thinkingBlocksToggle: XCUIElement { app.switches[VibeArborAccessibilityID.Settings.thinkingBlocksToggle].firstMatch }
     var llmProvidersLink: XCUIElement { testCase.element(VibeArborAccessibilityID.Settings.llmProvidersLink) }
     var mcpServersLink: XCUIElement { testCase.element(VibeArborAccessibilityID.Settings.mcpServersLink) }
+    var approvalModePicker: XCUIElement { testCase.element(VibeArborAccessibilityID.Settings.approvalModePicker) }
+    var approvalModeLaunchCommand: XCUIElement { testCase.element(VibeArborAccessibilityID.Settings.approvalModeLaunchCommand) }
     var purgeBunCacheButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Settings.purgeBunCacheButton].firstMatch }
     var purgePGliteButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Settings.purgePGliteButton].firstMatch }
 

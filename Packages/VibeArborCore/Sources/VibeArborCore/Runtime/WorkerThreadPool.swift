@@ -243,7 +243,7 @@ final class WorkerThreadPool: @unchecked Sendable {
                     onShellStep: onShellStep
                 ) else {
                     exitCode = 1
-                    errorText = "Failed to initialize worker JSContext"
+                    errorText = "Failed to initialize worker runtime session"
                     return
                 }
                 defer { workerSession.closeAll() }

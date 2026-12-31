@@ -1345,6 +1345,7 @@ public final class OmpConfigurationStore: @unchecked Sendable {
 
         let profileExt = try loadProfileExtensionUnlocked()
         let appearance = parseAppearance(from: configNode, profileExtension: profileExt)
+        let approvalMode = parseApprovalMode(from: configNode)
 
         return OmpConfigurationSnapshot(
             modelRoles: roles,
@@ -1355,7 +1356,8 @@ public final class OmpConfigurationStore: @unchecked Sendable {
             skills: skills,
             prompts: prompts,
             appearance: appearance,
-            approvalRules: profileExt.approvalRules
+            approvalRules: profileExt.approvalRules,
+            approvalMode: approvalMode
         )
     }
 
@@ -1716,6 +1718,24 @@ public final class OmpConfigurationStore: @unchecked Sendable {
         }
     }
 
+    public func loadApprovalMode() throws -> OmpApprovalMode {
+        try lock.withLock {
+            let doc = try loadConfigDocumentUnlocked()
+            let configNode = try parseConfigNodeUnlocked(from: doc)
+            return parseApprovalMode(from: configNode)
+        }
+    }
+
+    public func saveApprovalMode(_ mode: OmpApprovalMode) throws {
+        try lock.withLock {
+            var doc = try loadConfigDocumentUnlocked()
+            var toolsNode = try parseSectionNode(in: doc, key: "tools") ?? .mapping([])
+            toolsNode.setValue(.string(mode.rawValue), forKey: "approvalMode")
+            updateSection(in: &doc, key: "tools", node: toolsNode)
+            try writeConfigDocumentUnlocked(doc)
+        }
+    }
+
     /// Reads raw UTF-8 text of configuration files under `<agentDir>` for inspection or export.
     public func loadRawConfigFiles() throws -> [String: String] {
         try lock.withLock {
@@ -1858,6 +1878,7 @@ public final class OmpConfigurationStore: @unchecked Sendable {
             "sessionMaxCost": maxCost as Any? ?? NSNull(),
             "agentSoftRequestBudget": softBudgetDict,
             "disabledAgents": disabledAgents.sorted(),
+            "approvalMode": snapshot.approvalMode.rawValue,
             "statusline": statuslinePayload,
             "reloadDiscovery": reloadDiscovery,
         ]
@@ -2200,6 +2221,19 @@ public final class OmpConfigurationStore: @unchecked Sendable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(profile)
         try atomicWriteData(data, to: url)
+    }
+
+    private func parseApprovalMode(from configNode: OmpYAMLNode) -> OmpApprovalMode {
+        guard let raw = configNode.value(forKey: "tools")?
+            .value(forKey: "approvalMode")?
+            .stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+            !raw.isEmpty
+        else {
+            return .defaultMode
+        }
+        return OmpApprovalMode(rawValue: raw) ?? .defaultMode
     }
 
     private func parseAppearance(

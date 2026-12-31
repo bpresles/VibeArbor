@@ -10,6 +10,7 @@ final class TerminalPaneUITests: VibeArborUITestCase {
 
         splitPane.splitRight(kindLabel: "Terminal")
         XCTAssertTrue(terminal.surfaceShell.waitForExistence(timeout: 15))
+        XCTAssertTrue(terminal.accessoryOptionAsMeta.waitForExistence(timeout: 6), "Expected ⌥ Meta button in Terminal accessory bar")
         XCTAssertTrue(waitUntil(timeout: 10) {
             terminal.cwdLabel.label.contains("demo-app")
         }, "Expected terminal cwd label to show demo-app")

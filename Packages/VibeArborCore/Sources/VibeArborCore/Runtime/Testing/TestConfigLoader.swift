@@ -238,7 +238,7 @@ public enum TestConfigLoader {
 
             let extractedJSON: (jsonString: String?, error: String?) = session.eventLoop.performSync {
                 guard let ctx = session.context else {
-                    return (nil, "JSContext unavailable")
+                    return (nil, "runtime session unavailable")
                 }
 
                 // Install lightweight `vitest/config`, `vite`, and common Vite build plugin mocks

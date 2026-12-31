@@ -10,13 +10,65 @@ export function createReportToolIssueTool(): null { return null; }
 export const reportToolIssueTool = null;
 
 // tools/approval-cache
-export function getApprovalGrants(): Map<string, unknown> { return new Map(); }
-export function approvalDirectoryKey(p: string): string { return p; }
+export interface ApprovalGrantStore {
+	present(keys: Iterable<string>): ReadonlySet<string>;
+	record(key: string, toolName: string, tier?: string): void;
+	clear(): void;
+}
+export type ApprovalGrants = ApprovalGrantStore;
+
+const approvalStores = new Map<string, Set<string>>();
+
+function getOrCreateApprovalBucket(agentDir = "", sessionId?: string): Set<string> {
+	if (sessionId === undefined) {
+		return new Set<string>();
+	}
+	const bucketKey = `${agentDir}\0${sessionId}`;
+	let bucket = approvalStores.get(bucketKey);
+	if (!bucket) {
+		bucket = new Set<string>();
+		approvalStores.set(bucketKey, bucket);
+	}
+	return bucket;
+}
+
+export function getApprovalGrants(agentDir?: string, sessionId?: string): ApprovalGrantStore {
+	const bucket = getOrCreateApprovalBucket(agentDir, sessionId);
+	return {
+		present(keys: Iterable<string>): ReadonlySet<string> {
+			const matched = new Set<string>();
+			for (const key of keys) {
+				if (bucket.has(key)) matched.add(key);
+			}
+			return matched;
+		},
+		record(key: string, _toolName: string, _tier?: string): void {
+			bucket.add(key);
+		},
+		clear(): void {
+			bucket.clear();
+		},
+	};
+}
+export function approvalDirectoryKey(p: string): string {
+	const key = approvalCacheKeyForPath(p);
+	if (!key) return "";
+	return key.endsWith("/") ? key : `${key}/`;
+}
 export function approvalCacheKeyForPath(p: string): string { return p; }
-export function approvalGrantKey(p: string): string { return p; }
-export function clearApprovalGrants(): void {}
-export type ApprovalGrantStore = Record<string, unknown>;
-export type ApprovalGrants = Map<string, unknown>;
+export function approvalGrantKey(capability: string, subject?: string): string {
+	return subject !== undefined ? `${capability}\0${subject}` : capability;
+}
+export function clearApprovalGrants(agentDir?: string): void {
+	if (agentDir === undefined) {
+		approvalStores.clear();
+		return;
+	}
+	const prefix = `${agentDir}\0`;
+	for (const key of approvalStores.keys()) {
+		if (key.startsWith(prefix)) approvalStores.delete(key);
+	}
+}
 
 // tools/github-cache
 export async function getOrFetchView(): Promise<null> { return null; }

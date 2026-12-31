@@ -29,6 +29,7 @@ public struct GeneralSettingsSectionView: View {
 
             appearanceSection
             typographySection
+            terminalInputSection
             editorFormattingSection
             livePreviewSection
             resetSection
@@ -99,6 +100,17 @@ public struct GeneralSettingsSectionView: View {
             Text("Typography")
         } footer: {
             Text("Font sizes apply live across terminal panes and code editors (10.0–24.0 pt).")
+        }
+    }
+
+    private var terminalInputSection: some View {
+        Section {
+            Toggle("Use Option Key as Meta (Esc+)", isOn: $preferencesStore.terminalOptionAsMetaKey)
+                .accessibilityIdentifier(VibeArborAccessibilityID.Settings.terminalOptionAsMetaToggle)
+        } header: {
+            Text("Terminal Keyboard")
+        } footer: {
+            Text("Off by default so international keyboards (French, German, etc.) can type Option-composed characters such as {, }, [, ], |, \\, and € in Terminal and Oh My Pi. You can also toggle it per terminal from the accessory bar or with ⌘⌥O.")
         }
     }
 

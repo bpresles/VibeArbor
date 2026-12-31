@@ -30,7 +30,7 @@ private struct MockBiomeEngine: BiomeEngineProviding {
     var checkProjectResult: BiomeCheckProjectResult?
 
     var isAvailable: Bool { true }
-    var version: String { "2.6.12-vibearbor-native" }
+    var version: String { "2.6.12" }
 
     func checkFile(
         source: String,
@@ -140,7 +140,7 @@ struct M20LintFormatTests {
         // --version
         let verRes = BiomeRunner.run(args: ["--version"], cwd: root.path, sandbox: sandbox, engine: mockEngine)
         #expect(verRes.exitCode == 0)
-        #expect(verRes.stdout == "2.6.12-vibearbor-native\n")
+        #expect(verRes.stdout == "2.6.12\n")
 
         // check with --reporter=json and biome.jsonc auto-discovery from subdirectory
         let checkRes = BiomeRunner.run(
@@ -262,7 +262,7 @@ struct M20LintFormatTests {
         // --version
         let verRes = ESLintRunner.run(args: ["--version"], cwd: root.path, sandbox: sandbox, runner: runner)
         #expect(verRes.exitCode == 0)
-        #expect(verRes.stdout == "10.17.0-vibearbor-jsc\n")
+        #expect(verRes.stdout == "10.17.0\n")
 
         // --format json
         let jsonRes = ESLintRunner.run(
@@ -366,7 +366,7 @@ struct M20LintFormatTests {
         // --version
         let verRes = PrettierRunner.run(args: ["--version"], cwd: root.path, sandbox: sandbox, runner: prettierRunner)
         #expect(verRes.exitCode == 0)
-        #expect(verRes.stdout == "3.10.3-vibearbor-jsc\n")
+        #expect(verRes.stdout == "3.10.3\n")
 
         // --list-different excludes ignored/skip.js and detects unformatted files
         let listRes = PrettierRunner.run(args: ["-l", "."], cwd: root.path, sandbox: sandbox, runner: prettierRunner)

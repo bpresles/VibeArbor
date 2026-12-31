@@ -83,6 +83,7 @@ public enum SettingsCategory: String, CaseIterable, Identifiable, Hashable, Send
                 "theme", "dark", "light", "appearance", "screen", "awake",
                 "font", "terminal", "editor", "size", "hack", "menlo", "sf mono",
                 "format", "formatter", "biome", "prettier", "format on save",
+                "option", "alt", "meta", "keyboard", "azerty",
             ]
         case .gitAndForges:
             return [
@@ -99,6 +100,7 @@ public enum SettingsCategory: String, CaseIterable, Identifiable, Hashable, Send
                 "agents", "skills", "prompts", "agents.md", "claude.md",
                 "overrides", "context", "profile", "export", "import",
                 "zip", "preset", "rules", "composer", "claude code", "shape", "input",
+                "yolo", "always-ask", "always-ask-cached", "approval mode", "manual", "auto", "write", "launch mode",
             ]
         case .runtimeAndNetwork:
             return [

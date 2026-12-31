@@ -3,7 +3,7 @@ import Foundation
 /// CLI runner for `biome` (`check`, `lint`, `format`, `ci`, `-v`/`--version`) backed by `BiomeEngineProviding`
 /// with strict `SandboxPolicy` confinement.
 public enum BiomeRunner: Sendable {
-    public static let versionBanner = "2.6.12-vibearbor-native\n"
+    public static let versionBanner = "2.6.12\n"
 
     public static func run(
         args: [String],
@@ -322,7 +322,7 @@ public enum BiomeRunner: Sendable {
     }
 
     private static let helpText = """
-    Biome v2.6.12 (vibearbor-native)
+    Biome v2.6.12
     Usage: biome <check|lint|format|ci> [OPTIONS] [PATH...]
 
     Options:

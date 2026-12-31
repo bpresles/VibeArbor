@@ -133,6 +133,7 @@ public enum VibeArborAccessibilityID {
         public static let accessoryCtrl = "terminal.accessoryCtrl"
         public static let accessoryCtrlC = "terminal.accessoryCtrlC"
         public static let accessoryPaste = "terminal.accessoryPaste"
+        public static let accessoryOptionAsMeta = "terminal.accessoryOptionAsMeta"
         public static let cwdLabel = "terminal.cwdLabel"
     }
 
@@ -146,6 +147,7 @@ public enum VibeArborAccessibilityID {
         public static let editorFontSizeStepper = "settings.editorFontSizeStepper"
         public static let formatterPicker = "settings.formatterPicker"
         public static let formatOnSaveToggle = "settings.formatOnSaveToggle"
+        public static let terminalOptionAsMetaToggle = "settings.terminalOptionAsMetaToggle"
         public static let resetGeneralButton = "settings.resetGeneralButton"
         public static let gitUserNameField = "settings.gitUserNameField"
         public static let gitUserEmailField = "settings.gitUserEmailField"
@@ -159,6 +161,8 @@ public enum VibeArborAccessibilityID {
         public static let mcpServersLink = "settings.mcpServersLink"
         public static let approvalRulesLink = "settings.approvalRulesLink"
         public static let modelRolesLink = "settings.modelRolesLink"
+        public static let approvalModePicker = "settings.approvalModePicker"
+        public static let approvalModeLaunchCommand = "settings.approvalModeLaunchCommand"
 
         public static func categoryRow(id: String) -> String {
             "settings.categoryRow.\(sanitize(id))"

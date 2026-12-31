@@ -2680,7 +2680,7 @@ enum NodeBuiltins {
         if (bin === "remotion" || bin === "ffmpeg" || bin === "playwright" || bin === "docker" || bin === "docker-compose" || bin === "chromium" || bin === "puppeteer") {
             return new Error("'" + bin + "' requires desktop native binaries, headless browsers, or containers and is outside the iPadOS sandbox runtime scope.");
         }
-        return new Error("Subprocess execution ('" + (bin || rawHead) + "') is not permitted inside the iPadOS sandbox runtime scope (App Store Guideline 2.5.2).");
+        return new Error("Subprocess execution ('" + (bin || rawHead) + "') is not supported on iPadOS.");
     }
 
     function __vaInvokeServeHandler(handler, reqID, method, url, headerPairs, bodyBytes) {

@@ -1,4 +1,5 @@
 import Foundation
+import VibeArborContracts
 
 /// Structured result of a zsh-style tab completion pass.
 public struct ShellCompletionResult: Sendable, Equatable {
@@ -45,7 +46,7 @@ public enum ShellTabCompleter {
             "sessions", "snapshot", "tasks", "terminals", "workspaces",
         ],
         "omp": [
-            "--help", "ask", "status", "tui", "version",
+            "--approval-mode", "--help", "--yolo", "ask", "status", "tui", "version",
         ],
         "bun": [
             "--version", "build", "eval", "install", "run", "test",
@@ -91,6 +92,24 @@ public enum ShellTabCompleter {
                     .sorted()
                 if !subMatches.isEmpty {
                     candidates = subMatches
+                } else {
+                    candidates = completePaths(prefix: activeRaw, cwd: cwd, fileManager: fileManager)
+                }
+            } else {
+                candidates = completePaths(prefix: activeRaw, cwd: cwd, fileManager: fileManager)
+            }
+        } else if tokenIndex >= 2, parsed.previousTokens.first == "omp" {
+            if parsed.previousTokens.last == "--approval-mode" {
+                candidates = OmpApprovalMode.allCases
+                    .map(\.rawValue)
+                    .filter { $0.hasPrefix(activeRaw) }
+                    .sorted()
+            } else if parsed.previousTokens == ["omp", "tui"], !isExplicitPathPrefix(activeRaw) {
+                let tuiFlags = ["--approval-mode", "--yolo"]
+                    .filter { $0.hasPrefix(activeRaw) }
+                    .sorted()
+                if !tuiFlags.isEmpty {
+                    candidates = tuiFlags
                 } else {
                     candidates = completePaths(prefix: activeRaw, cwd: cwd, fileManager: fileManager)
                 }

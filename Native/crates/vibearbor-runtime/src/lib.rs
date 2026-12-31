@@ -32,8 +32,8 @@ pub type VibeArborBundlerPluginCallback =
 /// Callback invoked to free buffers returned by `VibeArborDynamicRequestCallback` or `VibeArborBundlerPluginCallback`.
 pub type VibeArborMemoryFreeFn = Option<unsafe extern "C" fn(ptr: *mut c_void)>;
 
-const RUNTIME_VERSION: &[u8] = b"vibearbor-runtime 0.2.0 (oxc + safe-tar + tailwind; M0 ABI)\0";
-const RUNTIME_VERSION_LINE: &str = "vibearbor-runtime 0.2.0 (oxc + safe-tar + tailwind; M0 ABI)\n";
+const RUNTIME_VERSION: &[u8] = b"vibearbor-runtime 0.2.0\0";
+const RUNTIME_VERSION_LINE: &str = "vibearbor-runtime 0.2.0\n";
 
 /// C-compatible command execution result matching `VibeArborCommandResult`.
 #[repr(C)]

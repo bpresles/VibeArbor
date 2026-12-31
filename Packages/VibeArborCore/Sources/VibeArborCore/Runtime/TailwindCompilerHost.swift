@@ -380,7 +380,7 @@ public final class TailwindCompilerHost: @unchecked Sendable {
 
         eventLoop.performSync {
             guard let ctx = self.v4Context else {
-                syncError = "Tailwind v4 JSContext unavailable"
+                syncError = "Tailwind v4 runtime unavailable"
                 return
             }
             self.eventLoop.setActiveContext(ctx)
@@ -504,7 +504,7 @@ public final class TailwindCompilerHost: @unchecked Sendable {
 
         let buildResult: (css: String?, error: String?) = eventLoop.performSync {
             guard let ctx = self.v4Context else {
-                return (nil, "Tailwind v4 JSContext unavailable")
+                return (nil, "Tailwind v4 runtime unavailable")
             }
             var buildError: String?
             ctx.exceptionHandler = { _, exc in
@@ -599,7 +599,7 @@ public final class TailwindCompilerHost: @unchecked Sendable {
 
         eventLoop.performSync {
             guard let ctx = self.v3Context else {
-                syncError = "Tailwind v3 JSContext unavailable"
+                syncError = "Tailwind v3 runtime unavailable"
                 return
             }
             self.eventLoop.setActiveContext(ctx)
@@ -1726,7 +1726,7 @@ public final class TailwindCompilerHost: @unchecked Sendable {
             case let .missingAsset(name):
                 return "Missing compiler asset '\(name)' in BunRuntime assets directory."
             case let .contextCreationFailed(kind):
-                return "Failed to allocate JavaScriptCore context for \(kind)."
+                return "Failed to allocate runtime context for \(kind)."
             case let .evaluationFailed(detail):
                 return "Failed to initialize Tailwind compiler: \(detail)"
             case .eventLoopStopped:

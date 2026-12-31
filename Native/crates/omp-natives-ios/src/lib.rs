@@ -9,7 +9,7 @@ use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 
-const OMP_NATIVES_VERSION: &[u8] = b"vibearbor-omp-natives 0.1.0 (zero-fork iPadOS)\0";
+const OMP_NATIVES_VERSION: &[u8] = b"vibearbor-omp-natives 0.1.0\0";
 
 /// C-compatible result struct matching `VibeArborOmpResult`.
 #[repr(C)]

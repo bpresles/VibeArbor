@@ -37,13 +37,13 @@ export function startSamplingProfiler() {}
 export function estimateShallowMemoryUsageOf() { return 0; }
 
 // ── bun:ffi ──
-export function dlopen() { throw new Error("bun:ffi is disabled on iPadOS (App Store Guideline 2.5.2)"); }
+export function dlopen() { throw new Error("bun:ffi is disabled on iPadOS"); }
 export const FFIType = {};
 export function ptr() { throw new Error("bun:ffi is disabled on iPadOS"); }
 
 // ── bun:sqlite (throws explicit error for unstubbed callers) ──
 export class Database {
-	constructor() { throw new Error("bun:sqlite is disabled inside omp-ios WKWebView (use storage shims)"); }
+	constructor() { throw new Error("bun:sqlite is unavailable in this runtime"); }
 }
 export class Statement {}
 export const constants = {};
@@ -69,7 +69,7 @@ export function isBuiltin(id: string): boolean {
 export const builtinModules: string[] = [];
 
 // ── node:worker_threads ──
-export class Worker { constructor() { throw new Error("worker_threads disabled inside omp-ios WKWebView"); } }
+export class Worker { constructor() { throw new Error("worker_threads is disabled on iPadOS"); } }
 export class MessageChannel {
 	port1 = { postMessage() {}, close() {}, on() { return this; }, off() { return this; }, unref() {} };
 	port2 = { postMessage() {}, close() {}, on() { return this; }, off() { return this; }, unref() {} };
@@ -82,7 +82,7 @@ export const workerData = null;
 
 // ── node:child_process ──
 function cpDisabled(op: string): never {
-	throw new Error(`node:child_process.${op} is disabled on iPadOS (App Store Guideline 2.5.2)`);
+	throw new Error(`node:child_process.${op} is disabled on iPadOS`);
 }
 export function spawn() { return cpDisabled("spawn"); }
 export function spawnSync() { return cpDisabled("spawnSync"); }
@@ -94,10 +94,10 @@ export function fork() { return cpDisabled("fork"); }
 
 // ── node:vm / node:v8 / node:inspector ──
 export function createContext(ctx: Record<string, unknown> = {}) { return ctx; }
-export function runInContext(): never { throw new Error("node:vm is disabled on iPadOS (App Store Guideline 2.5.2)"); }
-export function runInNewContext(): never { throw new Error("node:vm is disabled on iPadOS (App Store Guideline 2.5.2)"); }
-export function runInThisContext(): never { throw new Error("node:vm is disabled on iPadOS (App Store Guideline 2.5.2)"); }
-export class Script { constructor() { throw new Error("node:vm is disabled on iPadOS (App Store Guideline 2.5.2)"); } }
+export function runInContext(): never { throw new Error("node:vm is disabled on iPadOS"); }
+export function runInNewContext(): never { throw new Error("node:vm is disabled on iPadOS"); }
+export function runInThisContext(): never { throw new Error("node:vm is disabled on iPadOS"); }
+export class Script { constructor() { throw new Error("node:vm is disabled on iPadOS"); } }
 export function getHeapStatistics() { return { total_heap_size: 0, used_heap_size: 0, heap_size_limit: 0 }; }
 export class Session { connect() {} disconnect() {} post() {} }
 export function open() {}
@@ -151,11 +151,11 @@ export function createZstdCompress() { return new Transform(); }
 export function createZstdDecompress() { return new Transform(); }
 
 // ── node:net / tls / http / https / http2 ──
-export function connect() { throw new Error("node:tls/net disabled inside omp-ios WKWebView"); }
-export function createConnection() { throw new Error("node:net.createConnection disabled inside omp-ios WKWebView"); }
-export function createServer() { throw new Error("node:net/http server disabled inside omp-ios WKWebView"); }
-export function request() { throw new Error("node:http(s) request disabled inside omp-ios WKWebView (use fetch)"); }
-export function get() { throw new Error("node:http(s) get disabled inside omp-ios WKWebView (use fetch)"); }
+export function connect() { throw new Error("node:tls/net is disabled on iPadOS"); }
+export function createConnection() { throw new Error("node:net.createConnection is disabled on iPadOS"); }
+export function createServer() { throw new Error("node:net/http server is disabled on iPadOS"); }
+export function request() { throw new Error("node:http(s) request is disabled on iPadOS (use fetch)"); }
+export function get() { throw new Error("node:http(s) get is disabled on iPadOS (use fetch)"); }
 export class Agent {}
 export const DEFAULT_CIPHERS = "";
 export const rootCertificates: string[] = [];
@@ -279,7 +279,7 @@ export const CryptoHasher = fallbackCryptoHasher;
 export const SHA256 = fallbackSHA256;
 export const SHA1 = fallbackSHA1;
 
-export function $() { throw new Error("Bun shell $ is disabled inside omp-ios WKWebView"); }
+export function $() { throw new Error("Bun shell $ is disabled on iPadOS"); }
 export class Cookie {}
 export class CookieMap {}
 

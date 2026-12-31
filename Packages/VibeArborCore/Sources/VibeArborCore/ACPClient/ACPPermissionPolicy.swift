@@ -46,10 +46,18 @@ public struct ACPPolicyEvaluation: Sendable, Equatable {
 public final class ACPPermissionPolicy: @unchecked Sendable {
     private let lock = NSLock()
     private let protectedDBURL: URL
+    private var configuredApprovalMode: OmpApprovalMode = .defaultMode
+    private var activeSessionApprovalModeOverride: OmpApprovalMode?
     private var approvedToolKindsByWorktree: [String: Set<ACPToolKind>] = [:]
+    private var approvedFilePathsByWorktree: [String: [ACPToolKind: Set<String>]] = [:]
+    private var approvedDirectoriesByWorktree: [String: [ACPToolKind: Set<String>]] = [:]
     private var approvedHostsByWorktree: [String: Set<String>] = [:]
     private var deniedHostsByWorktree: [String: Set<String>] = [:]
     private var userApprovalRules: [OmpApprovalRule] = []
+
+    private static let cachedFileToolKinds: Set<ACPToolKind> = [.readFile, .searchFiles, .writeFile, .editFileHashline]
+    private static let cachedReadToolKinds: [ACPToolKind] = [.readFile, .searchFiles]
+    private static let cachedWriteAndReadToolKinds: [ACPToolKind] = [.writeFile, .editFileHashline, .readFile, .searchFiles]
 
     public init(appGroupContainer: AppGroupContainer = AppGroupContainer()) {
         let rawDB = appGroupContainer.layoutURLs().db
@@ -58,6 +66,63 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
 
     public init(protectedDBURL: URL) {
         self.protectedDBURL = Self.canonicalizePath(protectedDBURL.path, relativeTo: nil) ?? protectedDBURL.standardizedFileURL
+    }
+
+    /// Sets the persistent default approval mode configured in OMP settings (`tools.approvalMode`).
+    public func setApprovalMode(_ mode: OmpApprovalMode) {
+        lock.withLock {
+            configuredApprovalMode = mode
+        }
+    }
+
+    /// Returns the persistent configured approval mode (`tools.approvalMode`).
+    public func approvalMode() -> OmpApprovalMode {
+        lock.withLock {
+            configuredApprovalMode
+        }
+    }
+
+    /// Sets or clears the temporary per-session CLI launch approval mode override (`--yolo` / `--approval-mode`).
+    public func setSessionApprovalModeOverride(_ mode: OmpApprovalMode?) {
+        lock.withLock {
+            activeSessionApprovalModeOverride = mode
+        }
+    }
+
+    /// Returns the active session approval mode override, if any.
+    public func sessionApprovalModeOverride() -> OmpApprovalMode? {
+        lock.withLock {
+            activeSessionApprovalModeOverride
+        }
+    }
+
+    /// Returns the effective approval mode (`sessionApprovalModeOverride ?? configuredApprovalMode`).
+    public func effectiveApprovalMode() -> OmpApprovalMode {
+        lock.withLock {
+            activeSessionApprovalModeOverride ?? configuredApprovalMode
+        }
+    }
+
+    /// Checks only inviolable path boundaries (canonicalization, protected DB, worktree confinement,
+    /// and sensitive filenames) without consulting `effectiveApprovalMode()` or custom rules.
+    public func isSensitiveOrBlockedPath(_ rawTarget: String, worktreeRoot: String) -> Bool {
+        guard let canonicalWorktree = Self.canonicalizePath(worktreeRoot, relativeTo: nil) else {
+            return true
+        }
+        let trimmedTarget = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTarget.isEmpty else {
+            return false
+        }
+        guard let candidate = Self.canonicalizePath(trimmedTarget, relativeTo: canonicalWorktree) else {
+            return true
+        }
+        if isInsideProtectedDB(candidate) {
+            return true
+        }
+        if !isPath(candidate, insideDirectory: canonicalWorktree) {
+            return true
+        }
+        return isSensitiveFilename(candidate.lastPathComponent)
     }
 
     /// Replaces the active custom approval rules (`OmpApprovalRule`) evaluated after inviolable security guards.
@@ -146,7 +211,7 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             return denyEval
         }
 
-        // Inviolable sensitive-file guard: NEVER bypassed by any `.allow` custom rule.
+        // Inviolable sensitive-file guard: NEVER bypassed by `.yolo` or any `.allow` custom rule.
         if let sensitiveFileReason {
             return ACPPolicyEvaluation(
                 decision: .requireUserConfirmation(reason: sensitiveFileReason),
@@ -155,25 +220,78 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             )
         }
 
-        // Precedence: `.ask` wins over `.allow` and default auto-approve.
+        // Precedence: `.ask` wins over `.yolo`, `.write`, `.allow`, and session approvals.
         if let askEval = evaluateCustomAskRules(action, rules: activeRules, resolvedTarget: resolvedTarget) {
             return askEval
         }
 
+        let mode = effectiveApprovalMode()
+
         switch action.toolKind {
         case .readFile, .searchFiles, .editFileHashline, .writeFile:
-            return ACPPolicyEvaluation(
-                decision: .autoApprove,
-                isDestructive: false,
-                resolvedTargetPath: resolvedTarget?.path
-            )
+            switch mode {
+            case .yolo, .write:
+                return ACPPolicyEvaluation(
+                    decision: .autoApprove,
+                    isDestructive: false,
+                    resolvedTargetPath: resolvedTarget?.path
+                )
+            case .alwaysAsk:
+                if action.toolKind == .readFile || action.toolKind == .searchFiles {
+                    return ACPPolicyEvaluation(
+                        decision: .autoApprove,
+                        isDestructive: false,
+                        resolvedTargetPath: resolvedTarget?.path
+                    )
+                }
+                if isToolApproved(action.toolKind, forWorktree: canonicalWorktree.path)
+                    || matchesCustomToolRule(toolKind: action.toolKind, action: .allow, rules: activeRules) != nil
+                {
+                    return ACPPolicyEvaluation(
+                        decision: .autoApprove,
+                        isDestructive: false,
+                        resolvedTargetPath: resolvedTarget?.path
+                    )
+                }
+                let targetDesc = resolvedTarget?.lastPathComponent ?? action.targetPath ?? "workspace file"
+                return ACPPolicyEvaluation(
+                    decision: .requireUserConfirmation(
+                        reason: "Modifying '\(targetDesc)' (\(action.toolKind.rawValue)) requires confirmation in Always ask mode."
+                    ),
+                    isDestructive: false,
+                    resolvedTargetPath: resolvedTarget?.path
+                )
+            case .alwaysAskCached:
+                let targetApproved = resolvedTarget.map {
+                    isPathApproved($0, toolKind: action.toolKind, forWorktree: canonicalWorktree.path)
+                } ?? false
+                if isToolApproved(action.toolKind, forWorktree: canonicalWorktree.path)
+                    || targetApproved
+                    || matchesCustomToolRule(toolKind: action.toolKind, action: .allow, rules: activeRules) != nil
+                {
+                    return ACPPolicyEvaluation(
+                        decision: .autoApprove,
+                        isDestructive: false,
+                        resolvedTargetPath: resolvedTarget?.path
+                    )
+                }
+                let targetDesc = resolvedTarget?.lastPathComponent ?? action.targetPath ?? "workspace file"
+                return ACPPolicyEvaluation(
+                    decision: .requireUserConfirmation(
+                        reason: "Accessing '\(targetDesc)' (\(action.toolKind.rawValue)) requires confirmation in Ask and remember mode (Approve for Session remembers the file and its folder)."
+                    ),
+                    isDestructive: false,
+                    resolvedTargetPath: resolvedTarget?.path
+                )
+            }
 
         case .gitCommand:
             return evaluateGitCommand(
                 action.commandLine ?? "",
                 worktree: canonicalWorktree,
                 resolvedTarget: resolvedTarget,
-                rules: activeRules
+                rules: activeRules,
+                mode: mode
             )
 
         case .bunCommand:
@@ -181,7 +299,8 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
                 action.commandLine ?? "",
                 worktree: canonicalWorktree,
                 resolvedTarget: resolvedTarget,
-                rules: activeRules
+                rules: activeRules,
+                mode: mode
             )
 
         case .runShell:
@@ -189,7 +308,8 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
                 action.commandLine ?? "",
                 worktree: canonicalWorktree,
                 resolvedTarget: resolvedTarget,
-                rules: activeRules
+                rules: activeRules,
+                mode: mode
             )
 
         case .webFetch:
@@ -197,19 +317,23 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
                 host: Self.normalizeHost(action.host ?? "") ?? Self.extractHost(fromCommandLine: action.commandLine),
                 worktree: canonicalWorktree,
                 resolvedTarget: resolvedTarget,
-                rules: activeRules
+                rules: activeRules,
+                mode: mode
             )
 
         case .webSearch:
             let scopedHost = Self.normalizeHost(action.host ?? "")
+            if let scopedHost, isHostDenied(scopedHost, forWorktree: canonicalWorktree.path) {
+                return ACPPolicyEvaluation(
+                    decision: .deny(reason: "Outbound web search '\(scopedHost)' is denied for this worktree."),
+                    isDestructive: false,
+                    resolvedTargetPath: resolvedTarget?.path
+                )
+            }
+            if mode == .yolo {
+                return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
+            }
             if let scopedHost {
-                if isHostDenied(scopedHost, forWorktree: canonicalWorktree.path) {
-                    return ACPPolicyEvaluation(
-                        decision: .deny(reason: "Outbound web search '\(scopedHost)' is denied for this worktree."),
-                        isDestructive: false,
-                        resolvedTargetPath: resolvedTarget?.path
-                    )
-                }
                 if isHostApproved(scopedHost, forWorktree: canonicalWorktree.path)
                     || isToolApproved(.webSearch, forWorktree: canonicalWorktree.path)
                     || matchesCustomAllow(toolKind: .webSearch, host: scopedHost, rules: activeRules)
@@ -229,35 +353,55 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             )
 
         case .browserAction:
-            if let host = action.host?.lowercased(), host != "127.0.0.1", host != "localhost" {
-                let normalizedHost = Self.normalizeHost(host)
-                if isToolApproved(action.toolKind, forWorktree: canonicalWorktree.path)
-                    || matchesCustomAllow(toolKind: .browserAction, host: normalizedHost, rules: activeRules)
-                {
-                    return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
-                }
-                return ACPPolicyEvaluation(
-                    decision: .requireUserConfirmation(reason: "Browser automation on '\(host)' requires confirmation."),
-                    isDestructive: false,
-                    resolvedTargetPath: resolvedTarget?.path
-                )
+            if mode == .yolo {
+                return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
             }
-            return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
+            let rawHost = action.host?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedHost = rawHost.flatMap(Self.normalizeHost)
+            let isLocalhost = (normalizedHost == nil || normalizedHost == "127.0.0.1" || normalizedHost == "localhost")
+            if mode == .write && isLocalhost {
+                return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
+            }
+            if isToolApproved(action.toolKind, forWorktree: canonicalWorktree.path)
+                || matchesCustomAllow(toolKind: .browserAction, host: normalizedHost, rules: activeRules)
+            {
+                return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
+            }
+            let hostLabel = rawHost.flatMap { $0.isEmpty ? nil : $0 } ?? "localhost"
+            return ACPPolicyEvaluation(
+                decision: .requireUserConfirmation(reason: "Browser automation on '\(hostLabel)' requires confirmation."),
+                isDestructive: false,
+                resolvedTargetPath: resolvedTarget?.path
+            )
 
         case .spawnSubAgent:
-            if action.subAgentCount > 3
-                && !isToolApproved(.spawnSubAgent, forWorktree: canonicalWorktree.path)
-                && matchesCustomToolRule(toolKind: .spawnSubAgent, action: .allow, rules: activeRules) == nil
-            {
-                return ACPPolicyEvaluation(
-                    decision: .requireUserConfirmation(
-                        reason: "Spawning \(action.subAgentCount) sub-agents exceeds the auto-approve threshold (3)."
-                    ),
-                    isDestructive: false,
-                    resolvedTargetPath: resolvedTarget?.path
-                )
+            if mode == .yolo {
+                return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
             }
-            return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
+            if isToolApproved(.spawnSubAgent, forWorktree: canonicalWorktree.path)
+                || matchesCustomToolRule(toolKind: .spawnSubAgent, action: .allow, rules: activeRules) != nil
+            {
+                return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
+            }
+            if mode == .write {
+                if action.subAgentCount > 3 {
+                    return ACPPolicyEvaluation(
+                        decision: .requireUserConfirmation(
+                            reason: "Spawning \(action.subAgentCount) sub-agents exceeds the auto-approve threshold (3)."
+                        ),
+                        isDestructive: false,
+                        resolvedTargetPath: resolvedTarget?.path
+                    )
+                }
+                return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
+            }
+            return ACPPolicyEvaluation(
+                decision: .requireUserConfirmation(
+                    reason: "Spawning \(max(1, action.subAgentCount)) sub-agent(s) requires confirmation in \(mode.displayName) mode."
+                ),
+                isDestructive: false,
+                resolvedTargetPath: resolvedTarget?.path
+            )
         }
     }
 
@@ -267,10 +411,58 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
         response: ACPPermissionResponse,
         worktreeRoot: String
     ) {
+        recordApproval(for: toolKind, response: response, worktreeRoot: worktreeRoot, targetPath: nil)
+    }
+
+    /// Persists `.approveForWorktree` decisions, caching file + parent folder grants in
+    /// `always-ask-cached` mode when `targetPath` resolves inside `worktreeRoot`.
+    public func recordApproval(
+        for toolKind: ACPToolKind,
+        response: ACPPermissionResponse,
+        worktreeRoot: String,
+        targetPath: String?
+    ) {
         guard response == .approveForWorktree else { return }
-        let canonical = Self.canonicalizePath(worktreeRoot, relativeTo: nil)?.path ?? worktreeRoot
-        _ = lock.withLock {
-            approvedToolKindsByWorktree[canonical, default: []].insert(toolKind)
+        let canonicalWorktree = Self.canonicalizePath(worktreeRoot, relativeTo: nil)
+        let canonicalKey = canonicalWorktree?.path ?? worktreeRoot
+
+        lock.withLock {
+            let mode = activeSessionApprovalModeOverride ?? configuredApprovalMode
+            if mode == .alwaysAskCached,
+               Self.cachedFileToolKinds.contains(toolKind),
+               let canonicalWorktree,
+               let rawTarget = targetPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawTarget.isEmpty,
+               let resolvedTarget = Self.canonicalizePath(rawTarget, relativeTo: canonicalWorktree),
+               isPath(resolvedTarget, insideDirectory: canonicalWorktree)
+            {
+                let grantedKinds = (toolKind == .writeFile || toolKind == .editFileHashline)
+                    ? Self.cachedWriteAndReadToolKinds
+                    : Self.cachedReadToolKinds
+
+                var isDir: ObjCBool = false
+                let targetIsExistingDir = FileManager.default.fileExists(atPath: resolvedTarget.path, isDirectory: &isDir) && isDir.boolValue
+                let rawParent = resolvedTarget.deletingLastPathComponent()
+                let parentDir = Self.canonicalizePath(rawParent.path, relativeTo: nil) ?? rawParent.standardizedFileURL
+                let parentInsideWorktree = isPath(parentDir, insideDirectory: canonicalWorktree)
+
+                var fileMap = approvedFilePathsByWorktree[canonicalKey] ?? [:]
+                var dirMap = approvedDirectoriesByWorktree[canonicalKey] ?? [:]
+                for kind in grantedKinds {
+                    fileMap[kind, default: []].insert(resolvedTarget.path)
+                    if targetIsExistingDir {
+                        dirMap[kind, default: []].insert(resolvedTarget.path)
+                    }
+                    if parentInsideWorktree {
+                        dirMap[kind, default: []].insert(parentDir.path)
+                    }
+                }
+                approvedFilePathsByWorktree[canonicalKey] = fileMap
+                approvedDirectoriesByWorktree[canonicalKey] = dirMap
+                return
+            }
+
+            approvedToolKindsByWorktree[canonicalKey, default: []].insert(toolKind)
         }
     }
 
@@ -299,6 +491,22 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
         let canonical = Self.canonicalizePath(worktreePath, relativeTo: nil)?.path ?? worktreePath
         return lock.withLock {
             approvedToolKindsByWorktree[canonical]?.contains(toolKind) ?? false
+        }
+    }
+
+    private func isPathApproved(_ resolvedTarget: URL, toolKind: ACPToolKind, forWorktree worktreePath: String) -> Bool {
+        let canonicalWorktree = Self.canonicalizePath(worktreePath, relativeTo: nil)?.path ?? worktreePath
+        let canonicalTarget = Self.canonicalizePath(resolvedTarget.path, relativeTo: nil) ?? resolvedTarget.standardizedFileURL
+        let rawParent = canonicalTarget.deletingLastPathComponent()
+        let targetParentPath = (Self.canonicalizePath(rawParent.path, relativeTo: nil) ?? rawParent.standardizedFileURL).path
+        return lock.withLock {
+            if approvedFilePathsByWorktree[canonicalWorktree]?[toolKind]?.contains(canonicalTarget.path) == true {
+                return true
+            }
+            if let dirs = approvedDirectoriesByWorktree[canonicalWorktree]?[toolKind] {
+                return dirs.contains(targetParentPath)
+            }
+            return false
         }
     }
 
@@ -380,10 +588,14 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             if let worktreeRoot {
                 let canonical = Self.canonicalizePath(worktreeRoot, relativeTo: nil)?.path ?? worktreeRoot
                 approvedToolKindsByWorktree.removeValue(forKey: canonical)
+                approvedFilePathsByWorktree.removeValue(forKey: canonical)
+                approvedDirectoriesByWorktree.removeValue(forKey: canonical)
                 approvedHostsByWorktree.removeValue(forKey: canonical)
                 deniedHostsByWorktree.removeValue(forKey: canonical)
             } else {
                 approvedToolKindsByWorktree.removeAll()
+                approvedFilePathsByWorktree.removeAll()
+                approvedDirectoriesByWorktree.removeAll()
                 approvedHostsByWorktree.removeAll()
                 deniedHostsByWorktree.removeAll()
             }
@@ -396,8 +608,13 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
         _ commandLine: String,
         worktree: URL,
         resolvedTarget: URL?,
-        rules: [OmpApprovalRule]
+        rules: [OmpApprovalRule],
+        mode: OmpApprovalMode
     ) -> ACPPolicyEvaluation {
+        if mode == .yolo {
+            return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
+        }
+
         let trimmed = commandLine.trimmingCharacters(in: .whitespacesAndNewlines)
         let tokens = tokenizeCommand(trimmed)
         let subcommand = firstNonFlagGitToken(in: tokens)
@@ -449,7 +666,7 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
         let safeLocalSubcommands: Set<String> = [
             "status", "diff", "log", "add", "commit", "branch", "show", "rev-parse", "worktree", "switch", "checkout", "init",
         ]
-        if let subcommand, safeLocalSubcommands.contains(subcommand) {
+        if mode == .write, let subcommand, safeLocalSubcommands.contains(subcommand) {
             return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
         }
 
@@ -469,15 +686,20 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
         _ commandLine: String,
         worktree: URL,
         resolvedTarget: URL?,
-        rules: [OmpApprovalRule]
+        rules: [OmpApprovalRule],
+        mode: OmpApprovalMode
     ) -> ACPPolicyEvaluation {
+        if mode == .yolo {
+            return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
+        }
+
         let trimmed = commandLine.trimmingCharacters(in: .whitespacesAndNewlines)
         let tokens = tokenizeCommand(trimmed)
         let args = tokens.first?.lowercased() == "bun" ? Array(tokens.dropFirst()) : tokens
         let sub = args.first?.lowercased() ?? ""
 
         let autoApproved: Set<String> = ["install", "test", "run", "check", "--version", "-v", "x", "bunx"]
-        if autoApproved.contains(sub)
+        if (mode == .write && autoApproved.contains(sub))
             || isToolApproved(.bunCommand, forWorktree: worktree.path)
             || matchesCustomCommandAllow(segment: trimmed, toolKind: .bunCommand, rules: rules)
         {
@@ -495,11 +717,27 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
         _ commandLine: String,
         worktree: URL,
         resolvedTarget: URL?,
-        rules: [OmpApprovalRule]
+        rules: [OmpApprovalRule],
+        mode: OmpApprovalMode
     ) -> ACPPolicyEvaluation {
         let trimmed = commandLine.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
+        }
+
+        // Enforce denied worktree hosts even inside subshells (`$(curl ...)`) or quoted tokens.
+        for rawToken in tokenizeShellTokensWithRedirections(trimmed) where rawToken.contains("://") {
+            let cleaned = rawToken.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`()"))
+            if let host = URL(string: cleaned)?.host,
+               let normalized = Self.normalizeHost(host),
+               isHostDenied(normalized, forWorktree: worktree.path)
+            {
+                return ACPPolicyEvaluation(
+                    decision: .deny(reason: "Outbound web fetch to '\(normalized)' is denied for this worktree."),
+                    isDestructive: false,
+                    resolvedTargetPath: resolvedTarget?.path
+                )
+            }
         }
 
         let segments = splitShellSegments(trimmed)
@@ -510,7 +748,8 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
                 segment,
                 worktree: worktree,
                 resolvedTarget: resolvedTarget,
-                rules: rules
+                rules: rules,
+                mode: mode
             )
             switch eval.decision {
             case .deny:
@@ -524,9 +763,12 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             }
         }
 
-        // Command substitutions / subshells always require explicit confirmation even when
-        // `.runShell` is approved for the worktree, because nested commands bypass segment checks.
+        // Command substitutions / subshells require confirmation in non-yolo modes,
+        // because nested commands bypass segment checks. In `.yolo` mode (after segment denials above), auto-approve.
         if trimmed.contains("$(") || trimmed.contains("`") {
+            if mode == .yolo {
+                return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
+            }
             if let existing = strictestConfirmation, existing.isDestructive {
                 return existing
             }
@@ -537,13 +779,18 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             )
         }
 
-        // Simple I/O redirections require confirmation until `.runShell` is approved for the worktree
-        // (destructive segment checks and redirection-target path checks above still win).
+        // Simple I/O redirections require confirmation in non-yolo modes until `.runShell` is approved
+        // for the worktree or allowed via a custom `.runShell` Allow rule (destructive segment checks still win).
         if trimmed.contains(">>") || trimmed.contains(">") || trimmed.contains("<") {
+            if mode == .yolo {
+                return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
+            }
             if let existing = strictestConfirmation, existing.isDestructive {
                 return existing
             }
-            if !isToolApproved(.runShell, forWorktree: worktree.path) {
+            let shellAllowed = isToolApproved(.runShell, forWorktree: worktree.path)
+                || matchesCustomToolRule(toolKind: .runShell, action: .allow, rules: rules) != nil
+            if !shellAllowed {
                 return ACPPolicyEvaluation(
                     decision: .requireUserConfirmation(reason: "Shell command using redirections requires confirmation."),
                     isDestructive: false,
@@ -563,7 +810,8 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
         _ segment: String,
         worktree: URL,
         resolvedTarget: URL?,
-        rules: [OmpApprovalRule]
+        rules: [OmpApprovalRule],
+        mode: OmpApprovalMode
     ) -> ACPPolicyEvaluation {
         let trimmedSegment = segment.trimmingCharacters(in: .whitespacesAndNewlines)
         let tokens = tokenizeShellTokensWithRedirections(trimmedSegment)
@@ -572,15 +820,18 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
         }
 
         if cmd == "git" {
-            return evaluateGitCommand(trimmedSegment, worktree: worktree, resolvedTarget: resolvedTarget, rules: rules)
+            return evaluateGitCommand(trimmedSegment, worktree: worktree, resolvedTarget: resolvedTarget, rules: rules, mode: mode)
         }
         if cmd == "bun" || cmd == "bunx" {
-            return evaluateBunCommand(trimmedSegment, worktree: worktree, resolvedTarget: resolvedTarget, rules: rules)
+            return evaluateBunCommand(trimmedSegment, worktree: worktree, resolvedTarget: resolvedTarget, rules: rules, mode: mode)
         }
         if CurlCommandParser.isCurlBinary(cmd) {
-            return evaluateCurlSegment(trimmedSegment, worktree: worktree, resolvedTarget: resolvedTarget, rules: rules)
+            return evaluateCurlSegment(trimmedSegment, worktree: worktree, resolvedTarget: resolvedTarget, rules: rules, mode: mode)
         }
         if cmd == "rm", tokens.contains(where: { $0.hasPrefix("-") && $0.contains("r") && $0.contains("f") }) {
+            if mode == .yolo {
+                return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
+            }
             return ACPPolicyEvaluation(
                 decision: .requireUserConfirmation(reason: "Recursive forced deletion (`rm -rf`) requires confirmation."),
                 isDestructive: true,
@@ -588,8 +839,12 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             )
         }
 
+        if mode == .yolo {
+            return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
+        }
+
         let safeBuiltins: Set<String> = ["rg", "jq", "ls", "pwd", "cat", "echo", "mkdir", "touch", "head", "tail", "grep", "wc", "varbor"]
-        if safeBuiltins.contains(cmd)
+        if (mode == .write && safeBuiltins.contains(cmd))
             || isToolApproved(.runShell, forWorktree: worktree.path)
             || matchesCustomCommandAllow(segment: trimmedSegment, toolKind: .runShell, rules: rules)
         {
@@ -747,16 +1002,17 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
         _ segment: String,
         worktree: URL,
         resolvedTarget: URL?,
-        rules: [OmpApprovalRule]
+        rules: [OmpApprovalRule],
+        mode: OmpApprovalMode
     ) -> ACPPolicyEvaluation {
         let targets = CurlCommandParser.extractURLsAndHosts(fromSegment: segment)
         if targets.isEmpty {
-            return evaluateWebFetch(host: nil, worktree: worktree, resolvedTarget: resolvedTarget, rules: rules)
+            return evaluateWebFetch(host: nil, worktree: worktree, resolvedTarget: resolvedTarget, rules: rules, mode: mode)
         }
 
         var firstConfirmation: ACPPolicyEvaluation?
         for target in targets {
-            let eval = evaluateWebFetch(host: target.host, worktree: worktree, resolvedTarget: resolvedTarget, rules: rules)
+            let eval = evaluateWebFetch(host: target.host, worktree: worktree, resolvedTarget: resolvedTarget, rules: rules, mode: mode)
             switch eval.decision {
             case .deny:
                 return eval
@@ -779,7 +1035,8 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
         host: String?,
         worktree: URL,
         resolvedTarget: URL?,
-        rules: [OmpApprovalRule]
+        rules: [OmpApprovalRule],
+        mode: OmpApprovalMode
     ) -> ACPPolicyEvaluation {
         if let host {
             if isHostDenied(host, forWorktree: worktree.path) {
@@ -788,6 +1045,9 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
                     isDestructive: false,
                     resolvedTargetPath: resolvedTarget?.path
                 )
+            }
+            if mode == .yolo {
+                return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
             }
             if isHostApproved(host, forWorktree: worktree.path)
                 || isToolApproved(.webFetch, forWorktree: worktree.path)
@@ -802,6 +1062,9 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             )
         }
 
+        if mode == .yolo {
+            return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
+        }
         if isToolApproved(.webFetch, forWorktree: worktree.path)
             || matchesCustomToolRule(toolKind: .webFetch, action: .allow, rules: rules) != nil
         {

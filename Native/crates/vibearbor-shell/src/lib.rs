@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use eval::{eval_script, ShellSession, VibeArborExternalCmdFn};
 use sandbox::{canonicalize_or_normalize, SandboxPolicy};
 
-const SHELL_VERSION: &[u8] = b"vibearbor-shell 0.1.0 (zero-fork pure-Rust POSIX)\0";
+const SHELL_VERSION: &[u8] = b"vibearbor-shell 0.1.0\0";
 
 /// Opaque handle representing an isolated shell session.
 pub struct VibeArborShellHandle {
@@ -698,7 +698,9 @@ mod tests {
 
         let r2 = eval_c(h, "docker-compose ps");
         assert_eq!(r2.exit_code, 1);
-        assert!(r2.stderr.contains("App Store"));
+        assert!(r2.stderr.contains("unavailable on iPadOS"));
+        assert!(!r2.stderr.contains("App Store"));
+        assert!(!r2.stderr.contains("2.5.2"));
 
         unsafe { vibearbor_shell_destroy(h) };
     }

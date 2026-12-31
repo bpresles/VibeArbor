@@ -5,7 +5,7 @@ import VibeArborContracts
 public enum ToolchainRegistry {
     public static let bunRuntime = ToolchainDescriptor(
         id: "bun-1.5-jsc-ios",
-        version: "1.5.0-vibearbor-jsc",
+        version: "1.5.0",
         exposedCommands: [
             "bun", "node", "bunx", "npx",
             "npm", "pnpm", "pnpx",

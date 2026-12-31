@@ -474,11 +474,11 @@ public enum ViteBuildOrchestrator: Sendable {
             let banner: String
             switch tool {
             case "rolldown":
-                banner = "rolldown 1.6.0-vibearbor\n"
+                banner = "rolldown 1.6.0\n"
             case "rollup":
-                banner = "rollup 4.x-vibearbor (rolldown 1.6.0)\n"
+                banner = "rollup 4.x\n"
             default:
-                banner = "bun build (rolldown 1.6.0-vibearbor)\n"
+                banner = "bun build 1.5.0\n"
             }
             return JSExecutionResult(exitCode: 0, stdout: banner, stderr: "")
         }
@@ -487,9 +487,9 @@ public enum ViteBuildOrchestrator: Sendable {
             let banner: String
             switch tool {
             case "rolldown":
-                banner = "rolldown 1.6.0-vibearbor\n"
+                banner = "rolldown 1.6.0\n"
             case "rollup":
-                banner = "rollup 4.x-vibearbor (rolldown 1.6.0)\n"
+                banner = "rollup 4.x\n"
             default:
                 return JSExecutionResult(exitCode: 1, stdout: "", stderr: "usage: bun build <entry...> [--outdir <dir> | --outfile <file>] [--target browser|bun|node] [--format esm|cjs|iife] [--splitting] [--minify] [--sourcemap] [--external <pkg>] [--define K=V]\n")
             }

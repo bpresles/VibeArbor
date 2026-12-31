@@ -78,7 +78,7 @@ public actor OmpMCPClient {
     public typealias EndpointSpecAugmenter = @Sendable (_ url: URL, _ transport: MCPTransportKind) -> (headerKeychainTags: [String: String], isLANEndpoint: Bool, allowPlaintextLAN: Bool)?
 
     public static let stdioUnavailableMessage =
-        "Local stdio MCP servers are unavailable on iPadOS (App Store sandbox). Use an HTTP Streamable or SSE endpoint."
+        "Local stdio MCP servers are unavailable on iPadOS. Use an HTTP Streamable or SSE endpoint."
     public static let keychainTagPrefix = "app.vibearbor.mcp."
 
     private struct ResolvedServer {

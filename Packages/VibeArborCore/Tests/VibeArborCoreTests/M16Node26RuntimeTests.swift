@@ -25,7 +25,7 @@ struct M16Node26RuntimeTests {
         // node -v
         let ver = runtime.execute(argv: ["node", "-v"], cwd: dir.path, env: baseEnv)
         #expect(ver.exitCode == 0)
-        #expect(ver.stdout == "v26.0.0-vibearbor-jsc\n")
+        #expect(ver.stdout == "v26.0.0\n")
 
         // process.version & process.versions
         let pv = runtime.execute(

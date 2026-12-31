@@ -12,7 +12,7 @@ import {
 import { getDefaultHostBridge, type HostBridge, type McpResolveSpecPayload } from "../src/host-bridge";
 
 export const STDIO_UNAVAILABLE_ERROR =
-	"Local stdio MCP servers are unavailable on iPadOS (App Store sandbox). Use an HTTP Streamable or SSE endpoint.";
+	"Local stdio MCP servers are unavailable on iPadOS. Use an HTTP Streamable or SSE endpoint.";
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();

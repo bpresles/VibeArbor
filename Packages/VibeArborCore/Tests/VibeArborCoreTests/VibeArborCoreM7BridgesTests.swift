@@ -379,7 +379,7 @@ struct VibeArborCoreM7BridgesTests {
         // 1. stdio exact error message
         let stdio = await client.resolve(serverId: "local-cli", spec: MCPServerSpec(transport: "stdio"))
         #expect(!stdio.ok)
-        #expect(stdio.error == "Local stdio MCP servers are unavailable on iPadOS (App Store sandbox). Use an HTTP Streamable or SSE endpoint.")
+        #expect(stdio.error == "Local stdio MCP servers are unavailable on iPadOS. Use an HTTP Streamable or SSE endpoint.")
 
         // 2. Cloud HTTP rejected
         let cloudHTTP = await client.resolve(

@@ -552,7 +552,7 @@ struct NpmInstallerTests {
         #expect(summary.skippedOptionalPackages.contains("@tailwindcss/oxide-darwin-arm64"))
         #expect(summary.skippedOptionalPackages.contains("optional-extract-skip"))
         #expect(summary.skippedLifecycleScriptCount == 2)
-        #expect(summary.warnings.contains { $0.contains("Skipped 2 lifecycle script(s)") && $0.contains("2.5.2") })
+        #expect(summary.warnings.contains { $0.contains("Skipped 2 lifecycle script(s)") && !$0.contains("App Store") && !$0.contains("2.5.2") })
 
         // Now test required native binary block from ArchiveExtractResult
         let blockedDir = makeTempDirectory(prefix: "npm-req-blocked")
@@ -586,7 +586,9 @@ struct NpmInstallerTests {
             if case let .blockedNativeBinary(package, files, _) = error {
                 #expect(package == "native-dep")
                 #expect(files == ["build/Release/addon.node"])
-                #expect(error.localizedDescription.contains("2.5.2"))
+                #expect(error.localizedDescription.contains("Blocked native binary"))
+                #expect(!error.localizedDescription.contains("App Store"))
+                #expect(!error.localizedDescription.contains("2.5.2"))
             } else {
                 Issue.record("Unexpected error: \(error)")
             }

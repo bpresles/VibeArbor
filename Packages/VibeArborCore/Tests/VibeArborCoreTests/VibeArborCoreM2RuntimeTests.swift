@@ -47,7 +47,13 @@ struct VibeArborCoreM2RuntimeTests {
         #expect(BunShimResolver.isBlockedNativeAddon(filename: "addon.dll") == true)
         #expect(BunShimResolver.isBlockedNativeAddon(filename: "/System/Library/Frameworks/Security.framework/Security") == false)
         #expect(BunShimResolver.isBlockedNativeAddon(filename: "/usr/lib/libSystem.B.dylib") == true)
-        #expect(BunShimResolver.nativeAddonErrorMessage(for: "binding.node").contains("2.5.2"))
+        #expect(BunShimResolver.nativeAddonErrorMessage(for: "binding.node").contains("Blocked native binary addon"))
+        #expect(!BunShimResolver.nativeAddonErrorMessage(for: "binding.node").contains("App Store"))
+        #expect(!BunShimResolver.nativeAddonErrorMessage(for: "binding.node").contains("2.5.2"))
+        #expect(!VibeArborJSRuntime.runtimeVersion.contains("JavaScriptCore"))
+        #expect(!VibeArborJSRuntime.runtimeVersion.contains("SQLite3"))
+        #expect(!OmpMCPClient.stdioUnavailableMessage.contains("App Store"))
+        #expect(!OmpMCPClient.stdioUnavailableMessage.contains("2.5.2"))
     }
 
     // MARK: - ToolchainRegistry
@@ -269,7 +275,9 @@ struct VibeArborCoreM2RuntimeTests {
             ]
         )
         #expect(blockedRes.exitCode == 1)
-        #expect(blockedRes.stderr.contains("2.5.2"))
+        #expect(blockedRes.stderr.contains("Blocked native binary addon"))
+        #expect(!blockedRes.stderr.contains("App Store"))
+        #expect(!blockedRes.stderr.contains("2.5.2"))
 
         // Reject unsafe traversal package names such as ".."
         let traversalPkgJSON = """

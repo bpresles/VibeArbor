@@ -26,7 +26,7 @@ use biome_service::workspace::{
 };
 use serde::{Deserialize, Serialize};
 
-const BIOME_VERSION: &[u8] = b"2.6.12-vibearbor-native\0";
+const BIOME_VERSION: &[u8] = b"2.6.12\0";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1204,7 +1204,7 @@ mod tests {
         let ver = unsafe { CStr::from_ptr(vibearbor_biome_version()) }
             .to_str()
             .unwrap();
-        assert_eq!(ver, "2.6.12-vibearbor-native");
+        assert_eq!(ver, "2.6.12");
     }
 
     #[test]

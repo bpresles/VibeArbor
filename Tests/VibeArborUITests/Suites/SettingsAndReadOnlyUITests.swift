@@ -31,6 +31,9 @@ final class SettingsAndReadOnlyUITests: VibeArborUITestCase {
         tapWhenReady(darkBtn, timeout: 6)
         XCTAssertTrue(settings.formatOnSaveToggle.waitForExistence(timeout: 6), "Expected Format on Save toggle")
         settings.formatOnSaveToggle.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        settings.scrollTo(settings.terminalOptionAsMetaToggle)
+        XCTAssertTrue(settings.terminalOptionAsMetaToggle.waitForExistence(timeout: 6), "Expected Use Option Key as Meta toggle")
+        XCTAssertEqual(settings.terminalOptionAsMetaToggle.value as? String, "0", "Option-as-Meta must default to OFF")
         settings.scrollTo(settings.resetGeneralButton)
         tapWhenReady(settings.resetGeneralButton)
 
@@ -74,6 +77,23 @@ final class SettingsAndReadOnlyUITests: VibeArborUITestCase {
         XCTAssertTrue(settings.statuslineToggle.exists)
         settings.scrollTo(settings.thinkingBlocksToggle)
         XCTAssertTrue(settings.thinkingBlocksToggle.exists)
+
+        // Default Launch & Approval Mode: verify default `write`, switch to `Yolo`, confirm launch command updates
+        settings.scrollTo(settings.approvalModePicker)
+        XCTAssertTrue(settings.approvalModePicker.waitForExistence(timeout: 8))
+        settings.scrollTo(settings.approvalModeLaunchCommand)
+        XCTAssertTrue(settings.approvalModeLaunchCommand.waitForExistence(timeout: 6))
+        XCTAssertTrue(
+            settings.approvalModeLaunchCommand.label.contains("omp --approval-mode write"),
+            "Expected default launch command 'omp --approval-mode write', got: \(settings.approvalModeLaunchCommand.label)"
+        )
+        tapWhenReady(settings.approvalModePicker)
+        let yoloOption = app.buttons["Yolo"].firstMatch
+        tapWhenReady(yoloOption, timeout: 6)
+        settings.scrollTo(settings.approvalModeLaunchCommand)
+        XCTAssertTrue(waitUntil(timeout: 6) {
+            settings.approvalModeLaunchCommand.exists && settings.approvalModeLaunchCommand.label.contains("omp --yolo")
+        }, "Expected launch command to update to 'omp --yolo', got: \(settings.approvalModeLaunchCommand.exists ? settings.approvalModeLaunchCommand.label : "<not found>")")
 
         // MCP Servers: verify invalid scheme rejected & valid HTTP server saved
         settings.scrollTo(settings.mcpServersLink)
@@ -121,6 +141,13 @@ final class SettingsAndReadOnlyUITests: VibeArborUITestCase {
                     || output.localizedCaseInsensitiveContains("inactive")
             )
         }, "Expected disabled RTK status in terminal, got: \(terminal.currentText(on: terminal.surfaceShell))")
+
+        // Confirm `omp status` in Terminal reflects updated `approvalMode=yolo`
+        terminal.runCommand("omp status")
+        XCTAssertTrue(waitUntil(timeout: 15) {
+            let output = terminal.currentText(on: terminal.surfaceShell)
+            return output.contains("approvalMode=yolo")
+        }, "Expected approvalMode=yolo in `omp status`, got: \(terminal.currentText(on: terminal.surfaceShell))")
     }
 
     func testReadOnlyModeLocksMutationsAndAllowsExportAndUpgrade() {

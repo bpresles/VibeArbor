@@ -317,7 +317,7 @@ final class WebAssemblyBridge: @unchecked Sendable {
 
             let hostHandler: WasmHostCallHandler = { [weak self, weak store, importResultKinds] importId, args in
                 guard let self, let store, let liveCtx = self.context else {
-                    return .failure(WasmEngineError(status: .runtime, message: "JSContext or WebAssembly store closed during host import call"))
+                    return .failure(WasmEngineError(status: .runtime, message: "Runtime or WebAssembly store closed during host import call"))
                 }
                 guard let jsFn = self.hostImportCallbacks[importId] else {
                     return .failure(WasmEngineError(status: .link, message: "Missing JS host function for import \(importId)"))

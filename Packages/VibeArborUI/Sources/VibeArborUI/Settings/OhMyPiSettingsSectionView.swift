@@ -40,6 +40,9 @@ public struct OhMyPiSettingsSectionView: View {
     @State private var mcpServers: [MCPServerRecord] = []
 
     @State private var ompSnapshot = OmpConfigurationSnapshot()
+    @State private var approvalMode: OmpApprovalMode = .defaultMode
+    @State private var lastPersistedApprovalMode: OmpApprovalMode = .defaultMode
+    @State private var hasLoadedApprovalMode = false
     @State private var appearance = OmpTUIAppearanceConfig()
     @State private var weeklyLimitText = ""
     @State private var monthlyLimitText = ""
@@ -571,6 +574,36 @@ public struct OhMyPiSettingsSectionView: View {
 
     private var permissionsAndAuditSection: some View {
         Section {
+            VStack(alignment: .leading, spacing: 6) {
+                Picker("Default Launch & Approval Mode", selection: $approvalMode) {
+                    ForEach(OmpApprovalMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .pickerStyle(.menu)
+                .accessibilityIdentifier(VibeArborAccessibilityID.Settings.approvalModePicker)
+                .onChange(of: approvalMode) { _, newValue in
+                    guard hasLoadedApprovalMode, newValue != lastPersistedApprovalMode else {
+                        return
+                    }
+                    saveApprovalMode(newValue)
+                }
+
+                Text(approvalMode.shortDescription)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Text("Launch command: \(approvalMode.launchCommandLine)")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.primary)
+                    .accessibilityIdentifier(VibeArborAccessibilityID.Settings.approvalModeLaunchCommand)
+
+                Text("Precedence: Deny > Sensitive Files > Ask > Allow > Default Mode. Override per Terminal launch with `omp --yolo` or `omp --approval-mode <mode>`.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 2)
+
             if activeWorktreePath.isEmpty {
                 Text("Open a workspace worktree to inspect per-worktree approved or denied outbound hosts.")
                     .font(.caption)
@@ -826,6 +859,10 @@ public struct OhMyPiSettingsSectionView: View {
             preferredWebSearchProvider = try webSearchStore.preferredProvider()
             mcpServers = try mcpServerStore.listServers()
             ompSnapshot = try ompConfigStore.loadSnapshot()
+            let loadedMode = ompSnapshot.approvalMode
+            lastPersistedApprovalMode = loadedMode
+            approvalMode = loadedMode
+            hasLoadedApprovalMode = true
             var loadedAppearance = ompSnapshot.appearance
             if !preferencesStore.ompStatuslineEnabled {
                 loadedAppearance.statuslinePreset = .hidden
@@ -868,6 +905,21 @@ public struct OhMyPiSettingsSectionView: View {
         let rawWarn = AppSettingsSnapshot.clampSessionCostUSD(max(0, importedAppearance.sessionWarnCostUSD ?? 0), fallback: 0)
         preferencesStore.ompSessionMaxCostUSD = maxCost
         preferencesStore.ompSessionWarnCostUSD = maxCost > 0 ? min(rawWarn, maxCost) : rawWarn
+    }
+
+    private func saveApprovalMode(_ newMode: OmpApprovalMode) {
+        errorBanner = nil
+        do {
+            try ompConfigStore.saveApprovalMode(newMode)
+            lastPersistedApprovalMode = newMode
+            permissionPolicy.setApprovalMode(newMode)
+            permissionPolicy.setSessionApprovalModeOverride(nil)
+            onOmpConfigChanged()
+            statusBanner = "Default approval mode set to \(newMode.displayName) (\(newMode.launchCommandLine))."
+        } catch {
+            errorBanner = error.localizedDescription
+            approvalMode = lastPersistedApprovalMode
+        }
     }
 
     private func persistAppearanceAndNotify() {

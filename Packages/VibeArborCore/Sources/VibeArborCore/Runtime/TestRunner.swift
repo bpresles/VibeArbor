@@ -554,9 +554,9 @@ final class TestRunner {
                 skipCount: 0,
                 durationMs: 0,
                 stdout: "",
-                stderr: "error: failed to create JSContext for '\(file)'\n",
+                stderr: "error: failed to create runtime context for '\(file)'\n",
                 cases: [],
-                fileError: "failed to create JSContext",
+                fileError: "failed to create runtime context",
                 workerIndex: workerIndex
             )
         }
@@ -604,7 +604,7 @@ final class TestRunner {
         if effectiveEnv == "linkedom" || effectiveEnv == "happy-dom" || effectiveEnv == "jsdom" {
             let domOptsLiteral = projectConfig.domURL.map { "{ url: \(Self.jsonLiteral($0)) }" } ?? "undefined"
             let domInstalled: String? = session.eventLoop.performSync { () -> String? in
-                guard let ctx = session.context else { return "JSContext missing" }
+                guard let ctx = session.context else { return "runtime context missing" }
                 session.lastError = nil
                 _ = ctx.evaluateScript("if (globalThis.__vibearborTestRuntime && typeof globalThis.__vibearborTestRuntime.installDOMEnvironment === 'function') { globalThis.__vibearborTestRuntime.installDOMEnvironment(\(Self.jsonLiteral(effectiveEnv)), \(domOptsLiteral)); }")
                 return session.lastError

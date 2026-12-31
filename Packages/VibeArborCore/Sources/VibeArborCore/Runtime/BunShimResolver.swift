@@ -45,7 +45,7 @@ public enum BunShimResolver {
         "esbuild": BunShimRewrite(
             originalPackage: "esbuild",
             replacementPackage: "esbuild-wasm",
-            reason: "Native Go esbuild binary is unsupported on iPadOS; routed to esbuild-wasm via WASIHost.",
+            reason: "Native esbuild binary is unsupported on iPadOS; routed to esbuild-wasm.",
             usesWASIHost: true
         ),
         "@rollup/rollup-darwin-arm64": BunShimRewrite(
@@ -69,7 +69,7 @@ public enum BunShimResolver {
         "@swc/core": BunShimRewrite(
             originalPackage: "@swc/core",
             replacementPackage: "@swc/wasm",
-            reason: "Native SWC N-API binary replaced with @swc/wasm executed via WASIHost.",
+            reason: "Native SWC binary replaced with @swc/wasm.",
             usesWASIHost: true
         ),
         "lightningcss": BunShimRewrite(
@@ -87,25 +87,25 @@ public enum BunShimResolver {
         "better-sqlite3": BunShimRewrite(
             originalPackage: "better-sqlite3",
             replacementPackage: "bun:sqlite",
-            reason: "Native N-API SQLite addon replaced with built-in Apple SQLite3-backed bun:sqlite.",
+            reason: "Native SQLite addon replaced with built-in bun:sqlite.",
             usesWASIHost: false
         ),
         "sqlite3": BunShimRewrite(
             originalPackage: "sqlite3",
             replacementPackage: "bun:sqlite",
-            reason: "Native N-API sqlite3 addon replaced with built-in Apple SQLite3-backed bun:sqlite.",
+            reason: "Native sqlite3 addon replaced with built-in bun:sqlite.",
             usesWASIHost: false
         ),
         "pg": BunShimRewrite(
             originalPackage: "pg",
             replacementPackage: "@electric-sql/pglite",
-            reason: "PostgreSQL WASM shim note: routed pg driver to in-process @electric-sql/pglite WASM runtime.",
+            reason: "PostgreSQL runtime routed to built-in PGlite.",
             usesWASIHost: true
         ),
         "@electric-sql/pglite": BunShimRewrite(
             originalPackage: "@electric-sql/pglite",
             replacementPackage: "@electric-sql/pglite",
-            reason: "PostgreSQL WASM shim note: executed via WebKit WASIHost WebAssembly engine.",
+            reason: "PostgreSQL runtime routed to built-in PGlite.",
             usesWASIHost: true
         ),
     ]
@@ -178,12 +178,10 @@ public enum BunShimResolver {
         return false
     }
 
-    /// Produces an actionable App Store Review Guideline 2.5.2 error message for blocked native addons.
+    /// Produces an actionable error message for blocked native binary addons.
     public static func nativeAddonErrorMessage(for filename: String) -> String {
         """
-        Blocked native binary addon '\(filename)': iPadOS and App Store Review Guideline 2.5.2 prohibit loading \
-        executable native code (.node/.dylib/.so/.dll) at runtime. Replace with a pure-JS/WASM/WASI package \
-        (executed in WASIHost) or use built-in 'bun:sqlite'.
+        Blocked native binary addon '\(filename)': executable native code (.node/.dylib/.so/.dll) cannot be loaded at runtime on iPadOS. Replace with a pure-JS or WebAssembly package, or use built-in 'bun:sqlite'.
         """
     }
 
@@ -252,61 +250,61 @@ public enum BunShimResolver {
             return (
                 skipped: false,
                 reason: rewriteTable["esbuild"]?.reason
-                    ?? "Native esbuild is shimmed to VibeArbor oxc / esbuild-wasm."
+                    ?? "Native esbuild is routed to the built-in compiler / esbuild-wasm."
             )
         case "rolldown":
             return (
                 skipped: false,
-                reason: "Native rolldown bundler is shimmed to VibeArbor's built-in oxc module compiler and prebundler."
+                reason: "Native rolldown bundler is routed to the built-in bundler."
             )
         case "rollup":
             return (
                 skipped: false,
-                reason: "Rollup native bindings are shimmed to VibeArbor oxc / @rollup/wasm-node."
+                reason: "Rollup native bindings are routed to the built-in bundler / @rollup/wasm-node."
             )
         case "lightningcss":
             return (
                 skipped: false,
                 reason: rewriteTable["lightningcss"]?.reason
-                    ?? "Native lightningcss is shimmed to VibeArbor CSS / lightningcss-wasm."
+                    ?? "Native lightningcss is routed to VibeArbor CSS / lightningcss-wasm."
             )
         case "@swc/core":
             return (
                 skipped: false,
                 reason: rewriteTable["@swc/core"]?.reason
-                    ?? "Native @swc/core is shimmed to @swc/wasm via WASIHost."
+                    ?? "Native @swc/core is routed to @swc/wasm."
             )
         case "@biomejs/biome":
             return (
                 skipped: false,
                 reason: rewriteTable["@biomejs/biome"]?.reason
-                    ?? "Native @biomejs/biome is shimmed to @biomejs/wasm-nodejs."
+                    ?? "Native @biomejs/biome is routed to @biomejs/wasm-nodejs."
             )
         case "@tailwindcss/oxide":
             return (
                 skipped: true,
-                reason: "Native @tailwindcss/oxide scanner is skipped on iPadOS; VibeArbor uses its built-in Rust oxc Tailwind candidate scanner and pure-JS Tailwind v4 compiler."
+                reason: "Native @tailwindcss/oxide scanner is skipped on iPadOS; VibeArbor uses its built-in Tailwind compiler."
             )
         case "fsevents":
             return (
                 skipped: true,
-                reason: "macOS fsevents native file watcher is skipped on iPadOS; VibeArbor uses its built-in APFS watcher."
+                reason: "macOS fsevents native file watcher is skipped on iPadOS; VibeArbor uses its built-in file watcher."
             )
         case "@playwright/test", "playwright", "puppeteer", "chromium":
             return (
                 skipped: true,
-                reason: "Headless desktop browser binary '\(name)' is skipped on iPadOS (App Store Guideline 2.5.2); use VibeArbor's embedded WKWebView BrowserPane."
+                reason: "Headless desktop browser binary '\(name)' is skipped on iPadOS; use VibeArbor's built-in Browser pane."
             )
         case "sharp", "ffmpeg-static":
             return (
                 skipped: true,
-                reason: "Native desktop binary package '\(name)' is skipped on iPadOS (App Store Guideline 2.5.2)."
+                reason: "Native desktop binary package '\(name)' is skipped on iPadOS."
             )
         default:
             if lower.hasPrefix("@remotion/compositor-") {
                 return (
                     skipped: true,
-                    reason: "Remotion native compositor binary '\(name)' is skipped on iPadOS (App Store Guideline 2.5.2)."
+                    reason: "Remotion native compositor binary '\(name)' is skipped on iPadOS."
                 )
             }
             return nil

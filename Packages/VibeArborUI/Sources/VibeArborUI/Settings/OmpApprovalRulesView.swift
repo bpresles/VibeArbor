@@ -68,7 +68,7 @@ public struct OmpApprovalRulesView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Inviolable Security Boundaries")
                             .font(.subheadline.weight(.semibold))
-                        Text("Sandbox confinement, VibeArborInternal.noindex/db/, symlinks escaping the worktree, and sensitive files (.env, .pem, .key) can never be bypassed by any Allow rule.")
+                        Text("Sandbox confinement, VibeArborInternal.noindex/db/, symlinks escaping the worktree, and sensitive files (.env, .pem, .key) can never be bypassed by any Allow rule. Custom Deny and Ask rules always take precedence even in Yolo mode; Custom Allow rules can auto-approve tools in Always ask / Write modes.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

@@ -10,7 +10,7 @@ import VibeArborCore
 @MainActor
 public final class TerminalTUIBridge {
     public let isDedicatedTUI: Bool
-    public let start: @MainActor (_ cols: Int, _ rows: Int, _ dark: Bool, _ onOutput: @escaping @MainActor (String) -> Void, _ onExit: @escaping @MainActor () -> Void) async -> Bool
+    public let start: @MainActor (_ cols: Int, _ rows: Int, _ dark: Bool, _ approvalModeOverride: OmpApprovalMode?, _ onOutput: @escaping @MainActor (String) -> Void, _ onExit: @escaping @MainActor () -> Void) async -> Bool
     public let sendRawInput: @MainActor (_ data: String) -> Void
     public let resize: @MainActor (_ cols: Int, _ rows: Int) -> Void
     public let setDark: @MainActor (_ dark: Bool) -> Void
@@ -18,7 +18,7 @@ public final class TerminalTUIBridge {
 
     public init(
         isDedicatedTUI: Bool = false,
-        start: @escaping @MainActor (_ cols: Int, _ rows: Int, _ dark: Bool, _ onOutput: @escaping @MainActor (String) -> Void, _ onExit: @escaping @MainActor () -> Void) async -> Bool,
+        start: @escaping @MainActor (_ cols: Int, _ rows: Int, _ dark: Bool, _ approvalModeOverride: OmpApprovalMode?, _ onOutput: @escaping @MainActor (String) -> Void, _ onExit: @escaping @MainActor () -> Void) async -> Bool,
         sendRawInput: @escaping @MainActor (_ data: String) -> Void,
         resize: @escaping @MainActor (_ cols: Int, _ rows: Int) -> Void,
         setDark: @escaping @MainActor (_ dark: Bool) -> Void = { _ in },
@@ -112,6 +112,7 @@ public struct TerminalPaneView: View {
     private let tuiBridge: TerminalTUIBridge?
     private let fontChoice: TerminalFontChoice
     private let fontSize: CGFloat
+    private let optionAsMetaKey: Bool
     private let isFocused: Bool
     private let initialCommand: String?
     private let sessionKey: String?
@@ -124,6 +125,7 @@ public struct TerminalPaneView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var currentCwd: String
     @State private var controlActive: Bool = false
+    @State private var optionAsMetaActive: Bool
     @State private var isInTUIPassthrough: Bool = false
     @State private var dedicatedTUIExited: Bool = false
     @State private var controller = TerminalPaneController()
@@ -135,6 +137,7 @@ public struct TerminalPaneView: View {
         tuiBridge: TerminalTUIBridge? = nil,
         fontChoice: TerminalFontChoice = .hackNerdFont,
         fontSize: CGFloat = 13.5,
+        optionAsMetaKey: Bool = false,
         isFocused: Bool = true,
         initialCommand: String? = nil,
         sessionKey: String? = nil,
@@ -150,6 +153,7 @@ public struct TerminalPaneView: View {
         self.tuiBridge = tuiBridge
         self.fontChoice = fontChoice
         self.fontSize = fontSize
+        self.optionAsMetaKey = optionAsMetaKey
         self.isFocused = isFocused
         self.initialCommand = initialCommand
         self.sessionKey = sessionKey
@@ -159,6 +163,7 @@ public struct TerminalPaneView: View {
         self.onOpenURL = onOpenURL
         self.onRequestFocus = onRequestFocus
         self._currentCwd = State(initialValue: initialCwd)
+        self._optionAsMetaActive = State(initialValue: optionAsMetaKey)
     }
 
     public var body: some View {
@@ -173,6 +178,7 @@ public struct TerminalPaneView: View {
                 colorScheme: colorScheme,
                 fontChoice: fontChoice,
                 fontSize: fontSize,
+                optionAsMetaKey: optionAsMetaKey,
                 isFocused: isFocused,
                 initialCommand: initialCommand,
                 sessionKey: sessionKey,
@@ -185,6 +191,11 @@ public struct TerminalPaneView: View {
                 onControlStateChanged: { active in
                     if controlActive != active {
                         controlActive = active
+                    }
+                },
+                onOptionAsMetaKeyChanged: { active in
+                    if optionAsMetaActive != active {
+                        optionAsMetaActive = active
                     }
                 },
                 onTUIPassthroughChanged: { active in
@@ -324,6 +335,17 @@ public struct TerminalPaneView: View {
                         controller.sendText(pasted)
                     }
                 }
+
+                Divider()
+                    .frame(height: 18)
+
+                AccessoryKeyButton(
+                    label: "⌥ Meta",
+                    isActive: optionAsMetaActive,
+                    accessibilityIdentifier: VibeArborAccessibilityID.Terminal.accessoryOptionAsMeta
+                ) {
+                    controller.toggleOptionAsMetaKey()
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -414,6 +436,12 @@ private final class TerminalPaneController {
         coordinator?.notifyControlState(view.controlModifier)
     }
 
+    func toggleOptionAsMetaKey() {
+        guard let view = terminalView else { return }
+        view.optionAsMetaKey.toggle()
+        coordinator?.notifyOptionAsMetaState(view.optionAsMetaKey)
+    }
+
     func restartDedicatedTUI() {
         coordinator?.restartDedicatedTUI()
     }
@@ -431,6 +459,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
     let colorScheme: ColorScheme
     let fontChoice: TerminalFontChoice
     let fontSize: CGFloat
+    let optionAsMetaKey: Bool
     let isFocused: Bool
     let initialCommand: String?
     let sessionKey: String?
@@ -438,6 +467,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
     let onInitialCommandConsumed: @MainActor () -> Void
     let onCwdChanged: @MainActor (String) -> Void
     let onControlStateChanged: @MainActor (Bool) -> Void
+    let onOptionAsMetaKeyChanged: @MainActor (Bool) -> Void
     let onTUIPassthroughChanged: @MainActor (Bool) -> Void
     let onDedicatedTUIExitedChanged: @MainActor (Bool) -> Void
     let onOpenURL: @MainActor (URL) -> Void
@@ -499,6 +529,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
     private func makeSession() -> CachedTerminalSession {
         let view = TerminalHostView(frame: .zero)
         view.isDedicatedOmpTUI = (tuiBridge?.isDedicatedTUI == true)
+        view.optionAsMetaKey = optionAsMetaKey
         view.inputAccessoryView = nil
         view.linkReporting = .implicit
         view.linkHighlightMode = .hover
@@ -508,9 +539,11 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             shellBridge: shellBridge,
             tuiBridge: tuiBridge,
             initialCommand: initialCommand,
+            optionAsMetaKey: optionAsMetaKey,
             onInitialCommandConsumed: onInitialCommandConsumed,
             onCwdChanged: onCwdChanged,
             onControlStateChanged: onControlStateChanged,
+            onOptionAsMetaKeyChanged: onOptionAsMetaKeyChanged,
             onTUIPassthroughChanged: onTUIPassthroughChanged,
             onDedicatedTUIExitedChanged: onDedicatedTUIExitedChanged,
             onOpenURL: onOpenURL
@@ -548,12 +581,24 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         termView.onBecomeFirstResponder = { [weak holder = context.coordinator] in
             holder?.onRequestFocus?()
         }
+        termView.onOptionAsMetaKeyChanged = { [weak coord] active in
+            coord?.notifyOptionAsMetaState(active)
+        }
         coord.onInitialCommandConsumed = onInitialCommandConsumed
         coord.onCwdChanged = onCwdChanged
         coord.onControlStateChanged = onControlStateChanged
+        coord.onOptionAsMetaKeyChanged = onOptionAsMetaKeyChanged
         coord.onTUIPassthroughChanged = onTUIPassthroughChanged
         coord.onDedicatedTUIExitedChanged = onDedicatedTUIExitedChanged
         coord.onOpenURL = onOpenURL
+
+        if optionAsMetaKey != coord.lastAppliedSettingsOptionAsMetaKey {
+            coord.lastAppliedSettingsOptionAsMetaKey = optionAsMetaKey
+            termView.optionAsMetaKey = optionAsMetaKey
+            Task { @MainActor in
+                coord.notifyOptionAsMetaState(optionAsMetaKey)
+            }
+        }
 
         coord.applyFontIfNeeded(choice: fontChoice, size: fontSize, to: termView)
         coord.applyTheme(colorScheme: colorScheme, to: termView)
@@ -583,15 +628,26 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         termView.onBecomeFirstResponder = { [weak holder = context.coordinator] in
             holder?.onRequestFocus?()
         }
+        termView.onOptionAsMetaKeyChanged = { [weak coord] active in
+            coord?.notifyOptionAsMetaState(active)
+        }
         coord.onInitialCommandConsumed = onInitialCommandConsumed
         coord.onCwdChanged = onCwdChanged
         coord.onControlStateChanged = onControlStateChanged
+        coord.onOptionAsMetaKeyChanged = onOptionAsMetaKeyChanged
         coord.onTUIPassthroughChanged = onTUIPassthroughChanged
         coord.onDedicatedTUIExitedChanged = onDedicatedTUIExitedChanged
         coord.onOpenURL = onOpenURL
         controller.terminalView = termView
         controller.coordinator = coord
         Self.embedTerminalView(termView, into: uiView)
+        if optionAsMetaKey != coord.lastAppliedSettingsOptionAsMetaKey {
+            coord.lastAppliedSettingsOptionAsMetaKey = optionAsMetaKey
+            termView.optionAsMetaKey = optionAsMetaKey
+            Task { @MainActor in
+                coord.notifyOptionAsMetaState(optionAsMetaKey)
+            }
+        }
         coord.applyFontIfNeeded(choice: fontChoice, size: fontSize, to: termView)
         coord.applyTheme(colorScheme: colorScheme, to: termView)
         coord.updateCwdIfNeeded(initialCwd, on: termView)
@@ -639,10 +695,12 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         var onInitialCommandConsumed: @MainActor () -> Void
         var onCwdChanged: @MainActor (String) -> Void
         var onControlStateChanged: @MainActor (Bool) -> Void
+        var onOptionAsMetaKeyChanged: @MainActor (Bool) -> Void
         var onTUIPassthroughChanged: @MainActor (Bool) -> Void
         var onDedicatedTUIExitedChanged: @MainActor (Bool) -> Void
         var onOpenURL: @MainActor (URL) -> Void
 
+        var lastAppliedSettingsOptionAsMetaKey: Bool
         private weak var terminalView: TerminalHostView?
         private var currentCwd: String
         private var lastExternalCwd: String
@@ -684,9 +742,11 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             shellBridge: ShellRuntimeBridge,
             tuiBridge: TerminalTUIBridge?,
             initialCommand: String?,
+            optionAsMetaKey: Bool,
             onInitialCommandConsumed: @escaping @MainActor () -> Void,
             onCwdChanged: @escaping @MainActor (String) -> Void,
             onControlStateChanged: @escaping @MainActor (Bool) -> Void,
+            onOptionAsMetaKeyChanged: @escaping @MainActor (Bool) -> Void,
             onTUIPassthroughChanged: @escaping @MainActor (Bool) -> Void,
             onDedicatedTUIExitedChanged: @escaping @MainActor (Bool) -> Void,
             onOpenURL: @escaping @MainActor (URL) -> Void
@@ -696,9 +756,11 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             self.shellBridge = shellBridge
             self.tuiBridge = tuiBridge
             self.initialCommand = initialCommand
+            self.lastAppliedSettingsOptionAsMetaKey = optionAsMetaKey
             self.onInitialCommandConsumed = onInitialCommandConsumed
             self.onCwdChanged = onCwdChanged
             self.onControlStateChanged = onControlStateChanged
+            self.onOptionAsMetaKeyChanged = onOptionAsMetaKeyChanged
             self.onTUIPassthroughChanged = onTUIPassthroughChanged
             self.onDedicatedTUIExitedChanged = onDedicatedTUIExitedChanged
             self.onOpenURL = onOpenURL
@@ -802,6 +864,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         func syncLiveStateToCallbacks(terminalView: TerminalHostView) {
             onCwdChanged(currentCwd)
             onControlStateChanged(terminalView.controlModifier)
+            onOptionAsMetaKeyChanged(terminalView.optionAsMetaKey)
             onTUIPassthroughChanged(isInTUIPassthrough)
             onDedicatedTUIExitedChanged(dedicatedTUIExited)
         }
@@ -907,6 +970,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                     cols,
                     rows,
                     isDark,
+                    nil,
                     { [weak self, weak view] ansi in
                         guard let self,
                               self.dedicatedStartGeneration == generation,
@@ -948,6 +1012,10 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
 
         func notifyControlState(_ active: Bool) {
             onControlStateChanged(active)
+        }
+
+        func notifyOptionAsMetaState(_ active: Bool) {
+            onOptionAsMetaKeyChanged(active)
         }
 
         // MARK: - Interactive Line Editor
@@ -1422,9 +1490,21 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                 return
             }
 
-            if (trimmed == "omp" || trimmed == "omp tui"), let tuiBridge {
-                enterTUIPassthrough(bridge: tuiBridge, on: source)
+            switch OmpApprovalMode.parseTUILaunchCommand(trimmed) {
+            case let .launch(approvalModeOverride):
+                if let tuiBridge {
+                    enterTUIPassthrough(bridge: tuiBridge, approvalModeOverride: approvalModeOverride, on: source)
+                    return
+                }
+            case let .invalidUsage(message):
+                source.feed(text: "\u{1B}[31m\(message)\u{1B}[0m\r\n")
+                #if DEBUG
+                (source as? TerminalHostView)?.recordAccessibilityFeed("\(message)\n")
+                #endif
+                renderPrompt(on: source)
                 return
+            case .notTUILaunch:
+                break
             }
 
             isEvaluating = true
@@ -1489,7 +1569,11 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             }
         }
 
-        private func enterTUIPassthrough(bridge: TerminalTUIBridge, on source: TerminalView) {
+        private func enterTUIPassthrough(
+            bridge: TerminalTUIBridge,
+            approvalModeOverride: OmpApprovalMode?,
+            on source: TerminalView
+        ) {
             isInTUIPassthrough = true
             onTUIPassthroughChanged(true)
             let cols = lastCols > 0 ? lastCols : 80
@@ -1503,6 +1587,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                     cols,
                     rows,
                     isDark,
+                    approvalModeOverride,
                     { [weak source] ansi in
                         source?.feed(text: ansi)
                         #if DEBUG
@@ -1587,6 +1672,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
 
 fileprivate final class TerminalHostView: TerminalView {
     var onBecomeFirstResponder: (@MainActor () -> Void)?
+    var onOptionAsMetaKeyChanged: (@MainActor (Bool) -> Void)?
     var isDedicatedOmpTUI: Bool = false {
         didSet {
             updateAccessibilityIdentifier()
@@ -1601,12 +1687,22 @@ fileprivate final class TerminalHostView: TerminalView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        optionAsMetaKey = false
         updateAccessibilityIdentifier()
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
+        optionAsMetaKey = false
         updateAccessibilityIdentifier()
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let before = optionAsMetaKey
+        super.pressesBegan(presses, with: event)
+        if optionAsMetaKey != before {
+            onOptionAsMetaKeyChanged?(optionAsMetaKey)
+        }
     }
 
     override func didMoveToWindow() {

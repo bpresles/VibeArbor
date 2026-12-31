@@ -653,7 +653,7 @@ fn extract_impl(
             ExtractReport {
                 status: "blocked_native",
                 reason: Some(format!(
-                    "App Store Guideline 2.5.2 gate blocked {} native binary file(s)",
+                    "Blocked {} unsupported native binary file(s) on iPadOS",
                     blocked_files.len()
                 )),
                 blocked_files,

@@ -1754,7 +1754,7 @@ fn cmd_date(args: &[String]) -> (i32, String, String) {
 
 fn cmd_help() -> (i32, String, String) {
     let msg = format!(
-        "VibeArbor Embedded POSIX Shell (zero-fork iPadOS runtime)\n\
+        "VibeArbor Shell\n\
          Built-ins: {}\n\
          Delegated tools: {}\n",
         BUILTIN_CMDS.join(", "),
@@ -1765,9 +1765,9 @@ fn cmd_help() -> (i32, String, String) {
 
 fn cmd_docker_stub(cmd: &str) -> (i32, String, String) {
     let msg = format!(
-        "{cmd}: unavailable on iPadOS — App Store sandboxing (Guideline 2.5.2) forbids Docker containers and local VMs.\n\
+        "{cmd}: unavailable on iPadOS — Docker containers and local VMs are not supported.\n\
          Use one of these supported alternatives instead:\n\
-         - Local embedded database: bun:sqlite (built into Bun) or PGlite (WASM PostgreSQL)\n\
+         - Local embedded database: bun:sqlite or PGlite\n\
          - Remote database: configure DATABASE_URL in your project's .env file\n"
     );
     (1, String::new(), msg)

@@ -722,11 +722,11 @@ struct M19VitestJestTests {
 
         let jestVer = runtime.execute(argv: ["jest", "--version"], cwd: root.path, env: env)
         #expect(jestVer.exitCode == 0)
-        #expect(jestVer.stdout == "30.5.2-vibearbor-jsc\n")
+        #expect(jestVer.stdout == "30.5.2\n")
 
         let jestShortVer = runtime.execute(argv: ["jest", "-v"], cwd: root.path, env: env)
         #expect(jestShortVer.exitCode == 0)
-        #expect(jestShortVer.stdout == "30.5.2-vibearbor-jsc\n")
+        #expect(jestShortVer.stdout == "30.5.2\n")
 
         let passNoTests = runtime.execute(argv: ["jest", "--passWithNoTests"], cwd: root.path, env: env)
         #expect(passNoTests.exitCode == 0)

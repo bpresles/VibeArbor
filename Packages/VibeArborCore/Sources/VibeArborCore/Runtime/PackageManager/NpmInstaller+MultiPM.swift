@@ -1231,7 +1231,7 @@ extension NpmInstaller {
         }
 
         if details.summary.skippedLifecycleScriptCount > 0 {
-            out += "\u{1B}[2mnote: skipped \(details.summary.skippedLifecycleScriptCount) lifecycle script(s) (App Store Guideline 2.5.2)\u{1B}[0m\n"
+            out += "\u{1B}[2mnote: skipped \(details.summary.skippedLifecycleScriptCount) lifecycle script(s)\u{1B}[0m\n"
         }
         return out
     }
@@ -1256,9 +1256,9 @@ extension NpmInstaller {
             lines.append("added/linked \(details.summary.installedCount) package(s)")
         }
         if details.summary.skippedLifecycleScriptCount > 0 {
-            lines.append("note: skipped \(details.summary.skippedLifecycleScriptCount) lifecycle script(s) (App Store Guideline 2.5.2)")
+            lines.append("note: skipped \(details.summary.skippedLifecycleScriptCount) lifecycle script(s)")
         }
-        for warn in details.summary.warnings where !warn.contains("lifecycle script(s) (App Store") {
+        for warn in details.summary.warnings where !(warn.hasPrefix("Skipped ") && warn.contains("lifecycle script(s)")) {
             lines.append("warn: \(warn)")
         }
         return lines.joined(separator: "\n") + "\n"
@@ -2558,12 +2558,12 @@ private actor MultiPMSessionState {
         var allWarnings = initialWarnings + warnings
         if !matchedOnlyBuiltDeps.isEmpty {
             allWarnings.append(
-                "Acknowledged pnpm.onlyBuiltDependencies [\(matchedOnlyBuiltDeps.sorted().joined(separator: ", "))] — lifecycle scripts skipped (App Store Guideline 2.5.2)."
+                "Acknowledged pnpm.onlyBuiltDependencies [\(matchedOnlyBuiltDeps.sorted().joined(separator: ", "))] — lifecycle scripts skipped."
             )
         }
         if skippedLifecycleScriptCount > 0 {
             allWarnings.append(
-                "Skipped \(skippedLifecycleScriptCount) lifecycle script(s) (App Store Guideline 2.5.2)."
+                "Skipped \(skippedLifecycleScriptCount) lifecycle script(s)."
             )
         }
 

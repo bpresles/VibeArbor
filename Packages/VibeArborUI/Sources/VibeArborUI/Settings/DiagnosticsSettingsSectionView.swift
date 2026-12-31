@@ -344,7 +344,7 @@ public struct OpenSourceLicensesView: View {
         ("ripgrep", "Fast recursive regex search engine"),
         ("fd", "Fast worktree file finder"),
         ("GRDB", "SQLite toolkit for local workspace persistence"),
-        ("PGlite", "WebAssembly PostgreSQL runtime via WASIHost"),
+        ("PGlite", "WebAssembly PostgreSQL runtime"),
     ]
 
     @State private var hackLicenseText: String = ""

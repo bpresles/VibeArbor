@@ -5,7 +5,7 @@ import JavaScriptCore
 /// with full config discovery (`.prettierrc*`, `prettier.config.*`, `package.json#prettier`, `.editorconfig`, `.prettierignore`)
 /// and strict `SandboxPolicy` confinement.
 public final class PrettierRunner: @unchecked Sendable {
-    public static let versionBanner = "3.10.3-vibearbor-jsc\n"
+    public static let versionBanner = "3.10.3\n"
     public static let shared = PrettierRunner()
 
     private let lock = NSLock()
@@ -474,7 +474,7 @@ public final class PrettierRunner: @unchecked Sendable {
                 configMtime: configMeta.mtime,
                 moduleCompiler: moduleCompiler
             ) else {
-                return (.failure(.runtimeUnavailable("Failed to initialize Prettier JavaScriptCore session (missing ToolingRuntime/prettier-standalone.js).")), false)
+                return (.failure(.runtimeUnavailable("Failed to initialize Prettier runtime session (missing ToolingRuntime/prettier-standalone.js).")), false)
             }
 
             var options = noConfig
@@ -499,7 +499,7 @@ public final class PrettierRunner: @unchecked Sendable {
 
             let invokeResult = session.eventLoop.performSync { () -> Result<Void, PrettierError> in
                 guard let ctx = session.context else {
-                    return .failure(.runtimeUnavailable("Prettier JSContext closed."))
+                    return .failure(.runtimeUnavailable("Prettier runtime session closed."))
                 }
                 ctx.setObject(source, forKeyedSubscript: "__vaPrettierSrc" as NSString)
                 ctx.setObject(optionsJSON, forKeyedSubscript: "__vaPrettierOpts" as NSString)
@@ -549,7 +549,7 @@ public final class PrettierRunner: @unchecked Sendable {
 
             let readback = session.eventLoop.performSync { () -> (Result<String, PrettierError>, Bool) in
                 guard let ctx = session.context else {
-                    return (.failure(.runtimeUnavailable("Prettier JSContext closed.")), false)
+                    return (.failure(.runtimeUnavailable("Prettier runtime session closed.")), false)
                 }
                 let isSyntax = ctx.objectForKeyedSubscript("__vaPrettierIsSyntaxErr")?.toBool() == true
                 if let errVal = ctx.objectForKeyedSubscript("__vaPrettierErr"),
@@ -1248,7 +1248,7 @@ public final class PrettierRunner: @unchecked Sendable {
     }
 
     private static let helpText = """
-    Prettier v3.10.3 (vibearbor-jsc)
+    Prettier v3.10.3
     Usage: prettier [options] [file/dir...]
 
     Options:

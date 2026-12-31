@@ -62,7 +62,7 @@ public final class WASIHost: NSObject, WKScriptMessageHandler, WKNavigationDeleg
             return WASIExecutionResult(
                 exitCode: 1,
                 stdout: "",
-                stderr: "WASIHost failed to initialize: \(error.localizedDescription)",
+                stderr: "WebAssembly runtime failed to initialize: \(error.localizedDescription)",
                 durationMs: 0
             )
         }
@@ -84,7 +84,7 @@ public final class WASIHost: NSObject, WKScriptMessageHandler, WKNavigationDeleg
             return WASIExecutionResult(
                 exitCode: 1,
                 stdout: "",
-                stderr: "WASIHost: failed to encode execution request JSON",
+                stderr: "WebAssembly runtime: failed to encode execution request JSON",
                 durationMs: 0
             )
         }
@@ -102,7 +102,7 @@ public final class WASIHost: NSObject, WKScriptMessageHandler, WKNavigationDeleg
                         returning: WASIExecutionResult(
                             exitCode: 124,
                             stdout: "",
-                            stderr: "WASIHost execution timed out",
+                            stderr: "WebAssembly runtime execution timed out",
                             durationMs: 0
                         )
                     )
@@ -119,7 +119,7 @@ public final class WASIHost: NSObject, WKScriptMessageHandler, WKNavigationDeleg
                         returning: WASIExecutionResult(
                             exitCode: 1,
                             stdout: "",
-                            stderr: "WASIHost JS evaluation failed: \(error.localizedDescription)",
+                            stderr: "WebAssembly runtime evaluation failed: \(error.localizedDescription)",
                             durationMs: 0
                         )
                     )
@@ -154,7 +154,7 @@ public final class WASIHost: NSObject, WKScriptMessageHandler, WKNavigationDeleg
 
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         isRuntimeLoaded = false
-        loadErrorMessage = "WASIHost WebContent process terminated"
+        loadErrorMessage = "WebAssembly runtime process terminated"
         resumeReadinessWaiters(with: .failure(WASIHostRuntimeError.webContentTerminated))
 
         for (_, task) in timeoutTasks {
@@ -169,7 +169,7 @@ public final class WASIHost: NSObject, WKScriptMessageHandler, WKNavigationDeleg
                 returning: WASIExecutionResult(
                     exitCode: 1,
                     stdout: "",
-                    stderr: "WASIHost WebContent process terminated",
+                    stderr: "WebAssembly runtime process terminated",
                     durationMs: 0
                 )
             )

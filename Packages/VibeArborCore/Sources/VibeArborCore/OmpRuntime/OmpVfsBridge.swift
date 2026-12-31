@@ -299,6 +299,7 @@ public final class OmpVfsBridge: @unchecked Sendable {
         allowedWorktreeRoots: [URL]? = nil,
         protectedDBURL: URL? = nil,
         bridgeToken: String? = nil,
+        permissionPolicy: ACPPermissionPolicy? = nil,
         onFilesMutated: (@Sendable ([String]) -> Void)? = nil
     ) {
         let layout = appGroupContainer.layoutURLs()
@@ -314,7 +315,7 @@ public final class OmpVfsBridge: @unchecked Sendable {
             allowedWorktreeRoots: rawAllowedRoots,
             protectedDBURL: rawProtectedDB
         )
-        self.permissionPolicy = ACPPermissionPolicy(protectedDBURL: rawProtectedDB)
+        self.permissionPolicy = permissionPolicy ?? ACPPermissionPolicy(protectedDBURL: rawProtectedDB)
         if let bridgeToken, !bridgeToken.isEmpty {
             self.bridgeToken = bridgeToken
         } else {
@@ -1348,16 +1349,7 @@ public final class OmpVfsBridge: @unchecked Sendable {
            let canonicalWorktree = containment.canonicalizeAllowedWorktreeRoot(worktreeRoot)
         {
             let relTarget = relativePath(of: resolved.url, base: canonicalWorktree)
-            let evaluation = permissionPolicy.evaluate(
-                ACPActionDescriptor(toolKind: .readFile, targetPath: relTarget),
-                worktreeRoot: canonicalWorktree.path
-            )
-            switch evaluation.decision {
-            case .requireUserConfirmation, .deny:
-                return true
-            case .autoApprove:
-                return false
-            }
+            return permissionPolicy.isSensitiveOrBlockedPath(relTarget, worktreeRoot: canonicalWorktree.path)
         }
 
         // Apply the same sensitive-filename check under ompConfigRoot as defense-in-depth.

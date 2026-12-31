@@ -266,7 +266,7 @@ public struct MCPServersSettingsView: View {
         } header: {
             Text(editingServerID == nil ? "Add Remote MCP Server" : "Edit Remote MCP Server")
         } footer: {
-            Text("Local `stdio` MCP servers are unavailable on iPadOS per App Store Guideline 2.5.2. Auth header secrets are stored strictly in device-only Keychain and never mirrored to `mcp.json`.")
+            Text("Local `stdio` MCP servers are unavailable on iPadOS. Auth header secrets are stored strictly in device-only Keychain and never mirrored to `mcp.json`.")
         }
     }
 

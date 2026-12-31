@@ -967,6 +967,17 @@ public final class ACPOrchestrator {
                                 worktreeRoot: worktreeRoot,
                                 host: curlHost
                             )
+                        } else if action.toolKind == .readFile
+                            || action.toolKind == .searchFiles
+                            || action.toolKind == .writeFile
+                            || action.toolKind == .editFileHashline
+                        {
+                            permissionPolicy.recordApproval(
+                                for: action.toolKind,
+                                response: response,
+                                worktreeRoot: worktreeRoot,
+                                targetPath: evaluation.resolvedTargetPath ?? action.targetPath
+                            )
                         } else {
                             permissionPolicy.recordApproval(
                                 for: action.toolKind,
