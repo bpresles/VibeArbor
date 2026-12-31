@@ -455,4 +455,57 @@ struct OmpApprovalModeTests {
         let tuiFlagsRes = ShellTabCompleter.complete(line: "omp tui --", cursorOffset: 10, cwd: cwd)
         #expect(tuiFlagsRes.candidates == ["--approval-mode", "--yolo"])
     }
+
+    @Test("Git inspection subcommands auto-approve in write mode, prompt in alwaysAsk mode, and git clean -f remains destructive")
+    func gitInspectionSubcommandsAndCleanDestructivePolicy() throws {
+        let sandbox = try makeSandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+
+        let policy = ACPPermissionPolicy(appGroupContainer: sandbox.container)
+        let inspectionCommands = [
+            "git rev-list --count HEAD",
+            "git merge-base main origin/main",
+            "git cat-file -p HEAD:src/a.ts",
+            "git ls-files --others --exclude-standard",
+            "git ls-tree -r HEAD",
+            "git diff-tree -p HEAD~1 HEAD",
+        ]
+
+        // .write mode auto-approves read-only git inspection subcommands
+        policy.setApprovalMode(.write)
+        for cmd in inspectionCommands {
+            let eval = policy.evaluate(
+                ACPActionDescriptor(toolKind: .gitCommand, commandLine: cmd),
+                worktreeRoot: sandbox.worktree.path
+            )
+            #expect(eval.decision == .autoApprove, "Expected .write mode to auto-approve '\(cmd)'")
+            #expect(eval.isDestructive == false)
+        }
+
+        // git clean -f and git clean --force remain destructive in .write mode
+        for cleanCmd in ["git clean -fd", "git clean --force"] {
+            let cleanEvalWrite = policy.evaluate(
+                ACPActionDescriptor(toolKind: .gitCommand, commandLine: cleanCmd),
+                worktreeRoot: sandbox.worktree.path
+            )
+            if case .requireUserConfirmation = cleanEvalWrite.decision {
+                #expect(cleanEvalWrite.isDestructive == true)
+            } else {
+                Issue.record("Expected \(cleanCmd) to require destructive confirmation in .write mode")
+            }
+        }
+
+        // .alwaysAsk mode prompts for all git inspection subcommands
+        policy.setApprovalMode(.alwaysAsk)
+        for cmd in inspectionCommands {
+            let eval = policy.evaluate(
+                ACPActionDescriptor(toolKind: .gitCommand, commandLine: cmd),
+                worktreeRoot: sandbox.worktree.path
+            )
+            if case .requireUserConfirmation = eval.decision {
+            } else {
+                Issue.record("Expected .alwaysAsk mode to prompt for '\(cmd)'")
+            }
+        }
+    }
 }

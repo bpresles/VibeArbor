@@ -655,7 +655,14 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             )
         }
 
-        if subcommand == "clean", tokens.contains(where: { $0.hasPrefix("-") && !($0.hasPrefix("--")) && $0.dropFirst().contains("f") }) {
+        let isCleanForce = tokens.contains { token in
+            let lower = token.lowercased()
+            if lower == "--force" || lower.hasPrefix("--force=") {
+                return true
+            }
+            return token.hasPrefix("-") && !token.hasPrefix("--") && token.dropFirst().contains("f")
+        }
+        if subcommand == "clean", isCleanForce {
             return ACPPolicyEvaluation(
                 decision: .requireUserConfirmation(reason: "`git clean -f` permanently deletes untracked files."),
                 isDestructive: true,
@@ -665,6 +672,7 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
 
         let safeLocalSubcommands: Set<String> = [
             "status", "diff", "log", "add", "commit", "branch", "show", "rev-parse", "worktree", "switch", "checkout", "init",
+            "rev-list", "merge-base", "cat-file", "ls-files", "ls-tree", "diff-tree",
         ]
         if mode == .write, let subcommand, safeLocalSubcommands.contains(subcommand) {
             return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)

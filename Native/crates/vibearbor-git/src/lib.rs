@@ -1,4 +1,5 @@
 mod cli;
+mod cli_inspect;
 mod models;
 mod ops;
 mod remote;
@@ -1337,5 +1338,842 @@ mod tests {
         let (code, _, err) = run_cli(&repo, &["checkout", "--", "ext_link"]);
         assert_eq!(code, 0, "checkout -- ext_link (symlink) failed: {err}");
         assert_eq!(fs::read_link(&link_path).unwrap(), outside);
+    }
+
+    #[test]
+    fn test_log_revisions_ranges_formats_and_ambiguous_errors() {
+        let tmp = TempDir::new("log_revisions");
+        let bare_dir = tmp.path.join("remote.git");
+        let seed_dir = tmp.path.join("seed");
+        let local_dir = tmp.path.join("local");
+
+        assert_eq!(
+            run_cli(
+                &tmp.path,
+                &["init", "--bare", "-b", "main", bare_dir.to_str().unwrap()]
+            )
+            .0,
+            0
+        );
+        let remote_url = format!("file://{}", bare_dir.display());
+
+        // Seed 3 commits (c1, c2, c3)
+        assert_eq!(
+            run_cli(
+                &tmp.path,
+                &["init", "-b", "main", seed_dir.to_str().unwrap()]
+            )
+            .0,
+            0
+        );
+        fs::write(seed_dir.join("a.txt"), "a1\n").unwrap();
+        assert_eq!(run_cli(&seed_dir, &["add", "a.txt"]).0, 0);
+        assert_eq!(
+            run_cli(
+                &seed_dir,
+                &["-c", "user.name=Alice", "-c", "user.email=alice@example.com", "commit", "-m", "c1 commit"]
+            )
+            .0,
+            0
+        );
+
+        fs::write(seed_dir.join("b.txt"), "b1\n").unwrap();
+        assert_eq!(run_cli(&seed_dir, &["add", "b.txt"]).0, 0);
+        assert_eq!(
+            run_cli(
+                &seed_dir,
+                &["-c", "user.name=Bob", "-c", "user.email=bob@example.com", "commit", "-m", "c2 commit"]
+            )
+            .0,
+            0
+        );
+
+        fs::write(seed_dir.join("a.txt"), "a2\n").unwrap();
+        assert_eq!(run_cli(&seed_dir, &["add", "a.txt"]).0, 0);
+        assert_eq!(
+            run_cli(
+                &seed_dir,
+                &["-c", "user.name=Carol", "-c", "user.email=carol@example.com", "commit", "-m", "c3 commit"]
+            )
+            .0,
+            0
+        );
+
+        assert_eq!(
+            run_cli(&seed_dir, &["remote", "add", "origin", &remote_url]).0,
+            0
+        );
+        assert_eq!(run_cli(&seed_dir, &["push", "-u", "origin", "main"]).0, 0);
+
+        // Clone into local_dir
+        assert_eq!(
+            run_cli(&tmp.path, &["clone", &remote_url, local_dir.to_str().unwrap()]).0,
+            0
+        );
+
+        // Record c1, c2, c3 hashes
+        let (_, c1_hash, _) = run_cli(&local_dir, &["rev-parse", "HEAD~2"]);
+        let c1_hash = c1_hash.trim().to_string();
+        let (_, c2_hash, _) = run_cli(&local_dir, &["rev-parse", "HEAD~1"]);
+        let c2_hash = c2_hash.trim().to_string();
+        let (_, c3_hash, _) = run_cli(&local_dir, &["rev-parse", "HEAD"]);
+        let c3_hash = c3_hash.trim().to_string();
+
+        // Advance seed + bare remote with c4, c5 and fetch in local_dir so origin/main is ahead of local main
+        fs::write(seed_dir.join("c.txt"), "c4\n").unwrap();
+        assert_eq!(run_cli(&seed_dir, &["add", "c.txt"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["commit", "-m", "c4 remote"]).0, 0);
+        fs::write(seed_dir.join("c.txt"), "c5\n").unwrap();
+        assert_eq!(run_cli(&seed_dir, &["add", "c.txt"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["commit", "-m", "c5 remote"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["push", "origin", "main"]).0, 0);
+        assert_eq!(run_cli(&local_dir, &["fetch", "origin"]).0, 0);
+
+        // 1. `git log -1 <c1_hash>` returns ONLY c1 (NOT HEAD/c3)
+        let (code, out, err) = run_cli(&local_dir, &["log", "-1", &c1_hash[..7]]);
+        assert_eq!(code, 0, "log -1 c1 failed: {err}");
+        assert!(out.contains(&c1_hash), "expected c1 hash in: {out}");
+        assert!(out.contains("c1 commit"));
+        assert!(out.contains("Date:"), "expected Date header in: {out}");
+        assert!(!out.contains("c3 commit"), "must NOT return HEAD/c3: {out}");
+
+        // 2. `git log -1 origin/main` returns origin/main's tip (c5), NOT local main (c3)
+        let (code, out, err) = run_cli(&local_dir, &["log", "-1", "origin/main"]);
+        assert_eq!(code, 0, "log -1 origin/main failed: {err}");
+        assert!(out.contains("c5 remote"), "expected c5 remote, got: {out}");
+        assert!(!out.contains("c3 commit"));
+
+        // 3. `git log main..origin/main --oneline` returns ONLY commits on origin/main not in main (c4, c5)
+        let (code, out, err) = run_cli(&local_dir, &["log", "main..origin/main", "--oneline"]);
+        assert_eq!(code, 0, "log main..origin/main failed: {err}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "expected 2 commits, got: {out}");
+        assert!(out.contains("c4 remote"));
+        assert!(out.contains("c5 remote"));
+        assert!(!out.contains("c3 commit"));
+
+        // 4. Unknown revision fails non-zero (NEVER returns HEAD)
+        let (code, out, err) = run_cli(&local_dir, &["log", "-1", "deadbeefdeadbeef"]);
+        assert_ne!(code, 0);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("ambiguous argument") && err.contains("deadbeefdeadbeef"),
+            "expected ambiguous argument error, got: {err}"
+        );
+
+        // 5. `--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s -n 2` outputs exact \x1f-delimited fields + ISO-8601 date
+        let (code, out, err) = run_cli(
+            &local_dir,
+            &["log", "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s", "-n", "2"],
+        );
+        assert_eq!(code, 0, "log --format failed: {err}");
+        let fmt_lines: Vec<&str> = out.lines().collect();
+        assert_eq!(fmt_lines.len(), 2);
+        let fields: Vec<&str> = fmt_lines[0].split('\x1f').collect();
+        assert_eq!(fields.len(), 5, "expected 5 fields, got: {:?}", fields);
+        assert_eq!(fields[0], c3_hash);
+        assert_eq!(fields[1], &c3_hash[..7]);
+        assert_eq!(fields[2], "Carol");
+        assert!(fields[3].contains('T'), "expected ISO-8601 date, got: {}", fields[3]);
+        assert_eq!(fields[4], "c3 commit");
+
+        // 6. `git log -- <file>` filters commits touching `<file>` (a.txt touched by c1 & c3, NOT c2)
+        let (code, out, err) = run_cli(&local_dir, &["log", "--oneline", "--", "a.txt"]);
+        assert_eq!(code, 0, "log -- a.txt failed: {err}");
+        assert!(out.contains(&c3_hash[..7]));
+        assert!(out.contains(&c1_hash[..7]));
+        assert!(!out.contains(&c2_hash[..7]));
+
+        // 7. Extra log filters: --reverse, --skip, --author, --grep, --decorate
+        let (code, out, _) = run_cli(
+            &local_dir,
+            &["log", "--oneline", "--reverse", "--author=Bob"],
+        );
+        assert_eq!(code, 0);
+        assert_eq!(out.lines().count(), 1);
+        assert!(out.contains("c2 commit"));
+
+        let (code, out, _) = run_cli(
+            &local_dir,
+            &["log", "--oneline", "--skip=1", "-n", "1", "--grep=commit"],
+        );
+        assert_eq!(code, 0);
+        assert!(out.contains("c2 commit"));
+    }
+
+    #[test]
+    fn test_pull_updates_remote_tracking_ref_ff_only_and_rebase_error() {
+        let tmp = TempDir::new("pull_tracking");
+        let bare_dir = tmp.path.join("remote.git");
+        let seed_dir = tmp.path.join("seed");
+        let local_dir = tmp.path.join("local");
+
+        assert_eq!(
+            run_cli(
+                &tmp.path,
+                &["init", "--bare", "-b", "main", bare_dir.to_str().unwrap()]
+            )
+            .0,
+            0
+        );
+        let remote_url = format!("file://{}", bare_dir.display());
+
+        assert_eq!(
+            run_cli(&tmp.path, &["init", "-b", "main", seed_dir.to_str().unwrap()]).0,
+            0
+        );
+        fs::write(seed_dir.join("f.txt"), "v1\n").unwrap();
+        assert_eq!(run_cli(&seed_dir, &["add", "f.txt"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["commit", "-m", "v1"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["remote", "add", "origin", &remote_url]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["push", "-u", "origin", "main"]).0, 0);
+
+        assert_eq!(
+            run_cli(&tmp.path, &["clone", &remote_url, local_dir.to_str().unwrap()]).0,
+            0
+        );
+
+        // Push v2 from seed
+        fs::write(seed_dir.join("f.txt"), "v2\n").unwrap();
+        assert_eq!(run_cli(&seed_dir, &["add", "f.txt"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["commit", "-m", "v2"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["push", "origin", "main"]).0, 0);
+
+        // `git pull` must update BOTH HEAD AND refs/remotes/origin/main
+        let (code, _, err) = run_cli(&local_dir, &["pull", "origin", "main"]);
+        assert_eq!(code, 0, "pull failed: {err}");
+        let (_, head_oid, _) = run_cli(&local_dir, &["rev-parse", "HEAD"]);
+        let (_, origin_oid, _) = run_cli(&local_dir, &["rev-parse", "refs/remotes/origin/main"]);
+        assert_eq!(head_oid.trim(), origin_oid.trim());
+
+        // Create divergence: local commit + remote commit
+        fs::write(local_dir.join("local.txt"), "local\n").unwrap();
+        assert_eq!(run_cli(&local_dir, &["add", "local.txt"]).0, 0);
+        assert_eq!(run_cli(&local_dir, &["commit", "-m", "local diverged"]).0, 0);
+
+        fs::write(seed_dir.join("remote.txt"), "remote\n").unwrap();
+        assert_eq!(run_cli(&seed_dir, &["add", "remote.txt"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["commit", "-m", "remote diverged"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["push", "origin", "main"]).0, 0);
+
+        // `--ff-only` rejects diverged branches cleanly
+        let (code, _, err) = run_cli(&local_dir, &["pull", "--ff-only", "origin", "main"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("Not possible to fast-forward"), "got: {err}");
+
+        // `--rebase` returns explicit error
+        let (code, _, err) = run_cli(&local_dir, &["pull", "--rebase", "origin", "main"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("--rebase"), "got: {err}");
+    }
+
+    #[test]
+    fn test_show_diff_diff_tree_and_no_index() {
+        let (_tmp, repo) = init_repo_with_files(
+            "show_diff",
+            &[("a.txt", "line1\n"), ("no_nl.txt", "raw_no_newline")],
+        );
+        let (_, c1, _) = run_cli(&repo, &["rev-parse", "HEAD"]);
+        let c1 = c1.trim().to_string();
+
+        fs::write(repo.join("a.txt"), "line1\nline2\n").unwrap();
+        fs::write(repo.join("b.txt"), "brand new\n").unwrap();
+        assert_eq!(run_cli(&repo, &["add", "-A"]).0, 0);
+        assert_eq!(run_cli(&repo, &["commit", "-m", "c2"]).0, 0);
+        let (_, c2, _) = run_cli(&repo, &["rev-parse", "HEAD"]);
+        let c2 = c2.trim().to_string();
+
+        // Branch off c1 for three-dot merge-base diff
+        assert_eq!(run_cli(&repo, &["checkout", "-b", "topic", &c1]).0, 0);
+        fs::write(repo.join("topic.txt"), "topic\n").unwrap();
+        assert_eq!(run_cli(&repo, &["add", "topic.txt"]).0, 0);
+        assert_eq!(run_cli(&repo, &["commit", "-m", "topic c3"]).0, 0);
+        assert_eq!(run_cli(&repo, &["checkout", "main"]).0, 0);
+
+        // `git show <hash>`
+        let (code, out, err) = run_cli(&repo, &["show", &c2]);
+        assert_eq!(code, 0, "show failed: {err}");
+        assert!(out.contains(&c2));
+        assert!(out.contains("+line2"));
+
+        // `git show --no-patch --format=...`
+        let (code, out, err) = run_cli(
+            &repo,
+            &["show", "--no-patch", "--format=%H%x1f%s", &c1],
+        );
+        assert_eq!(code, 0, "show --no-patch failed: {err}");
+        assert_eq!(out.trim(), format!("{}\x1finitial", c1));
+        assert!(!out.contains("diff --git"));
+
+        // `git show --stat`
+        let (code, out, _) = run_cli(&repo, &["show", "--stat", &c2]);
+        assert_eq!(code, 0);
+        assert!(out.contains("a.txt"));
+        assert!(out.contains("b.txt"));
+
+        // `git show <hash>:<file>` exact bytes with NO extra trailing newline
+        let (code, out, err) = run_cli(&repo, &["show", &format!("{}:no_nl.txt", c1)]);
+        assert_eq!(code, 0, "show blob failed: {err}");
+        assert_eq!(out, "raw_no_newline");
+
+        // `git diff <c1> <c2>`, `<c1>..<c2>`, `topic...main`
+        let (code, out1, _) = run_cli(&repo, &["diff", &c1, &c2]);
+        assert_eq!(code, 0);
+        assert!(out1.contains("+line2"));
+        let (code, out2, _) = run_cli(&repo, &["diff", &format!("{}..{}", c1, c2)]);
+        assert_eq!(code, 0);
+        assert_eq!(out1, out2);
+
+        let (code, out3, _) = run_cli(&repo, &["diff", "--name-only", "topic...main"]);
+        assert_eq!(code, 0);
+        assert!(out3.contains("a.txt"));
+        assert!(out3.contains("b.txt"));
+        assert!(!out3.contains("topic.txt"));
+
+        // `--name-status` & `--numstat`
+        let (code, ns, _) = run_cli(&repo, &["diff", "--name-status", &c1, &c2]);
+        assert_eq!(code, 0);
+        assert!(ns.contains("M\ta.txt"));
+        assert!(ns.contains("A\tb.txt"));
+
+        let (code, numstat, _) = run_cli(&repo, &["diff", "--numstat", &c1, &c2]);
+        assert_eq!(code, 0);
+        assert!(numstat.contains("1\t0\ta.txt"));
+        assert!(numstat.contains("1\t0\tb.txt"));
+
+        // `git diff --no-index -- a.txt b.txt`
+        let left = repo.join("no_idx_a.txt");
+        let right = repo.join("no_idx_b.txt");
+        fs::write(&left, "alpha\n").unwrap();
+        fs::write(&right, "beta\n").unwrap();
+        let (code, diff_out, err_out) = run_cli(
+            &repo,
+            &["diff", "--no-index", "--", "no_idx_a.txt", "no_idx_b.txt"],
+        );
+        assert_eq!(code, 1, "expected exit 1 on differing --no-index files");
+        assert!(err_out.is_empty());
+        assert!(diff_out.contains("-alpha"));
+        assert!(diff_out.contains("+beta"));
+
+        fs::write(&right, "alpha\n").unwrap();
+        let (code, diff_out, _) = run_cli(
+            &repo,
+            &["diff", "--no-index", "--", "no_idx_a.txt", "no_idx_b.txt"],
+        );
+        assert_eq!(code, 0);
+        assert!(diff_out.is_empty());
+
+        // `git diff-tree -p <c1> <c2>`
+        let (code, dt_out, err) = run_cli(&repo, &["diff-tree", "-p", &c1, &c2]);
+        assert_eq!(code, 0, "diff-tree failed: {err}");
+        assert!(dt_out.contains("+line2"));
+        assert!(dt_out.contains("+brand new"));
+    }
+
+    #[test]
+    fn test_plumbing_rev_list_merge_base_cat_file_ls_config_and_trees() {
+        let (_tmp, repo) = init_repo_with_files(
+            "plumbing",
+            &[("dir/file.txt", "hello"), ("root.txt", "root\n")],
+        );
+        let (_, c1, _) = run_cli(&repo, &["rev-parse", "HEAD"]);
+        let c1 = c1.trim().to_string();
+
+        // c2 on main
+        fs::write(repo.join("root.txt"), "root2\n").unwrap();
+        assert_eq!(run_cli(&repo, &["add", "root.txt"]).0, 0);
+        assert_eq!(run_cli(&repo, &["commit", "-m", "main c2"]).0, 0);
+        let (_, c2, _) = run_cli(&repo, &["rev-parse", "HEAD"]);
+        let c2 = c2.trim().to_string();
+
+        // branch feat at c1 with 2 commits
+        assert_eq!(run_cli(&repo, &["checkout", "-b", "feat", &c1]).0, 0);
+        fs::write(repo.join("feat.txt"), "f1\n").unwrap();
+        assert_eq!(run_cli(&repo, &["add", "feat.txt"]).0, 0);
+        assert_eq!(run_cli(&repo, &["commit", "-m", "feat 1"]).0, 0);
+        fs::write(repo.join("dir/file.txt"), "hello2").unwrap();
+        assert_eq!(run_cli(&repo, &["add", "dir/file.txt"]).0, 0);
+        assert_eq!(run_cli(&repo, &["commit", "-m", "feat 2"]).0, 0);
+
+        // `rev-list --count A..B` and `--left-right --count A...B`
+        let (code, cnt, _) = run_cli(&repo, &["rev-list", "--count", "main..feat"]);
+        assert_eq!(code, 0);
+        assert_eq!(cnt.trim(), "2");
+
+        let (code, lr, _) = run_cli(&repo, &["rev-list", "--left-right", "--count", "main...feat"]);
+        assert_eq!(code, 0);
+        assert_eq!(lr.trim(), "1\t2");
+
+        // `rev-list -n 2 HEAD -- dir/file.txt`
+        let (code, touching, _) = run_cli(&repo, &["rev-list", "-n", "2", "HEAD", "--", "dir/file.txt"]);
+        assert_eq!(code, 0);
+        assert_eq!(touching.lines().count(), 2);
+
+        // `merge-base` & `--is-ancestor`
+        let (code, mb, _) = run_cli(&repo, &["merge-base", "main", "feat"]);
+        assert_eq!(code, 0);
+        assert_eq!(mb.trim(), c1);
+
+        let (code, out, err) = run_cli(&repo, &["merge-base", "--is-ancestor", &c1, "feat"]);
+        assert_eq!(code, 0);
+        assert!(out.is_empty() && err.is_empty());
+
+        let (code, out, err) = run_cli(&repo, &["merge-base", "--is-ancestor", &c2, "feat"]);
+        assert_eq!(code, 1);
+        assert!(out.is_empty() && err.is_empty());
+
+        // `cat-file`
+        let (code, _, err) = run_cli(&repo, &["cat-file", "-e", "HEAD:dir/file.txt"]);
+        assert_eq!(code, 0);
+        assert!(err.is_empty());
+
+        let (code, out, err) = run_cli(&repo, &["cat-file", "-e", "HEAD:missing.txt"]);
+        assert_eq!(code, 1);
+        assert!(out.is_empty() && err.is_empty());
+
+        let (code, typ, _) = run_cli(&repo, &["cat-file", "-t", "HEAD:dir/file.txt"]);
+        assert_eq!(code, 0);
+        assert_eq!(typ.trim(), "blob");
+
+        let (code, sz, _) = run_cli(&repo, &["cat-file", "-s", "HEAD:dir/file.txt"]);
+        assert_eq!(code, 0);
+        assert_eq!(sz.trim(), "6");
+
+        let (code, blob_raw, _) = run_cli(&repo, &["cat-file", "-p", "HEAD:dir/file.txt"]);
+        assert_eq!(code, 0);
+        assert_eq!(blob_raw, "hello2");
+
+        let (code, tree_raw, _) = run_cli(&repo, &["cat-file", "-p", "HEAD^{tree}"]);
+        assert_eq!(code, 0);
+        assert!(tree_raw.contains("tree ") && tree_raw.contains("dir"));
+
+        let (code, commit_raw, _) = run_cli(&repo, &["cat-file", "-p", "HEAD"]);
+        assert_eq!(code, 0);
+        assert!(commit_raw.contains("tree ") && commit_raw.contains("feat 2"));
+
+        // `ls-files --others --exclude-standard`
+        fs::write(repo.join(".gitignore"), "ignored.log\n").unwrap();
+        fs::write(repo.join("ignored.log"), "skip\n").unwrap();
+        fs::write(repo.join("untracked.txt"), "show\n").unwrap();
+        let (code, others, _) = run_cli(&repo, &["ls-files", "--others", "--exclude-standard"]);
+        assert_eq!(code, 0);
+        assert!(others.contains("untracked.txt"));
+        assert!(!others.contains("ignored.log"));
+
+        // `ls-tree -r <rev>`
+        let (code, ls_t, _) = run_cli(&repo, &["ls-tree", "-r", "HEAD"]);
+        assert_eq!(code, 0);
+        assert!(ls_t.contains("blob ") && ls_t.contains("\tdir/file.txt"));
+
+        // `config`
+        let (code, out, err) = run_cli(&repo, &["config", "--get", "missing.key"]);
+        assert_eq!(code, 1);
+        assert!(out.is_empty() && err.is_empty());
+
+        assert_eq!(run_cli(&repo, &["config", "custom.key", "custom_val"]).0, 0);
+        let (code, val, _) = run_cli(&repo, &["config", "--get", "custom.key"]);
+        assert_eq!(code, 0);
+        assert_eq!(val.trim(), "custom_val");
+
+        let (code, list_out, _) = run_cli(&repo, &["config", "--list"]);
+        assert_eq!(code, 0);
+        assert!(list_out.contains("custom.key=custom_val"));
+
+        assert_eq!(run_cli(&repo, &["config", "--unset", "custom.key"]).0, 0);
+        assert_eq!(run_cli(&repo, &["config", "--get", "custom.key"]).0, 1);
+
+        // `symbolic-ref --short HEAD`
+        let (code, sym, _) = run_cli(&repo, &["symbolic-ref", "--short", "HEAD"]);
+        assert_eq!(code, 0);
+        assert_eq!(sym.trim(), "feat");
+
+        // `write-tree`, `read-tree`, `commit-tree`
+        let (code, wt_oid, _) = run_cli(&repo, &["write-tree"]);
+        assert_eq!(code, 0);
+        let wt_oid = wt_oid.trim().to_string();
+        assert_eq!(wt_oid.len(), 40);
+
+        let (code, ct_oid, err) = run_cli(
+            &repo,
+            &["commit-tree", &wt_oid, "-p", &c2, "-m", "plumbing commit"],
+        );
+        assert_eq!(code, 0, "commit-tree failed: {err}");
+        let ct_oid = ct_oid.trim().to_string();
+        let (code, ct_msg, _) = run_cli(&repo, &["show", "--no-patch", "--format=%s", &ct_oid]);
+        assert_eq!(code, 0);
+        assert_eq!(ct_msg.trim(), "plumbing commit");
+
+        assert_eq!(run_cli(&repo, &["read-tree", &c1]).0, 0);
+        let (code, wt_c1, _) = run_cli(&repo, &["write-tree"]);
+        assert_eq!(code, 0);
+        let (_, c1_tree, _) = run_cli(&repo, &["rev-parse", &format!("{}^{{tree}}", c1)]);
+        assert_eq!(wt_c1.trim(), c1_tree.trim());
+    }
+
+    #[test]
+    fn test_porcelain_upgrades_merge_cherry_pick_clean_stash_and_unborn() {
+        let tmp = TempDir::new("porcelain_upgrades");
+        let bare_dir = tmp.path.join("remote.git");
+        let seed_dir = tmp.path.join("seed");
+        let repo = tmp.path.join("local");
+
+        assert_eq!(
+            run_cli(
+                &tmp.path,
+                &["init", "--bare", "-b", "main", bare_dir.to_str().unwrap()]
+            )
+            .0,
+            0
+        );
+        let remote_url = format!("file://{}", bare_dir.display());
+        assert_eq!(
+            run_cli(&tmp.path, &["init", "-b", "main", seed_dir.to_str().unwrap()]).0,
+            0
+        );
+        fs::write(seed_dir.join("base.txt"), "base\n").unwrap();
+        assert_eq!(run_cli(&seed_dir, &["add", "base.txt"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["commit", "-m", "base"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["remote", "add", "origin", &remote_url]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["push", "-u", "origin", "main"]).0, 0);
+
+        assert_eq!(
+            run_cli(&tmp.path, &["clone", &remote_url, repo.to_str().unwrap()]).0,
+            0
+        );
+
+        // `rev-parse --verify --quiet`, `@{u}`, `--abbrev-ref @{u}`
+        let (code, out, err) = run_cli(&repo, &["rev-parse", "--verify", "--quiet", "refs/heads/nope"]);
+        assert_eq!(code, 1);
+        assert!(out.is_empty() && err.is_empty());
+
+        let (code, up_oid, err) = run_cli(&repo, &["rev-parse", "@{u}"]);
+        assert_eq!(code, 0, "rev-parse @{{u}} failed: {err}");
+        assert_eq!(up_oid.trim().len(), 40);
+
+        let (code, up_abbr, err) = run_cli(&repo, &["rev-parse", "--abbrev-ref", "@{u}"]);
+        assert_eq!(code, 0, "rev-parse --abbrev-ref @{{u}} failed: {err}");
+        assert_eq!(up_abbr.trim(), "origin/main");
+
+        // `status -sb`, `--untracked-files=no`, `-- <path>`
+        fs::write(repo.join("untracked.txt"), "u\n").unwrap();
+        fs::write(repo.join("base.txt"), "base-mod\n").unwrap();
+        let (code, sb, err) = run_cli(&repo, &["status", "-sb"]);
+        assert_eq!(code, 0, "status -sb failed: {err}");
+        assert!(sb.contains("## main...origin/main"), "got: {sb}");
+        assert!(sb.contains("?? untracked.txt"));
+
+        let (code, no_u, _) = run_cli(&repo, &["status", "--porcelain", "--untracked-files=no"]);
+        assert_eq!(code, 0);
+        assert!(!no_u.contains("untracked.txt"));
+        assert!(no_u.contains(" M base.txt"));
+
+        let (code, only_base, _) = run_cli(&repo, &["status", "--porcelain", "--", "base.txt"]);
+        assert_eq!(code, 0);
+        assert!(!only_base.contains("untracked.txt"));
+
+        // `commit -a --no-verify`
+        let (code, _, err) = run_cli(&repo, &["commit", "-a", "--no-verify", "-m", "mod base"]);
+        assert_eq!(code, 0, "commit -a --no-verify failed: {err}");
+
+        // `status -sb` shows ahead 1
+        let (code, sb_ahead, _) = run_cli(&repo, &["status", "-sb"]);
+        assert_eq!(code, 0);
+        assert!(sb_ahead.contains("[ahead 1]"), "got: {sb_ahead}");
+
+        // `clean -n` and `clean -fd`
+        fs::create_dir_all(repo.join("ut_dir")).unwrap();
+        fs::write(repo.join("ut_dir/nested.txt"), "x\n").unwrap();
+        let (code, dry, err) = run_cli(&repo, &["clean", "-nd"]);
+        assert_eq!(code, 0, "clean -nd failed: {err}");
+        assert!(dry.contains("Would remove untracked.txt"));
+        assert!(repo.join("untracked.txt").exists());
+
+        let (code, cleaned, err) = run_cli(&repo, &["clean", "-fd"]);
+        assert_eq!(code, 0, "clean -fd failed: {err}");
+        assert!(cleaned.contains("Removing untracked.txt"));
+        assert!(!repo.join("untracked.txt").exists());
+        assert!(!repo.join("ut_dir").exists());
+
+        // `branch -vv`, `--show-current`, `--format=%(refname:short)`, `branch -f <name> <start-point>`
+        let (code, cur_b, _) = run_cli(&repo, &["branch", "--show-current"]);
+        assert_eq!(code, 0);
+        assert_eq!(cur_b.trim(), "main");
+
+        let (code, bvv, _) = run_cli(&repo, &["branch", "-vv"]);
+        assert_eq!(code, 0);
+        assert!(bvv.contains("[origin/main: ahead 1]"), "got: {bvv}");
+
+        assert_eq!(run_cli(&repo, &["branch", "side", "origin/main"]).0, 0);
+        assert_eq!(run_cli(&repo, &["branch", "-f", "side", "HEAD"]).0, 0);
+        let (code, bfmt, _) = run_cli(&repo, &["branch", "--format=%(refname:short)"]);
+        assert_eq!(code, 0);
+        assert!(bfmt.contains("main") && bfmt.contains("side"));
+
+        // `tag --points-at <rev>` and `-a -m`
+        assert_eq!(run_cli(&repo, &["tag", "-a", "v1.0.0", "-m", "release"]).0, 0);
+        let (code, pts, _) = run_cli(&repo, &["tag", "--points-at", "HEAD"]);
+        assert_eq!(code, 0);
+        assert_eq!(pts.trim(), "v1.0.0");
+
+        // `merge` (FF + normal + --ff-only) & `cherry-pick` (including empty detection)
+        assert_eq!(run_cli(&repo, &["checkout", "-b", "cp-branch", "origin/main"]).0, 0);
+        fs::write(repo.join("extra.txt"), "extra\n").unwrap();
+        assert_eq!(run_cli(&repo, &["add", "extra.txt"]).0, 0);
+        assert_eq!(run_cli(&repo, &["commit", "-m", "add extra"]).0, 0);
+        let (_, cp_oid, _) = run_cli(&repo, &["rev-parse", "HEAD"]);
+        let cp_oid = cp_oid.trim().to_string();
+
+        assert_eq!(run_cli(&repo, &["checkout", "main"]).0, 0);
+        let (code, _, err) = run_cli(&repo, &["cherry-pick", &cp_oid]);
+        assert_eq!(code, 0, "cherry-pick failed: {err}");
+        assert!(repo.join("extra.txt").exists());
+
+        // Re-cherry-picking same commit detects empty cherry-pick
+        let (code, _, err) = run_cli(&repo, &["cherry-pick", &cp_oid]);
+        assert_ne!(code, 0);
+        assert!(
+            err.contains("previous cherry-pick is now empty"),
+            "expected empty cherry-pick error, got: {err}"
+        );
+
+        // Diverged merge: `--ff-only` fails, normal merge succeeds
+        assert_eq!(run_cli(&repo, &["checkout", "cp-branch"]).0, 0);
+        fs::write(repo.join("cp_only.txt"), "1\n").unwrap();
+        assert_eq!(run_cli(&repo, &["add", "cp_only.txt"]).0, 0);
+        assert_eq!(run_cli(&repo, &["commit", "-m", "cp_only"]).0, 0);
+
+        assert_eq!(run_cli(&repo, &["checkout", "main"]).0, 0);
+        let (code, _, _) = run_cli(&repo, &["merge", "--ff-only", "cp-branch"]);
+        assert_ne!(code, 0);
+        let (code, merge_out, err) = run_cli(&repo, &["merge", "cp-branch"]);
+        assert_eq!(code, 0, "merge failed: {err}");
+        assert!(merge_out.contains("Merge made"));
+        assert!(repo.join("cp_only.txt").exists());
+
+        // `stash pop --index`
+        fs::write(repo.join("base.txt"), "staged-stash\n").unwrap();
+        assert_eq!(run_cli(&repo, &["add", "base.txt"]).0, 0);
+        assert_eq!(run_cli(&repo, &["stash", "push"]).0, 0);
+        let (code, _, err) = run_cli(&repo, &["stash", "pop", "--index"]);
+        assert_eq!(code, 0, "stash pop --index failed: {err}");
+        let (_, st_after, _) = run_cli(&repo, &["status", "--porcelain"]);
+        assert!(st_after.contains("M  base.txt"), "expected staged restore, got: {st_after}");
+
+        // Unborn HEAD edge cases
+        let unborn_dir = tmp.path.join("unborn");
+        assert_eq!(
+            run_cli(&tmp.path, &["init", "-b", "main", unborn_dir.to_str().unwrap()]).0,
+            0
+        );
+        let (code, sb_unborn, _) = run_cli(&unborn_dir, &["status", "-sb"]);
+        assert_eq!(code, 0);
+        assert!(sb_unborn.contains("No commits yet on main"), "got: {sb_unborn}");
+        let (code, _, err) = run_cli(&unborn_dir, &["log", "-1"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("does not have any commits yet"), "got: {err}");
+    }
+
+    #[test]
+    fn test_review_regression_fixes() {
+        let tmp = TempDir::new("review_fixes");
+        let bare_dir = tmp.path.join("remote.git");
+        let seed_dir = tmp.path.join("seed");
+        let repo = tmp.path.join("local");
+        let outside = tmp.path.join("outside_secret.txt");
+        fs::write(&outside, "top-secret\n").unwrap();
+
+        assert_eq!(
+            run_cli(
+                &tmp.path,
+                &["init", "--bare", "-b", "main", bare_dir.to_str().unwrap()]
+            )
+            .0,
+            0
+        );
+        let remote_url = format!("file://{}", bare_dir.display());
+        assert_eq!(
+            run_cli(&tmp.path, &["init", "-b", "main", seed_dir.to_str().unwrap()]).0,
+            0
+        );
+        fs::write(seed_dir.join("shared.txt"), "v1\n").unwrap();
+        assert_eq!(run_cli(&seed_dir, &["add", "shared.txt"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["commit", "-m", "v1"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["remote", "add", "origin", &remote_url]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["push", "-u", "origin", "main"]).0, 0);
+
+        assert_eq!(
+            run_cli(&tmp.path, &["clone", &remote_url, repo.to_str().unwrap()]).0,
+            0
+        );
+
+        // 1. `--no-index` rejects symlinks escaping cwd/repo, outside paths, and directories
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let escape_link = repo.join("leak_link.txt");
+            symlink(&outside, &escape_link).unwrap();
+            let (code, out, err) = run_cli(
+                &repo,
+                &["diff", "--no-index", "--", "leak_link.txt", "/dev/null"],
+            );
+            assert_ne!(code, 0);
+            assert!(out.is_empty());
+            assert!(err.contains("outside allowed directory"), "got: {err}");
+            fs::remove_file(&escape_link).unwrap();
+        }
+        let (code, _, err) = run_cli(
+            &repo,
+            &["diff", "--no-index", "--", "../outside_secret.txt", "/dev/null"],
+        );
+        assert_ne!(code, 0);
+        assert!(err.contains("outside allowed directory"), "got: {err}");
+
+        fs::create_dir_all(repo.join("adir")).unwrap();
+        let (code, _, err) = run_cli(&repo, &["diff", "--no-index", "--", "adir", "/dev/null"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("not a regular file"), "got: {err}");
+        fs::remove_dir_all(repo.join("adir")).unwrap();
+
+        // 2. Fast-forward `git merge` / `git pull` aborts cleanly without overwriting local dirty changes or advancing ref
+        fs::write(seed_dir.join("shared.txt"), "v2-remote\n").unwrap();
+        assert_eq!(run_cli(&seed_dir, &["add", "shared.txt"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["commit", "-m", "v2"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["tag", "v2-tag"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["push", "origin", "main"]).0, 0);
+        assert_eq!(
+            run_cli(&seed_dir, &["push", "origin", "refs/tags/v2-tag:refs/tags/v2-tag"]).0,
+            0
+        );
+
+        let (_, head_before, _) = run_cli(&repo, &["rev-parse", "HEAD"]);
+        fs::write(repo.join("shared.txt"), "local-dirty\n").unwrap();
+
+        let (code, _, err) = run_cli(&repo, &["pull", "origin", "main"]);
+        assert_ne!(code, 0, "pull must fail when local dirty file conflicts");
+        assert!(!err.is_empty());
+        let (_, head_after_pull, _) = run_cli(&repo, &["rev-parse", "HEAD"]);
+        assert_eq!(head_before, head_after_pull, "HEAD must not advance on failed FF");
+        assert_eq!(
+            fs::read_to_string(repo.join("shared.txt")).unwrap(),
+            "local-dirty\n",
+            "local uncommitted changes must not be overwritten"
+        );
+
+        let (code, _, _) = run_cli(&repo, &["merge", "origin/main"]);
+        assert_ne!(code, 0, "merge must fail when local dirty file conflicts");
+        let (_, head_after_merge, _) = run_cli(&repo, &["rev-parse", "HEAD"]);
+        assert_eq!(head_before, head_after_merge);
+        assert_eq!(
+            fs::read_to_string(repo.join("shared.txt")).unwrap(),
+            "local-dirty\n"
+        );
+
+        // Restore clean state and verify `git checkout -b feat @{u}` and `git switch -c feat2 @{u}`
+        assert_eq!(run_cli(&repo, &["checkout", "--", "shared.txt"]).0, 0);
+        let (code, _, err) = run_cli(&repo, &["checkout", "-b", "feat", "@{u}"]);
+        assert_eq!(code, 0, "checkout -b feat @{{u}} failed: {err}");
+        assert_eq!(run_cli(&repo, &["checkout", "main"]).0, 0);
+        let (code, _, err) = run_cli(&repo, &["switch", "-c", "feat2", "@{u}"]);
+        assert_eq!(code, 0, "switch -c feat2 @{{u}} failed: {err}");
+
+        // 3. `git rev-parse --verify --quiet @{u}` on branch without upstream returns exit 1 with empty stdout & stderr
+        let (code, out, err) = run_cli(&repo, &["rev-parse", "--verify", "--quiet", "@{u}"]);
+        assert_eq!(code, 1);
+        assert!(out.is_empty(), "expected empty stdout, got: {out}");
+        assert!(err.is_empty(), "expected empty stderr, got: {err}");
+
+        // 4. `git pull` rejects extra positional refspecs and supports tag pull; `git commit` after conflicted merge makes 2-parent commit & cleans MERGE_HEAD
+        assert_eq!(run_cli(&repo, &["checkout", "main"]).0, 0);
+        let (code, _, err) = run_cli(&repo, &["pull", "origin", "main", "extra"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("unexpected positional"), "got: {err}");
+
+        // Fetch tags first, then pull a tag cleanly
+        assert_eq!(run_cli(&repo, &["fetch", "origin", "--tags"]).0, 0);
+        let (code, _, err) = run_cli(&repo, &["pull", "origin", "v2-tag"]);
+        assert_eq!(code, 0, "pull origin v2-tag failed: {err}");
+        assert_eq!(fs::read_to_string(repo.join("shared.txt")).unwrap(), "v2-remote\n");
+
+        // Create conflicted merge on `main` vs `conflict-b`, resolve, and `git commit`
+        let (_, main_base, _) = run_cli(&repo, &["rev-parse", "HEAD"]);
+        let main_base = main_base.trim().to_string();
+        assert_eq!(run_cli(&repo, &["checkout", "-b", "conflict-b"]).0, 0);
+        fs::write(repo.join("shared.txt"), "from-b\n").unwrap();
+        assert_eq!(run_cli(&repo, &["add", "shared.txt"]).0, 0);
+        assert_eq!(run_cli(&repo, &["commit", "-m", "commit b"]).0, 0);
+
+        assert_eq!(run_cli(&repo, &["checkout", "main"]).0, 0);
+        fs::write(repo.join("shared.txt"), "from-main\n").unwrap();
+        assert_eq!(run_cli(&repo, &["add", "shared.txt"]).0, 0);
+        assert_eq!(run_cli(&repo, &["commit", "-m", "commit main"]).0, 0);
+
+        let (code, _, err) = run_cli(&repo, &["merge", "conflict-b"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("CONFLICT"), "got: {err}");
+
+        // Cannot commit while unmerged
+        let (code, _, err) = run_cli(&repo, &["commit", "-m", "unresolved"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("unmerged"), "got: {err}");
+
+        // Resolve conflict, stage, and commit -> 2-parent merge commit & MERGE_HEAD cleaned
+        fs::write(repo.join("shared.txt"), "resolved\n").unwrap();
+        assert_eq!(run_cli(&repo, &["add", "shared.txt"]).0, 0);
+        let (code, _, err) = run_cli(&repo, &["commit", "-m", "merge conflict-b"]);
+        assert_eq!(code, 0, "commit after merge conflict failed: {err}");
+        let (_, parents_out, _) = run_cli(&repo, &["show", "--no-patch", "--format=%P", "HEAD"]);
+        assert_eq!(
+            parents_out.split_whitespace().count(),
+            2,
+            "expected 2-parent merge commit, got: {parents_out}"
+        );
+        assert!(!repo.join(".git/MERGE_HEAD").exists(), "MERGE_HEAD must be cleaned");
+        let _ = main_base;
+
+        // 6. Explicit errors for silent-ignore edge cases
+        let (code, _, err) = run_cli(&repo, &["stash", "push", "-u"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("unknown option"), "got: {err}");
+
+        let (code, _, err) = run_cli(&repo, &["stash", "push", "shared.txt"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("not supported"), "got: {err}");
+
+        let (code, _, err) = run_cli(&repo, &["commit", "-m", "x", "shared.txt"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("not supported"), "got: {err}");
+
+        let (code, _, err) = run_cli(&repo, &["read-tree", "-m", "HEAD"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("unknown option"), "got: {err}");
+
+        // 7. `config --global` write errors instead of writing to local `.git/config`, and `--get` rejects value-pattern
+        let (code, _, err) = run_cli(&repo, &["config", "--global", "user.name", "Global"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("global git config is not available"), "got: {err}");
+
+        let (code, _, err) = run_cli(&repo, &["config", "--get", "remote.origin.url", "file://"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("value-pattern"), "got: {err}");
+
+        // 10. Unborn HEAD: `rev-parse --symbolic-full-name HEAD` & bare `git reset`
+        let unborn_dir = tmp.path.join("unborn_edge");
+        assert_eq!(
+            run_cli(&tmp.path, &["init", "-b", "main", unborn_dir.to_str().unwrap()]).0,
+            0
+        );
+        let (code, sym_full, err) = run_cli(
+            &unborn_dir,
+            &["rev-parse", "--symbolic-full-name", "HEAD"],
+        );
+        assert_eq!(code, 0, "symbolic-full-name unborn HEAD failed: {err}");
+        assert_eq!(sym_full, "refs/heads/main\n");
+
+        fs::write(unborn_dir.join("staged.txt"), "hi\n").unwrap();
+        assert_eq!(run_cli(&unborn_dir, &["add", "staged.txt"]).0, 0);
+        let (code, _, err) = run_cli(&unborn_dir, &["reset"]);
+        assert_eq!(code, 0, "bare reset on unborn HEAD failed: {err}");
+        let (_, st_unborn, _) = run_cli(&unborn_dir, &["status", "--porcelain"]);
+        assert!(st_unborn.contains("?? staged.txt"), "got: {st_unborn}");
     }
 }

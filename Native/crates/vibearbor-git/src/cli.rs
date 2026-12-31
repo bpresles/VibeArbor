@@ -1,12 +1,18 @@
-use crate::models::{GitFileChangeStatus, GitRepoStatus};
-use crate::ops::{self, DiffMode};
+use crate::cli_inspect::{
+    self, current_local_branch_name, diff_commit_against_parent, format_diff_output,
+    resolve_rev_single, resolve_upstream_full_ref, resolve_upstream_ref,
+    translate_upstream_in_spec, DiffOutputFormat,
+};
+use crate::models::GitFileChangeStatus;
+use crate::ops;
 use crate::remote::{self, AuthConfig};
 use git2::{
-    build::RepoBuilder, BranchType, Commit, DiffOptions, ErrorCode, IndexAddOption, IndexEntry,
-    IndexTime, ObjectType, Oid, Pathspec, PathspecFlags, Repository, RepositoryInitOptions,
-    ResetType, Signature, StashFlags, StatusOptions, TreeWalkMode, TreeWalkResult,
+    build::RepoBuilder, AnnotatedCommit, AutotagOption, BranchType, Commit, DiffOptions,
+    ErrorCode, FetchPrune, IndexAddOption, IndexEntry, IndexTime, ObjectType, Oid, Pathspec,
+    PathspecFlags, Repository, RepositoryInitOptions, RepositoryState, ResetType, Signature,
+    StashApplyOptions, StashFlags, Status, StatusOptions, TreeWalkMode, TreeWalkResult,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -41,6 +47,22 @@ pub fn version_string() -> String {
         env!("CARGO_PKG_VERSION"),
         if ver.https() { "yes" } else { "no" },
         if ver.ssh() { "yes" } else { "no" }
+    )
+}
+
+fn wrap_str(res: Result<String, String>) -> Result<CliOutput, String> {
+    res.map(CliOutput::ok)
+}
+
+fn help_string() -> String {
+    format!(
+        "{}\n\nSupported commands:\n  \
+         init, clone, status, diff, diff-tree, show, log, rev-list, merge-base,\n  \
+         cat-file, ls-files, ls-tree, config, rev-parse, symbolic-ref,\n  \
+         add, rm, commit, branch, checkout, switch, restore, tag, reset,\n  \
+         merge, cherry-pick, clean, stash, worktree, remote, fetch, pull, push,\n  \
+         write-tree, read-tree, commit-tree\n",
+        version_string()
     )
 }
 
@@ -97,34 +119,49 @@ pub fn execute_cli(args: &[String], cwd: &Path, auth: &AuthConfig) -> CliOutput 
     let cmd = args[idx].as_str();
     let rest = &args[idx + 1..];
 
-    let res = match cmd {
-        "init" => cmd_init(&effective_cwd, rest, &config_overrides),
-        "clone" => cmd_clone(&effective_cwd, rest, auth),
-        "status" => cmd_status(&effective_cwd, rest),
-        "diff" => cmd_diff(&effective_cwd, rest),
-        "add" => cmd_add(&effective_cwd, rest),
-        "rm" => cmd_rm(&effective_cwd, rest),
-        "commit" => cmd_commit(&effective_cwd, rest, &config_overrides),
-        "log" => cmd_log(&effective_cwd, rest),
-        "branch" => cmd_branch(&effective_cwd, rest),
-        "checkout" => cmd_checkout(&effective_cwd, rest),
-        "switch" => cmd_switch(&effective_cwd, rest),
-        "restore" => cmd_restore(&effective_cwd, rest),
-        "worktree" => cmd_worktree(&effective_cwd, rest),
-        "remote" => cmd_remote(&effective_cwd, rest),
-        "fetch" => cmd_fetch(&effective_cwd, rest, auth),
-        "pull" => cmd_pull(&effective_cwd, rest, auth, &config_overrides),
-        "push" => cmd_push(&effective_cwd, rest, auth),
+    let res: Result<CliOutput, String> = match cmd {
+        "init" => wrap_str(cmd_init(&effective_cwd, rest, &config_overrides)),
+        "clone" => wrap_str(cmd_clone(&effective_cwd, rest, auth)),
+        "status" => wrap_str(cmd_status(&effective_cwd, rest)),
+        "diff" => cli_inspect::cmd_diff(&effective_cwd, rest),
+        "diff-tree" => cli_inspect::cmd_diff_tree(&effective_cwd, rest),
+        "show" => cli_inspect::cmd_show(&effective_cwd, rest),
+        "log" => cli_inspect::cmd_log(&effective_cwd, rest),
+        "rev-list" => cli_inspect::cmd_rev_list(&effective_cwd, rest),
+        "merge-base" => cli_inspect::cmd_merge_base(&effective_cwd, rest),
+        "cat-file" => cli_inspect::cmd_cat_file(&effective_cwd, rest),
+        "ls-files" => cli_inspect::cmd_ls_files(&effective_cwd, rest),
+        "ls-tree" => cli_inspect::cmd_ls_tree(&effective_cwd, rest),
+        "config" => cli_inspect::cmd_config(&effective_cwd, rest),
+        "symbolic-ref" => cli_inspect::cmd_symbolic_ref(&effective_cwd, rest),
+        "write-tree" => cli_inspect::cmd_write_tree(&effective_cwd, rest),
+        "read-tree" => cli_inspect::cmd_read_tree(&effective_cwd, rest),
+        "commit-tree" => cli_inspect::cmd_commit_tree(&effective_cwd, rest, &config_overrides),
+        "add" => wrap_str(cmd_add(&effective_cwd, rest)),
+        "rm" => wrap_str(cmd_rm(&effective_cwd, rest)),
+        "commit" => wrap_str(cmd_commit(&effective_cwd, rest, &config_overrides)),
+        "branch" => wrap_str(cmd_branch(&effective_cwd, rest)),
+        "checkout" => wrap_str(cmd_checkout(&effective_cwd, rest)),
+        "switch" => wrap_str(cmd_switch(&effective_cwd, rest)),
+        "restore" => wrap_str(cmd_restore(&effective_cwd, rest)),
+        "worktree" => wrap_str(cmd_worktree(&effective_cwd, rest)),
+        "remote" => wrap_str(cmd_remote(&effective_cwd, rest)),
+        "fetch" => wrap_str(cmd_fetch(&effective_cwd, rest, auth)),
+        "pull" => wrap_str(cmd_pull(&effective_cwd, rest, auth, &config_overrides)),
+        "push" => wrap_str(cmd_push(&effective_cwd, rest, auth)),
+        "merge" => wrap_str(cmd_merge(&effective_cwd, rest, &config_overrides)),
+        "cherry-pick" => wrap_str(cmd_cherry_pick(&effective_cwd, rest, &config_overrides)),
+        "clean" => wrap_str(cmd_clean(&effective_cwd, rest)),
         "rev-parse" => cmd_rev_parse(&effective_cwd, rest),
-        "tag" => cmd_tag(&effective_cwd, rest),
-        "reset" => cmd_reset(&effective_cwd, rest),
-        "stash" => cmd_stash(&effective_cwd, rest, &config_overrides),
-        "--help" | "-h" | "help" => Ok(format!("{}\n", version_string())),
+        "tag" => wrap_str(cmd_tag(&effective_cwd, rest, &config_overrides)),
+        "reset" => wrap_str(cmd_reset(&effective_cwd, rest)),
+        "stash" => wrap_str(cmd_stash(&effective_cwd, rest, &config_overrides)),
+        "--help" | "-h" | "help" => Ok(CliOutput::ok(help_string())),
         other => Err(format!("git: '{}' is not a git command.\n", other)),
     };
 
     match res {
-        Ok(stdout) => CliOutput::ok(stdout),
+        Ok(out) => out,
         Err(msg) => {
             let formatted = if msg.ends_with('\n') {
                 msg
@@ -136,7 +173,7 @@ pub fn execute_cli(args: &[String], cwd: &Path, auth: &AuthConfig) -> CliOutput 
     }
 }
 
-fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
+pub(crate) fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
     let p = Path::new(raw);
     if p.is_absolute() {
         p.to_path_buf()
@@ -176,7 +213,7 @@ fn parse_config_override(raw: &str, overrides: &mut HashMap<String, String>) -> 
     Ok(())
 }
 
-fn default_signature(
+pub(crate) fn default_signature(
     repo: &Repository,
     config_overrides: &HashMap<String, String>,
 ) -> Result<Signature<'static>, String> {
@@ -332,167 +369,264 @@ fn cmd_clone(cwd: &Path, args: &[String], auth: &AuthConfig) -> Result<String, S
     Ok(format!("Cloning into '{}'...\ndone.\n", dest.display()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UntrackedMode {
+    No,
+    Normal,
+    All,
+}
+
 fn cmd_status(cwd: &Path, args: &[String]) -> Result<String, String> {
     let mut porcelain = false;
+    let mut show_branch = false;
+    let mut show_ignored = false;
+    let mut untracked = UntrackedMode::All;
+    let mut saw_dd = false;
+    let mut raw_paths: Vec<String> = Vec::new();
+
     for arg in args {
+        if saw_dd {
+            raw_paths.push(arg.clone());
+            continue;
+        }
         match arg.as_str() {
-            "--porcelain" | "-s" | "--short" => porcelain = true,
-            _ => {}
+            "--" => saw_dd = true,
+            "--porcelain" | "--porcelain=v1" | "--short" => porcelain = true,
+            "--branch" => show_branch = true,
+            "--ignored" => show_ignored = true,
+            "--untracked-files" | "-u" => untracked = UntrackedMode::All,
+            "--untracked-files=no" | "-uno" => untracked = UntrackedMode::No,
+            "--untracked-files=normal" | "-unormal" => untracked = UntrackedMode::Normal,
+            "--untracked-files=all" | "-uall" => untracked = UntrackedMode::All,
+            s if s.starts_with("--untracked-files=") => {
+                let val = s.strip_prefix("--untracked-files=").unwrap_or("");
+                return Err(format!("Invalid untracked files mode '{}'", val));
+            }
+            s if s.starts_with("-u") && s.len() > 2 => {
+                let val = s.strip_prefix("-u").unwrap_or("");
+                return Err(format!("Invalid untracked files mode '{}'", val));
+            }
+            s if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 => {
+                for ch in s[1..].chars() {
+                    match ch {
+                        's' => porcelain = true,
+                        'b' => show_branch = true,
+                        'u' => untracked = UntrackedMode::All,
+                        _ => return Err(format!("unknown option '-{}'", ch)),
+                    }
+                }
+            }
+            s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
+            p => raw_paths.push(p.to_string()),
         }
     }
 
     let repo = ops::open_repo(cwd)?;
-    let status = ops::repo_status(&repo)?;
-    Ok(format_status(&status, porcelain))
-}
+    let (branch, head_oid, is_detached) = ops::head_info(&repo);
+    let is_unborn = matches!(repo.head(), Err(ref e) if e.code() == ErrorCode::UnbornBranch);
 
-fn format_status(status: &GitRepoStatus, porcelain: bool) -> String {
-    if porcelain {
-        use std::collections::BTreeMap;
-        let mut by_path: BTreeMap<&str, (char, char)> = BTreeMap::new();
-        for ch in &status.changes {
-            let entry = by_path.entry(ch.path.as_str()).or_insert((' ', ' '));
-            match (ch.staged, ch.status) {
-                (_, GitFileChangeStatus::Untracked) => {
-                    *entry = ('?', '?');
-                }
-                (_, GitFileChangeStatus::Conflicted) => {
-                    *entry = ('U', 'U');
-                }
-                (true, GitFileChangeStatus::Added) => entry.0 = 'A',
-                (true, GitFileChangeStatus::Modified) => entry.0 = 'M',
-                (true, GitFileChangeStatus::Deleted) => entry.0 = 'D',
-                (true, GitFileChangeStatus::Renamed) => entry.0 = 'R',
-                (false, GitFileChangeStatus::Added) => entry.1 = 'A',
-                (false, GitFileChangeStatus::Modified) => entry.1 = 'M',
-                (false, GitFileChangeStatus::Deleted) => entry.1 = 'D',
-                (false, GitFileChangeStatus::Renamed) => entry.1 = 'R',
+    let mut opts = StatusOptions::new();
+    match untracked {
+        UntrackedMode::No => {
+            opts.include_untracked(false);
+        }
+        UntrackedMode::Normal => {
+            opts.include_untracked(true).recurse_untracked_dirs(false);
+        }
+        UntrackedMode::All => {
+            opts.include_untracked(true).recurse_untracked_dirs(true);
+        }
+    }
+    opts.renames_head_to_index(true)
+        .renames_index_to_workdir(true);
+    if show_ignored {
+        opts.include_ignored(true);
+    }
+    if !raw_paths.is_empty() {
+        for (_, norm) in normalize_pathspecs(&repo, cwd, &raw_paths)? {
+            if !norm.is_empty() {
+                opts.pathspec(&norm);
             }
         }
+    }
+
+    let statuses = repo
+        .statuses(Some(&mut opts))
+        .map_err(|e| format!("failed to read repository status: {}", e))?;
+
+    if porcelain {
+        let mut by_path: BTreeMap<String, (char, char)> = BTreeMap::new();
+        for entry in statuses.iter() {
+            let st = entry.status();
+            let path = entry.path().ok().unwrap_or_default().to_string();
+            if path.is_empty() {
+                continue;
+            }
+            if st.is_ignored() {
+                if show_ignored {
+                    by_path.insert(path, ('!', '!'));
+                }
+                continue;
+            }
+            if st.contains(Status::CONFLICTED) {
+                by_path.insert(path, ('U', 'U'));
+                continue;
+            }
+            let x = if st.contains(Status::INDEX_NEW) {
+                'A'
+            } else if st.contains(Status::INDEX_RENAMED) {
+                'R'
+            } else if st.contains(Status::INDEX_DELETED) {
+                'D'
+            } else if st.contains(Status::INDEX_MODIFIED) || st.contains(Status::INDEX_TYPECHANGE) {
+                'M'
+            } else {
+                ' '
+            };
+            let y = if st.contains(Status::WT_NEW) {
+                '?'
+            } else if st.contains(Status::WT_RENAMED) {
+                'R'
+            } else if st.contains(Status::WT_DELETED) {
+                'D'
+            } else if st.contains(Status::WT_MODIFIED) || st.contains(Status::WT_TYPECHANGE) {
+                'M'
+            } else {
+                ' '
+            };
+            if x == ' ' && y == '?' {
+                by_path.insert(path, ('?', '?'));
+            } else if x != ' ' || y != ' ' {
+                by_path.insert(path, (x, y));
+            }
+        }
+
         let mut out = String::new();
+        if show_branch {
+            out.push_str(&format_branch_header_porcelain(
+                &repo,
+                &branch,
+                head_oid.as_deref(),
+                is_detached,
+                is_unborn,
+            ));
+        }
         for (path, (x, y)) in by_path {
             out.push(x);
             out.push(y);
             out.push(' ');
-            out.push_str(path);
+            out.push_str(&path);
             out.push('\n');
         }
-        return out;
+        return Ok(out);
     }
 
-    let mut out = if status.is_detached {
+    let mut staged: Vec<(GitFileChangeStatus, String)> = Vec::new();
+    let mut unstaged: Vec<(GitFileChangeStatus, String)> = Vec::new();
+    let mut untracked_list: Vec<String> = Vec::new();
+
+    for entry in statuses.iter() {
+        let st = entry.status();
+        if st.is_ignored() {
+            continue;
+        }
+        let path = entry.path().ok().unwrap_or_default().to_string();
+        if st.contains(Status::CONFLICTED) {
+            unstaged.push((GitFileChangeStatus::Conflicted, path));
+            continue;
+        }
+        if st.contains(Status::INDEX_NEW) {
+            staged.push((GitFileChangeStatus::Added, path.clone()));
+        } else if st.contains(Status::INDEX_RENAMED) {
+            staged.push((GitFileChangeStatus::Renamed, path.clone()));
+        } else if st.contains(Status::INDEX_DELETED) {
+            staged.push((GitFileChangeStatus::Deleted, path.clone()));
+        } else if st.contains(Status::INDEX_MODIFIED) || st.contains(Status::INDEX_TYPECHANGE) {
+            staged.push((GitFileChangeStatus::Modified, path.clone()));
+        }
+
+        if st.contains(Status::WT_NEW) {
+            untracked_list.push(path);
+        } else if st.contains(Status::WT_RENAMED) {
+            unstaged.push((GitFileChangeStatus::Renamed, path));
+        } else if st.contains(Status::WT_DELETED) {
+            unstaged.push((GitFileChangeStatus::Deleted, path));
+        } else if st.contains(Status::WT_MODIFIED) || st.contains(Status::WT_TYPECHANGE) {
+            unstaged.push((GitFileChangeStatus::Modified, path));
+        }
+    }
+
+    let mut out = if is_detached {
         format!(
             "HEAD detached at {}\n",
-            status
-                .head_oid
+            head_oid
                 .as_deref()
                 .map(|s| &s[..s.len().min(7)])
                 .unwrap_or("unknown")
         )
     } else {
-        format!("On branch {}\n", status.branch)
+        format!("On branch {}\n", branch)
     };
-
-    if status.changes.is_empty() {
-        out.push_str("nothing to commit, working tree clean\n");
-        return out;
+    if is_unborn {
+        out.push_str("\nNo commits yet\n\n");
     }
 
-    let staged: Vec<_> = status.changes.iter().filter(|c| c.staged).collect();
-    let unstaged: Vec<_> = status
-        .changes
-        .iter()
-        .filter(|c| !c.staged && c.status != GitFileChangeStatus::Untracked)
-        .collect();
-    let untracked: Vec<_> = status
-        .changes
-        .iter()
-        .filter(|c| c.status == GitFileChangeStatus::Untracked)
-        .collect();
+    if staged.is_empty() && unstaged.is_empty() && untracked_list.is_empty() {
+        out.push_str("nothing to commit, working tree clean\n");
+        return Ok(out);
+    }
 
     if !staged.is_empty() {
         out.push_str("Changes to be committed:\n");
-        for c in staged {
-            out.push_str(&format!("\t{:?}:   {}\n", c.status, c.path));
+        for (st, p) in staged {
+            out.push_str(&format!("\t{:?}:   {}\n", st, p));
         }
     }
     if !unstaged.is_empty() {
         out.push_str("Changes not staged for commit:\n");
-        for c in unstaged {
-            out.push_str(&format!("\t{:?}:   {}\n", c.status, c.path));
+        for (st, p) in unstaged {
+            out.push_str(&format!("\t{:?}:   {}\n", st, p));
         }
     }
-    if !untracked.is_empty() {
+    if !untracked_list.is_empty() {
         out.push_str("Untracked files:\n");
-        for c in untracked {
-            out.push_str(&format!("\t{}\n", c.path));
+        for p in untracked_list {
+            out.push_str(&format!("\t{}\n", p));
         }
     }
 
-    out
+    Ok(out)
 }
 
-fn cmd_diff(cwd: &Path, args: &[String]) -> Result<String, String> {
-    let mut cached = false;
-    let mut stat_only = false;
-    let mut paths: Vec<String> = Vec::new();
-
-    for arg in args {
-        match arg.as_str() {
-            "--cached" | "--staged" => cached = true,
-            "--stat" => stat_only = true,
-            "--" => {}
-            s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
-            p => paths.push(p.to_string()),
-        }
+fn format_branch_header_porcelain(
+    repo: &Repository,
+    branch: &str,
+    head_oid: Option<&str>,
+    is_detached: bool,
+    is_unborn: bool,
+) -> String {
+    if is_unborn {
+        return format!("## No commits yet on {}\n", branch);
     }
-
-    let repo = ops::open_repo(cwd)?;
-    let mode = if cached {
-        DiffMode::HeadToIndex
-    } else {
-        DiffMode::IndexToWorkdir
-    };
-
-    if stat_only {
-        let mut opts = DiffOptions::new();
-        for p in &paths {
-            opts.pathspec(p);
-        }
-        let head_tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
-        let diff = match mode {
-            DiffMode::HeadToIndex => {
-                repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut opts))
-            }
-            DiffMode::IndexToWorkdir => repo.diff_index_to_workdir(None, Some(&mut opts)),
-            DiffMode::HeadToWorkdirWithIndex => {
-                repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))
-            }
-        }
-        .map_err(|e| format!("failed to compute diff: {}", e))?;
-
-        let stats = diff
-            .stats()
-            .map_err(|e| format!("failed to compute diff stats: {}", e))?;
-        let buf = stats
-            .to_buf(git2::DiffStatsFormat::FULL, 80)
-            .map_err(|e| format!("failed to format diff stats: {}", e))?;
-        return Ok(String::from_utf8_lossy(buf.as_ref()).into_owned());
+    if is_detached {
+        return "## HEAD (no branch)\n".to_string();
     }
-
-    let mut out = String::new();
-    if paths.is_empty() {
-        for entry in ops::repo_diff(&repo, None, mode)? {
-            out.push_str(&entry.patch);
-        }
-    } else {
-        for p in &paths {
-            for entry in ops::repo_diff(&repo, Some(p), mode)? {
-                out.push_str(&entry.patch);
+    let mut line = format!("## {}", branch);
+    if let Some((up_short, up_oid)) = resolve_upstream_ref(repo, branch) {
+        line.push_str(&format!("...{}", up_short));
+        if let Some(head_id) = head_oid.and_then(|s| Oid::from_str(s).ok()) {
+            if let Ok((ahead, behind)) = repo.graph_ahead_behind(head_id, up_oid) {
+                match (ahead, behind) {
+                    (0, 0) => {}
+                    (a, 0) => line.push_str(&format!(" [ahead {}]", a)),
+                    (0, b) => line.push_str(&format!(" [behind {}]", b)),
+                    (a, b) => line.push_str(&format!(" [ahead {}, behind {}]", a, b)),
+                }
             }
         }
     }
-    Ok(out)
+    line.push('\n');
+    line
 }
 
 fn cmd_add(cwd: &Path, args: &[String]) -> Result<String, String> {
@@ -620,6 +754,8 @@ fn cmd_commit(
     let mut message: Option<String> = None;
     let mut amend = false;
     let mut allow_empty = false;
+    let mut all_tracked = false;
+    let mut quiet = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -631,24 +767,67 @@ fn cmd_commit(
                     .ok_or_else(|| "option `-m' requires a commit message".to_string())?;
                 message = Some(msg.clone());
             }
+            s if s.starts_with("--message=") => {
+                message = s.strip_prefix("--message=").map(ToOwned::to_owned);
+            }
             "--amend" => amend = true,
             "--allow-empty" => allow_empty = true,
-            "--no-edit" => {}
+            "--no-edit" | "--no-verify" => {}
+            "-a" | "--all" => all_tracked = true,
+            "-q" | "--quiet" => quiet = true,
+            "-am" => {
+                all_tracked = true;
+                i += 1;
+                let msg = args
+                    .get(i)
+                    .ok_or_else(|| "option `-m' requires a commit message".to_string())?;
+                message = Some(msg.clone());
+            }
+            s if s.starts_with("-am") && s.len() > 3 => {
+                all_tracked = true;
+                message = s.strip_prefix("-am").map(ToOwned::to_owned);
+            }
             s if s.starts_with("-m") => {
                 message = s.strip_prefix("-m").map(ToOwned::to_owned);
             }
             s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
-            _ => {}
+            pos => {
+                return Err(format!(
+                    "error: pathspec '{}' is not supported by commit; stage files with git add or use -a",
+                    pos
+                ));
+            }
         }
         i += 1;
     }
 
-    let repo = ops::open_repo(cwd)?;
+    let mut repo = ops::open_repo(cwd)?;
     let sig = default_signature(&repo, config_overrides)?;
+
+    let is_merging = repo.state() == RepositoryState::Merge;
+    let mut merge_oids: Vec<Oid> = Vec::new();
+    if is_merging {
+        repo.mergehead_foreach(|oid| {
+            merge_oids.push(*oid);
+            true
+        })
+        .map_err(|e| format!("failed to read MERGE_HEAD: {}", e))?;
+    }
 
     let mut index = repo
         .index()
         .map_err(|e| format!("failed to open index: {}", e))?;
+    if all_tracked {
+        index
+            .update_all(["*"].iter(), None)
+            .map_err(|e| format!("failed to stage tracked changes: {}", e))?;
+        index
+            .write()
+            .map_err(|e| format!("failed to write index: {}", e))?;
+    }
+    if index.has_conflicts() {
+        return Err("error: Committing is not possible because you have unmerged files.".to_string());
+    }
     let tree_oid = index
         .write_tree()
         .map_err(|e| format!("failed to write tree: {}", e))?;
@@ -675,6 +854,9 @@ fn cmd_commit(
                 Some(&tree),
             )
             .map_err(|e| format!("failed to amend commit: {}", e))?;
+        if quiet {
+            return Ok(String::new());
+        }
         let first_line = msg.lines().next().unwrap_or("");
         return Ok(format!(
             "[{} {}] {}\n",
@@ -693,17 +875,24 @@ fn cmd_commit(
             let parent = head
                 .peel_to_commit()
                 .map_err(|e| format!("failed to resolve HEAD commit: {}", e))?;
-            if !allow_empty && parent.tree_id() == tree.id() {
+            if !allow_empty && !is_merging && parent.tree_id() == tree.id() {
                 return Err("nothing to commit, working tree clean".to_string());
             }
             parents.push(parent);
         }
         Err(e) if e.code() == ErrorCode::UnbornBranch => {
-            if !allow_empty && index.is_empty() {
+            if !allow_empty && !is_merging && index.is_empty() {
                 return Err("nothing to commit".to_string());
             }
         }
         Err(e) => return Err(format!("failed to read HEAD: {}", e)),
+    }
+
+    for oid in merge_oids {
+        let merge_parent = repo
+            .find_commit(oid)
+            .map_err(|e| format!("failed to resolve MERGE_HEAD commit {}: {}", oid, e))?;
+        parents.push(merge_parent);
     }
 
     let parent_refs: Vec<&Commit> = parents.iter().collect();
@@ -711,6 +900,14 @@ fn cmd_commit(
         .commit(Some("HEAD"), &sig, &sig, &msg, &tree, &parent_refs)
         .map_err(|e| format!("failed to create commit: {}", e))?;
 
+    if is_merging {
+        repo.cleanup_state()
+            .map_err(|e| format!("failed to clean merge state: {}", e))?;
+    }
+
+    if quiet {
+        return Ok(String::new());
+    }
     let branch = ops::head_info(&repo).0;
     let first_line = msg.lines().next().unwrap_or("");
     Ok(format!(
@@ -721,84 +918,44 @@ fn cmd_commit(
     ))
 }
 
-fn cmd_log(cwd: &Path, args: &[String]) -> Result<String, String> {
-    let mut limit: Option<usize> = None;
-    let mut oneline = false;
+fn format_branch_with_template(
+    repo: &Repository,
+    branch: &git2::Branch<'_>,
+    btype: BranchType,
+    template: &str,
+) -> String {
+    let short_name = branch.name().ok().flatten().unwrap_or("");
+    let full_name = branch.get().name().ok().unwrap_or(short_name);
+    let oid_opt = branch
+        .get()
+        .target()
+        .or_else(|| branch.get().peel_to_commit().ok().map(|c| c.id()));
+    let oid_str = oid_opt.map(|o| o.to_string()).unwrap_or_default();
+    let oid_short = &oid_str[..oid_str.len().min(7)];
+    let subject = oid_opt
+        .and_then(|id| repo.find_commit(id).ok())
+        .and_then(|c| c.summary().ok().flatten().map(ToOwned::to_owned))
+        .unwrap_or_default();
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-n" | "--max-count" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "option `-n' requires a numeric count".to_string())?;
-                limit = Some(
-                    val.parse::<usize>()
-                        .map_err(|_| format!("invalid log count '{}'", val))?,
-                );
-            }
-            "--oneline" => oneline = true,
-            s if s.starts_with("-n") => {
-                let val = s.strip_prefix("-n").unwrap_or("");
-                limit = Some(
-                    val.parse::<usize>()
-                        .map_err(|_| format!("invalid log count '{}'", val))?,
-                );
-            }
-            s if s.starts_with('-') && s[1..].chars().all(|c| c.is_ascii_digit()) => {
-                limit = Some(
-                    s[1..]
-                        .parse::<usize>()
-                        .map_err(|_| format!("invalid log count '{}'", s))?,
-                );
-            }
-            s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
-            _ => {}
-        }
-        i += 1;
-    }
+    let (up_short, up_full) = if btype == BranchType::Local {
+        resolve_upstream_full_ref(repo, short_name)
+            .map(|(full, short, _)| (short, full))
+            .unwrap_or_default()
+    } else {
+        (String::new(), String::new())
+    };
 
-    let repo = ops::open_repo(cwd)?;
-    let mut revwalk = repo
-        .revwalk()
-        .map_err(|e| format!("failed to create revwalk: {}", e))?;
-    if revwalk.push_head().is_err() {
-        return Err("your current branch does not have any commits yet".to_string());
-    }
-    revwalk
-        .set_sorting(git2::Sort::TIME | git2::Sort::TOPOLOGICAL)
-        .map_err(|e| format!("failed to set log sorting: {}", e))?;
+    let head_mark = if branch.is_head() { "*" } else { " " };
 
-    let mut out = String::new();
-    for (idx, oid_res) in revwalk.enumerate() {
-        if let Some(max) = limit {
-            if idx >= max {
-                break;
-            }
-        }
-        let oid = oid_res.map_err(|e| format!("revwalk error: {}", e))?;
-        let commit = repo
-            .find_commit(oid)
-            .map_err(|e| format!("failed to load commit {}: {}", oid, e))?;
-        let msg = commit.message().ok().unwrap_or("");
-        let summary = commit.summary().ok().flatten().unwrap_or("");
-
-        if oneline {
-            out.push_str(&format!("{} {}\n", &oid.to_string()[..7], summary));
-        } else {
-            let author = commit.author();
-            out.push_str(&format!(
-                "commit {}\nAuthor: {} <{}>\n\n    {}\n\n",
-                oid,
-                author.name().unwrap_or(""),
-                author.email().unwrap_or(""),
-                msg.trim_end().replace('\n', "\n    ")
-            ));
-        }
-    }
-
-    Ok(out)
+    template
+        .replace("%(refname:short)", short_name)
+        .replace("%(refname)", full_name)
+        .replace("%(objectname:short)", oid_short)
+        .replace("%(objectname)", &oid_str)
+        .replace("%(upstream:short)", &up_short)
+        .replace("%(upstream)", &up_full)
+        .replace("%(HEAD)", head_mark)
+        .replace("%(subject)", &subject)
 }
 
 fn cmd_branch(cwd: &Path, args: &[String]) -> Result<String, String> {
@@ -807,9 +964,21 @@ fn cmd_branch(cwd: &Path, args: &[String]) -> Result<String, String> {
     let mut delete = false;
     let mut force_delete = false;
     let mut rename = false;
+    let mut force_rename = false;
+    let mut force = false;
+    let mut verbose: u8 = 0;
+    let mut show_current = false;
+    let mut list_mode = false;
+    let mut format_str: Option<String> = None;
+    let mut contains_rev: Option<String> = None;
+    let mut merged_rev: Option<String> = None;
+    let mut no_merged_rev: Option<String> = None;
+    let mut set_upstream_to: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
 
-    for arg in args {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
         match arg.as_str() {
             "-a" | "--all" => show_all = true,
             "-r" | "--remotes" => show_remote = true,
@@ -818,13 +987,114 @@ fn cmd_branch(cwd: &Path, args: &[String]) -> Result<String, String> {
                 delete = true;
                 force_delete = true;
             }
-            "-m" | "-M" | "--move" => rename = true,
+            "-m" | "--move" => rename = true,
+            "-M" => {
+                rename = true;
+                force_rename = true;
+            }
+            "-f" | "--force" => force = true,
+            "-v" | "--verbose" => verbose = verbose.max(1),
+            "-vv" => verbose = 2,
+            "--show-current" => show_current = true,
+            "-l" | "--list" => list_mode = true,
+            "--format" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "option `--format' requires a format string".to_string())?;
+                format_str = Some(val.clone());
+            }
+            s if s.starts_with("--format=") => {
+                format_str = Some(s.strip_prefix("--format=").unwrap_or("").to_string());
+            }
+            "--contains" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "option `--contains' requires a revision".to_string())?;
+                contains_rev = Some(val.clone());
+            }
+            s if s.starts_with("--contains=") => {
+                contains_rev = Some(s.strip_prefix("--contains=").unwrap_or("").to_string());
+            }
+            "--merged" => {
+                if let Some(next) = args.get(i + 1) {
+                    if !next.starts_with('-') {
+                        i += 1;
+                        merged_rev = Some(next.clone());
+                    } else {
+                        merged_rev = Some("HEAD".to_string());
+                    }
+                } else {
+                    merged_rev = Some("HEAD".to_string());
+                }
+            }
+            s if s.starts_with("--merged=") => {
+                merged_rev = Some(s.strip_prefix("--merged=").unwrap_or("").to_string());
+            }
+            "--no-merged" => {
+                if let Some(next) = args.get(i + 1) {
+                    if !next.starts_with('-') {
+                        i += 1;
+                        no_merged_rev = Some(next.clone());
+                    } else {
+                        no_merged_rev = Some("HEAD".to_string());
+                    }
+                } else {
+                    no_merged_rev = Some("HEAD".to_string());
+                }
+            }
+            s if s.starts_with("--no-merged=") => {
+                no_merged_rev = Some(s.strip_prefix("--no-merged=").unwrap_or("").to_string());
+            }
+            "-u" | "--set-upstream-to" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| format!("option `{}' requires an upstream branch", arg))?;
+                set_upstream_to = Some(val.clone());
+            }
+            s if s.starts_with("--set-upstream-to=") => {
+                set_upstream_to =
+                    Some(s.strip_prefix("--set-upstream-to=").unwrap_or("").to_string());
+            }
+            s if s.starts_with("-u") && s.len() > 2 => {
+                set_upstream_to = Some(s.strip_prefix("-u").unwrap_or("").to_string());
+            }
             s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
             name => positional.push(name.to_string()),
         }
+        i += 1;
     }
 
     let repo = ops::open_repo(cwd)?;
+
+    if show_current {
+        if repo.head_detached().unwrap_or(false) {
+            return Ok(String::new());
+        }
+        if let Ok(branch) = current_local_branch_name(&repo) {
+            return Ok(format!("{}\n", branch));
+        }
+        return Ok(String::new());
+    }
+
+    if let Some(upstream_name) = set_upstream_to {
+        let local_name = match positional.first() {
+            Some(n) => n.clone(),
+            None => current_local_branch_name(&repo)?,
+        };
+        let mut branch = repo
+            .find_branch(&local_name, BranchType::Local)
+            .map_err(|e| format!("branch '{}' not found: {}", local_name, e))?;
+        branch
+            .set_upstream(Some(&upstream_name))
+            .map_err(|e| format!("failed to set upstream '{}': {}", upstream_name, e))?;
+        return Ok(format!(
+            "Branch '{}' set up to track '{}'.\n",
+            local_name, upstream_name
+        ));
+    }
 
     if delete {
         let name = positional
@@ -854,7 +1124,7 @@ fn cmd_branch(cwd: &Path, args: &[String]) -> Result<String, String> {
         let mut branch = repo
             .find_branch(&old_name, BranchType::Local)
             .map_err(|e| format!("branch '{}' not found: {}", old_name, e))?;
-        branch.rename(&new_name, false).map_err(|e| {
+        branch.rename(&new_name, force_rename).map_err(|e| {
             format!(
                 "failed to rename branch '{}' to '{}': {}",
                 old_name, new_name, e
@@ -863,15 +1133,59 @@ fn cmd_branch(cwd: &Path, args: &[String]) -> Result<String, String> {
         return Ok(String::new());
     }
 
-    if let Some(new_name) = positional.first() {
-        let commit = repo
-            .head()
-            .and_then(|h| h.peel_to_commit())
-            .map_err(|e| format!("cannot create branch without HEAD commit: {}", e))?;
-        repo.branch(new_name, &commit, false)
+    let is_listing_query = list_mode
+        || show_all
+        || show_remote
+        || verbose > 0
+        || format_str.is_some()
+        || contains_rev.is_some()
+        || merged_rev.is_some()
+        || no_merged_rev.is_some()
+        || positional.is_empty();
+
+    if !is_listing_query {
+        let new_name = &positional[0];
+        let commit = if let Some(start_point) = positional.get(1) {
+            resolve_rev_single(&repo, start_point)?
+                .peel_to_commit()
+                .map_err(|e| format!("'{}' is not a valid commit: {}", start_point, e))?
+        } else {
+            repo.head()
+                .and_then(|h| h.peel_to_commit())
+                .map_err(|e| format!("cannot create branch without HEAD commit: {}", e))?
+        };
+        repo.branch(new_name, &commit, force)
             .map_err(|e| format!("failed to create branch '{}': {}", new_name, e))?;
         return Ok(String::new());
     }
+
+    let contains_oid = match contains_rev.as_deref() {
+        Some(rev) => Some(
+            resolve_rev_single(&repo, rev)?
+                .peel_to_commit()
+                .map_err(|e| format!("'{}' is not a valid commit: {}", rev, e))?
+                .id(),
+        ),
+        None => None,
+    };
+    let merged_oid = match merged_rev.as_deref() {
+        Some(rev) => Some(
+            resolve_rev_single(&repo, rev)?
+                .peel_to_commit()
+                .map_err(|e| format!("'{}' is not a valid commit: {}", rev, e))?
+                .id(),
+        ),
+        None => None,
+    };
+    let no_merged_oid = match no_merged_rev.as_deref() {
+        Some(rev) => Some(
+            resolve_rev_single(&repo, rev)?
+                .peel_to_commit()
+                .map_err(|e| format!("'{}' is not a valid commit: {}", rev, e))?
+                .id(),
+        ),
+        None => None,
+    };
 
     let filter = if show_all {
         None
@@ -879,6 +1193,15 @@ fn cmd_branch(cwd: &Path, args: &[String]) -> Result<String, String> {
         Some(BranchType::Remote)
     } else {
         Some(BranchType::Local)
+    };
+
+    let pattern_spec = if !positional.is_empty() {
+        Some(
+            Pathspec::new(positional.iter().map(String::as_str))
+                .map_err(|e| format!("invalid branch pattern: {}", e))?,
+        )
+    } else {
+        None
     };
 
     let branches = repo
@@ -891,11 +1214,88 @@ fn cmd_branch(cwd: &Path, args: &[String]) -> Result<String, String> {
             .name()
             .map_err(|e| format!("invalid branch name: {}", e))?
             .unwrap_or("");
+        if name.ends_with("/HEAD") {
+            continue;
+        }
+        if let Some(ref ps) = pattern_spec {
+            if !ps.matches_path(Path::new(name), PathspecFlags::DEFAULT) {
+                continue;
+            }
+        }
+
+        let branch_oid = branch
+            .get()
+            .peel_to_commit()
+            .ok()
+            .map(|c| c.id())
+            .or_else(|| branch.get().target());
+
+        if let Some(target_id) = contains_oid {
+            let Some(bid) = branch_oid else { continue };
+            if bid != target_id && !repo.graph_descendant_of(bid, target_id).unwrap_or(false) {
+                continue;
+            }
+        }
+        if let Some(target_id) = merged_oid {
+            let Some(bid) = branch_oid else { continue };
+            if bid != target_id && !repo.graph_descendant_of(target_id, bid).unwrap_or(false) {
+                continue;
+            }
+        }
+        if let Some(target_id) = no_merged_oid {
+            let Some(bid) = branch_oid else { continue };
+            if bid == target_id || repo.graph_descendant_of(target_id, bid).unwrap_or(false) {
+                continue;
+            }
+        }
+
+        if let Some(ref fmt) = format_str {
+            out.push_str(&format_branch_with_template(&repo, &branch, btype, fmt));
+            out.push('\n');
+            continue;
+        }
+
         let prefix = if branch.is_head() { "* " } else { "  " };
-        if btype == BranchType::Remote {
-            out.push_str(&format!("{}remotes/{}\n", prefix, name));
+        let display_name = if btype == BranchType::Remote && !show_remote {
+            format!("remotes/{}", name)
         } else {
-            out.push_str(&format!("{}{}\n", prefix, name));
+            name.to_string()
+        };
+
+        if verbose > 0 {
+            let short_id = branch_oid
+                .map(|id| {
+                    let s = id.to_string();
+                    s[..7.min(s.len())].to_string()
+                })
+                .unwrap_or_else(|| "0000000".to_string());
+            let subject = branch_oid
+                .and_then(|id| repo.find_commit(id).ok())
+                .and_then(|c| c.summary().ok().flatten().map(ToOwned::to_owned))
+                .unwrap_or_default();
+            let track_info = if verbose >= 2 && btype == BranchType::Local {
+                if let (Some(bid), Some((up_short, up_oid))) =
+                    (branch_oid, resolve_upstream_ref(&repo, name))
+                {
+                    match repo.graph_ahead_behind(bid, up_oid) {
+                        Ok((0, 0)) => format!("[{}] ", up_short),
+                        Ok((a, 0)) => format!("[{}: ahead {}] ", up_short, a),
+                        Ok((0, b)) => format!("[{}: behind {}] ", up_short, b),
+                        Ok((a, b)) => format!("[{}: ahead {}, behind {}] ", up_short, a, b),
+                        Err(_) => format!("[{}] ", up_short),
+                    }
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            out.push_str(&format!(
+                "{}{} {} {}{}\n",
+                prefix, display_name, short_id, track_info, subject
+            ));
+        } else {
+            out.push_str(&format!("{}{}\n", prefix, display_name));
         }
     }
     Ok(out)
@@ -923,7 +1323,7 @@ fn clean_lexical_path(path: &Path) -> PathBuf {
     pb
 }
 
-fn canonicalize_longest_existing_prefix(path: &Path) -> PathBuf {
+pub(crate) fn canonicalize_longest_existing_prefix(path: &Path) -> PathBuf {
     let cleaned = clean_lexical_path(path);
     let mut cur = cleaned.as_path();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
@@ -959,7 +1359,7 @@ fn canonicalize_preserving_final_symlink(path: &Path) -> PathBuf {
     canonicalize_longest_existing_prefix(&cleaned)
 }
 
-fn normalize_repo_pathspec(repo: &Repository, cwd: &Path, raw: &str) -> Result<String, String> {
+pub(crate) fn normalize_repo_pathspec(repo: &Repository, cwd: &Path, raw: &str) -> Result<String, String> {
     let workdir = repo
         .workdir()
         .ok_or_else(|| "operation not supported in bare repository".to_string())?;
@@ -1162,7 +1562,7 @@ fn checkout_exact_paths_from_tree(
         .map_err(|e| format!("failed to checkout paths from tree: {}", e))
 }
 
-fn normalize_pathspecs(
+pub(crate) fn normalize_pathspecs(
     repo: &Repository,
     cwd: &Path,
     raw_paths: &[String],
@@ -1203,9 +1603,7 @@ fn checkout_paths_from_tree_spec(
     raw_paths: &[String],
     quiet: bool,
 ) -> Result<String, String> {
-    let obj = repo
-        .revparse_single(tree_spec)
-        .map_err(|e| format!("fatal: invalid reference: {} ({})", tree_spec, e))?;
+    let obj = resolve_rev_single(repo, tree_spec)?;
     let tree = obj
         .peel_to_tree()
         .map_err(|e| format!("fatal: '{}' is not a tree-ish: {}", tree_spec, e))?;
@@ -1299,9 +1697,8 @@ fn cmd_checkout(cwd: &Path, args: &[String]) -> Result<String, String> {
             let arg = &before_dd[0];
             let repo = ops::open_repo(cwd)?;
             let is_branch_or_commit = repo.find_branch(arg, BranchType::Local).is_ok()
-                || repo
-                    .revparse_single(arg)
-                    .and_then(|o| o.peel_to_commit())
+                || resolve_rev_single(&repo, arg)
+                    .and_then(|o| o.peel_to_commit().map_err(|e| e.to_string()))
                     .is_ok();
             if is_branch_or_commit {
                 checkout_or_switch(cwd, arg, false, false, None, force, quiet)
@@ -1313,9 +1710,8 @@ fn cmd_checkout(cwd: &Path, args: &[String]) -> Result<String, String> {
             let first = &before_dd[0];
             let rest = &before_dd[1..];
             let repo = ops::open_repo(cwd)?;
-            let is_treeish = repo
-                .revparse_single(first)
-                .and_then(|o| o.peel_to_tree())
+            let is_treeish = resolve_rev_single(&repo, first)
+                .and_then(|o| o.peel_to_tree().map_err(|e| e.to_string()))
                 .is_ok();
             let is_tracked_path = if let Ok(spec) = normalize_repo_pathspec(&repo, cwd, first) {
                 if spec.is_empty() {
@@ -1428,9 +1824,7 @@ fn checkout_or_switch(
 
     if create_branch {
         let start_commit = match start_point {
-            Some(sp) => repo
-                .revparse_single(sp)
-                .map_err(|e| format!("failed to resolve '{}': {}", sp, e))?
+            Some(sp) => resolve_rev_single(&repo, sp)?
                 .peel_to_commit()
                 .map_err(|e| format!("'{}' is not a commit: {}", sp, e))?,
             None => repo.head().and_then(|h| h.peel_to_commit()).map_err(|e| {
@@ -1496,7 +1890,7 @@ fn checkout_or_switch(
         };
     }
 
-    let obj = repo.revparse_single(target).map_err(|e| {
+    let obj = resolve_rev_single(&repo, target).map_err(|e| {
         format!(
             "pathspec '{}' did not match any branch or commit ({})",
             target, e
@@ -1528,9 +1922,7 @@ fn resolve_optional_tree<'repo>(
 ) -> Result<Option<git2::Tree<'repo>>, String> {
     if let Some(src) = source {
         if !(src == "HEAD" && allow_unborn_head) {
-            let obj = repo
-                .revparse_single(src)
-                .map_err(|e| format!("fatal: could not resolve '{}': {}", src, e))?;
+            let obj = resolve_rev_single(repo, src)?;
             let tree = obj
                 .peel_to_tree()
                 .map_err(|e| format!("fatal: '{}' is not a tree: {}", src, e))?;
@@ -1840,105 +2232,153 @@ fn cmd_remote(cwd: &Path, args: &[String]) -> Result<String, String> {
 }
 
 fn cmd_fetch(cwd: &Path, args: &[String], auth: &AuthConfig) -> Result<String, String> {
+    let mut fetch_all = false;
+    let mut prune = false;
+    let mut download_tags = false;
+    let mut quiet = false;
+    let mut saw_dd = false;
     let mut positional: Vec<String> = Vec::new();
+
     for arg in args {
-        if !arg.starts_with('-') {
+        if saw_dd {
             positional.push(arg.clone());
+            continue;
+        }
+        match arg.as_str() {
+            "--" => saw_dd = true,
+            "--all" => fetch_all = true,
+            "-p" | "--prune" => prune = true,
+            "--tags" => download_tags = true,
+            "-q" | "--quiet" => quiet = true,
+            s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
+            p => positional.push(p.to_string()),
         }
     }
+    let _ = quiet;
+
+    let repo = ops::open_repo(cwd)?;
+    let make_opts = || {
+        let mut opts = remote::make_fetch_options(auth);
+        if prune {
+            opts.prune(FetchPrune::On);
+        }
+        if download_tags {
+            opts.download_tags(AutotagOption::All);
+        }
+        opts
+    };
+
+    if fetch_all {
+        let remotes = repo
+            .remotes()
+            .map_err(|e| format!("failed to list remotes: {}", e))?;
+        for remote_name in remotes.iter().flatten().flatten() {
+            let _ = ensure_safe_repo_origin_url(&repo, remote_name, auth)?;
+            let mut remote = repo
+                .find_remote(remote_name)
+                .map_err(|e| format!("failed to find remote '{}': {}", remote_name, e))?;
+            let mut opts = make_opts();
+            remote
+                .fetch(&[] as &[&str], Some(&mut opts), None)
+                .map_err(|e| format!("fetch from '{}' failed: {}", remote_name, e))?;
+        }
+        return Ok(String::new());
+    }
+
     let remote_name = positional.first().map(String::as_str).unwrap_or("origin");
     let refspecs: Vec<&str> = positional.iter().skip(1).map(String::as_str).collect();
 
-    let repo = ops::open_repo(cwd)?;
     let _ = ensure_safe_repo_origin_url(&repo, remote_name, auth)?;
     let mut remote = repo
         .find_remote(remote_name)
         .map_err(|e| format!("failed to find remote '{}': {}", remote_name, e))?;
-    let mut opts = remote::make_fetch_options(auth);
+    let mut opts = make_opts();
     remote
         .fetch(&refspecs, Some(&mut opts), None)
         .map_err(|e| format!("fetch from '{}' failed: {}", remote_name, e))?;
     Ok(String::new())
 }
 
-fn cmd_pull(
-    cwd: &Path,
-    args: &[String],
-    auth: &AuthConfig,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MergeFastForwardMode {
+    Default,
+    FastForwardOnly,
+    NoFastForward,
+}
+
+fn merge_annotated_commit(
+    repo: &Repository,
+    target_commit: &AnnotatedCommit<'_>,
+    merge_msg: &str,
+    ff_mode: MergeFastForwardMode,
+    quiet: bool,
     config_overrides: &HashMap<String, String>,
 ) -> Result<String, String> {
-    let mut positional: Vec<String> = Vec::new();
-    for arg in args {
-        if !arg.starts_with('-') {
-            positional.push(arg.clone());
-        }
-    }
-
-    let repo = ops::open_repo(cwd)?;
-    let (current_branch, _, is_detached) = ops::head_info(&repo);
-    if is_detached {
-        return Err("You are not currently on a branch.".to_string());
-    }
-
-    let remote_name = positional.first().map(String::as_str).unwrap_or("origin");
-    let branch_name = positional
-        .get(1)
-        .map(String::as_str)
-        .unwrap_or(current_branch.as_str());
-
-    let _ = ensure_safe_repo_origin_url(&repo, remote_name, auth)?;
-    let mut remote = repo
-        .find_remote(remote_name)
-        .map_err(|e| format!("failed to find remote '{}': {}", remote_name, e))?;
-    let mut opts = remote::make_fetch_options(auth);
-    remote
-        .fetch(&[branch_name], Some(&mut opts), None)
-        .map_err(|e| format!("fetch during pull failed: {}", e))?;
-
-    let fetch_head = repo
-        .find_reference("FETCH_HEAD")
-        .map_err(|e| format!("failed to find FETCH_HEAD: {}", e))?;
-    let fetch_commit = repo
-        .reference_to_annotated_commit(&fetch_head)
-        .map_err(|e| format!("failed to resolve FETCH_HEAD: {}", e))?;
-
     let (analysis, _) = repo
-        .merge_analysis(&[&fetch_commit])
+        .merge_analysis(&[target_commit])
         .map_err(|e| format!("merge analysis failed: {}", e))?;
 
     if analysis.is_up_to_date() {
-        return Ok("Already up to date.\n".to_string());
-    }
-
-    if analysis.is_fast_forward() || analysis.is_unborn() {
-        let refname = format!("refs/heads/{}", current_branch);
-        if let Ok(mut reference) = repo.find_reference(&refname) {
-            reference
-                .set_target(fetch_commit.id(), "pull: fast-forward")
-                .map_err(|e| format!("failed to update '{}': {}", refname, e))?;
+        return Ok(if quiet {
+            String::new()
         } else {
-            repo.reference(&refname, fetch_commit.id(), true, "pull: unborn")
-                .map_err(|e| format!("failed to create '{}': {}", refname, e))?;
-        }
-        repo.set_head(&refname)
-            .map_err(|e| format!("failed to set HEAD: {}", e))?;
-        repo.checkout_head(Some(git2::build::CheckoutBuilder::default().force()))
-            .map_err(|e| format!("failed to checkout fast-forward: {}", e))?;
-        return Ok(format!(
-            "Updating to {}\nFast-forward\n",
-            &fetch_commit.id().to_string()[..7]
-        ));
+            "Already up to date.\n".to_string()
+        });
     }
 
-    if analysis.is_normal() {
+    let (current_branch, _, is_detached) = ops::head_info(repo);
+
+    if (analysis.is_fast_forward() || analysis.is_unborn())
+        && ff_mode != MergeFastForwardMode::NoFastForward
+    {
+        let commit = repo
+            .find_commit(target_commit.id())
+            .map_err(|e| format!("failed to find target commit: {}", e))?;
+        repo.checkout_tree(
+            commit.as_object(),
+            Some(&mut git2::build::CheckoutBuilder::default().safe()),
+        )
+        .map_err(|e| format!("failed to checkout fast-forward: {}", e))?;
+
+        if is_detached {
+            repo.set_head_detached(commit.id())
+                .map_err(|e| format!("failed to update HEAD: {}", e))?;
+        } else {
+            let refname = format!("refs/heads/{}", current_branch);
+            if let Ok(mut reference) = repo.find_reference(&refname) {
+                reference
+                    .set_target(target_commit.id(), "merge: fast-forward")
+                    .map_err(|e| format!("failed to update '{}': {}", refname, e))?;
+            } else {
+                repo.reference(&refname, target_commit.id(), true, "merge: unborn")
+                    .map_err(|e| format!("failed to create '{}': {}", refname, e))?;
+            }
+            repo.set_head(&refname)
+                .map_err(|e| format!("failed to set HEAD: {}", e))?;
+        }
+        return Ok(if quiet {
+            String::new()
+        } else {
+            format!(
+                "Updating to {}\nFast-forward\n",
+                &target_commit.id().to_string()[..7]
+            )
+        });
+    }
+
+    if ff_mode == MergeFastForwardMode::FastForwardOnly {
+        return Err("fatal: Not possible to fast-forward, aborting.".to_string());
+    }
+
+    if analysis.is_normal() || (analysis.is_fast_forward() && ff_mode == MergeFastForwardMode::NoFastForward) {
         let head_commit = repo
             .head()
             .and_then(|h| h.peel_to_commit())
             .map_err(|e| format!("failed to resolve HEAD commit: {}", e))?;
-        let remote_commit = repo
-            .find_commit(fetch_commit.id())
-            .map_err(|e| format!("failed to find fetched commit: {}", e))?;
-        repo.merge(&[&fetch_commit], None, None)
+        let target_obj = repo
+            .find_commit(target_commit.id())
+            .map_err(|e| format!("failed to find target commit: {}", e))?;
+        repo.merge(&[target_commit], None, None)
             .map_err(|e| format!("merge failed: {}", e))?;
         let mut index = repo
             .index()
@@ -1955,23 +2395,479 @@ fn cmd_pull(
         let tree = repo
             .find_tree(tree_oid)
             .map_err(|e| format!("failed to load merge tree: {}", e))?;
-        let sig = default_signature(&repo, config_overrides)?;
-        let msg = format!("Merge branch '{}' of {}", branch_name, remote_name);
+        let sig = default_signature(repo, config_overrides)?;
         repo.commit(
             Some("HEAD"),
             &sig,
             &sig,
-            &msg,
+            merge_msg,
             &tree,
-            &[&head_commit, &remote_commit],
+            &[&head_commit, &target_obj],
         )
         .map_err(|e| format!("failed to commit merge: {}", e))?;
         repo.cleanup_state()
             .map_err(|e| format!("failed to clean merge state: {}", e))?;
-        return Ok("Merge made by the 'ort' strategy.\n".to_string());
+        return Ok(if quiet {
+            String::new()
+        } else {
+            "Merge made by the 'ort' strategy.\n".to_string()
+        });
     }
 
-    Err("pull failed: unsupported merge analysis state".to_string())
+    Err("merge failed: unsupported merge analysis state".to_string())
+}
+
+fn cmd_pull(
+    cwd: &Path,
+    args: &[String],
+    auth: &AuthConfig,
+    config_overrides: &HashMap<String, String>,
+) -> Result<String, String> {
+    let mut ff_mode = MergeFastForwardMode::Default;
+    let mut quiet = false;
+    let mut positional: Vec<String> = Vec::new();
+
+    for arg in args {
+        match arg.as_str() {
+            "--ff-only" => ff_mode = MergeFastForwardMode::FastForwardOnly,
+            "--no-ff" => ff_mode = MergeFastForwardMode::NoFastForward,
+            "--ff" => ff_mode = MergeFastForwardMode::Default,
+            "--rebase" | "-r" => {
+                return Err(
+                    "error: 'git pull --rebase' is not supported; use merge or fast-forward pull instead"
+                        .to_string(),
+                );
+            }
+            s if s.starts_with("--rebase=") => {
+                return Err(
+                    "error: 'git pull --rebase' is not supported; use merge or fast-forward pull instead"
+                        .to_string(),
+                );
+            }
+            "--no-edit" => {}
+            "-q" | "--quiet" => quiet = true,
+            s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
+            p => positional.push(p.to_string()),
+        }
+    }
+
+    let repo = ops::open_repo(cwd)?;
+    let (current_branch, _, is_detached) = ops::head_info(&repo);
+    if is_detached {
+        return Err("You are not currently on a branch.".to_string());
+    }
+
+    if positional.len() > 2 {
+        return Err(format!(
+            "error: unexpected positional argument '{}'",
+            positional[2]
+        ));
+    }
+
+    let cfg = repo.config().ok();
+    let remote_name = positional
+        .first()
+        .cloned()
+        .or_else(|| {
+            cfg.as_ref()
+                .and_then(|c| c.get_string(&format!("branch.{}.remote", current_branch)).ok())
+        })
+        .unwrap_or_else(|| "origin".to_string());
+
+    let branch_name = positional
+        .get(1)
+        .cloned()
+        .or_else(|| {
+            cfg.as_ref()
+                .and_then(|c| c.get_string(&format!("branch.{}.merge", current_branch)).ok())
+                .map(|m| m.strip_prefix("refs/heads/").unwrap_or(&m).to_string())
+        })
+        .unwrap_or_else(|| current_branch.clone());
+
+    let _ = ensure_safe_repo_origin_url(&repo, &remote_name, auth)?;
+    let fetch_refspec = if branch_name.contains(':') {
+        branch_name.clone()
+    } else if let Some(short_branch) = branch_name.strip_prefix("refs/heads/") {
+        format!(
+            "+{}:refs/remotes/{}/{}",
+            branch_name, remote_name, short_branch
+        )
+    } else if branch_name.starts_with("refs/tags/") {
+        format!("+{}:{}", branch_name, branch_name)
+    } else if branch_name.starts_with("refs/") {
+        branch_name.clone()
+    } else if repo
+        .find_reference(&format!("refs/tags/{}", branch_name))
+        .is_ok()
+    {
+        format!("+refs/tags/{}:refs/tags/{}", branch_name, branch_name)
+    } else {
+        format!(
+            "+refs/heads/{}:refs/remotes/{}/{}",
+            branch_name, remote_name, branch_name
+        )
+    };
+
+    {
+        let mut remote = repo
+            .find_remote(&remote_name)
+            .map_err(|e| format!("failed to find remote '{}': {}", remote_name, e))?;
+        let mut opts = remote::make_fetch_options(auth);
+        remote
+            .fetch(&[fetch_refspec.as_str()], Some(&mut opts), None)
+            .map_err(|e| format!("fetch during pull failed: {}", e))?;
+    }
+
+    let mut merge_oid: Option<Oid> = None;
+    let mut fallback_oid: Option<Oid> = None;
+    repo.fetchhead_foreach(|_ref_name, _remote_url, oid, is_merge| {
+        if fallback_oid.is_none() {
+            fallback_oid = Some(*oid);
+        }
+        if is_merge && merge_oid.is_none() {
+            merge_oid = Some(*oid);
+        }
+        true
+    })
+    .map_err(|e| format!("failed to read FETCH_HEAD: {}", e))?;
+
+    let target_oid = match merge_oid.or(fallback_oid) {
+        Some(oid) => oid,
+        None => resolve_rev_single(&repo, &branch_name)?
+            .peel_to_commit()
+            .map_err(|e| format!("fatal: FETCH_HEAD is empty and '{}' is not a commit: {}", branch_name, e))?
+            .id(),
+    };
+    let fetch_commit = repo
+        .find_annotated_commit(target_oid)
+        .map_err(|e| format!("failed to resolve FETCH_HEAD commit {}: {}", target_oid, e))?;
+
+    let msg = format!("Merge branch '{}' of {}", branch_name, remote_name);
+    merge_annotated_commit(&repo, &fetch_commit, &msg, ff_mode, quiet, config_overrides)
+}
+
+fn cmd_merge(
+    cwd: &Path,
+    args: &[String],
+    config_overrides: &HashMap<String, String>,
+) -> Result<String, String> {
+    let mut ff_mode = MergeFastForwardMode::Default;
+    let mut abort = false;
+    let mut message: Option<String> = None;
+    let mut quiet = false;
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "--ff" => ff_mode = MergeFastForwardMode::Default,
+            "--no-ff" => ff_mode = MergeFastForwardMode::NoFastForward,
+            "--ff-only" => ff_mode = MergeFastForwardMode::FastForwardOnly,
+            "--abort" => abort = true,
+            "--no-edit" => {}
+            "-q" | "--quiet" => quiet = true,
+            "-m" | "--message" => {
+                i += 1;
+                let m = args
+                    .get(i)
+                    .ok_or_else(|| "option `-m' requires a message".to_string())?;
+                message = Some(m.clone());
+            }
+            s if s.starts_with("--message=") => {
+                message = Some(s.strip_prefix("--message=").unwrap_or("").to_string());
+            }
+            s if s.starts_with("-m") && s.len() > 2 => {
+                message = Some(s.strip_prefix("-m").unwrap_or("").to_string());
+            }
+            s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
+            p => positional.push(p.to_string()),
+        }
+        i += 1;
+    }
+
+    let repo = ops::open_repo(cwd)?;
+
+    if abort {
+        if repo.state() != RepositoryState::Merge {
+            return Err("fatal: There is no merge to abort (MERGE_HEAD missing).".to_string());
+        }
+        let head_commit = repo
+            .head()
+            .and_then(|h| h.peel_to_commit())
+            .map_err(|e| format!("failed to resolve HEAD: {}", e))?;
+        repo.reset(head_commit.as_object(), ResetType::Hard, None)
+            .map_err(|e| format!("merge --abort reset failed: {}", e))?;
+        let _ = repo.cleanup_state();
+        return Ok(String::new());
+    }
+
+    let rev = positional
+        .first()
+        .ok_or_else(|| "usage: git merge [--ff|--no-ff|--ff-only|--abort] <commit>".to_string())?;
+    let commit = resolve_rev_single(&repo, rev)?
+        .peel_to_commit()
+        .map_err(|e| format!("fatal: '{}' is not a commit: {}", rev, e))?;
+    let annotated = repo
+        .find_annotated_commit(commit.id())
+        .map_err(|e| format!("failed to create annotated commit: {}", e))?;
+    let msg = message.unwrap_or_else(|| format!("Merge '{}'", rev));
+    merge_annotated_commit(&repo, &annotated, &msg, ff_mode, quiet, config_overrides)
+}
+
+fn cmd_cherry_pick(
+    cwd: &Path,
+    args: &[String],
+    config_overrides: &HashMap<String, String>,
+) -> Result<String, String> {
+    let mut no_commit = false;
+    let mut abort = false;
+    let mut skip = false;
+    let mut quiet = false;
+    let mut revs: Vec<String> = Vec::new();
+
+    for arg in args {
+        match arg.as_str() {
+            "-n" | "--no-commit" => no_commit = true,
+            "--abort" => abort = true,
+            "--skip" => skip = true,
+            "-q" | "--quiet" => quiet = true,
+            s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
+            r => revs.push(r.to_string()),
+        }
+    }
+
+    let repo = ops::open_repo(cwd)?;
+
+    if abort || skip {
+        if repo.state() != RepositoryState::CherryPick {
+            return Err("error: no cherry-pick or revert in progress".to_string());
+        }
+        let head_commit = repo
+            .head()
+            .and_then(|h| h.peel_to_commit())
+            .map_err(|e| format!("failed to resolve HEAD: {}", e))?;
+        repo.reset(head_commit.as_object(), ResetType::Hard, None)
+            .map_err(|e| format!("cherry-pick reset failed: {}", e))?;
+        let _ = repo.cleanup_state();
+        return Ok(String::new());
+    }
+
+    if revs.is_empty() {
+        return Err("usage: git cherry-pick [-n | --abort | --skip] <commit>...".to_string());
+    }
+
+    let sig = default_signature(&repo, config_overrides)?;
+    let mut out = String::new();
+
+    for rev in &revs {
+        let commit = resolve_rev_single(&repo, rev)?
+            .peel_to_commit()
+            .map_err(|e| format!("fatal: '{}' is not a commit: {}", rev, e))?;
+        repo.cherrypick(&commit, None)
+            .map_err(|e| format!("cherry-pick '{}' failed: {}", rev, e))?;
+
+        let mut index = repo
+            .index()
+            .map_err(|e| format!("failed to open index: {}", e))?;
+        if index.has_conflicts() {
+            return Err(
+                "CONFLICT: cherry-pick failed due to conflicts; resolve conflicts or run --abort."
+                    .to_string(),
+            );
+        }
+
+        let tree_oid = index
+            .write_tree()
+            .map_err(|e| format!("failed to write tree: {}", e))?;
+        let head_commit = repo
+            .head()
+            .and_then(|h| h.peel_to_commit())
+            .map_err(|e| format!("failed to resolve HEAD: {}", e))?;
+
+        if tree_oid == head_commit.tree_id() {
+            let _ = repo.cleanup_state();
+            return Err(
+                "The previous cherry-pick is now empty, possibly due to conflict resolution."
+                    .to_string(),
+            );
+        }
+
+        if no_commit {
+            let _ = repo.cleanup_state();
+            continue;
+        }
+
+        let tree = repo
+            .find_tree(tree_oid)
+            .map_err(|e| format!("failed to load tree: {}", e))?;
+        let msg = commit.message().unwrap_or("Cherry-pick commit");
+        let new_oid = repo
+            .commit(
+                Some("HEAD"),
+                &commit.author(),
+                &sig,
+                msg,
+                &tree,
+                &[&head_commit],
+            )
+            .map_err(|e| format!("failed to commit cherry-pick: {}", e))?;
+        let _ = repo.cleanup_state();
+        if !quiet {
+            let summary = commit.summary().ok().flatten().unwrap_or("");
+            out.push_str(&format!(
+                "[{} {}] {}\n",
+                ops::head_info(&repo).0,
+                &new_oid.to_string()[..7],
+                summary
+            ));
+        }
+    }
+
+    Ok(out)
+}
+
+fn cmd_clean(cwd: &Path, args: &[String]) -> Result<String, String> {
+    let mut force = false;
+    let mut directories = false;
+    let mut dry_run = false;
+    let mut quiet = false;
+    let mut include_ignored = false;
+    let mut saw_dd = false;
+    let mut raw_paths: Vec<String> = Vec::new();
+
+    for arg in args {
+        if saw_dd {
+            raw_paths.push(arg.clone());
+            continue;
+        }
+        match arg.as_str() {
+            "--" => saw_dd = true,
+            "-f" | "--force" => force = true,
+            "-d" => directories = true,
+            "-n" | "--dry-run" => dry_run = true,
+            "-q" | "--quiet" => quiet = true,
+            "-x" => include_ignored = true,
+            s if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 => {
+                for ch in s[1..].chars() {
+                    match ch {
+                        'f' => force = true,
+                        'd' => directories = true,
+                        'n' => dry_run = true,
+                        'q' => quiet = true,
+                        'x' => include_ignored = true,
+                        _ => return Err(format!("unknown option '-{}'", ch)),
+                    }
+                }
+            }
+            s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
+            p => raw_paths.push(p.to_string()),
+        }
+    }
+
+    if !force && !dry_run {
+        return Err(
+            "fatal: clean.requireForce defaults to true and neither -i, -n, nor -f given; refusing to clean"
+                .to_string(),
+        );
+    }
+
+    let repo = ops::open_repo(cwd)?;
+    let workdir = repo
+        .workdir()
+        .ok_or_else(|| "cannot clean a bare repository".to_string())?;
+    let canon_workdir = canonicalize_longest_existing_prefix(workdir);
+
+    let pathspecs: Vec<String> = if raw_paths.is_empty() {
+        Vec::new()
+    } else {
+        normalize_pathspecs(&repo, cwd, &raw_paths)?
+            .into_iter()
+            .map(|(_, norm)| norm)
+            .collect()
+    };
+
+    let mut opts = StatusOptions::new();
+    opts.include_untracked(true)
+        .recurse_untracked_dirs(false)
+        .include_ignored(include_ignored);
+    for spec in &pathspecs {
+        if !spec.is_empty() {
+            opts.pathspec(spec);
+        }
+    }
+
+    let statuses = repo
+        .statuses(Some(&mut opts))
+        .map_err(|e| format!("failed to inspect untracked files: {}", e))?;
+
+    let mut candidates: Vec<String> = Vec::new();
+    for entry in statuses.iter() {
+        let st = entry.status();
+        let is_target = st.contains(Status::WT_NEW) || (include_ignored && st.contains(Status::IGNORED));
+        if !is_target {
+            continue;
+        }
+        let Some(p) = entry.path().ok() else {
+            continue;
+        };
+        if p == ".git" || p.starts_with(".git/") {
+            continue;
+        }
+        if p.ends_with('/') && !directories {
+            continue;
+        }
+        if !pathspecs.is_empty() {
+            let trimmed = p.trim_end_matches('/');
+            let matched = pathspecs.iter().any(|spec| {
+                spec.is_empty() || trimmed == spec || trimmed.starts_with(&format!("{}/", spec))
+            });
+            if !matched {
+                continue;
+            }
+        }
+        candidates.push(p.to_string());
+    }
+
+    let mut out = String::new();
+    for rel in candidates {
+        let clean_rel = rel.trim_end_matches('/');
+        let rel_path = Path::new(clean_rel);
+        if rel_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        {
+            continue;
+        }
+        let abs = workdir.join(rel_path);
+        let canon_parent = abs
+            .parent()
+            .map(canonicalize_longest_existing_prefix)
+            .unwrap_or_else(|| canon_workdir.clone());
+        if !canon_parent.starts_with(&canon_workdir) {
+            continue;
+        }
+
+        if dry_run {
+            if !quiet {
+                out.push_str(&format!("Would remove {}\n", rel));
+            }
+            continue;
+        }
+
+        if abs.is_dir() && !std::fs::symlink_metadata(&abs).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+            std::fs::remove_dir_all(&abs)
+                .map_err(|e| format!("failed to remove directory '{}': {}", rel, e))?;
+        } else if abs.exists() || std::fs::symlink_metadata(&abs).is_ok() {
+            std::fs::remove_file(&abs)
+                .map_err(|e| format!("failed to remove file '{}': {}", rel, e))?;
+        }
+        if !quiet {
+            out.push_str(&format!("Removing {}\n", rel));
+        }
+    }
+
+    Ok(out)
 }
 
 fn cmd_push(cwd: &Path, args: &[String], auth: &AuthConfig) -> Result<String, String> {
@@ -2038,14 +2934,23 @@ fn cmd_push(cwd: &Path, args: &[String], auth: &AuthConfig) -> Result<String, St
     Ok(format!("To {}\n * [pushed] {}\n", url, final_refspec))
 }
 
-fn cmd_rev_parse(cwd: &Path, args: &[String]) -> Result<String, String> {
+fn cmd_rev_parse(cwd: &Path, args: &[String]) -> Result<CliOutput, String> {
     let repo = ops::open_repo(cwd)?;
     let mut abbrev_ref = false;
-    let mut short = false;
+    let mut symbolic_full_name = false;
+    let mut short_len: Option<usize> = None;
+    let mut verify = false;
+    let mut quiet = false;
+    let mut saw_dd = false;
     let mut targets: Vec<String> = Vec::new();
 
     for arg in args {
+        if saw_dd {
+            targets.push(arg.clone());
+            continue;
+        }
         match arg.as_str() {
+            "--" => saw_dd = true,
             "--show-toplevel" => {
                 let top = repo
                     .workdir()
@@ -2056,78 +2961,275 @@ fn cmd_rev_parse(cwd: &Path, args: &[String]) -> Result<String, String> {
                 } else {
                     top.as_ref()
                 };
-                return Ok(format!("{}\n", trimmed));
+                return Ok(CliOutput::ok(format!("{}\n", trimmed)));
             }
             "--git-dir" => {
-                return Ok(format!("{}\n", repo.path().display()));
+                return Ok(CliOutput::ok(format!("{}\n", repo.path().display())));
             }
             "--git-common-dir" => {
-                return Ok(format!("{}\n", repo.commondir().display()));
+                return Ok(CliOutput::ok(format!("{}\n", repo.commondir().display())));
             }
             "--is-inside-work-tree" => {
-                return Ok(format!("{}\n", !repo.is_bare()));
+                return Ok(CliOutput::ok(format!("{}\n", !repo.is_bare())));
+            }
+            "--is-bare-repository" => {
+                return Ok(CliOutput::ok(format!("{}\n", repo.is_bare())));
+            }
+            "--show-prefix" => {
+                if let Some(workdir) = repo.workdir() {
+                    let canon_wd = canonicalize_longest_existing_prefix(workdir);
+                    let canon_cwd = canonicalize_longest_existing_prefix(cwd);
+                    if let Ok(rel) = canon_cwd.strip_prefix(&canon_wd) {
+                        let s = rel.to_string_lossy();
+                        if s.is_empty() {
+                            return Ok(CliOutput::ok("\n".to_string()));
+                        }
+                        return Ok(CliOutput::ok(format!("{}/\n", s.trim_end_matches('/'))));
+                    }
+                }
+                return Ok(CliOutput::ok("\n".to_string()));
             }
             "--abbrev-ref" => abbrev_ref = true,
-            "--short" => short = true,
+            "--symbolic-full-name" => symbolic_full_name = true,
+            "--verify" => verify = true,
+            "-q" | "--quiet" => quiet = true,
+            "--short" => short_len = Some(7),
+            s if s.starts_with("--short=") => {
+                let val = s.strip_prefix("--short=").unwrap_or("7");
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid short length '{}'", val))?;
+                short_len = Some(parsed.clamp(4, 40));
+            }
             s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
             t => targets.push(t.to_string()),
         }
     }
 
     if targets.is_empty() {
+        if verify && quiet {
+            return Ok(CliOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
         return Err("usage: git rev-parse <args>".to_string());
+    }
+
+    if verify && targets.len() != 1 {
+        if quiet {
+            return Ok(CliOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
+        return Err("fatal: Needed a single revision".to_string());
     }
 
     let mut out = String::new();
     for target in targets {
-        if abbrev_ref && target == "HEAD" {
-            let (branch, _, _) = ops::head_info(&repo);
-            out.push_str(&format!("{}\n", branch));
+        let upstream_info = match translate_upstream_in_spec(&repo, &target) {
+            Ok(info) => info,
+            Err(e) => {
+                if quiet {
+                    return Ok(CliOutput {
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    });
+                }
+                return Err(e);
+            }
+        };
+        if let Some((full_ref, short_ref, _, _)) = upstream_info {
+            if !target.contains(['~', '^', ':']) {
+                if symbolic_full_name {
+                    out.push_str(&format!("{}\n", full_ref));
+                    continue;
+                }
+                if abbrev_ref {
+                    out.push_str(&format!("{}\n", short_ref));
+                    continue;
+                }
+            }
+        }
+
+        if symbolic_full_name {
+            let full = if target == "HEAD" {
+                match repo.head() {
+                    Ok(h) => h.name().ok().unwrap_or("HEAD").to_string(),
+                    Err(e) if e.code() == ErrorCode::UnbornBranch => repo
+                        .find_reference("HEAD")
+                        .ok()
+                        .and_then(|r| r.symbolic_target().ok().flatten().map(ToOwned::to_owned))
+                        .unwrap_or_else(|| "HEAD".to_string()),
+                    Err(_) => "HEAD".to_string(),
+                }
+            } else if let Ok(r) = repo.resolve_reference_from_short_name(&target) {
+                r.name().ok().unwrap_or(&target).to_string()
+            } else if quiet {
+                return Ok(CliOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            } else {
+                return Err(format!("fatal: '{}' is not a valid ref", target));
+            };
+            out.push_str(&format!("{}\n", full));
             continue;
         }
-        let obj = repo
-            .revparse_single(&target)
-            .map_err(|e| format!("ambiguous argument '{}': {}", target, e))?;
+
+        if abbrev_ref {
+            if target == "HEAD" {
+                let (branch, _, _) = ops::head_info(&repo);
+                out.push_str(&format!("{}\n", branch));
+                continue;
+            }
+            if let Ok(r) = repo.resolve_reference_from_short_name(&target) {
+                out.push_str(&format!("{}\n", r.shorthand().unwrap_or(&target)));
+                continue;
+            }
+        }
+
+        let obj = match resolve_rev_single(&repo, &target) {
+            Ok(o) => o,
+            Err(e) => {
+                if quiet {
+                    return Ok(CliOutput {
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    });
+                }
+                return Err(e);
+            }
+        };
         let oid = obj.id().to_string();
-        if short {
-            out.push_str(&format!("{}\n", &oid[..7.min(oid.len())]));
+        if let Some(len) = short_len {
+            out.push_str(&format!("{}\n", &oid[..len.min(oid.len())]));
         } else {
             out.push_str(&format!("{}\n", oid));
         }
     }
 
-    Ok(out)
+    Ok(CliOutput::ok(out))
 }
 
-fn cmd_tag(cwd: &Path, args: &[String]) -> Result<String, String> {
-    let repo = ops::open_repo(cwd)?;
-    if args.is_empty() || args == ["-l"] || args == ["--list"] {
-        let tags = repo
-            .tag_names(None)
-            .map_err(|e| format!("failed to list tags: {}", e))?;
-        let mut out = String::new();
-        for name in tags.iter().flatten().flatten() {
-            out.push_str(&format!("{}\n", name));
+fn cmd_tag(
+    cwd: &Path,
+    args: &[String],
+    config_overrides: &HashMap<String, String>,
+) -> Result<String, String> {
+    let mut list_mode = false;
+    let mut delete_mode = false;
+    let mut annotate = false;
+    let mut force = false;
+    let mut message: Option<String> = None;
+    let mut points_at: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "-l" | "--list" => list_mode = true,
+            "-d" | "--delete" => delete_mode = true,
+            "-a" | "--annotate" => annotate = true,
+            "-f" | "--force" => force = true,
+            "-m" | "--message" => {
+                i += 1;
+                let m = args
+                    .get(i)
+                    .ok_or_else(|| "option `-m' requires a tag message".to_string())?;
+                message = Some(m.clone());
+                annotate = true;
+            }
+            s if s.starts_with("--message=") => {
+                message = Some(s.strip_prefix("--message=").unwrap_or("").to_string());
+                annotate = true;
+            }
+            s if s.starts_with("-m") && s.len() > 2 => {
+                message = Some(s.strip_prefix("-m").unwrap_or("").to_string());
+                annotate = true;
+            }
+            "--points-at" => {
+                i += 1;
+                let rev = args
+                    .get(i)
+                    .ok_or_else(|| "option `--points-at' requires a revision".to_string())?;
+                points_at = Some(rev.clone());
+                list_mode = true;
+            }
+            s if s.starts_with("--points-at=") => {
+                points_at = Some(s.strip_prefix("--points-at=").unwrap_or("").to_string());
+                list_mode = true;
+            }
+            s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
+            p => positional.push(p.to_string()),
         }
-        return Ok(out);
+        i += 1;
     }
 
-    if args[0] == "-d" || args[0] == "--delete" {
-        let name = args
-            .get(1)
+    let repo = ops::open_repo(cwd)?;
+
+    if delete_mode {
+        let name = positional
+            .first()
             .ok_or_else(|| "usage: git tag -d <tagname>".to_string())?;
         repo.tag_delete(name)
             .map_err(|e| format!("failed to delete tag '{}': {}", name, e))?;
         return Ok(format!("Deleted tag '{}'\n", name));
     }
 
-    let tag_name = &args[0];
-    let target_spec = args.get(1).map(String::as_str).unwrap_or("HEAD");
-    let obj = repo
-        .revparse_single(target_spec)
-        .map_err(|e| format!("failed to resolve '{}': {}", target_spec, e))?;
-    repo.tag_lightweight(tag_name, &obj, false)
-        .map_err(|e| format!("failed to create tag '{}': {}", tag_name, e))?;
+    if list_mode || (positional.is_empty() && !annotate) {
+        let pattern = positional.first().map(String::as_str);
+        let target_oid = match points_at.as_deref() {
+            Some(rev) => Some(resolve_rev_single(&repo, rev)?.id()),
+            None => None,
+        };
+        let tags = repo
+            .tag_names(pattern)
+            .map_err(|e| format!("failed to list tags: {}", e))?;
+        let mut out = String::new();
+        for name in tags.iter().flatten().flatten() {
+            if let Some(expected_oid) = target_oid {
+                let refname = format!("refs/tags/{}", name);
+                let Ok(reference) = repo.find_reference(&refname) else {
+                    continue;
+                };
+                let peeled_id = reference
+                    .peel(ObjectType::Commit)
+                    .map(|o| o.id())
+                    .or_else(|_| reference.peel(ObjectType::Any).map(|o| o.id()))
+                    .ok()
+                    .or_else(|| reference.target());
+                if peeled_id != Some(expected_oid) {
+                    continue;
+                }
+            }
+            out.push_str(&format!("{}\n", name));
+        }
+        return Ok(out);
+    }
+
+    let tag_name = positional
+        .first()
+        .ok_or_else(|| "usage: git tag [-a -m <msg>] <tagname> [<object>]".to_string())?;
+    let target_spec = positional.get(1).map(String::as_str).unwrap_or("HEAD");
+    let obj = resolve_rev_single(&repo, target_spec)?;
+
+    if annotate || message.is_some() {
+        let sig = default_signature(&repo, config_overrides)?;
+        let msg = message.as_deref().unwrap_or(tag_name.as_str());
+        repo.tag(tag_name, &obj, &sig, msg, force)
+            .map_err(|e| format!("failed to create tag '{}': {}", tag_name, e))?;
+    } else {
+        repo.tag_lightweight(tag_name, &obj, force)
+            .map_err(|e| format!("failed to create tag '{}': {}", tag_name, e))?;
+    }
     Ok(String::new())
 }
 
@@ -2156,7 +3258,7 @@ fn cmd_reset(cwd: &Path, args: &[String]) -> Result<String, String> {
 
     let is_unborn_head = matches!(repo.head(), Err(ref e) if e.code() == ErrorCode::UnbornBranch);
     let is_rev = |spec: &str| -> bool {
-        repo.revparse_single(spec).is_ok() || (spec == "HEAD" && is_unborn_head)
+        resolve_rev_single(&repo, spec).is_ok() || (spec == "HEAD" && is_unborn_head)
     };
 
     let pathspec_reset: Option<(Option<String>, Vec<String>)> = if saw_dd && !after_dd.is_empty() {
@@ -2198,9 +3300,21 @@ fn cmd_reset(cwd: &Path, args: &[String]) -> Result<String, String> {
     }
 
     let spec = before_dd.first().map(String::as_str).unwrap_or("HEAD");
-    let obj = repo
-        .revparse_single(spec)
-        .map_err(|e| format!("failed to resolve '{}': {}", spec, e))?;
+    if is_unborn_head && spec == "HEAD" {
+        if mode != ResetType::Soft {
+            let mut index = repo
+                .index()
+                .map_err(|e| format!("failed to open index: {}", e))?;
+            index
+                .clear()
+                .map_err(|e| format!("failed to clear index: {}", e))?;
+            index
+                .write()
+                .map_err(|e| format!("failed to write index: {}", e))?;
+        }
+        return Ok(String::new());
+    }
+    let obj = resolve_rev_single(&repo, spec)?;
     repo.reset(&obj, mode, None)
         .map_err(|e| format!("reset failed: {}", e))?;
 
@@ -2216,6 +3330,14 @@ fn cmd_reset(cwd: &Path, args: &[String]) -> Result<String, String> {
     }
 }
 
+fn parse_stash_index(arg: Option<&str>) -> Option<usize> {
+    let raw = arg?;
+    if let Some(inner) = raw.strip_prefix("stash@{").and_then(|s| s.strip_suffix('}')) {
+        return inner.parse::<usize>().ok();
+    }
+    raw.parse::<usize>().ok()
+}
+
 fn cmd_stash(
     cwd: &Path,
     args: &[String],
@@ -2229,11 +3351,32 @@ fn cmd_stash(
             let mut msg: Option<String> = None;
             let mut i = 1;
             while i < args.len() {
-                if args[i] == "-m" || args[i] == "--message" {
-                    i += 1;
-                    msg = args.get(i).cloned();
-                } else if !args[i].starts_with('-') && sub == "save" && msg.is_none() {
-                    msg = Some(args[i].clone());
+                let arg = &args[i];
+                match arg.as_str() {
+                    "-m" | "--message" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| "option `-m' requires a message".to_string())?;
+                        msg = Some(val.clone());
+                    }
+                    s if s.starts_with("--message=") => {
+                        msg = Some(s.strip_prefix("--message=").unwrap_or("").to_string());
+                    }
+                    s if s.starts_with("-m") && s.len() > 2 => {
+                        msg = Some(s.strip_prefix("-m").unwrap_or("").to_string());
+                    }
+                    s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
+                    pos => {
+                        if sub == "save" && msg.is_none() {
+                            msg = Some(pos.to_string());
+                        } else {
+                            return Err(format!(
+                                "error: pathspec '{}' is not supported by stash {}",
+                                pos, sub
+                            ));
+                        }
+                    }
                 }
                 i += 1;
             }
@@ -2257,21 +3400,113 @@ fn cmd_stash(
             ))
         }
         "pop" => {
-            repo.stash_pop(0, None)
+            let mut reinstate_index = false;
+            let mut stash_idx = 0usize;
+            for arg in &args[1..] {
+                if arg == "--index" {
+                    reinstate_index = true;
+                } else if arg.starts_with('-') {
+                    return Err(format!("unknown option '{}'", arg));
+                } else if let Some(idx) = parse_stash_index(Some(arg.as_str())) {
+                    stash_idx = idx;
+                } else {
+                    return Err(format!("fatal: '{}' is not a valid stash reference", arg));
+                }
+            }
+            let mut opts = StashApplyOptions::new();
+            if reinstate_index {
+                opts.reinstantiate_index();
+            }
+            repo.stash_pop(stash_idx, Some(&mut opts))
                 .map_err(|e| format!("stash pop failed: {}", e))?;
-            Ok("Dropped refs/stash@{0}\n".to_string())
+            Ok(format!("Dropped refs/stash@{{{}}}\n", stash_idx))
         }
         "apply" => {
-            repo.stash_apply(0, None)
+            let mut reinstate_index = false;
+            let mut stash_idx = 0usize;
+            for arg in &args[1..] {
+                if arg == "--index" {
+                    reinstate_index = true;
+                } else if arg.starts_with('-') {
+                    return Err(format!("unknown option '{}'", arg));
+                } else if let Some(idx) = parse_stash_index(Some(arg.as_str())) {
+                    stash_idx = idx;
+                } else {
+                    return Err(format!("fatal: '{}' is not a valid stash reference", arg));
+                }
+            }
+            let mut opts = StashApplyOptions::new();
+            if reinstate_index {
+                opts.reinstantiate_index();
+            }
+            repo.stash_apply(stash_idx, Some(&mut opts))
                 .map_err(|e| format!("stash apply failed: {}", e))?;
             Ok(String::new())
         }
         "drop" => {
-            repo.stash_drop(0)
+            let mut stash_idx = 0usize;
+            for arg in &args[1..] {
+                if arg.starts_with('-') {
+                    return Err(format!("unknown option '{}'", arg));
+                } else if let Some(idx) = parse_stash_index(Some(arg.as_str())) {
+                    stash_idx = idx;
+                } else {
+                    return Err(format!("fatal: '{}' is not a valid stash reference", arg));
+                }
+            }
+            repo.stash_drop(stash_idx)
                 .map_err(|e| format!("stash drop failed: {}", e))?;
-            Ok("Dropped refs/stash@{0}\n".to_string())
+            Ok(format!("Dropped refs/stash@{{{}}}\n", stash_idx))
+        }
+        "show" => {
+            let mut diff_format = DiffOutputFormat::Stat;
+            let mut stash_idx = 0usize;
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "-p" | "--patch" => diff_format = DiffOutputFormat::Patch,
+                    "--stat" => diff_format = DiffOutputFormat::Stat,
+                    "--numstat" => diff_format = DiffOutputFormat::NumStat,
+                    "--name-only" => diff_format = DiffOutputFormat::NameOnly,
+                    "--name-status" => diff_format = DiffOutputFormat::NameStatus,
+                    s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
+                    other => {
+                        if let Some(idx) = parse_stash_index(Some(other)) {
+                            stash_idx = idx;
+                        } else {
+                            return Err(format!(
+                                "fatal: '{}' is not a valid stash reference",
+                                other
+                            ));
+                        }
+                    }
+                }
+            }
+            let mut target_oid: Option<Oid> = None;
+            repo.stash_foreach(|index: usize, _name: &str, oid: &Oid| {
+                if index == stash_idx {
+                    target_oid = Some(*oid);
+                    false
+                } else {
+                    true
+                }
+            })
+            .map_err(|e| format!("stash show failed: {}", e))?;
+            let oid = target_oid
+                .ok_or_else(|| format!("error: refs/stash@{{{}}} is not a valid reference", stash_idx))?;
+            let commit = repo
+                .find_commit(oid)
+                .map_err(|e| format!("failed to load stash commit: {}", e))?;
+            let mut diff_opts = DiffOptions::new();
+            let diff = diff_commit_against_parent(&repo, &commit, &[], &mut diff_opts)?;
+            format_diff_output(&diff, diff_format)
         }
         "list" => {
+            for arg in &args[1..] {
+                if arg.starts_with('-') {
+                    return Err(format!("unknown option '{}'", arg));
+                }
+                return Err(format!("error: unexpected argument '{}' in stash list", arg));
+            }
             let mut lines: Vec<String> = Vec::new();
             repo.stash_foreach(|index: usize, name: &str, _oid: &Oid| {
                 lines.push(format!("stash@{{{}}}: {}\n", index, name));

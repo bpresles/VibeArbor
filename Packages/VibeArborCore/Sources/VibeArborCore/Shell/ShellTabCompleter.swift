@@ -37,9 +37,11 @@ public enum ShellTabCompleter {
 
     private static let subcommands: [String: [String]] = [
         "git": [
-            "add", "branch", "checkout", "clone", "commit", "diff", "fetch",
-            "init", "log", "merge", "pull", "push", "rebase", "remote",
-            "rev-parse", "stash", "status", "worktree",
+            "add", "branch", "cat-file", "checkout", "cherry-pick", "clean", "clone",
+            "commit", "config", "diff", "diff-tree", "fetch", "init", "log", "ls-files",
+            "ls-tree", "merge", "merge-base", "pull", "push", "rebase", "remote",
+            "restore", "rev-list", "rev-parse", "show", "stash", "status", "switch",
+            "tag", "worktree",
         ],
         "varbor": [
             "agents", "browser", "notifications", "panes",
