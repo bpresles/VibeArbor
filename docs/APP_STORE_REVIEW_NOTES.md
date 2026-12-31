@@ -42,7 +42,7 @@ Avant d'archiver en Release pour App Store Connect / TestFlight, vérifier dans 
 - **Transport HTTPS** : actif et opérationnel via Apple `SecureTransport` (`https=yes`).
 - **Transport SSH in-process (`libssh2` + OpenSSL vendored `no-dso`)** : actif et opérationnel (`ssh=yes`), compilé statiquement dans `VibeArborGit.xcframework` / `GitCommandWorker.appex` sans `dlopen`, `fork`, `exec` ni `posix_spawn`.
 - **Clés SSH & `known_hosts`** : génération via `ssh-keygen` (ed25519 / ecdsa) avec stockage strictement local dans le Keychain (`ThisDeviceOnly`), authentification en mémoire (`Cred::ssh_key_from_memory`), et vérification d'empreinte hôte **TOFU** persistée dans `VibeArborInternal.noindex/db/known_hosts` (rejet MITM en cas de changement d'empreinte).
-- **Export Compliance (à vérifier lors de la soumission App Store Connect)** : `ITSAppUsesNonExemptEncryption` est positionné à `false` dans `Apps/VibeArborApp/Info.plist` (chiffrement de transport standard HTTPS/TLS + SSH open-source `libssh2`/OpenSSL, aucun algorithme propriétaire). Avant la mise en ligne, vérifier le questionnaire Export Compliance d'App Store Connect ainsi que l'exemption/déclaration française (ANSSI) applicable au chiffrement de transport SSH embarqué (`libssh2` / OpenSSL) — voir la documentation Apple *Complying with Encryption Export Regulations*.
+- **Export Compliance (Chiffrement & déclaration ANSSI)** : `ITSAppUsesNonExemptEncryption` est positionné à `false` dans `Apps/VibeArborApp/Info.plist` (chiffrement de transport standard HTTPS/TLS + SSH open-source `libssh2`/OpenSSL `no-dso`, aucun algorithme propriétaire). La déclaration préalable française auprès de l'ANSSI a été acceptée le **31/12/2026** (**dossier n° 36408545**, attestation archivée dans `docs/anssi/Attestation-Declaration-ANSSI-36408545-VibeArbor.pdf` et récépissé de dépôt dans `docs/anssi/Attestation-Depot-ANSSI-36408545-VibeArbor.pdf`). La déclaration d'encryption correspondante a été créée dans App Store Connect et l'attestation ANSSI y a été téléversée (`assetDeliveryState = COMPLETE`).
 
 ### 5. Résumé de l'audit binaire Release 1.0 (`M14` — 6 binaires Mach-O & ressources)
 
@@ -120,7 +120,7 @@ VibeArbor is a local-first software development IDE built specifically for M-ser
 4. Guideline 2.4.1 / 2.5.1 / 2.5.4 & Privacy Compliance
 - iPad-only experience (TARGETED_DEVICE_FAMILY = 2, ipad-minimum-performance-m1) supporting multi-window scenes, Files app integration via VibeArborFileProvider, and ActivityKit Live Activities via VibeArborWidgets.
 - PrivacyInfo.xcprivacy is bundled in the main app and all 5 extensions (6/6 valid), declaring NSPrivacyTracking = false and zero collected user data (NSPrivacyCollectedDataTypes is empty). BYOK API keys, Git tokens, and SSH private keys are stored strictly on-device in Apple Keychain (ThisDeviceOnly) and are never sent to any developer backend. Git SSH uses in-memory Keychain credentials and persistent TOFU known_hosts host-key verification (rejecting mismatches).
-- Standard transport encryption only: HTTPS/TLS via Apple SecureTransport and standard open-source SSH via statically linked libssh2 + OpenSSL (no-dso) for user-initiated Git operations; no proprietary or custom cryptography. ITSAppUsesNonExemptEncryption is set to false in Info.plist (subject to final App Store Connect export compliance confirmation).
+- Standard transport encryption only: HTTPS/TLS via Apple SecureTransport and standard open-source SSH via statically linked libssh2 + OpenSSL (no-dso) for user-initiated Git operations; no proprietary or custom cryptography. ITSAppUsesNonExemptEncryption is set to false in Info.plist (subject to final App Store Connect export compliance confirmation). French ANSSI declaration accepted on 2026-12-31 (dossier #36408545; attestation uploaded in App Store Connect).
 - No abusive or undeclared UIBackgroundModes are used.
 
 5. DPLA §3.3.1B Compliance (IDE Web Preview)
@@ -128,7 +128,8 @@ VibeArbor is a local-first software development IDE built specifically for M-ser
 
 6. Reviewer Demo Instructions & Test Credentials
 - Demo Git Repository (`vibearbor-demo-app`, HTTPS): [INSERT_PUBLIC_DEMO_GIT_HTTPS_URL]
-- Optional Reviewer BYOK API Key (usage-capped for review): [INSERT_CAPPED_REVIEWER_API_KEY_OR_PROVIDER]
+- Optional Reviewer BYOK API Key (OpenRouter, free-tier, $0 spend limit): [key]
+- Authorized Reviewer Model: `z-ai/glm-5.3-20260816:free`
 - 90-Second Demo Walkthrough Video: [INSERT_90S_DEMO_VIDEO_URL]
 
 Suggested Review Walkthrough (using `vibearbor-demo-app`):
@@ -136,5 +137,12 @@ Suggested Review Walkthrough (using `vibearbor-demo-app`):
 2. Clone the `vibearbor-demo-app` Git repository using the HTTPS URL above (tap `+` in the left Projects & Worktrees sidebar) and verify its files appear in the hierarchical Code Editor (`⌘1`).
 3. Run `bun install` and `bun test` in the integrated terminal (`src/metrics.test.ts` — 3 unit tests), or tap the Play (`▶`) button in the toolbar to launch `bun run dev` and inspect the live "VibeArbor Task & Benchmark Board" local web preview in the Right Sidebar Browser pane (`⌘3`) with Mini-DevTools.
 4. Edit a source file (e.g., `src/App.tsx` or `src/metrics.ts`), inspect the live left-sidebar `Changes +N -M` counter and the Right Sidebar Changes diff pane (`⌘2`), and create a parallel worktree via the repository's `+` button.
-5. Optionally paste the reviewer BYOK API key in Settings (`⌘,`, stored strictly in on-device Keychain) to test the Oh My Pi Terminal TUI workflow and `/stats` dashboard, or test "Read & Export Only" ZIP export behavior.
+5. Configure the provided OpenRouter test key to try the Oh My Pi Terminal TUI workflow and `/stats` dashboard (or test "Read & Export Only" ZIP export behavior):
+   a. Open Settings (gear icon at the bottom of the left sidebar, or `⌘,`).
+   b. Select "Oh My Pi (AI Agent)" in the Settings sidebar, then tap "AI Providers (BYOK / LAN)".
+   c. Under "Add Provider", set "Provider Type" to "OpenRouter" ("Display Name": `OpenRouter` and "Endpoint Base URL": `https://openrouter.ai/api/v1` fill automatically).
+   d. Paste `[key]` into "API Key (Stored ThisDeviceOnly)" (stored strictly on-device in Apple Keychain).
+   e. Expand "Advanced (Optional Default Model)" and enter `z-ai/glm-5.3-20260816:free` (the test key is strictly restricted to this free model).
+   f. Tap "Save Provider", then optionally tap "Test" on the saved OpenRouter entry to verify `Connection OK (OpenRouter)`.
+   g. Close Settings (`Done`), return to the "Oh My Pi" Terminal TUI tab to send a prompt, and optionally open `/stats` (or tap the bar-chart icon) to inspect the local analytics dashboard.
 ```

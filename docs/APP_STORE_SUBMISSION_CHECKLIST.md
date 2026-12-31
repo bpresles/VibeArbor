@@ -75,7 +75,7 @@ Dans **Certificates, Identifiers & Profiles → Identifiers** :
 
 ## 5. Éléments de démonstration App Review (Guideline 2.1)
 
-- [ ] Créer une **clé API de test dédiée et plafonnée** (ex. OpenRouter plafonnée à **5 $** ou quota strict Gemini/Anthropic) et la coller dans *App Review Information → Notes* (remplacer les placeholders `[INSERT_...]` de la Section 2 de [APP_STORE_REVIEW_NOTES.md](./APP_STORE_REVIEW_NOTES.md)).
+- [ ] Remplacer le placeholder `[key]` (clé OpenRouter gratuite limitée à `$0` pour le modèle `z-ai/glm-5.3-20260816:free`) ainsi que les autres placeholders `[INSERT_...]` de la Section 2 de [APP_STORE_REVIEW_NOTES.md](./APP_STORE_REVIEW_NOTES.md) avant de coller les notes dans *App Review Information → Notes*.
 - [ ] Publier en **public** sur GitHub le dépôt Git HTTPS de démonstration prêt dans [docs/demo-repo/vibearbor-demo-app/](./demo-repo/vibearbor-demo-app/) (sans `node_modules/` ni lockfile).
 - [ ] Enregistrer et héberger une **vidéo de démonstration de 90 secondes** (lien HTTPS non répertorié) : paywall + *Read & Export Only*, clone `vibearbor-demo-app` + édition, `bun test` / dev server + Mini-DevTools, clé API → découverte des modèles → tour agent Oh My Pi.
 - [ ] **Après validation Apple** : révoquer immédiatement la clé API de test.
