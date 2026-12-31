@@ -117,6 +117,7 @@ public struct GitForgesSettingsSectionView: View {
             TextField("user.name (e.g. Ada Lovelace)", text: $gitUserName)
                 .textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled()
+                .accessibilityIdentifier(VibeArborAccessibilityID.Settings.gitUserNameField)
 
             TextField("user.email (e.g. ada@example.com)", text: $gitUserEmail)
                 .textFieldStyle(.roundedBorder)
@@ -125,6 +126,7 @@ public struct GitForgesSettingsSectionView: View {
                 .textInputAutocapitalization(.never)
                 .keyboardType(.emailAddress)
                 #endif
+                .accessibilityIdentifier(VibeArborAccessibilityID.Settings.gitUserEmailField)
 
             Button {
                 saveGitIdentity()
@@ -132,6 +134,7 @@ public struct GitForgesSettingsSectionView: View {
                 Label("Save Identity", systemImage: "person.text.rectangle")
             }
             .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier(VibeArborAccessibilityID.Settings.gitSaveIdentityButton)
         } header: {
             Text("Git Commit Identity")
         } footer: {

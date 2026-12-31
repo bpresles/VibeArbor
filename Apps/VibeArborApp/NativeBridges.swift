@@ -32,6 +32,18 @@ public struct NativeGitService: Sendable {
         knownHostsConfigured = true
     }
 
+    public static func configureKnownHostsPath(appGroupContainer: AppGroupContainer) {
+        knownHostsLock.lock()
+        defer { knownHostsLock.unlock() }
+
+        let fm = FileManager.default
+        let dbDir = appGroupContainer.layoutURLs().db
+        try? fm.createDirectory(at: dbDir, withIntermediateDirectories: true)
+        let knownHostsURL = dbDir.appendingPathComponent("known_hosts", isDirectory: false)
+        setenv("VIBEARBOR_SSH_KNOWN_HOSTS", knownHostsURL.path, 1)
+        knownHostsConfigured = true
+    }
+
     public func version() -> String {
         String(cString: vibearbor_git_version())
     }

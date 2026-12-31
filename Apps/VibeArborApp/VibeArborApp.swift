@@ -29,13 +29,36 @@ extension AppExtensionPoint {
 @main
 struct VibeArborApp: App {
     private let telemetryStore: MetricKitTelemetryStore
-    private let keychainStore = SecurityKeychainStore()
+    private let appGroupContainer: AppGroupContainer
+    private let keychainStore: any KeychainStoring
+    private let preferencesStore: AppPreferencesStore?
+    private let llmHTTPTransport: (any HTTPTransport)?
     #if canImport(MetricKit) && os(iOS)
     private let metricKitObserver: MetricKitTelemetryObserver
     #endif
 
     init() {
+        #if DEBUG && os(iOS)
+        if let uiTestContext = UITestBootstrap.prepareIfRequested() {
+            self.appGroupContainer = uiTestContext.appGroupContainer
+            self.keychainStore = uiTestContext.keychainStore
+            self.preferencesStore = uiTestContext.preferencesStore
+            self.llmHTTPTransport = uiTestContext.llmHTTPTransport
+        } else {
+            NativeGitService.configureKnownHostsPathIfNeeded()
+            self.appGroupContainer = AppGroupContainer()
+            self.keychainStore = SecurityKeychainStore()
+            self.preferencesStore = nil
+            self.llmHTTPTransport = nil
+        }
+        #else
         NativeGitService.configureKnownHostsPathIfNeeded()
+        self.appGroupContainer = AppGroupContainer()
+        self.keychainStore = SecurityKeychainStore()
+        self.preferencesStore = nil
+        self.llmHTTPTransport = nil
+        #endif
+
         let store = MetricKitTelemetryStore()
         self.telemetryStore = store
         #if canImport(MetricKit) && os(iOS)
@@ -47,7 +70,13 @@ struct VibeArborApp: App {
 
     var body: some Scene {
         WindowGroup(id: "ide-main") {
-            RootIDEView(telemetryStore: telemetryStore, keychainStore: keychainStore)
+            RootIDEView(
+                telemetryStore: telemetryStore,
+                appGroupContainer: appGroupContainer,
+                keychainStore: keychainStore,
+                preferencesStore: preferencesStore,
+                llmHTTPTransport: llmHTTPTransport
+            )
         }
 
         WindowGroup("External Preview", id: "external-preview", for: SceneWindowPayload.self) { $payload in

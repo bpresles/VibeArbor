@@ -221,6 +221,7 @@ public struct TerminalPaneView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.head)
+                .accessibilityIdentifier(VibeArborAccessibilityID.Terminal.cwdLabel)
             Spacer()
             if tuiBridge?.isDedicatedTUI == true {
                 Text("oh-my-pi TUI")
@@ -236,6 +237,7 @@ public struct TerminalPaneView: View {
                         systemImage: "arrow.clockwise",
                         variant: .active,
                         accessibilityLabel: "Restart oh-my-pi TUI",
+                        accessibilityIdentifier: VibeArborAccessibilityID.Terminal.restartOmpButton,
                         help: "Restart oh-my-pi TUI"
                     ) {
                         controller.restartDedicatedTUI()
@@ -253,6 +255,7 @@ public struct TerminalPaneView: View {
                 PaneIconButton(
                     systemImage: "trash",
                     accessibilityLabel: "Clear Terminal",
+                    accessibilityIdentifier: VibeArborAccessibilityID.Terminal.clearButton,
                     help: "Clear Terminal (Ctrl+L)"
                 ) {
                     controller.sendBytes([0x0C]) // Ctrl+L clear
@@ -267,16 +270,30 @@ public struct TerminalPaneView: View {
     private var keyboardAccessoryBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                AccessoryKeyButton(label: "Esc") {
+                AccessoryKeyButton(
+                    label: "Esc",
+                    accessibilityIdentifier: VibeArborAccessibilityID.Terminal.accessoryEsc
+                ) {
                     controller.sendBytes([0x1B])
                 }
-                AccessoryKeyButton(label: "Tab") {
+                AccessoryKeyButton(
+                    label: "Tab",
+                    accessibilityIdentifier: VibeArborAccessibilityID.Terminal.accessoryTab
+                ) {
                     controller.sendBytes([0x09])
                 }
-                AccessoryKeyButton(label: "Ctrl", isActive: controlActive) {
+                AccessoryKeyButton(
+                    label: "Ctrl",
+                    isActive: controlActive,
+                    accessibilityIdentifier: VibeArborAccessibilityID.Terminal.accessoryCtrl
+                ) {
                     controller.toggleControlModifier()
                 }
-                AccessoryKeyButton(label: "Ctrl+C", tint: .red) {
+                AccessoryKeyButton(
+                    label: "Ctrl+C",
+                    tint: .red,
+                    accessibilityIdentifier: VibeArborAccessibilityID.Terminal.accessoryCtrlC
+                ) {
                     controller.sendBytes([0x03])
                 }
 
@@ -298,7 +315,11 @@ public struct TerminalPaneView: View {
                 Divider()
                     .frame(height: 18)
 
-                AccessoryKeyButton(label: "Paste", systemImage: "doc.on.clipboard") {
+                AccessoryKeyButton(
+                    label: "Paste",
+                    systemImage: "doc.on.clipboard",
+                    accessibilityIdentifier: VibeArborAccessibilityID.Terminal.accessoryPaste
+                ) {
                     if let pasted = UIPasteboard.general.string, !pasted.isEmpty {
                         controller.sendText(pasted)
                     }
@@ -316,6 +337,7 @@ private struct AccessoryKeyButton: View {
     let systemImage: String?
     var isActive: Bool = false
     var tint: SwiftUI.Color?
+    var accessibilityIdentifier: String?
     let action: () -> Void
 
     init(
@@ -323,12 +345,14 @@ private struct AccessoryKeyButton: View {
         systemImage: String? = nil,
         isActive: Bool = false,
         tint: SwiftUI.Color? = nil,
+        accessibilityIdentifier: String? = nil,
         action: @escaping () -> Void
     ) {
         self.label = label
         self.systemImage = systemImage
         self.isActive = isActive
         self.tint = tint
+        self.accessibilityIdentifier = accessibilityIdentifier
         self.action = action
     }
 
@@ -353,6 +377,19 @@ private struct AccessoryKeyButton: View {
             )
         }
         .buttonStyle(.plain)
+        .modifier(OptionalTerminalAccessibilityIDModifier(identifier: accessibilityIdentifier))
+    }
+}
+
+private struct OptionalTerminalAccessibilityIDModifier: ViewModifier {
+    let identifier: String?
+
+    func body(content: Content) -> some View {
+        if let identifier, !identifier.isEmpty {
+            content.accessibilityIdentifier(identifier)
+        } else {
+            content
+        }
     }
 }
 
@@ -461,6 +498,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
 
     private func makeSession() -> CachedTerminalSession {
         let view = TerminalHostView(frame: .zero)
+        view.isDedicatedOmpTUI = (tuiBridge?.isDedicatedTUI == true)
         view.inputAccessoryView = nil
         view.linkReporting = .implicit
         view.linkHighlightMode = .hover
@@ -504,6 +542,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
 
         let termView = session.terminalView
         let coord = session.coordinator
+        termView.isDedicatedOmpTUI = (tuiBridge?.isDedicatedTUI == true)
         termView.terminalDelegate = coord
         context.coordinator.onRequestFocus = onRequestFocus
         termView.onBecomeFirstResponder = { [weak holder = context.coordinator] in
@@ -539,6 +578,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         }
         let termView = session.terminalView
         let coord = session.coordinator
+        termView.isDedicatedOmpTUI = (tuiBridge?.isDedicatedTUI == true)
         context.coordinator.onRequestFocus = onRequestFocus
         termView.onBecomeFirstResponder = { [weak holder = context.coordinator] in
             holder?.onRequestFocus?()
@@ -828,6 +868,9 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                 guard !Task.isCancelled else { return }
                 terminalView.feed(text: "\u{1B}[1;36mVibeArbor Terminal\u{1B}[0m · \(version)\r\n")
                 terminalView.feed(text: "Type `help`, `varbor help`, or `omp` for oh-my-pi TUI. Use Ctrl+C to interrupt.\r\n")
+                #if DEBUG
+                terminalView.recordAccessibilityFeed("VibeArbor Terminal · \(version)\nType `help`, `varbor help`, or `omp` for oh-my-pi TUI. Use Ctrl+C to interrupt.\n")
+                #endif
                 self.renderPrompt(on: terminalView)
                 if let initialCmd = self.initialCommand, !initialCmd.isEmpty, !self.hasExecutedInitialCommand {
                     self.hasExecutedInitialCommand = true
@@ -870,13 +913,20 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                               self.isDedicatedTUIActive
                         else { return }
                         view?.feed(text: ansi)
+                        #if DEBUG
+                        view?.recordAccessibilityFeed(ansi)
+                        #endif
                     },
                     { [weak self, weak view] in
                         guard let self, self.dedicatedStartGeneration == generation else { return }
                         self.isDedicatedTUIActive = false
                         self.dedicatedTUIExited = true
                         self.onDedicatedTUIExitedChanged(true)
-                        view?.feed(text: "\r\n\u{1B}[90m[oh-my-pi TUI exited — tap Restart to relaunch]\u{1B}[0m\r\n")
+                        let exitMsg = "\r\n\u{1B}[90m[oh-my-pi TUI exited — tap Restart to relaunch]\u{1B}[0m\r\n"
+                        view?.feed(text: exitMsg)
+                        #if DEBUG
+                        view?.recordAccessibilityFeed(exitMsg)
+                        #endif
                     }
                 )
                 guard !Task.isCancelled, self.dedicatedStartGeneration == generation else { return }
@@ -885,6 +935,9 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                     self.dedicatedTUIExited = true
                     self.onDedicatedTUIExitedChanged(true)
                     view.feed(text: "\r\n\u{1B}[31mUnable to start oh-my-pi TUI.\u{1B}[0m\r\n")
+                    #if DEBUG
+                    view.recordAccessibilityFeed("\r\nUnable to start oh-my-pi TUI.\r\n")
+                    #endif
                     return
                 }
                 if self.lastCols > 0 && self.lastRows > 0 && (self.lastCols != cols || self.lastRows != rows) {
@@ -1067,6 +1120,9 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             resetTabCompletionState()
             clearGhostSuffix(on: source)
             source.feed(text: "\u{1B}[2J\u{1B}[H")
+            #if DEBUG
+            (source as? TerminalHostView)?.clearAccessibilityBuffer()
+            #endif
             if !isEvaluating {
                 renderPrompt(on: source)
                 if !lineBuffer.isEmpty {
@@ -1379,7 +1435,11 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                 let streamTask = Task { @MainActor [weak source] in
                     for await chunk in stream {
                         guard !Task.isCancelled else { break }
-                        source?.feed(text: Self.normalizeLineEndings(chunk))
+                        let normalized = Self.normalizeLineEndings(chunk)
+                        source?.feed(text: normalized)
+                        #if DEBUG
+                        (source as? TerminalHostView)?.recordAccessibilityFeed(normalized)
+                        #endif
                     }
                 }
                 let result = await withTaskCancellationHandler {
@@ -1394,16 +1454,29 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                 await streamTask.value
                 guard !Task.isCancelled else { return }
                 if !result.stdout.isEmpty {
-                    source.feed(text: Self.normalizeLineEndings(result.stdout))
+                    let formattedOut = Self.normalizeLineEndings(result.stdout)
+                    source.feed(text: formattedOut)
+                    #if DEBUG
+                    (source as? TerminalHostView)?.recordAccessibilityFeed(formattedOut)
+                    #endif
                     if !result.stdout.hasSuffix("\n") {
                         source.feed(text: "\r\n")
+                        #if DEBUG
+                        (source as? TerminalHostView)?.recordAccessibilityFeed("\n")
+                        #endif
                     }
                 }
                 if !result.stderr.isEmpty {
                     let formattedErr = Self.normalizeLineEndings(result.stderr)
                     source.feed(text: "\u{1B}[31m\(formattedErr)\u{1B}[0m")
+                    #if DEBUG
+                    (source as? TerminalHostView)?.recordAccessibilityFeed(formattedErr)
+                    #endif
                     if !result.stderr.hasSuffix("\n") {
                         source.feed(text: "\r\n")
+                        #if DEBUG
+                        (source as? TerminalHostView)?.recordAccessibilityFeed("\n")
+                        #endif
                     }
                 }
                 if !result.updatedCwd.isEmpty && result.updatedCwd != self.currentCwd {
@@ -1432,6 +1505,9 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                     isDark,
                     { [weak source] ansi in
                         source?.feed(text: ansi)
+                        #if DEBUG
+                        (source as? TerminalHostView)?.recordAccessibilityFeed(ansi)
+                        #endif
                     },
                     { [weak self, weak source] in
                         guard let self, let source else { return }
@@ -1461,6 +1537,9 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
 
         private func renderPrompt(on source: TerminalView) {
             source.feed(text: "\u{1B}[1;32m\(currentPromptDisplay)\u{1B}[0m $ ")
+            #if DEBUG
+            (source as? TerminalHostView)?.recordAccessibilityFeed("\(currentPromptDisplay) $ ")
+            #endif
         }
 
         private static func normalizeLineEndings(_ text: String) -> String {
@@ -1508,9 +1587,188 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
 
 fileprivate final class TerminalHostView: TerminalView {
     var onBecomeFirstResponder: (@MainActor () -> Void)?
+    var isDedicatedOmpTUI: Bool = false {
+        didSet {
+            updateAccessibilityIdentifier()
+        }
+    }
+
+    #if DEBUG
+    private var rollingAccessibilityBuffer: String = ""
+    private static let maxRollingBufferChars = 16_384
+    private static let isUITesting = ProcessInfo.processInfo.arguments.contains("--ui-testing")
+    #endif
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        updateAccessibilityIdentifier()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        updateAccessibilityIdentifier()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        enforceSteadyCursorIfUITesting()
+    }
+
+    private func enforceSteadyCursorIfUITesting() {
+        #if DEBUG
+        if Self.isUITesting && window != nil {
+            // DECSCUSR 2 (steady block) avoids SwiftTerm iOSCaretView infinite UIView.animate(.repeat)
+            // which otherwise stalls XCTest quiescence for 60s on every tap/typeText.
+            feed(text: "\u{1B}[2 q")
+        }
+        #endif
+    }
+
+    private func updateAccessibilityIdentifier() {
+        accessibilityIdentifier = isDedicatedOmpTUI
+            ? VibeArborAccessibilityID.Terminal.surfaceOmp
+            : VibeArborAccessibilityID.Terminal.surfaceShell
+    }
+
+    #if DEBUG
+    func clearAccessibilityBuffer() {
+        rollingAccessibilityBuffer = ""
+    }
+
+    func recordAccessibilityFeed(_ raw: String) {
+        guard !raw.isEmpty else { return }
+        if Self.isUITesting && (
+            raw.contains("\u{1B}[0 q")
+                || raw.contains("\u{1B}[1 q")
+                || raw.contains("\u{1B}[5 q")
+                || raw.contains("\u{1B}[ q")
+        ) {
+            feed(text: "\u{1B}[2 q")
+        }
+        if raw.contains("\u{1B}[2J") || raw.contains("\u{1B}[3J") {
+            rollingAccessibilityBuffer = ""
+        }
+        let stripped = Self.stripANSI(raw)
+        guard !stripped.isEmpty else { return }
+        rollingAccessibilityBuffer.append(stripped)
+        if rollingAccessibilityBuffer.count > Self.maxRollingBufferChars {
+            let overflow = rollingAccessibilityBuffer.count - Self.maxRollingBufferChars
+            let idx = rollingAccessibilityBuffer.index(rollingAccessibilityBuffer.startIndex, offsetBy: overflow)
+            rollingAccessibilityBuffer = String(rollingAccessibilityBuffer[idx...])
+        }
+    }
+
+    override var accessibilityValue: String? {
+        get {
+            guard Self.isUITesting else {
+                return super.accessibilityValue
+            }
+            guard window != nil, bounds.width > 0, bounds.height > 0 else {
+                return nil
+            }
+            if contentSize.height > 2,
+               contentOffset.y >= 0,
+               contentOffset.y < (contentSize.height - 2),
+               let page = accessibilityPageContent()
+            {
+                let trimmed = Self.trimTerminalPageContent(page)
+                if !trimmed.isEmpty {
+                    return trimmed
+                }
+            }
+            let fallback = Self.trimTerminalPageContent(rollingAccessibilityBuffer)
+            return fallback.isEmpty ? nil : fallback
+        }
+        set {
+            _ = newValue
+        }
+    }
+
+    private static func trimTerminalPageContent(_ raw: String) -> String {
+        var lines = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { line in
+                var s = String(line)
+                while let last = s.last, last == " " || last == "\t" {
+                    s.removeLast()
+                }
+                return s
+            }
+        while let last = lines.last, last.isEmpty {
+            lines.removeLast()
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func stripANSI(_ input: String) -> String {
+        var result = ""
+        result.reserveCapacity(input.count)
+        var i = input.startIndex
+        while i < input.endIndex {
+            let ch = input[i]
+            if ch == "\u{1B}" {
+                let next = input.index(after: i)
+                guard next < input.endIndex else { break }
+                let indicator = input[next]
+                if indicator == "[" {
+                    // CSI sequence: ESC [ ... final byte (0x40..0x7E)
+                    var j = input.index(after: next)
+                    while j < input.endIndex {
+                        if let ascii = input[j].asciiValue, ascii >= 0x40, ascii <= 0x7E {
+                            j = input.index(after: j)
+                            break
+                        }
+                        j = input.index(after: j)
+                    }
+                    i = j
+                    continue
+                } else if indicator == "]" {
+                    // OSC sequence: ESC ] ... (BEL or ESC \)
+                    var j = input.index(after: next)
+                    while j < input.endIndex {
+                        if input[j] == "\u{07}" {
+                            j = input.index(after: j)
+                            break
+                        }
+                        if input[j] == "\u{1B}" {
+                            let afterEsc = input.index(after: j)
+                            if afterEsc < input.endIndex && input[afterEsc] == "\\" {
+                                j = input.index(after: afterEsc)
+                                break
+                            }
+                        }
+                        j = input.index(after: j)
+                    }
+                    i = j
+                    continue
+                } else {
+                    i = input.index(after: next)
+                    continue
+                }
+            } else if ch == "\r" {
+                let next = input.index(after: i)
+                if next < input.endIndex && input[next] == "\n" {
+                    result.append("\n")
+                    i = input.index(after: next)
+                } else {
+                    result.append("\n")
+                    i = next
+                }
+                continue
+            } else if ch == "\n" || ch == "\t" || !(ch.isASCII && (ch.asciiValue ?? 0) < 0x20) {
+                result.append(ch)
+            }
+            i = input.index(after: i)
+        }
+        return result
+    }
+    #endif
 
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
+        enforceSteadyCursorIfUITesting()
         if accepted, let onBecomeFirstResponder {
             Task { @MainActor [weak self] in
                 guard let self, self.isFirstResponder, self.window != nil else { return }

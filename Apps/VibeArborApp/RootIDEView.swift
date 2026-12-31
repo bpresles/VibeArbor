@@ -53,7 +53,7 @@ struct RootIDEView: View {
     private let mcpServerStore: MCPServerStore
     private let ompConfigStore: OmpConfigurationStore
     private let runtimeMaintenanceService: RuntimeMaintenanceService
-    private let llmClient = UnifiedLLMClient()
+    private let llmClient: UnifiedLLMClient
     private let webFetchService = WebFetchService()
     private let networkAuditLog = NetworkAuditLog()
     private let permissionPolicy: ACPPermissionPolicy
@@ -183,9 +183,12 @@ struct RootIDEView: View {
 
     init(
         telemetryStore: MetricKitTelemetryStore = MetricKitTelemetryStore(),
-        keychainStore: SecurityKeychainStore = SecurityKeychainStore()
+        appGroupContainer: AppGroupContainer = AppGroupContainer(),
+        keychainStore: any KeychainStoring = SecurityKeychainStore(),
+        preferencesStore: AppPreferencesStore? = nil,
+        llmHTTPTransport: (any HTTPTransport)? = nil
     ) {
-        let container = AppGroupContainer()
+        let container = appGroupContainer
         let layoutURLs = container.layoutURLs()
         let keychain = keychainStore
         let policy = ACPPermissionPolicy(appGroupContainer: container)
@@ -193,6 +196,7 @@ struct RootIDEView: View {
         let searchStore = WebSearchConfigStore(keychain: keychain, appGroupContainer: container)
         let ompConfigRoot = layoutURLs.internalRoot
             .appendingPathComponent("omp", isDirectory: true)
+        let resolvedLLMClient = llmHTTPTransport.map { UnifiedLLMClient(transport: $0) } ?? UnifiedLLMClient()
 
         self.appGroupContainer = container
         self.keychainStore = keychain
@@ -200,14 +204,19 @@ struct RootIDEView: View {
         self.knownHostsStore = KnownHostsStore(appGroupContainer: container)
         self.forgeAccountStore = ForgeAccountStore(keychain: keychain, appGroupContainer: container)
         self.llmProviderStore = providerStore
-        self.providerModelCatalogService = ProviderModelCatalogService(appGroupContainer: container)
+        self.providerModelCatalogService = ProviderModelCatalogService(
+            transport: llmHTTPTransport,
+            appGroupContainer: container
+        )
+        self.llmClient = resolvedLLMClient
         self.mcpServerStore = MCPServerStore(
             keychain: keychain,
             metadataFileURL: layoutURLs.db.appendingPathComponent("mcp-servers.json", isDirectory: false),
             ompConfigRoot: ompConfigRoot
         )
         #if os(iOS)
-        let host = OmpWebKitHost()
+        let vfsBridge = OmpVfsBridge(appGroupContainer: container)
+        let host = OmpWebKitHost(llmClient: resolvedLLMClient, vfsBridge: vfsBridge)
         self._ompHost = State(initialValue: host)
         self.ompConfigStore = OmpConfigurationStore(ompConfigRoot: host.vfsBridge.ompConfigRoot)
         #else
@@ -220,7 +229,7 @@ struct RootIDEView: View {
         self.telemetryStore = telemetryStore
 
         let initialOrchestrator = ACPOrchestrator(
-            llmClient: UnifiedLLMClient(),
+            llmClient: resolvedLLMClient,
             permissionPolicy: policy
         )
         self.liveOrchestratorBox = LiveOrchestratorBox(initialOrchestrator)
@@ -255,7 +264,7 @@ struct RootIDEView: View {
             initialValue: MultiSceneSyncCoordinator(sceneID: "ide-main-\(UUID().uuidString.prefix(8))")
         )
 
-        let initialPreferencesStore = AppPreferencesStore()
+        let initialPreferencesStore = preferencesStore ?? AppPreferencesStore()
         self._preferencesStore = State(initialValue: initialPreferencesStore)
         self._leftSidebarWidth = State(initialValue: CGFloat(initialPreferencesStore.leftSidebarWidth))
 
@@ -460,7 +469,9 @@ struct RootIDEView: View {
             #if DEBUG
             let launchArgs = ProcessInfo.processInfo.arguments
             let isAutomatedSmoke = Self.isAutomatedSmokeLaunch
-            if !isAutomatedSmoke && !launchArgs.contains("--debug-force-readonly") && entitlementGate.isReadOnly {
+            if launchArgs.contains("--debug-force-readonly") {
+                entitlementGate.setDebugOverrideStatus(.readAndExportOnly(reason: .subscriptionExpired))
+            } else if !isAutomatedSmoke && entitlementGate.isReadOnly {
                 entitlementGate.setDebugOverrideStatus(.lifetimeUnlocked)
             }
             #endif
@@ -907,6 +918,7 @@ struct RootIDEView: View {
                 PaneIconButton(
                     systemImage: "command",
                     accessibilityLabel: "Command Palette",
+                    accessibilityIdentifier: VibeArborAccessibilityID.Sidebar.commandPaletteButton,
                     help: "Command Palette (⌘K)"
                 ) {
                     isShowingCommandPalette = true
@@ -1068,6 +1080,7 @@ struct RootIDEView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Settings")
+                .accessibilityIdentifier(VibeArborAccessibilityID.Sidebar.settingsButton)
                 .help("Settings (⌘,)")
 
                 Button {
@@ -1097,6 +1110,7 @@ struct RootIDEView: View {
                 .accessibilityLabel(
                     "Orchestration & Memory Monitor, \(orchestrationSnapshot.activeHeavyWorkers) of \(orchestrationSnapshot.maxHeavyWorkers) active"
                 )
+                .accessibilityIdentifier(VibeArborAccessibilityID.Sidebar.orchestrationButton)
                 .help("Orchestration & Memory Monitor")
             }
             .padding(.horizontal, 10)
@@ -1147,6 +1161,7 @@ struct RootIDEView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .accessibilityLabel("Changes, \(additions) additions, \(deletions) deletions")
+        .accessibilityIdentifier(VibeArborAccessibilityID.Sidebar.changesCounterButton)
         .help("Open Changes in Main Workspace")
     }
 
@@ -1320,6 +1335,7 @@ struct RootIDEView: View {
                             PaneIconButton(
                                 systemImage: "sidebar.left",
                                 accessibilityLabel: "Show Projects Sidebar",
+                                accessibilityIdentifier: VibeArborAccessibilityID.SplitPane.showLeftSidebarButton,
                                 help: "Show Projects Sidebar (⌃⌘S)"
                             ) {
                                 withAnimation(.easeInOut(duration: 0.18)) {

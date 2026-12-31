@@ -133,6 +133,7 @@ public struct RuntimeNetworkSettingsSectionView: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(isReadOnly || isPurgingBun)
+                .accessibilityIdentifier(VibeArborAccessibilityID.Settings.purgeBunCacheButton)
             }
         } header: {
             Text("Bun Global Cache")
@@ -250,6 +251,7 @@ public struct RuntimeNetworkSettingsSectionView: View {
                 }
             }
             .disabled(isReadOnly || isPurgingPGlite)
+            .accessibilityIdentifier(VibeArborAccessibilityID.Settings.purgePGliteButton)
         } header: {
             Text("PGlite & WASM Shims")
         }

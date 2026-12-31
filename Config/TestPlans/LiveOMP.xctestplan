@@ -1,0 +1,34 @@
+{
+  "configurations" : [
+    {
+      "id" : "B6D8E4A0-2B4C-4F55-9B2D-7C1D0E4A2001",
+      "name" : "Default",
+      "options" : {
+        "language" : "en",
+        "region" : "US"
+      }
+    }
+  ],
+  "defaultOptions" : {
+    "codeCoverage" : false,
+    "defaultTestExecutionTimeAllowance" : 300,
+    "maximumTestRepetitions" : 2,
+    "systemAttachmentLifetime" : "deleteOnSuccess",
+    "testRepetitionMode" : "retryOnFailure",
+    "testTimeoutsEnabled" : true,
+    "userAttachmentLifetime" : "keepAlways"
+  },
+  "testTargets" : [
+    {
+      "selectedTests" : [
+        "LiveOMPOpenRouterUITests"
+      ],
+      "target" : {
+        "containerPath" : "container:VibeArbor.xcodeproj",
+        "identifier" : "VibeArborUITests",
+        "name" : "VibeArborUITests"
+      }
+    }
+  ],
+  "version" : 1
+}

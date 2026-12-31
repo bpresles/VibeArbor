@@ -96,6 +96,8 @@ public struct WorktreeFileTreeSidebarView: View {
             treeContent
         }
         .background(Color(.systemBackground))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(VibeArborAccessibilityID.Editor.fileTreeContainer)
         .alert("New File", isPresented: $isShowingNewFileAlert) {
             TextField("filename.swift or folder/file.ts", text: $newItemName)
                 .autocorrectionDisabled()
@@ -197,6 +199,7 @@ public struct WorktreeFileTreeSidebarView: View {
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
                     #endif
+                    .accessibilityIdentifier(VibeArborAccessibilityID.Editor.fileTreeSearchField)
                 if !filterQuery.isEmpty {
                     Button {
                         filterQuery = ""
@@ -243,6 +246,7 @@ public struct WorktreeFileTreeSidebarView: View {
                 ) {
                     presentNewFileAlert(inDirectory: selectedDirectoryPath)
                 }
+                .accessibilityIdentifier(VibeArborAccessibilityID.Editor.newFileButton)
 
                 headerIconButton(
                     systemName: "folder.badge.plus",
@@ -339,6 +343,9 @@ public struct WorktreeFileTreeSidebarView: View {
         .onTapGesture {
             selectedDirectoryPath = nil
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityIdentifier(VibeArborAccessibilityID.Editor.fileTreeRootBar)
 
         return Group {
             if isReadOnly {
@@ -488,6 +495,7 @@ public struct WorktreeFileTreeSidebarView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier(VibeArborAccessibilityID.Editor.fileTreeRow(relativePath: node.relativePath))
         .contextMenu {
             rowContextMenu(for: node)
         }

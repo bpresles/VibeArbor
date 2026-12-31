@@ -165,6 +165,7 @@ public struct OhMyPiSettingsSectionView: View {
                     }
                 }
             }
+            .accessibilityIdentifier(VibeArborAccessibilityID.Settings.llmProvidersLink)
         } header: {
             Text("Agent Models (Cloud BYOK & Tailscale / LAN)")
         }
@@ -263,6 +264,7 @@ public struct OhMyPiSettingsSectionView: View {
                     }
                 )
             )
+            .accessibilityIdentifier(VibeArborAccessibilityID.Settings.rtkToggle)
 
             if let snapshot = rtkStats {
                 LabeledContent("Commands Filtered") {
@@ -325,6 +327,7 @@ public struct OhMyPiSettingsSectionView: View {
                     Text(preset.displayName).tag(preset)
                 }
             }
+            .accessibilityIdentifier(VibeArborAccessibilityID.Settings.statuslineToggle)
 
             Text(appearance.statuslinePreset.shortDescription)
                 .font(.caption)
@@ -465,6 +468,7 @@ public struct OhMyPiSettingsSectionView: View {
                     }
                 )
             )
+            .accessibilityIdentifier(VibeArborAccessibilityID.Settings.thinkingBlocksToggle)
 
             Stepper(
                 value: Binding(
@@ -557,6 +561,7 @@ public struct OhMyPiSettingsSectionView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .accessibilityIdentifier(VibeArborAccessibilityID.Settings.mcpServersLink)
         } header: {
             Text("MCP Servers (HTTP Streamable & SSE)")
         }
@@ -642,6 +647,7 @@ public struct OhMyPiSettingsSectionView: View {
                 }
                 .frame(minHeight: 44)
             }
+            .accessibilityIdentifier(VibeArborAccessibilityID.Settings.approvalRulesLink)
 
             NavigationLink {
                 NetworkAuditLogView(networkAuditLog: networkAuditLog) {
@@ -688,6 +694,7 @@ public struct OhMyPiSettingsSectionView: View {
                 }
                 .frame(minHeight: 44)
             }
+            .accessibilityIdentifier(VibeArborAccessibilityID.Settings.modelRolesLink)
 
             NavigationLink {
                 OmpAgentsEditorView(

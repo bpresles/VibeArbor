@@ -51,6 +51,7 @@ public struct PaneIconButton: View {
     private let isBusy: Bool
     private let isDisabled: Bool
     private let accessibilityLabel: String
+    private let accessibilityIdentifier: String?
     private let help: String
     private let action: () -> Void
 
@@ -61,6 +62,7 @@ public struct PaneIconButton: View {
         isBusy: Bool = false,
         isDisabled: Bool = false,
         accessibilityLabel: String,
+        accessibilityIdentifier: String? = nil,
         help: String,
         action: @escaping () -> Void
     ) {
@@ -70,6 +72,7 @@ public struct PaneIconButton: View {
         self.isBusy = isBusy
         self.isDisabled = isDisabled
         self.accessibilityLabel = accessibilityLabel
+        self.accessibilityIdentifier = accessibilityIdentifier
         self.help = help
         self.action = action
     }
@@ -88,6 +91,7 @@ public struct PaneIconButton: View {
         .fixedSize()
         .disabled(isDisabled)
         .accessibilityLabel(accessibilityLabel)
+        .modifier(OptionalAccessibilityIdentifierModifier(identifier: accessibilityIdentifier))
         .help(help)
     }
 }
@@ -134,6 +138,7 @@ struct PaneIconBadgeButton: View {
     private let variant: PaneIconButtonStyleVariant
     private let isDisabled: Bool
     private let accessibilityLabel: String
+    private let accessibilityIdentifier: String?
     private let help: String
     private let action: () -> Void
 
@@ -146,6 +151,7 @@ struct PaneIconBadgeButton: View {
         variant: PaneIconButtonStyleVariant = .standard,
         isDisabled: Bool = false,
         accessibilityLabel: String,
+        accessibilityIdentifier: String? = nil,
         help: String,
         action: @escaping () -> Void
     ) {
@@ -157,6 +163,7 @@ struct PaneIconBadgeButton: View {
         self.variant = variant
         self.isDisabled = isDisabled
         self.accessibilityLabel = accessibilityLabel
+        self.accessibilityIdentifier = accessibilityIdentifier
         self.help = help
         self.action = action
     }
@@ -199,7 +206,20 @@ struct PaneIconBadgeButton: View {
         .fixedSize()
         .disabled(isDisabled)
         .accessibilityLabel(accessibilityLabel)
+        .modifier(OptionalAccessibilityIdentifierModifier(identifier: accessibilityIdentifier))
         .help(help)
+    }
+}
+
+private struct OptionalAccessibilityIdentifierModifier: ViewModifier {
+    let identifier: String?
+
+    func body(content: Content) -> some View {
+        if let identifier {
+            content.accessibilityIdentifier(identifier)
+        } else {
+            content
+        }
     }
 }
 

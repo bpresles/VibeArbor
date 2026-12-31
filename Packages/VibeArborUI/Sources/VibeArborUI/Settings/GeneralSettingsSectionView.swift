@@ -46,8 +46,10 @@ public struct GeneralSettingsSectionView: View {
                 }
             }
             .pickerStyle(.segmented)
+            .accessibilityIdentifier(VibeArborAccessibilityID.Settings.appearancePicker)
 
             Toggle("Keep Screen Awake During Agent Runs", isOn: $preferencesStore.keepAwakeDuringAgentRuns)
+                .accessibilityIdentifier(VibeArborAccessibilityID.Settings.keepAwakeToggle)
         } header: {
             Text("Appearance & Power")
         } footer: {
@@ -62,6 +64,7 @@ public struct GeneralSettingsSectionView: View {
                     Text(choice.displayName).tag(choice)
                 }
             }
+            .accessibilityIdentifier(VibeArborAccessibilityID.Settings.terminalFontPicker)
 
             Stepper(
                 value: $preferencesStore.terminalFontSize,
@@ -76,6 +79,7 @@ public struct GeneralSettingsSectionView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .accessibilityIdentifier(VibeArborAccessibilityID.Settings.terminalFontSizeStepper)
 
             Stepper(
                 value: $preferencesStore.editorFontSize,
@@ -90,6 +94,7 @@ public struct GeneralSettingsSectionView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .accessibilityIdentifier(VibeArborAccessibilityID.Settings.editorFontSizeStepper)
         } header: {
             Text("Typography")
         } footer: {
@@ -104,8 +109,10 @@ public struct GeneralSettingsSectionView: View {
                     Text(choice.displayName).tag(choice)
                 }
             }
+            .accessibilityIdentifier(VibeArborAccessibilityID.Settings.formatterPicker)
 
             Toggle("Format on Save", isOn: $preferencesStore.editorFormatOnSave)
+                .accessibilityIdentifier(VibeArborAccessibilityID.Settings.formatOnSaveToggle)
         } header: {
             Text("Code Formatting")
         } footer: {
@@ -147,6 +154,7 @@ public struct GeneralSettingsSectionView: View {
             } label: {
                 Label("Reset Appearance & Typography", systemImage: "arrow.counterclockwise")
             }
+            .accessibilityIdentifier(VibeArborAccessibilityID.Settings.resetGeneralButton)
         } footer: {
             Text("Restores theme, keep-awake, and font settings to defaults without altering Git identity or agent cost limits.")
         }

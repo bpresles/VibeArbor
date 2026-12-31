@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import VibeArborContracts
 
 /// Descriptor for a single actionable entry displayed in `CommandPaletteView`.
 public struct CommandPaletteItem: Identifiable, Sendable, Equatable {
@@ -91,6 +92,7 @@ public struct CommandPaletteView: View {
                     }
                     .keyboardShortcut(.cancelAction)
                     .accessibilityLabel("Dismiss command palette")
+                    .accessibilityIdentifier(VibeArborAccessibilityID.CommandPalette.dismissButton)
                     .accessibilityHint("Closes the command palette without running a command")
                 }
             }
@@ -128,6 +130,7 @@ public struct CommandPaletteView: View {
                     }
                 }
                 .accessibilityLabel("Command search")
+                .accessibilityIdentifier(VibeArborAccessibilityID.CommandPalette.searchField)
                 .accessibilityHint("Type to filter commands and press Return to run the top match")
 
             if !query.isEmpty {

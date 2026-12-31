@@ -1,0 +1,228 @@
+import Foundation
+
+/// Shared accessibility identifiers consumed by `VibeArborUI`, `VibeArborApp`, and `VibeArborUITests`.
+public enum VibeArborAccessibilityID {
+    public enum Sidebar {
+        public static let container = "sidebar.container"
+        public static let commandPaletteButton = "sidebar.commandPaletteButton"
+        public static let searchButton = "sidebar.searchButton"
+        public static let searchField = "sidebar.searchField"
+        public static let sortMenu = "sidebar.sortMenu"
+        public static let cloneButton = "sidebar.cloneButton"
+        public static let newWorktreeButton = "sidebar.newWorktreeButton"
+        public static let settingsButton = "sidebar.settingsButton"
+        public static let orchestrationButton = "sidebar.orchestrationButton"
+        public static let changesCounterButton = "sidebar.changesCounterButton"
+
+        public static func repoRow(name: String) -> String {
+            "sidebar.repoRow.\(sanitize(name))"
+        }
+
+        public static func worktreeRow(name: String) -> String {
+            "sidebar.worktreeRow.\(sanitize(name))"
+        }
+    }
+
+    public enum NewWorktree {
+        public static let sheet = "newWorktree.sheet"
+        public static let branchNameField = "newWorktree.branchNameField"
+        public static let worktreeNameField = "newWorktree.worktreeNameField"
+        public static let createButton = "newWorktree.createButton"
+        public static let cancelButton = "newWorktree.cancelButton"
+    }
+
+    public enum SplitPane {
+        public static let showLeftSidebarButton = "splitPane.showLeftSidebarButton"
+        public static let maximizeButton = "splitPane.maximizeButton"
+        public static let splitRightMenu = "splitPane.splitRightMenu"
+        public static let splitDownMenu = "splitPane.splitDownMenu"
+        public static let playMenu = "splitPane.playMenu"
+        public static let quickOpenEditor = "splitPane.quickOpenEditor"
+        public static let quickOpenChanges = "splitPane.quickOpenChanges"
+        public static let quickOpenBrowser = "splitPane.quickOpenBrowser"
+        public static let openOmpStats = "splitPane.openOmpStats"
+        public static let closeRightSidebar = "splitPane.closeRightSidebar"
+
+        public static func tabButton(title: String) -> String {
+            "splitPane.tabButton.\(sanitize(title))"
+        }
+    }
+
+    public enum Editor {
+        public static let fileTreeToggle = "editor.fileTreeToggle"
+        public static let fileTreeContainer = "editor.fileTreeContainer"
+        public static let fileTreeRootBar = "editor.fileTreeRootBar"
+        public static let fileTreeSearchField = "editor.fileTreeSearchField"
+        public static let newFileButton = "editor.newFileButton"
+        public static let saveButton = "editor.saveButton"
+        public static let formatButton = "editor.formatButton"
+        public static let findToggleButton = "editor.findToggleButton"
+        public static let diagnosticsBadge = "editor.diagnosticsBadge"
+        public static let diagnosticsPanel = "editor.diagnosticsPanel"
+        public static let findField = "editor.findField"
+        public static let replaceField = "editor.replaceField"
+        public static let replaceAllButton = "editor.replaceAllButton"
+        public static let textView = "editor.textView"
+
+        public static func fileTreeRow(relativePath: String) -> String {
+            "editor.fileTreeRow.\(sanitize(relativePath))"
+        }
+
+        public static func tab(name: String) -> String {
+            "editor.tab.\(sanitize(name))"
+        }
+    }
+
+    public enum Changes {
+        public static let refreshButton = "changes.refreshButton"
+        public static let expandCollapseAllButton = "changes.expandCollapseAllButton"
+        public static let expandAllButton = "changes.expandAllButton"
+        public static let collapseAllButton = "changes.collapseAllButton"
+        public static let fileFilterMenu = "changes.fileFilterMenu"
+        public static let allFilesButton = "changes.allFilesButton"
+        public static let stageAllButton = "changes.stageAllButton"
+        public static let commitMessageField = "changes.commitMessageField"
+        public static let commitButton = "changes.commitButton"
+        public static let pushButton = "changes.pushButton"
+        public static let createPRButton = "changes.createPRButton"
+        public static let statusBanner = "changes.statusBanner"
+        public static let errorBanner = "changes.errorBanner"
+        public static let emptyState = "changes.emptyState"
+
+        public static func fileRow(path: String) -> String {
+            "changes.fileRow.\(sanitize(path))"
+        }
+
+        public static func diffCard(path: String) -> String {
+            "changes.diffCard.\(sanitize(path))"
+        }
+
+        public static func discardButton(path: String) -> String {
+            "changes.discardButton.\(sanitize(path))"
+        }
+    }
+
+    public enum Browser {
+        public static let urlField = "browser.urlField"
+        public static let goReloadButton = "browser.goReloadButton"
+        public static let reloadButton = "browser.reloadButton"
+        public static let portsMenu = "browser.portsMenu"
+        public static let lanToggleButton = "browser.lanToggleButton"
+        public static let lanWarningBanner = "browser.lanWarningBanner"
+        public static let devToolsToggleButton = "browser.devToolsToggleButton"
+        public static let jsEvalField = "browser.jsEvalField"
+        public static let jsEvalRunButton = "browser.jsEvalRunButton"
+        public static let consoleOutput = "browser.consoleOutput"
+        public static let networkList = "browser.networkList"
+        public static let viewportMenu = "browser.viewportMenu"
+        public static let errorBanner = "browser.errorBanner"
+        public static let webView = "browser.webView"
+
+        public static func devToolsTab(name: String) -> String {
+            "browser.devToolsTab.\(sanitize(name))"
+        }
+    }
+
+    public enum Terminal {
+        public static let surfaceShell = "terminal.surfaceShell"
+        public static let surfaceOmp = "terminal.surfaceOmp"
+        public static let clearButton = "terminal.clearButton"
+        public static let restartOmpButton = "terminal.restartOmpButton"
+        public static let accessoryEsc = "terminal.accessoryEsc"
+        public static let accessoryTab = "terminal.accessoryTab"
+        public static let accessoryCtrl = "terminal.accessoryCtrl"
+        public static let accessoryCtrlC = "terminal.accessoryCtrlC"
+        public static let accessoryPaste = "terminal.accessoryPaste"
+        public static let cwdLabel = "terminal.cwdLabel"
+    }
+
+    public enum Settings {
+        public static let searchField = "settings.searchField"
+        public static let doneButton = "settings.doneButton"
+        public static let appearancePicker = "settings.appearancePicker"
+        public static let keepAwakeToggle = "settings.keepAwakeToggle"
+        public static let terminalFontPicker = "settings.terminalFontPicker"
+        public static let terminalFontSizeStepper = "settings.terminalFontSizeStepper"
+        public static let editorFontSizeStepper = "settings.editorFontSizeStepper"
+        public static let formatterPicker = "settings.formatterPicker"
+        public static let formatOnSaveToggle = "settings.formatOnSaveToggle"
+        public static let resetGeneralButton = "settings.resetGeneralButton"
+        public static let gitUserNameField = "settings.gitUserNameField"
+        public static let gitUserEmailField = "settings.gitUserEmailField"
+        public static let gitSaveIdentityButton = "settings.gitSaveIdentityButton"
+        public static let rtkToggle = "settings.rtkToggle"
+        public static let statuslineToggle = "settings.statuslineToggle"
+        public static let thinkingBlocksToggle = "settings.thinkingBlocksToggle"
+        public static let purgeBunCacheButton = "settings.purgeBunCacheButton"
+        public static let purgePGliteButton = "settings.purgePGliteButton"
+        public static let llmProvidersLink = "settings.llmProvidersLink"
+        public static let mcpServersLink = "settings.mcpServersLink"
+        public static let approvalRulesLink = "settings.approvalRulesLink"
+        public static let modelRolesLink = "settings.modelRolesLink"
+
+        public static func categoryRow(id: String) -> String {
+            "settings.categoryRow.\(sanitize(id))"
+        }
+    }
+
+    public enum LLMProviders {
+        public static let providerTypePicker = "llmProviders.providerTypePicker"
+        public static let displayNameField = "llmProviders.displayNameField"
+        public static let apiKeyField = "llmProviders.apiKeyField"
+        public static let biometricsToggle = "llmProviders.biometricsToggle"
+        public static let advancedDisclosure = "llmProviders.advancedDisclosure"
+        public static let defaultModelField = "llmProviders.defaultModelField"
+        public static let saveButton = "llmProviders.saveButton"
+        public static let testConnectionButton = "llmProviders.testConnectionButton"
+        public static let statusBanner = "llmProviders.statusBanner"
+        public static let errorBanner = "llmProviders.errorBanner"
+
+        public static func providerRow(name: String) -> String {
+            "llmProviders.providerRow.\(sanitize(name))"
+        }
+
+        public static func providerTestButton(name: String) -> String {
+            "llmProviders.providerTestButton.\(sanitize(name))"
+        }
+
+        public static func providerDeleteButton(name: String) -> String {
+            "llmProviders.providerDeleteButton.\(sanitize(name))"
+        }
+
+        public static func providerModelsButton(name: String) -> String {
+            "llmProviders.providerModelsButton.\(sanitize(name))"
+        }
+    }
+
+    public enum MCPServers {
+        public static let nameField = "mcpServers.nameField"
+        public static let transportPicker = "mcpServers.transportPicker"
+        public static let urlField = "mcpServers.urlField"
+        public static let saveButton = "mcpServers.saveButton"
+        public static let errorBanner = "mcpServers.errorBanner"
+
+        public static func serverRow(name: String) -> String {
+            "mcpServers.serverRow.\(sanitize(name))"
+        }
+    }
+
+    public enum ReadOnly {
+        public static let banner = "readOnly.banner"
+        public static let exportButton = "readOnly.exportButton"
+        public static let upgradeButton = "readOnly.upgradeButton"
+    }
+
+    public enum Paywall {
+        public static let scrollView = "paywall.scrollView"
+        public static let continueReadOnlyButton = "paywall.continueReadOnlyButton"
+    }
+
+    public enum CommandPalette {
+        public static let searchField = "commandPalette.searchField"
+        public static let dismissButton = "commandPalette.dismissButton"
+    }
+
+    private static func sanitize(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}

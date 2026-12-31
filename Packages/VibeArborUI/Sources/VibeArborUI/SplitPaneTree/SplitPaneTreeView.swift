@@ -246,6 +246,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                     PaneIconButton(
                         systemImage: "sidebar.left",
                         accessibilityLabel: "Show Projects Sidebar",
+                        accessibilityIdentifier: VibeArborAccessibilityID.SplitPane.showLeftSidebarButton,
                         help: "Show Projects Sidebar (⌃⌘S)",
                         action: onToggleLeftSidebar
                     )
@@ -350,6 +351,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                     .menuIndicator(.hidden)
                     .disabled(mainTargetPaneID == nil)
                     .accessibilityLabel("Split Right")
+                    .accessibilityIdentifier(VibeArborAccessibilityID.SplitPane.splitRightMenu)
                     .help("Split Right…")
 
                     Menu {
@@ -369,6 +371,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                     .menuIndicator(.hidden)
                     .disabled(mainTargetPaneID == nil)
                     .accessibilityLabel("Split Down")
+                    .accessibilityIdentifier(VibeArborAccessibilityID.SplitPane.splitDownMenu)
                     .help("Split Down…")
 
                     if hasMultipleMainPanes {
@@ -391,6 +394,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                             : "arrow.up.left.and.arrow.down.right",
                         variant: isMainViewMaximized ? .active : .standard,
                         accessibilityLabel: maximizeLabel,
+                        accessibilityIdentifier: VibeArborAccessibilityID.SplitPane.maximizeButton,
                         help: maximizeLabel
                     ) {
                         toggleMaximizeMainView()
@@ -411,16 +415,24 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                                     variant: isOmpStatsActive ? .active : .standard,
                                     isDisabled: onOpenOmpStats == nil,
                                     accessibilityLabel: "OMP Stats",
+                                    accessibilityIdentifier: VibeArborAccessibilityID.SplitPane.openOmpStats,
                                     help: "Open Oh My Pi Stats Dashboard"
                                 ) {
                                     onOpenOmpStats?()
                                 }
                             }
                             let isActive = isSidebarKindActive(kind)
+                            let quickOpenID: String? = switch kind {
+                            case .editor: VibeArborAccessibilityID.SplitPane.quickOpenEditor
+                            case .changes: VibeArborAccessibilityID.SplitPane.quickOpenChanges
+                            case .browser: VibeArborAccessibilityID.SplitPane.quickOpenBrowser
+                            default: nil
+                            }
                             PaneIconButton(
                                 systemImage: kind.symbolName,
                                 variant: isActive ? .active : .standard,
                                 accessibilityLabel: kind.displayName,
+                                accessibilityIdentifier: quickOpenID,
                                 help: "Open \(kind.displayName)"
                             ) {
                                 quickOpenSidebarPane(kind)
@@ -441,6 +453,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                         .menuIndicator(.hidden)
                         .disabled(isPlayDisabled)
                         .accessibilityLabel("Run package.json Script")
+                        .accessibilityIdentifier(VibeArborAccessibilityID.SplitPane.playMenu)
                         .help(playButtonHelp)
                     }
 
@@ -495,6 +508,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier(VibeArborAccessibilityID.SplitPane.tabButton(title: tab.title))
                 }
 
                 Menu {
@@ -671,6 +685,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier(VibeArborAccessibilityID.SplitPane.tabButton(title: tab.title))
                     }
 
                     Menu {
@@ -707,6 +722,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                 PaneIconButton(
                     systemImage: "xmark",
                     accessibilityLabel: "Hide Sidebar",
+                    accessibilityIdentifier: VibeArborAccessibilityID.SplitPane.closeRightSidebar,
                     help: "Hide Sidebar"
                 ) {
                     layout = SplitPaneTreeEngine.setSidebar(in: layout, open: false, fullScreen: false)

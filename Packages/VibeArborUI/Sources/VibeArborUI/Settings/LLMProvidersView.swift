@@ -178,6 +178,8 @@ public struct LLMProvidersView: View {
                 Section {
                     Label(statusMessage, systemImage: "checkmark.circle.fill")
                         .foregroundStyle(.green)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityIdentifier(VibeArborAccessibilityID.LLMProviders.statusBanner)
                 }
             }
 
@@ -185,6 +187,8 @@ public struct LLMProvidersView: View {
                 Section {
                     Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityIdentifier(VibeArborAccessibilityID.LLMProviders.errorBanner)
                 }
             }
 
@@ -248,12 +252,14 @@ public struct LLMProvidersView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .disabled(isTestingConnection)
+                            .accessibilityIdentifier(VibeArborAccessibilityID.LLMProviders.providerTestButton(name: provider.displayName))
 
                             Button("Models") {
                                 openModelsBrowser(for: provider)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .accessibilityIdentifier(VibeArborAccessibilityID.LLMProviders.providerModelsButton(name: provider.displayName))
 
                             Button {
                                 Task { await refreshCatalog(for: provider) }
@@ -303,10 +309,13 @@ public struct LLMProvidersView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .accessibilityIdentifier(VibeArborAccessibilityID.LLMProviders.providerDeleteButton(name: provider.displayName))
                         }
                         .padding(.top, 2)
                     }
                     .padding(.vertical, 4)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier(VibeArborAccessibilityID.LLMProviders.providerRow(name: provider.displayName))
                 }
             }
         } header: {
@@ -356,6 +365,7 @@ public struct LLMProvidersView: View {
                 Text("Mistral").tag(LLMProviderKind.mistral)
                 Text("Local LAN (Ollama, LM Studio, ...) / OpenAI compatible API").tag(LLMProviderKind.customOpenAILAN)
             }
+            .accessibilityIdentifier(VibeArborAccessibilityID.LLMProviders.providerTypePicker)
             .onChange(of: selectedKind) { _, newKind in
                 if suppressNextKindChange {
                     suppressNextKindChange = false
@@ -374,6 +384,7 @@ public struct LLMProvidersView: View {
 
             TextField("Display Name", text: $displayName)
                 .textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier(VibeArborAccessibilityID.LLMProviders.displayNameField)
 
             endpointBaseURLField
 
@@ -408,6 +419,7 @@ public struct LLMProvidersView: View {
             )
             .textFieldStyle(.roundedBorder)
             .disabled(clearStoredKey)
+            .accessibilityIdentifier(VibeArborAccessibilityID.LLMProviders.apiKeyField)
 
             if editingProviderID != nil && editingHasStoredKey {
                 Toggle("Remove Stored API Key on Save", isOn: $clearStoredKey)
@@ -421,8 +433,9 @@ public struct LLMProvidersView: View {
             }
 
             Toggle("Gate API Key with Face ID / Biometrics", isOn: $requireBiometrics)
+                .accessibilityIdentifier(VibeArborAccessibilityID.LLMProviders.biometricsToggle)
 
-            DisclosureGroup("Advanced (Optional Default Model)", isExpanded: $isAdvancedExpanded) {
+            DisclosureGroup(isExpanded: $isAdvancedExpanded) {
                 VStack(alignment: .leading, spacing: 4) {
                     TextField("Auto — choose in Oh My Pi (/model)", text: $defaultModel)
                         .textFieldStyle(.roundedBorder)
@@ -430,11 +443,15 @@ public struct LLMProvidersView: View {
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
                         #endif
+                        .accessibilityIdentifier(VibeArborAccessibilityID.LLMProviders.defaultModelField)
                     Text("Leave blank to auto-discover models authorized for your API key and switch anytime in Oh My Pi via /model.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
                 .padding(.top, 4)
+            } label: {
+                Text("Advanced (Optional Default Model)")
+                    .accessibilityIdentifier(VibeArborAccessibilityID.LLMProviders.advancedDisclosure)
             }
 
             HStack(spacing: 12) {
@@ -447,6 +464,7 @@ public struct LLMProvidersView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier(VibeArborAccessibilityID.LLMProviders.saveButton)
 
                 Button {
                     Task { await testEditorConnection() }
@@ -462,6 +480,7 @@ public struct LLMProvidersView: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(isTestingConnection)
+                .accessibilityIdentifier(VibeArborAccessibilityID.LLMProviders.testConnectionButton)
 
                 if editingProviderID != nil {
                     Button("New") {

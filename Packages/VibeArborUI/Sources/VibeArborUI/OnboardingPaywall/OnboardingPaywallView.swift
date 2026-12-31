@@ -95,6 +95,7 @@ public struct OnboardingPaywallView: View {
                 .frame(maxWidth: .infinity)
             }
             .navigationTitle("VibeArbor Pro")
+            .accessibilityIdentifier(VibeArborAccessibilityID.Paywall.scrollView)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -423,6 +424,7 @@ public struct OnboardingPaywallView: View {
         .foregroundStyle(.secondary)
         .accessibilityLabel("Continue in Read and Export Only Mode")
         .accessibilityHint("Dismisses the paywall without subscribing; browsing and exporting remain available")
+        .accessibilityIdentifier(VibeArborAccessibilityID.Paywall.continueReadOnlyButton)
     }
 
     private var legalFooterSection: some View {

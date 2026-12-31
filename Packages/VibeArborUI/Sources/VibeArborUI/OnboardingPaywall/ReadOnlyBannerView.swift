@@ -69,12 +69,14 @@ public struct ReadOnlyBannerView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(isExporting)
+                .accessibilityIdentifier(VibeArborAccessibilityID.ReadOnly.exportButton)
 
                 Button("Unlock Pro") {
                     onUpgrade()
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                .accessibilityIdentifier(VibeArborAccessibilityID.ReadOnly.upgradeButton)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -82,6 +84,8 @@ public struct ReadOnlyBannerView: View {
             .overlay(alignment: .bottom) {
                 Divider()
             }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier(VibeArborAccessibilityID.ReadOnly.banner)
         }
     }
 }

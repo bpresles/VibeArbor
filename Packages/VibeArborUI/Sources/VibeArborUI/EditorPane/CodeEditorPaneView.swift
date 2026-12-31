@@ -514,6 +514,7 @@ public struct CodeEditorPaneView: View {
                 systemImage: showFileBrowser ? "sidebar.left" : "folder",
                 variant: showFileBrowser ? .active : .standard,
                 accessibilityLabel: showFileBrowser ? "Hide Worktree Files" : "Show Worktree Files",
+                accessibilityIdentifier: VibeArborAccessibilityID.Editor.fileTreeToggle,
                 help: "Toggle Worktree File Browser"
             ) {
                 if !showFileBrowser {
@@ -588,6 +589,7 @@ public struct CodeEditorPaneView: View {
                 variant: showFindBar ? .active : .standard,
                 isDisabled: activeTab == nil,
                 accessibilityLabel: "Find in File",
+                accessibilityIdentifier: VibeArborAccessibilityID.Editor.findToggleButton,
                 help: "Find & Replace in File (⌘F)"
             ) {
                 toggleFindBar(showReplace: false)
@@ -598,6 +600,7 @@ public struct CodeEditorPaneView: View {
                 variant: .standard,
                 isDisabled: isReadOnly || activeTab == nil,
                 accessibilityLabel: "Format Document",
+                accessibilityIdentifier: VibeArborAccessibilityID.Editor.formatButton,
                 help: "Format Document (⇧⌥F)"
             ) {
                 formatActiveDocument()
@@ -620,6 +623,7 @@ public struct CodeEditorPaneView: View {
                 badgeTextColor: errorCount > 0 ? .red : (warningCount > 0 ? .orange : .secondary),
                 variant: showDiagnosticsPanel && !diagnostics.isEmpty ? .active : .standard,
                 accessibilityLabel: "Diagnostics: \(errorCount) errors, \(warningCount) warnings",
+                accessibilityIdentifier: VibeArborAccessibilityID.Editor.diagnosticsBadge,
                 help: "Toggle Diagnostics Panel"
             ) {
                 showDiagnosticsPanel.toggle()
@@ -631,6 +635,7 @@ public struct CodeEditorPaneView: View {
                 isBusy: isSaving,
                 isDisabled: !canSave,
                 accessibilityLabel: "Save File",
+                accessibilityIdentifier: VibeArborAccessibilityID.Editor.saveButton,
                 help: "Save File (⌘S)"
             ) {
                 triggerSaveActiveTab()
@@ -662,6 +667,7 @@ public struct CodeEditorPaneView: View {
                             }
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier(VibeArborAccessibilityID.Editor.tab(name: tab.displayName))
 
                         Button {
                             closeTab(tab.id)
@@ -782,6 +788,8 @@ public struct CodeEditorPaneView: View {
                         .textInputAutocapitalization(.never)
                         #endif
                         .focused($focusedFindField, equals: .find)
+                        .frame(minWidth: 60)
+                        .accessibilityIdentifier(VibeArborAccessibilityID.Editor.findField)
                         .onSubmit {
                             stepFindMatch(direction: .next)
                         }
@@ -875,6 +883,8 @@ public struct CodeEditorPaneView: View {
                             .textInputAutocapitalization(.never)
                             #endif
                             .focused($focusedFindField, equals: .replace)
+                            .frame(minWidth: 60)
+                            .accessibilityIdentifier(VibeArborAccessibilityID.Editor.replaceField)
                             .onSubmit {
                                 replaceCurrentMatch(direction: .next)
                             }
@@ -933,6 +943,7 @@ public struct CodeEditorPaneView: View {
                     ) {
                         replaceAllMatches()
                     }
+                    .accessibilityIdentifier(VibeArborAccessibilityID.Editor.replaceAllButton)
                 }
             }
         }
@@ -1362,6 +1373,8 @@ public struct CodeEditorPaneView: View {
             .frame(maxHeight: 130)
         }
         .background(Color(.systemBackground))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(VibeArborAccessibilityID.Editor.diagnosticsPanel)
     }
 
     // MARK: - Global Search Sheet
@@ -3324,6 +3337,7 @@ private final class CodeEditorContainerView: UIView {
         backgroundColor = .systemBackground
 
         textView.font = editorFont
+        textView.accessibilityIdentifier = VibeArborAccessibilityID.Editor.textView
         textView.textColor = .label
         textView.backgroundColor = .systemBackground
         textView.autocapitalizationType = .none

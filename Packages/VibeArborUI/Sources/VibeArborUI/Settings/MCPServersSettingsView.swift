@@ -49,6 +49,7 @@ public struct MCPServersSettingsView: View {
                 Section {
                     Label(errorBanner, systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
+                        .accessibilityIdentifier(VibeArborAccessibilityID.MCPServers.errorBanner)
                 }
             }
 
@@ -143,6 +144,8 @@ public struct MCPServersSettingsView: View {
                         }
                     }
                     .padding(.vertical, 4)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier(VibeArborAccessibilityID.MCPServers.serverRow(name: record.name))
                 }
             }
         } header: {
@@ -157,12 +160,14 @@ public struct MCPServersSettingsView: View {
             TextField("Server Name (e.g. Context7)", text: $nameInput)
                 .textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled()
+                .accessibilityIdentifier(VibeArborAccessibilityID.MCPServers.nameField)
 
             Picker("Transport", selection: $transportInput) {
                 Text("HTTP Streamable").tag("http")
                 Text("SSE").tag("sse")
             }
             .pickerStyle(.segmented)
+            .accessibilityIdentifier(VibeArborAccessibilityID.MCPServers.transportPicker)
 
             TextField("Endpoint URL (https://... or LAN http://...)", text: $urlInput)
                 .textFieldStyle(.roundedBorder)
@@ -171,6 +176,7 @@ public struct MCPServersSettingsView: View {
                 .textInputAutocapitalization(.never)
                 .keyboardType(.URL)
                 #endif
+                .accessibilityIdentifier(VibeArborAccessibilityID.MCPServers.urlField)
 
             Toggle("LAN / Tailscale Endpoint", isOn: $isLANEndpoint)
                 .onChange(of: isLANEndpoint) { _, enabled in
@@ -231,6 +237,7 @@ public struct MCPServersSettingsView: View {
                     nameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         || urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 )
+                .accessibilityIdentifier(VibeArborAccessibilityID.MCPServers.saveButton)
 
                 Button {
                     Task { await testEditorServer() }

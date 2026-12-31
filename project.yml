@@ -301,6 +301,25 @@ targets:
       - sdk: ActivityKit.framework
       - sdk: SwiftUI.framework
 
+  VibeArborUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - Tests/VibeArborUITests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(PRODUCT_BUNDLE_IDENTIFIER_PREFIX).uitests
+        TARGETED_DEVICE_FAMILY: "2"
+        SWIFT_VERSION: "6.0"
+        SWIFT_APPROACHABLE_CONCURRENCY: "YES"
+        TEST_TARGET_NAME: VibeArborApp
+        GENERATE_INFOPLIST_FILE: "YES"
+        CODE_SIGN_IDENTITY: "-"
+    dependencies:
+      - target: VibeArborApp
+      - package: VibeArborContracts
+
 schemes:
   VibeArborApp:
     build:
@@ -311,6 +330,13 @@ schemes:
         AgentRuntimeWorker: all
         VibeArborFileProvider: all
         VibeArborWidgets: all
+        VibeArborUITests: [test]
     run:
       config: Debug
       storeKitConfiguration: Config/VibeArbor.storekit
+    test:
+      config: Debug
+      testPlans:
+        - path: Config/TestPlans/DeterministicUI.xctestplan
+          defaultPlan: true
+        - path: Config/TestPlans/LiveOMP.xctestplan

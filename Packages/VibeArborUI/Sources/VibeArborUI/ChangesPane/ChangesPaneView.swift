@@ -212,11 +212,15 @@ public struct ChangesPaneView: View {
                 ) {
                     self.errorBanner = nil
                 }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier(VibeArborAccessibilityID.Changes.errorBanner)
                 Divider()
             } else if let statusBanner {
                 bannerView(text: statusBanner, tint: .green, icon: "checkmark.circle.fill") {
                     self.statusBanner = nil
                 }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier(VibeArborAccessibilityID.Changes.statusBanner)
                 Divider()
             }
 
@@ -355,6 +359,7 @@ public struct ChangesPaneView: View {
                 isBusy: isBusy,
                 isDisabled: isBusy,
                 accessibilityLabel: "Refresh Changes",
+                accessibilityIdentifier: VibeArborAccessibilityID.Changes.refreshButton,
                 help: "Refresh Changes"
             ) {
                 Task { await performRefresh() }
@@ -416,6 +421,7 @@ public struct ChangesPaneView: View {
                 systemImage: "rectangle.expand.vertical",
                 isDisabled: filteredDiffs.isEmpty || !hasAnyCollapsedVisibleDiff,
                 accessibilityLabel: "Expand All Files",
+                accessibilityIdentifier: VibeArborAccessibilityID.Changes.expandAllButton,
                 help: "Expand All"
             ) {
                 collapsedFilePaths.subtract(visibleDiffPaths)
@@ -425,12 +431,15 @@ public struct ChangesPaneView: View {
                 systemImage: "rectangle.compress.vertical",
                 isDisabled: filteredDiffs.isEmpty || allVisibleDiffsCollapsed,
                 accessibilityLabel: "Collapse All Files",
+                accessibilityIdentifier: VibeArborAccessibilityID.Changes.collapseAllButton,
                 help: "Collapse All"
             ) {
                 collapsedFilePaths.formUnion(visibleDiffPaths)
             }
         }
         .fixedSize()
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(VibeArborAccessibilityID.Changes.expandCollapseAllButton)
     }
 
     private var wideDiffHeaderBar: some View {
@@ -496,6 +505,7 @@ public struct ChangesPaneView: View {
                     }
                     .buttonStyle(.plain)
                     .listRowBackground(selectedFilePath == nil ? Color.accentColor.opacity(0.12) : Color.clear)
+                    .accessibilityIdentifier(VibeArborAccessibilityID.Changes.allFilesButton)
 
                     ForEach(allFilePaths, id: \.self) { path in
                         let change = status?.changes.first(where: { $0.path == path })
@@ -524,6 +534,7 @@ public struct ChangesPaneView: View {
                             }
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier(VibeArborAccessibilityID.Changes.fileRow(path: path))
                         .listRowBackground(selectedFilePath == path ? Color.accentColor.opacity(0.12) : Color.clear)
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             if canDiscardFiles {
@@ -569,6 +580,7 @@ public struct ChangesPaneView: View {
                         Text("All Files (\(diffs.count))")
                     }
                 }
+                .accessibilityIdentifier(VibeArborAccessibilityID.Changes.allFilesButton)
 
                 ForEach(allFilePaths, id: \.self) { path in
                     Button {
@@ -595,6 +607,7 @@ public struct ChangesPaneView: View {
                 .contentShape(Rectangle())
             }
             .layoutPriority(1)
+            .accessibilityIdentifier(VibeArborAccessibilityID.Changes.fileFilterMenu)
 
             Spacer(minLength: 4)
             diffFoldButtons
@@ -647,6 +660,8 @@ public struct ChangesPaneView: View {
                 }
                 .padding(.horizontal, 16)
                 .frame(maxWidth: .infinity, minHeight: 220)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier(VibeArborAccessibilityID.Changes.emptyState)
             } else {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     ForEach(filteredDiffs) { entry in
@@ -702,6 +717,7 @@ public struct ChangesPaneView: View {
             .textFieldStyle(.roundedBorder)
             .focused($isCommitFieldFocused)
             .disabled(isReadOnly || isBusy)
+            .accessibilityIdentifier(VibeArborAccessibilityID.Changes.commitMessageField)
     }
 
     private var gitActionButtonsRow: some View {
@@ -712,6 +728,7 @@ public struct ChangesPaneView: View {
                 systemImage: "plus.circle",
                 isDisabled: isReadOnly || isBusy,
                 accessibilityLabel: "Stage All",
+                accessibilityIdentifier: VibeArborAccessibilityID.Changes.stageAllButton,
                 help: "Stage All Changes"
             ) {
                 Task { await performStageAll() }
@@ -722,6 +739,7 @@ public struct ChangesPaneView: View {
                 variant: canCommit ? .prominent : .standard,
                 isDisabled: !canCommit,
                 accessibilityLabel: "Commit",
+                accessibilityIdentifier: VibeArborAccessibilityID.Changes.commitButton,
                 help: "Commit Staged Changes"
             ) {
                 Task { await performCommit() }
@@ -731,6 +749,7 @@ public struct ChangesPaneView: View {
                 systemImage: "arrow.up.circle",
                 isDisabled: isReadOnly || isBusy,
                 accessibilityLabel: "Push",
+                accessibilityIdentifier: VibeArborAccessibilityID.Changes.pushButton,
                 help: "Push to Remote"
             ) {
                 Task { await performPush() }
@@ -740,6 +759,7 @@ public struct ChangesPaneView: View {
                 systemImage: "arrow.triangle.pull",
                 isDisabled: isReadOnly || isBusy,
                 accessibilityLabel: "Create Pull Request",
+                accessibilityIdentifier: VibeArborAccessibilityID.Changes.createPRButton,
                 help: "Create Pull Request"
             ) {
                 if prTitle.isEmpty {
@@ -1073,6 +1093,7 @@ private struct DiffFileCard: View {
                     .disabled(isDiscardDisabled)
                     .help("Discard Changes")
                     .accessibilityLabel("Discard changes in \(entry.path)")
+                    .accessibilityIdentifier(VibeArborAccessibilityID.Changes.discardButton(path: entry.path))
                 }
             }
             .padding(.horizontal, 10)
@@ -1106,6 +1127,8 @@ private struct DiffFileCard: View {
             RoundedRectangle(cornerRadius: 8)
                 .stroke(Color(.separator), lineWidth: 1)
         )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(VibeArborAccessibilityID.Changes.diffCard(path: entry.path))
     }
 }
 

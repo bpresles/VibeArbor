@@ -371,6 +371,7 @@ public struct EnhancedBrowserPaneView: View {
             PaneIconButton(
                 systemImage: isLoading ? "xmark" : "arrow.clockwise",
                 accessibilityLabel: isLoading ? "Stop Loading" : "Reload",
+                accessibilityIdentifier: VibeArborAccessibilityID.Browser.reloadButton,
                 help: isLoading ? "Stop / Reload" : "Reload"
             ) {
                 statusErrorMessage = nil
@@ -396,6 +397,7 @@ public struct EnhancedBrowserPaneView: View {
                 .keyboardType(.URL)
                 #endif
                 .focused($focusedField, equals: .urlInput)
+                .accessibilityIdentifier(VibeArborAccessibilityID.Browser.urlField)
                 .onSubmit {
                     navigateToInputURL()
                 }
@@ -413,6 +415,7 @@ public struct EnhancedBrowserPaneView: View {
             .buttonStyle(.plain)
             .fixedSize()
             .accessibilityLabel("Go")
+            .accessibilityIdentifier(VibeArborAccessibilityID.Browser.goReloadButton)
             .help("Navigate to URL")
         }
         .padding(.horizontal, 8)
@@ -457,6 +460,7 @@ public struct EnhancedBrowserPaneView: View {
         }
         .menuIndicator(.hidden)
         .accessibilityLabel("Ports")
+        .accessibilityIdentifier(VibeArborAccessibilityID.Browser.portsMenu)
         .help("Detected Workspace Ports")
     }
 
@@ -465,6 +469,7 @@ public struct EnhancedBrowserPaneView: View {
             systemImage: allowLAN ? "exclamationmark.shield.fill" : "lock.shield",
             variant: allowLAN ? .warning : .standard,
             accessibilityLabel: allowLAN ? "LAN Exposed" : "Loopback Only",
+            accessibilityIdentifier: VibeArborAccessibilityID.Browser.lanToggleButton,
             help: allowLAN
                 ? "LAN 0.0.0.0 exposure active (\(currentLANAddress ?? "no active LAN IP")): local servers reachable on your Wi-Fi network."
                 : "Loopback only (127.0.0.1). Tap to switch to LAN 0.0.0.0 preview URLs."
@@ -487,6 +492,7 @@ public struct EnhancedBrowserPaneView: View {
             badgeTextColor: .white,
             variant: isDevToolsExpanded ? .active : .standard,
             accessibilityLabel: errorCount > 0 ? "DevTools, \(errorCount) errors" : "DevTools",
+            accessibilityIdentifier: VibeArborAccessibilityID.Browser.devToolsToggleButton,
             help: "Toggle Mini-DevTools"
         ) {
             withAnimation(.easeInOut(duration: 0.15)) {
@@ -603,6 +609,8 @@ public struct EnhancedBrowserPaneView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
         .background(Color.orange.opacity(0.14))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(VibeArborAccessibilityID.Browser.lanWarningBanner)
     }
 
     private func errorBanner(_ message: String) -> some View {
@@ -626,6 +634,8 @@ public struct EnhancedBrowserPaneView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
         .background(Color.red.opacity(0.1))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(VibeArborAccessibilityID.Browser.errorBanner)
     }
 
     // MARK: - Responsive Viewport Canvas
@@ -694,7 +704,9 @@ public struct EnhancedBrowserPaneView: View {
             HStack(spacing: 8) {
                 Picker("DevTools Tab", selection: $selectedDevToolsTab) {
                     ForEach(DevToolsTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
+                        Text(tab.rawValue)
+                            .tag(tab)
+                            .accessibilityIdentifier(VibeArborAccessibilityID.Browser.devToolsTab(name: tab.rawValue))
                     }
                 }
                 .pickerStyle(.segmented)
@@ -809,6 +821,8 @@ public struct EnhancedBrowserPaneView: View {
                 }
                 .padding(.vertical, 6)
             }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier(VibeArborAccessibilityID.Browser.consoleOutput)
 
             Divider()
 
@@ -824,6 +838,7 @@ public struct EnhancedBrowserPaneView: View {
                     .textInputAutocapitalization(.never)
                     #endif
                     .focused($focusedField, equals: .jsEval)
+                    .accessibilityIdentifier(VibeArborAccessibilityID.Browser.jsEvalField)
                     .onSubmit {
                         runInteractiveEval()
                     }
@@ -840,6 +855,7 @@ public struct EnhancedBrowserPaneView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.mini)
                 .disabled(jsEvalInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isEvaluatingJS)
+                .accessibilityIdentifier(VibeArborAccessibilityID.Browser.jsEvalRunButton)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -942,6 +958,8 @@ public struct EnhancedBrowserPaneView: View {
             }
             .padding(.vertical, 6)
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(VibeArborAccessibilityID.Browser.networkList)
     }
 
     private var viewportsTabBody: some View {
@@ -952,6 +970,7 @@ public struct EnhancedBrowserPaneView: View {
                 }
             }
             .pickerStyle(.segmented)
+            .accessibilityIdentifier(VibeArborAccessibilityID.Browser.viewportMenu)
 
             HStack(spacing: 12) {
                 if let width = selectedViewport.width, let height = selectedViewport.height {
@@ -1305,6 +1324,7 @@ private final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKScr
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.accessibilityIdentifier = VibeArborAccessibilityID.Browser.webView
         webView.navigationDelegate = self
         webView.allowsBackForwardNavigationGestures = true
         #if DEBUG

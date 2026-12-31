@@ -232,6 +232,8 @@ public struct WorkspacesSidebarView: View {
 
             projectsListContent
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(VibeArborAccessibilityID.Sidebar.container)
         .task {
             await refreshWorkspaces()
             if newWorktreeRequestTrigger > 0, !isReadOnly, !repositories.isEmpty {
@@ -313,6 +315,7 @@ public struct WorkspacesSidebarView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Search Projects")
+            .accessibilityIdentifier(VibeArborAccessibilityID.Sidebar.searchButton)
             .help("Search Projects & Worktrees")
 
             Menu {
@@ -335,6 +338,7 @@ public struct WorkspacesSidebarView: View {
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("Sort Projects")
+            .accessibilityIdentifier(VibeArborAccessibilityID.Sidebar.sortMenu)
             .help("Sort Projects")
 
             Button {
@@ -363,6 +367,7 @@ public struct WorkspacesSidebarView: View {
             .buttonStyle(.plain)
             .disabled(isReadOnly)
             .accessibilityLabel("Clone Repository")
+            .accessibilityIdentifier(VibeArborAccessibilityID.Sidebar.cloneButton)
             .help("Clone / Add Repository")
         }
         .padding(.horizontal, 8)
@@ -381,6 +386,7 @@ public struct WorkspacesSidebarView: View {
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
                 #endif
+                .accessibilityIdentifier(VibeArborAccessibilityID.Sidebar.searchField)
             if !searchQuery.isEmpty {
                 Button {
                     searchQuery = ""
@@ -529,6 +535,7 @@ public struct WorkspacesSidebarView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("\(repo.name), \(isExpanded ? "collapse" : "expand")")
+            .accessibilityIdentifier(VibeArborAccessibilityID.Sidebar.repoRow(name: repo.name))
 
             Button {
                 newWorktreeTarget = NewWorktreeSheetTarget(initialRepositoryPath: repo.path)
@@ -542,6 +549,7 @@ public struct WorkspacesSidebarView: View {
             .buttonStyle(.plain)
             .disabled(isReadOnly)
             .accessibilityLabel("New Worktree in \(repo.name)")
+            .accessibilityIdentifier(VibeArborAccessibilityID.Sidebar.newWorktreeButton)
             .help("New Worktree in \(repo.name)")
         }
         .contextMenu {
@@ -591,6 +599,7 @@ public struct WorkspacesSidebarView: View {
             )
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier(VibeArborAccessibilityID.Sidebar.worktreeRow(name: title))
         .contextMenu {
             Button {
                 onOpenRightSidebarPane?(.editor, path)
@@ -1059,6 +1068,7 @@ private struct NewWorktreeSheet: View {
                         .textInputAutocapitalization(.never)
                         #endif
                         .focused($isWorktreeNameFocused)
+                        .accessibilityIdentifier(VibeArborAccessibilityID.NewWorktree.worktreeNameField)
                 }
 
                 Section {
@@ -1082,6 +1092,7 @@ private struct NewWorktreeSheet: View {
                             #if os(iOS)
                             .textInputAutocapitalization(.never)
                             #endif
+                            .accessibilityIdentifier(VibeArborAccessibilityID.NewWorktree.branchNameField)
 
                             if hasManuallyEditedBranchName {
                                 Button {
@@ -1153,6 +1164,8 @@ private struct NewWorktreeSheet: View {
                 }
             }
             .navigationTitle("New Worktree")
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier(VibeArborAccessibilityID.NewWorktree.sheet)
             .onAppear {
                 if selectedRepoPath.isEmpty {
                     if let initialRepositoryPath,
@@ -1197,12 +1210,14 @@ private struct NewWorktreeSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
+                        .accessibilityIdentifier(VibeArborAccessibilityID.NewWorktree.cancelButton)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Create") {
                         Task { await create() }
                     }
                     .disabled(isCreateDisabled)
+                    .accessibilityIdentifier(VibeArborAccessibilityID.NewWorktree.createButton)
                 }
             }
         }
