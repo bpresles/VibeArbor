@@ -17,25 +17,51 @@ final class SettingsAndReadOnlyUITests: VibeArborUITestCase {
         let searchField = app.textFields[VibeArborAccessibilityID.Settings.searchField].firstMatch
         XCTAssertTrue(searchField.waitForExistence(timeout: 6), "Expected Search Settings field in Settings sidebar")
         clearAndType("Format", into: searchField)
-        XCTAssertTrue(settings.categoryRow("general").exists)
-        XCTAssertTrue(waitUntil(timeout: 4) { !settings.categoryRow("gitAndForges").exists })
+        XCTAssertTrue(settings.categoryRow("codeEditor").exists)
+        XCTAssertTrue(waitUntil(timeout: 4) { !settings.categoryRow("general").exists })
         let clearSearchBtn = app.buttons["Clear Search"].firstMatch
         XCTAssertTrue(clearSearchBtn.waitForExistence(timeout: 4), "Expected Clear Search button in Settings search bar")
         tapWhenReady(clearSearchBtn)
         dismissKeyboardIfVisible()
+        XCTAssertTrue(settings.categoryRow("general").waitForExistence(timeout: 5))
         XCTAssertTrue(settings.categoryRow("gitAndForges").waitForExistence(timeout: 5))
+        settings.selectCategory("general")
+        XCTAssertTrue(settings.appearancePicker.waitForExistence(timeout: 6))
 
         let lightBtn = app.buttons["Light"].firstMatch
         tapWhenReady(lightBtn, timeout: 6)
         let darkBtn = app.buttons["Dark"].firstMatch
         tapWhenReady(darkBtn, timeout: 6)
-        XCTAssertTrue(settings.formatOnSaveToggle.waitForExistence(timeout: 6), "Expected Format on Save toggle")
-        settings.formatOnSaveToggle.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
         settings.scrollTo(settings.terminalOptionAsMetaToggle)
         XCTAssertTrue(settings.terminalOptionAsMetaToggle.waitForExistence(timeout: 6), "Expected Use Option Key as Meta toggle")
         XCTAssertEqual(settings.terminalOptionAsMetaToggle.value as? String, "0", "Option-as-Meta must default to OFF")
         settings.scrollTo(settings.resetGeneralButton)
         tapWhenReady(settings.resetGeneralButton)
+
+        // Code Editor
+        settings.selectCategory("codeEditor")
+        XCTAssertTrue(settings.editorFontPicker.waitForExistence(timeout: 8), "Expected Editor Font picker")
+        XCTAssertTrue(settings.editorFontSizeStepper.waitForExistence(timeout: 6), "Expected Editor Font Size stepper")
+        settings.scrollTo(settings.formatterPicker)
+        XCTAssertTrue(settings.formatterPicker.waitForExistence(timeout: 6), "Expected Formatter picker")
+        settings.scrollTo(settings.formatOnSaveToggle)
+        XCTAssertTrue(settings.formatOnSaveToggle.waitForExistence(timeout: 6), "Expected Format on Save toggle")
+        settings.formatOnSaveToggle.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        XCTAssertTrue(waitUntil(timeout: 5) {
+            (settings.formatOnSaveToggle.value as? String) == "1"
+        }, "Expected Format on Save toggle to flip on")
+        settings.scrollTo(settings.copilotEnabledToggle)
+        XCTAssertTrue(settings.copilotEnabledToggle.waitForExistence(timeout: 6), "Expected Copilot enabled toggle")
+        XCTAssertEqual(settings.copilotEnabledToggle.value as? String, "0", "Copilot must default to OFF")
+        settings.scrollTo(settings.copilotSignInButton)
+        XCTAssertTrue(settings.copilotSignInButton.waitForExistence(timeout: 6), "Expected Sign in with GitHub Copilot button")
+        settings.scrollTo(settings.resetCodeEditorButton)
+        XCTAssertTrue(settings.resetCodeEditorButton.waitForExistence(timeout: 6), "Expected Reset Code Editor Settings button")
+        tapWhenReady(settings.resetCodeEditorButton)
+        settings.scrollTo(settings.formatOnSaveToggle)
+        XCTAssertTrue(waitUntil(timeout: 5) {
+            (settings.formatOnSaveToggle.value as? String) == "0"
+        }, "Expected Format on Save toggle to reset off")
 
         // Git & Forges
         settings.selectCategory("gitAndForges")

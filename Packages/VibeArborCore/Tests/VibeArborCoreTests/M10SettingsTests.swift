@@ -152,6 +152,125 @@ struct M10SettingsTests {
         #expect(AppPreferencesStore(defaults: defaults).terminalOptionAsMetaKey == false)
     }
 
+    @Test("Editor font and Copilot settings validate defaults, clamping, trimming, legacy JSON, persistence, and reset")
+    @MainActor
+    func editorFontAndCopilotSettingsLifecycle() throws {
+        let defaultsSnap = AppSettingsSnapshot()
+        #expect(defaultsSnap.editorFont == .sfMono)
+        #expect(defaultsSnap.editorCopilotEnabled == false)
+        #expect(defaultsSnap.editorCopilotModel == "auto")
+        #expect(defaultsSnap.editorCopilotDebounceMs == 350)
+        #expect(defaultsSnap.editorCopilotBlockSensitiveFiles == true)
+
+        // EditorFontChoice metadata & CaseIterable order (.sfMono first)
+        #expect(EditorFontChoice.allCases == [.sfMono, .hackNerdFont, .menlo])
+        #expect(EditorFontChoice.sfMono.displayName == "SF Mono (System)")
+        #expect(EditorFontChoice.sfMono.postScriptName == "SFMono-Regular")
+        #expect(EditorFontChoice.hackNerdFont.displayName == "Hack Nerd Font Mono")
+        #expect(EditorFontChoice.hackNerdFont.postScriptName == "HackNFM-Regular")
+        #expect(EditorFontChoice.menlo.displayName == "Menlo")
+        #expect(EditorFontChoice.menlo.postScriptName == "Menlo-Regular")
+
+        // Clamping & model sanitization in AppSettingsSnapshot
+        let clampedSnapshot = AppSettingsSnapshot(
+            editorFont: .hackNerdFont,
+            editorCopilotEnabled: true,
+            editorCopilotModel: "  gpt-4o-copilot \n",
+            editorCopilotDebounceMs: 50,
+            editorCopilotBlockSensitiveFiles: false
+        )
+        #expect(clampedSnapshot.editorFont == .hackNerdFont)
+        #expect(clampedSnapshot.editorCopilotEnabled == true)
+        #expect(clampedSnapshot.editorCopilotModel == "gpt-4o-copilot")
+        #expect(clampedSnapshot.editorCopilotDebounceMs == 150)
+        #expect(clampedSnapshot.editorCopilotBlockSensitiveFiles == false)
+
+        let upperClamped = AppSettingsSnapshot(
+            editorCopilotModel: "  \t\n ",
+            editorCopilotDebounceMs: 5000
+        )
+        #expect(upperClamped.editorCopilotModel == "auto")
+        #expect(upperClamped.editorCopilotDebounceMs == 1500)
+
+        // Legacy JSON missing all 5 new keys decodes cleanly with backward-compatible defaults
+        let legacyJSON = Data("""
+        {
+          "appearanceMode": "dark",
+          "keepAwakeDuringAgentRuns": false,
+          "terminalFont": "menlo",
+          "terminalFontSize": 14.0,
+          "editorFontSize": 15.0,
+          "defaultDevServerAllowLAN": true,
+          "ompStatuslineEnabled": true,
+          "ompShowThinkingBlocks": false,
+          "ompSessionWarnCostUSD": 4.0,
+          "ompSessionMaxCostUSD": 20.0,
+          "gitUserName": "Ada",
+          "gitUserEmail": "ada@example.com",
+          "editorFormatter": "biome",
+          "editorFormatOnSave": true,
+          "terminalOptionAsMetaKey": true
+        }
+        """.utf8)
+        let decodedLegacy = try JSONDecoder().decode(AppSettingsSnapshot.self, from: legacyJSON)
+        #expect(decodedLegacy.appearanceMode == .dark)
+        #expect(decodedLegacy.editorFont == .sfMono)
+        #expect(decodedLegacy.editorCopilotEnabled == false)
+        #expect(decodedLegacy.editorCopilotModel == "auto")
+        #expect(decodedLegacy.editorCopilotDebounceMs == 350)
+        #expect(decodedLegacy.editorCopilotBlockSensitiveFiles == true)
+
+        // Full Codable round-trip
+        let encoded = try JSONEncoder().encode(clampedSnapshot)
+        let roundtripped = try JSONDecoder().decode(AppSettingsSnapshot.self, from: encoded)
+        #expect(roundtripped == clampedSnapshot)
+
+        // AppPreferencesStore persistence, clamping, trimming, and reset
+        let (defaults, suiteName) = makeIsolatedUserDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = AppPreferencesStore(defaults: defaults)
+        #expect(store.editorFont == .sfMono)
+        #expect(store.editorCopilotEnabled == false)
+        #expect(store.editorCopilotModel == "auto")
+        #expect(store.editorCopilotDebounceMs == 350)
+        #expect(store.editorCopilotBlockSensitiveFiles == true)
+
+        store.editorFont = .menlo
+        store.editorCopilotEnabled = true
+        store.editorCopilotModel = "  claude-3.5-sonnet  "
+        store.editorCopilotDebounceMs = 42
+        store.editorCopilotBlockSensitiveFiles = false
+        #expect(store.editorCopilotModel == "claude-3.5-sonnet")
+        #expect(store.editorCopilotDebounceMs == 150)
+
+        store.editorCopilotDebounceMs = 2400
+        #expect(store.editorCopilotDebounceMs == 1500)
+
+        store.editorCopilotModel = "\n  "
+        #expect(store.editorCopilotModel == "auto")
+
+        store.editorCopilotModel = "gpt-4o"
+        store.editorCopilotDebounceMs = 600
+
+        let reloaded = AppPreferencesStore(defaults: defaults)
+        #expect(reloaded.editorFont == .menlo)
+        #expect(reloaded.editorCopilotEnabled == true)
+        #expect(reloaded.editorCopilotModel == "gpt-4o")
+        #expect(reloaded.editorCopilotDebounceMs == 600)
+        #expect(reloaded.editorCopilotBlockSensitiveFiles == false)
+
+        reloaded.resetToDefaults()
+        #expect(reloaded.editorFont == .sfMono)
+        #expect(reloaded.editorCopilotEnabled == false)
+        #expect(reloaded.editorCopilotModel == "auto")
+        #expect(reloaded.editorCopilotDebounceMs == 350)
+        #expect(reloaded.editorCopilotBlockSensitiveFiles == true)
+
+        let afterReset = AppPreferencesStore(defaults: defaults)
+        #expect(afterReset.snapshot() == AppSettingsSnapshot())
+    }
+
     // MARK: - GitIdentityInjector
 
     @Test("GitIdentityInjector injects only for commit/rebase/pull/tag commands and respects argv and repo/worktree config")

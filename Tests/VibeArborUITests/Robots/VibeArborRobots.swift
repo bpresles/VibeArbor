@@ -185,6 +185,18 @@ struct EditorRobot {
     var symbolOutlineToggle: XCUIElement { app.buttons[VibeArborAccessibilityID.Editor.symbolOutlineToggle].firstMatch }
     var symbolOutlineContainer: XCUIElement { testCase.element(VibeArborAccessibilityID.Editor.symbolOutlineContainer) }
     var symbolOutlineSearchField: XCUIElement { app.textFields[VibeArborAccessibilityID.Editor.symbolOutlineSearchField].firstMatch }
+    var copilotStatusButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Editor.copilotStatusButton].firstMatch }
+    var copilotAcceptButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Editor.copilotAcceptButton].firstMatch }
+    var copilotAcceptWordButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Editor.copilotAcceptWordButton].firstMatch }
+    var copilotDismissButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Editor.copilotDismissButton].firstMatch }
+    var mediaQuickLookButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Editor.mediaQuickLookButton].firstMatch }
+    var mediaMetadataBar: XCUIElement { testCase.element(VibeArborAccessibilityID.Editor.mediaMetadataBar) }
+    var svgViewModePicker: XCUIElement { testCase.element(VibeArborAccessibilityID.Editor.svgViewModePicker) }
+    var pdfPageCounter: XCUIElement { testCase.element(VibeArborAccessibilityID.Editor.pdfPageCounter) }
+    var audioPlayPauseButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Editor.audioPlayPauseButton].firstMatch }
+    var binaryFallbackCard: XCUIElement { testCase.element(VibeArborAccessibilityID.Editor.binaryFallbackCard) }
+    var imageCheckerboardToggle: XCUIElement { app.buttons[VibeArborAccessibilityID.Editor.imageCheckerboardToggle].firstMatch }
+    var imageZoomInButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Editor.imageZoomInButton].firstMatch }
 
     func fileTreeRow(_ relativePath: String) -> XCUIElement {
         app.buttons[VibeArborAccessibilityID.Editor.fileTreeRow(relativePath: relativePath)].firstMatch
@@ -205,12 +217,14 @@ struct EditorRobot {
         }
     }
 
-    func openFile(_ relativePath: String) {
+    func openFile(_ relativePath: String, expectTextView: Bool = true) {
         ensureFileTreeVisible()
         let targetRow = fileTreeRow(relativePath)
         if targetRow.exists && targetRow.isHittable {
             targetRow.tap()
-            XCTAssertTrue(textView.waitForExistence(timeout: 8), "Editor textView did not appear after opening \(relativePath)")
+            if expectTextView {
+                XCTAssertTrue(textView.waitForExistence(timeout: 8), "Editor textView did not appear after opening \(relativePath)")
+            }
             return
         }
 
@@ -222,7 +236,9 @@ struct EditorRobot {
             if clearSearchBtn.exists && clearSearchBtn.isHittable {
                 clearSearchBtn.tap()
             }
-            XCTAssertTrue(textView.waitForExistence(timeout: 8), "Editor textView did not appear after opening \(relativePath)")
+            if expectTextView {
+                XCTAssertTrue(textView.waitForExistence(timeout: 8), "Editor textView did not appear after opening \(relativePath)")
+            }
             return
         }
 
@@ -241,7 +257,9 @@ struct EditorRobot {
             }
         }
         testCase.tapWhenReady(targetRow, timeout: 10)
-        XCTAssertTrue(textView.waitForExistence(timeout: 8), "Editor textView did not appear after opening \(relativePath)")
+        if expectTextView {
+            XCTAssertTrue(textView.waitForExistence(timeout: 8), "Editor textView did not appear after opening \(relativePath)")
+        }
     }
 
     func createNewFile(_ name: String) {
@@ -556,7 +574,24 @@ struct SettingsRobot {
     var appearancePicker: XCUIElement { testCase.element(VibeArborAccessibilityID.Settings.appearancePicker) }
     var keepAwakeToggle: XCUIElement { app.switches[VibeArborAccessibilityID.Settings.keepAwakeToggle].firstMatch }
     var terminalFontSizeStepper: XCUIElement { testCase.element(VibeArborAccessibilityID.Settings.terminalFontSizeStepper) }
+    var editorFontPicker: XCUIElement { testCase.element(VibeArborAccessibilityID.Settings.editorFontPicker) }
+    var editorFontSizeStepper: XCUIElement { testCase.element(VibeArborAccessibilityID.Settings.editorFontSizeStepper) }
+    var formatterPicker: XCUIElement { testCase.element(VibeArborAccessibilityID.Settings.formatterPicker) }
     var formatOnSaveToggle: XCUIElement { app.switches[VibeArborAccessibilityID.Settings.formatOnSaveToggle].firstMatch }
+    var resetCodeEditorButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Settings.resetCodeEditorButton].firstMatch }
+    var copilotEnabledToggle: XCUIElement { app.switches[VibeArborAccessibilityID.Copilot.enabledToggle].firstMatch }
+    var copilotSignInButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Copilot.signInButton].firstMatch }
+    var copilotCancelSignInButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Copilot.cancelSignInButton].firstMatch }
+    var copilotUserCodeLabel: XCUIElement { testCase.element(VibeArborAccessibilityID.Copilot.userCodeLabel) }
+    var copilotCopyCodeButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Copilot.copyCodeButton].firstMatch }
+    var copilotOpenGitHubButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Copilot.openGitHubButton].firstMatch }
+    var copilotStatusBadge: XCUIElement { testCase.element(VibeArborAccessibilityID.Copilot.statusBadge) }
+    var copilotPlanBadge: XCUIElement { testCase.element(VibeArborAccessibilityID.Copilot.planBadge) }
+    var copilotTestConnectionButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Copilot.testConnectionButton].firstMatch }
+    var copilotSignOutButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Copilot.signOutButton].firstMatch }
+    var copilotAdvancedDisclosure: XCUIElement { testCase.element(VibeArborAccessibilityID.Copilot.advancedDisclosure) }
+    var copilotStatusBanner: XCUIElement { testCase.element(VibeArborAccessibilityID.Copilot.statusBanner) }
+    var copilotErrorBanner: XCUIElement { testCase.element(VibeArborAccessibilityID.Copilot.errorBanner) }
     var terminalOptionAsMetaToggle: XCUIElement { app.switches[VibeArborAccessibilityID.Settings.terminalOptionAsMetaToggle].firstMatch }
     var resetGeneralButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Settings.resetGeneralButton].firstMatch }
     var gitUserNameField: XCUIElement { app.textFields[VibeArborAccessibilityID.Settings.gitUserNameField].firstMatch }

@@ -842,7 +842,9 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         let resolvedActiveSidebarID = activeSidebarTab?.id
         return VStack(spacing: 0) {
             if isAreaVisible {
-                sidebarTabBar
+                sidebarToolbar
+                Divider()
+                sidebarTabsStrip
                 Divider()
             }
 
@@ -899,9 +901,52 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
             }
         }
         .background(Color(.systemBackground), ignoresSafeAreaEdges: .bottom)
+        .clipped()
     }
 
-    private var sidebarTabBar: some View {
+    private var sidebarToolbar: some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 6) {
+                PaneIconButton(
+                    systemImage: "arrow.left",
+                    isDisabled: activeSidebarTab == nil,
+                    accessibilityLabel: "Move Tab to Center",
+                    accessibilityIdentifier: VibeArborAccessibilityID.SplitPane.moveSidebarTabToCenter,
+                    help: "Move Tab to Central Workspace"
+                ) {
+                    moveActiveSidebarTabToCenter()
+                }
+
+                PaneIconButton(
+                    systemImage: layout.sidebar.fullScreen
+                        ? "arrow.up.right.and.arrow.down.left"
+                        : "arrow.down.left.and.arrow.up.right",
+                    variant: layout.sidebar.fullScreen ? .active : .standard,
+                    accessibilityLabel: layout.sidebar.fullScreen ? "Exit Fullscreen Sidebar" : "Fullscreen Sidebar",
+                    help: layout.sidebar.fullScreen ? "Exit Fullscreen Sidebar" : "Fullscreen Sidebar"
+                ) {
+                    toggleFullscreenSidebar()
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            PaneIconButton(
+                systemImage: "xmark",
+                accessibilityLabel: "Hide Sidebar",
+                accessibilityIdentifier: VibeArborAccessibilityID.SplitPane.closeRightSidebar,
+                help: "Hide Sidebar"
+            ) {
+                layout = SplitPaneTreeEngine.setSidebar(in: layout, open: false, fullScreen: false)
+                shiftFocusToMainIfNeeded()
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color(.secondarySystemBackground), ignoresSafeAreaEdges: [])
+    }
+
+    private var sidebarTabsStrip: some View {
         let sidebarSourceTabIndex: Int? = if let activeTabDrag, activeTabDrag.sourceZone == .sidebar {
             layout.sidebar.tabs.firstIndex(where: { $0.id == activeTabDrag.tabID })
         } else {
@@ -919,8 +964,8 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                             zone: .sidebar,
                             isSelected: isSelected,
                             defaultSymbolName: "sidebar.right",
-                            horizontalPadding: 9,
-                            verticalPadding: 5,
+                            horizontalPadding: 10,
+                            verticalPadding: 6,
                             font: .caption.weight(isSelected ? .semibold : .regular),
                             activeTabDrag: activeTabDrag,
                             isAnyDropTargeted: isAnyTabDropTargeted,
@@ -950,7 +995,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                     }
 
                     if shouldShowTrailingInsertionSlot(in: .sidebar) {
-                        TabInsertionSlotPlaceholder(width: draggedTabSlotWidth, height: 26)
+                        TabInsertionSlotPlaceholder(width: draggedTabSlotWidth, height: 28)
                             .transition(.scale(scale: 0.82).combined(with: .opacity))
                     }
 
@@ -990,43 +1035,10 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                 accessibilityIdentifier: VibeArborAccessibilityID.SplitPane.sidebarTabStripDropZone,
                 isTargeted: $isSidebarTrailingDropTargeted
             )
-
-            HStack(spacing: 6) {
-                PaneIconButton(
-                    systemImage: "arrow.left",
-                    isDisabled: activeSidebarTab == nil,
-                    accessibilityLabel: "Move Tab to Center",
-                    accessibilityIdentifier: VibeArborAccessibilityID.SplitPane.moveSidebarTabToCenter,
-                    help: "Move Tab to Central Workspace"
-                ) {
-                    moveActiveSidebarTabToCenter()
-                }
-
-                PaneIconButton(
-                    systemImage: layout.sidebar.fullScreen
-                        ? "arrow.up.right.and.arrow.down.left"
-                        : "arrow.down.left.and.arrow.up.right",
-                    variant: layout.sidebar.fullScreen ? .active : .standard,
-                    accessibilityLabel: layout.sidebar.fullScreen ? "Exit Fullscreen Sidebar" : "Fullscreen Sidebar",
-                    help: layout.sidebar.fullScreen ? "Exit Fullscreen Sidebar" : "Fullscreen Sidebar"
-                ) {
-                    toggleFullscreenSidebar()
-                }
-
-                PaneIconButton(
-                    systemImage: "xmark",
-                    accessibilityLabel: "Hide Sidebar",
-                    accessibilityIdentifier: VibeArborAccessibilityID.SplitPane.closeRightSidebar,
-                    help: "Hide Sidebar"
-                ) {
-                    layout = SplitPaneTreeEngine.setSidebar(in: layout, open: false, fullScreen: false)
-                    shiftFocusToMainIfNeeded()
-                }
-            }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(Color(.secondarySystemBackground), ignoresSafeAreaEdges: [])
+        .padding(.vertical, 5)
+        .background(Color(.secondarySystemBackground).opacity(0.75))
     }
 
     private func tabStripTrailingDropZone(
@@ -1813,9 +1825,9 @@ private struct DraggableWorkspaceTabChip: View {
     }
 
     private var tabChipLabel: some View {
-        HStack(spacing: zone == .main ? 6 : 5) {
+        HStack(spacing: 6) {
             Image(systemName: tab.panes.first?.kind.symbolName ?? defaultSymbolName)
-                .font(zone == .main ? .caption : .caption2)
+                .font(.caption)
             Text(tab.title)
                 .font(font)
                 .lineLimit(1)
@@ -1839,7 +1851,7 @@ private struct DraggableWorkspaceTabChip: View {
     private var insertionSlotPlaceholder: some View {
         TabInsertionSlotPlaceholder(
             width: insertionSlotWidth,
-            height: chipSize.height > 0 ? chipSize.height : (zone == .main ? 28 : 26)
+            height: chipSize.height > 0 ? chipSize.height : 28
         )
         .padding(.horizontal, 3)
         .transition(.scale(scale: 0.82).combined(with: .opacity))

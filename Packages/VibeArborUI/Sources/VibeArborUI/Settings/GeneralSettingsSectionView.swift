@@ -9,7 +9,7 @@ import UIKit
 import AppKit
 #endif
 
-/// Appearance, keep-awake, and terminal/editor typography preferences section.
+/// Appearance, keep-awake, and terminal typography preferences section.
 public struct GeneralSettingsSectionView: View {
     @Bindable private var preferencesStore: AppPreferencesStore
     @State private var statusBanner: String?
@@ -30,7 +30,6 @@ public struct GeneralSettingsSectionView: View {
             appearanceSection
             typographySection
             terminalInputSection
-            editorFormattingSection
             livePreviewSection
             resetSection
         }
@@ -81,25 +80,10 @@ public struct GeneralSettingsSectionView: View {
                 }
             }
             .accessibilityIdentifier(VibeArborAccessibilityID.Settings.terminalFontSizeStepper)
-
-            Stepper(
-                value: $preferencesStore.editorFontSize,
-                in: AppSettingsSnapshot.fontSizeRange,
-                step: 0.5
-            ) {
-                HStack {
-                    Text("Editor Font Size")
-                    Spacer()
-                    Text("\(preferencesStore.editorFontSize, specifier: "%.1f") pt")
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .accessibilityIdentifier(VibeArborAccessibilityID.Settings.editorFontSizeStepper)
         } header: {
             Text("Typography")
         } footer: {
-            Text("Font sizes apply live across terminal panes and code editors (10.0–24.0 pt).")
+            Text("Font size applies live across terminal panes (10.0–24.0 pt).")
         }
     }
 
@@ -111,24 +95,6 @@ public struct GeneralSettingsSectionView: View {
             Text("Terminal Keyboard")
         } footer: {
             Text("Off by default so international keyboards (French, German, etc.) can type Option-composed characters such as {, }, [, ], |, \\, and € in Terminal and Oh My Pi. You can also toggle it per terminal from the accessory bar or with ⌘⌥O.")
-        }
-    }
-
-    private var editorFormattingSection: some View {
-        Section {
-            Picker("Formatter", selection: $preferencesStore.editorFormatter) {
-                ForEach(EditorFormatterPreference.allCases) { choice in
-                    Text(choice.displayName).tag(choice)
-                }
-            }
-            .accessibilityIdentifier(VibeArborAccessibilityID.Settings.formatterPicker)
-
-            Toggle("Format on Save", isOn: $preferencesStore.editorFormatOnSave)
-                .accessibilityIdentifier(VibeArborAccessibilityID.Settings.formatOnSaveToggle)
-        } header: {
-            Text("Code Formatting")
-        } footer: {
-            Text("Auto chooses Biome when biome.json exists, Prettier when .prettierrc exists, or Biome native as fallback. Format on Save is off by default.")
         }
     }
 
@@ -207,7 +173,6 @@ public struct GeneralSettingsSectionView: View {
         preferencesStore.keepAwakeDuringAgentRuns = defaults.keepAwakeDuringAgentRuns
         preferencesStore.terminalFont = defaults.terminalFont
         preferencesStore.terminalFontSize = defaults.terminalFontSize
-        preferencesStore.editorFontSize = defaults.editorFontSize
         statusBanner = "Appearance and typography preferences restored to defaults."
     }
 }

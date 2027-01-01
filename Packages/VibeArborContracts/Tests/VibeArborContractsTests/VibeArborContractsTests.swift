@@ -810,6 +810,49 @@ struct VibeArborContractsTests {
             cursorLine: 42
         )
         #expect(try JSONDecoder().decode(EditorTabModel.self, from: JSONEncoder().encode(tab)) == tab)
+        #expect(tab.fileKind == .text)
+        #expect(!tab.isMediaOnly)
+        #expect(tab.supportsTextEditing)
+
+        let imageTab = EditorTabModel(
+            filePath: "assets/sample.png",
+            displayName: "sample.png",
+            fileKind: .image
+        )
+        #expect(try JSONDecoder().decode(EditorTabModel.self, from: JSONEncoder().encode(imageTab)) == imageTab)
+        #expect(imageTab.isMediaOnly)
+        #expect(!imageTab.supportsTextEditing)
+
+        let svgTab = EditorTabModel(
+            filePath: "assets/logo.svg",
+            displayName: "logo.svg",
+            fileKind: .svg
+        )
+        #expect(!svgTab.isMediaOnly)
+        #expect(svgTab.supportsTextEditing)
+
+        for kind in EditorFileKind.allCases {
+            let t = EditorTabModel(filePath: "f", displayName: "f", fileKind: kind)
+            let expectsEditable = (kind == .text || kind == .svg)
+            #expect(t.supportsTextEditing == expectsEditable)
+            #expect(t.isMediaOnly == !expectsEditable)
+        }
+
+        // Backward compatibility: decode JSON payload without `fileKind`
+        let legacyID = UUID()
+        let legacyJSON = """
+        {
+          "id": "\(legacyID.uuidString)",
+          "filePath": "Sources/Legacy.swift",
+          "displayName": "Legacy.swift",
+          "isDirty": false,
+          "cursorLine": 7
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(EditorTabModel.self, from: Data(legacyJSON.utf8))
+        #expect(decodedLegacy.id == legacyID)
+        #expect(decodedLegacy.fileKind == .text)
+        #expect(decodedLegacy.supportsTextEditing)
 
         let match = WorkspaceSearchMatch(
             id: UUID(),

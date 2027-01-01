@@ -33,6 +33,7 @@ struct VibeArborApp: App {
     private let keychainStore: any KeychainStoring
     private let preferencesStore: AppPreferencesStore?
     private let llmHTTPTransport: (any HTTPTransport)?
+    private let copilotHTTPTransport: (any HTTPTransport)?
     #if canImport(MetricKit) && os(iOS)
     private let metricKitObserver: MetricKitTelemetryObserver
     #endif
@@ -44,12 +45,14 @@ struct VibeArborApp: App {
             self.keychainStore = uiTestContext.keychainStore
             self.preferencesStore = uiTestContext.preferencesStore
             self.llmHTTPTransport = uiTestContext.llmHTTPTransport
+            self.copilotHTTPTransport = uiTestContext.copilotHTTPTransport
         } else {
             NativeGitService.configureKnownHostsPathIfNeeded()
             self.appGroupContainer = AppGroupContainer()
             self.keychainStore = SecurityKeychainStore()
             self.preferencesStore = nil
             self.llmHTTPTransport = nil
+            self.copilotHTTPTransport = nil
         }
         #else
         NativeGitService.configureKnownHostsPathIfNeeded()
@@ -57,6 +60,7 @@ struct VibeArborApp: App {
         self.keychainStore = SecurityKeychainStore()
         self.preferencesStore = nil
         self.llmHTTPTransport = nil
+        self.copilotHTTPTransport = nil
         #endif
 
         let store = MetricKitTelemetryStore()
@@ -75,7 +79,8 @@ struct VibeArborApp: App {
                 appGroupContainer: appGroupContainer,
                 keychainStore: keychainStore,
                 preferencesStore: preferencesStore,
-                llmHTTPTransport: llmHTTPTransport
+                llmHTTPTransport: llmHTTPTransport,
+                copilotHTTPTransport: copilotHTTPTransport
             )
         }
 

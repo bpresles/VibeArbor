@@ -51,6 +51,37 @@ public enum TerminalFontChoice: String, Codable, Sendable, CaseIterable, Identif
     }
 }
 
+/// Bundled or system monospace font choices for the code editor.
+public enum EditorFontChoice: String, Codable, Sendable, CaseIterable, Identifiable {
+    case sfMono
+    case hackNerdFont
+    case menlo
+
+    public var id: String { rawValue }
+
+    public var postScriptName: String {
+        switch self {
+        case .sfMono:
+            return "SFMono-Regular"
+        case .hackNerdFont:
+            return "HackNFM-Regular"
+        case .menlo:
+            return "Menlo-Regular"
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .sfMono:
+            return "SF Mono (System)"
+        case .hackNerdFont:
+            return "Hack Nerd Font Mono"
+        case .menlo:
+            return "Menlo"
+        }
+    }
+}
+
 /// Preferred formatter engine for the code editor.
 public enum EditorFormatterPreference: String, Codable, Sendable, CaseIterable, Identifiable {
     case auto
@@ -78,11 +109,13 @@ public enum EditorFormatterPreference: String, Codable, Sendable, CaseIterable, 
 public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
     public static let fontSizeRange: ClosedRange<Double> = 10.0...24.0
     public static let sessionCostRange: ClosedRange<Double> = 0.0...1000.0
+    public static let copilotDebounceRange: ClosedRange<Int> = 150...1500
 
     public var appearanceMode: AppAppearanceMode
     public var keepAwakeDuringAgentRuns: Bool
     public var terminalFont: TerminalFontChoice
     public var terminalFontSize: Double
+    public var editorFont: EditorFontChoice
     public var editorFontSize: Double
     public var defaultDevServerAllowLAN: Bool
     public var ompStatuslineEnabled: Bool
@@ -94,12 +127,17 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
     public var editorFormatter: EditorFormatterPreference
     public var editorFormatOnSave: Bool
     public var terminalOptionAsMetaKey: Bool
+    public var editorCopilotEnabled: Bool
+    public var editorCopilotModel: String
+    public var editorCopilotDebounceMs: Int
+    public var editorCopilotBlockSensitiveFiles: Bool
 
     public init(
         appearanceMode: AppAppearanceMode = .system,
         keepAwakeDuringAgentRuns: Bool = true,
         terminalFont: TerminalFontChoice = .hackNerdFont,
         terminalFontSize: Double = 13.5,
+        editorFont: EditorFontChoice = .sfMono,
         editorFontSize: Double = 13.5,
         defaultDevServerAllowLAN: Bool = false,
         ompStatuslineEnabled: Bool = true,
@@ -110,12 +148,17 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
         gitUserEmail: String = "",
         editorFormatter: EditorFormatterPreference = .auto,
         editorFormatOnSave: Bool = false,
-        terminalOptionAsMetaKey: Bool = false
+        terminalOptionAsMetaKey: Bool = false,
+        editorCopilotEnabled: Bool = false,
+        editorCopilotModel: String = "auto",
+        editorCopilotDebounceMs: Int = 350,
+        editorCopilotBlockSensitiveFiles: Bool = true
     ) {
         self.appearanceMode = appearanceMode
         self.keepAwakeDuringAgentRuns = keepAwakeDuringAgentRuns
         self.terminalFont = terminalFont
         self.terminalFontSize = Self.clampFontSize(terminalFontSize, fallback: 13.5)
+        self.editorFont = editorFont
         self.editorFontSize = Self.clampFontSize(editorFontSize, fallback: 13.5)
         self.defaultDevServerAllowLAN = defaultDevServerAllowLAN
         self.ompStatuslineEnabled = ompStatuslineEnabled
@@ -130,6 +173,10 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
         self.editorFormatter = editorFormatter
         self.editorFormatOnSave = editorFormatOnSave
         self.terminalOptionAsMetaKey = terminalOptionAsMetaKey
+        self.editorCopilotEnabled = editorCopilotEnabled
+        self.editorCopilotModel = Self.sanitizeCopilotModel(editorCopilotModel)
+        self.editorCopilotDebounceMs = Self.clampCopilotDebounceMs(editorCopilotDebounceMs)
+        self.editorCopilotBlockSensitiveFiles = editorCopilotBlockSensitiveFiles
     }
 
     public init(from decoder: Decoder) throws {
@@ -138,6 +185,7 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
         let keepAwake = try container.decodeIfPresent(Bool.self, forKey: .keepAwakeDuringAgentRuns) ?? true
         let terminalFont = try container.decodeIfPresent(TerminalFontChoice.self, forKey: .terminalFont) ?? .hackNerdFont
         let terminalFontSize = try container.decodeIfPresent(Double.self, forKey: .terminalFontSize) ?? 13.5
+        let editorFont = try container.decodeIfPresent(EditorFontChoice.self, forKey: .editorFont) ?? .sfMono
         let editorFontSize = try container.decodeIfPresent(Double.self, forKey: .editorFontSize) ?? 13.5
         let allowLAN = try container.decodeIfPresent(Bool.self, forKey: .defaultDevServerAllowLAN) ?? false
         let statusline = try container.decodeIfPresent(Bool.self, forKey: .ompStatuslineEnabled) ?? true
@@ -149,12 +197,17 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
         let editorFormatter = try container.decodeIfPresent(EditorFormatterPreference.self, forKey: .editorFormatter) ?? .auto
         let editorFormatOnSave = try container.decodeIfPresent(Bool.self, forKey: .editorFormatOnSave) ?? false
         let terminalOptionAsMetaKey = try container.decodeIfPresent(Bool.self, forKey: .terminalOptionAsMetaKey) ?? false
+        let editorCopilotEnabled = try container.decodeIfPresent(Bool.self, forKey: .editorCopilotEnabled) ?? false
+        let editorCopilotModel = try container.decodeIfPresent(String.self, forKey: .editorCopilotModel) ?? "auto"
+        let editorCopilotDebounceMs = try container.decodeIfPresent(Int.self, forKey: .editorCopilotDebounceMs) ?? 350
+        let editorCopilotBlockSensitiveFiles = try container.decodeIfPresent(Bool.self, forKey: .editorCopilotBlockSensitiveFiles) ?? true
 
         self.init(
             appearanceMode: appearanceMode,
             keepAwakeDuringAgentRuns: keepAwake,
             terminalFont: terminalFont,
             terminalFontSize: terminalFontSize,
+            editorFont: editorFont,
             editorFontSize: editorFontSize,
             defaultDevServerAllowLAN: allowLAN,
             ompStatuslineEnabled: statusline,
@@ -165,7 +218,11 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
             gitUserEmail: gitUserEmail,
             editorFormatter: editorFormatter,
             editorFormatOnSave: editorFormatOnSave,
-            terminalOptionAsMetaKey: terminalOptionAsMetaKey
+            terminalOptionAsMetaKey: terminalOptionAsMetaKey,
+            editorCopilotEnabled: editorCopilotEnabled,
+            editorCopilotModel: editorCopilotModel,
+            editorCopilotDebounceMs: editorCopilotDebounceMs,
+            editorCopilotBlockSensitiveFiles: editorCopilotBlockSensitiveFiles
         )
     }
 
@@ -175,6 +232,18 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
 
     public static func clampSessionCostUSD(_ value: Double, fallback: Double = 5.0) -> Double {
         clamp(value, to: sessionCostRange, fallback: fallback)
+    }
+
+    public static func clampCopilotDebounceMs(_ value: Int, fallback: Int = 350) -> Int {
+        _ = fallback
+        return min(max(value, copilotDebounceRange.lowerBound), copilotDebounceRange.upperBound)
+    }
+
+    public static func sanitizeCopilotModel(_ raw: String, fallback: String = "auto") -> String {
+        let strippedScalars = raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
+        let trimmed = String(String.UnicodeScalarView(strippedScalars))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? fallback : trimmed
     }
 
     /// Strips control characters (`\0`, `\r`, `\n`, etc.) and trims surrounding whitespace.

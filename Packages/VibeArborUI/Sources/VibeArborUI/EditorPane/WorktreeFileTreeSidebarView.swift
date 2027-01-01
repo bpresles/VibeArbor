@@ -725,6 +725,20 @@ public struct WorktreeFileTreeSidebarView: View {
         if lower.hasPrefix(".git") {
             return ("arrow.triangle.branch", .secondary)
         }
+        switch EditorMediaClassifier.classify(path: lower) {
+        case .image:
+            return ("photo", .teal)
+        case .svg:
+            return ("photo.artframe", .orange)
+        case .video:
+            return ("film", .purple)
+        case .audio:
+            return ("waveform", .pink)
+        case .pdf:
+            return ("doc.richtext.fill", .red)
+        case .text, .binary:
+            break
+        }
         let ext = URL(fileURLWithPath: lower).pathExtension
         switch ext {
         case "swift":
@@ -743,6 +757,12 @@ public struct WorktreeFileTreeSidebarView: View {
             return ("chevron.left.forwardslash.chevron.right", .orange)
         case "sh", "zsh", "bash":
             return ("terminal", .green)
+        case "zip", "tar", "gz":
+            return ("doc.zipper", .secondary)
+        case "sqlite", "db":
+            return ("cylinder", .secondary)
+        case "wasm", "bin":
+            return ("shippingbox", .secondary)
         default:
             return ("doc.text", .secondary)
         }

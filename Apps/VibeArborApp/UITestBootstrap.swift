@@ -1,6 +1,7 @@
 #if DEBUG && os(iOS)
 import Foundation
 import OSLog
+import UIKit
 import VibeArborContracts
 import VibeArborCore
 
@@ -10,6 +11,8 @@ struct UITestBootstrapContext {
     let keychainStore: any KeychainStoring
     let preferencesStore: AppPreferencesStore
     let llmHTTPTransport: (any HTTPTransport)?
+    let mockCopilot: Bool
+    let copilotHTTPTransport: (any HTTPTransport)?
 }
 
 enum UITestBootstrap {
@@ -118,11 +121,16 @@ enum UITestBootstrap {
             }
         }
 
+        let mockCopilot = args.contains("--ui-testing-mock-copilot")
+        let copilotTransport: (any HTTPTransport)? = mockCopilot ? MockCopilotHTTPTransport() : nil
+
         return UITestBootstrapContext(
             appGroupContainer: container,
             keychainStore: keychainStore,
             preferencesStore: preferencesStore,
-            llmHTTPTransport: transport
+            llmHTTPTransport: transport,
+            mockCopilot: mockCopilot,
+            copilotHTTPTransport: copilotTransport
         )
     }
 
@@ -192,10 +200,12 @@ enum UITestBootstrap {
         let srcDir = root.appendingPathComponent("src", isDirectory: true)
         let testsDir = root.appendingPathComponent("tests", isDirectory: true)
         let apiDir = root.appendingPathComponent("api", isDirectory: true)
+        let assetsDir = root.appendingPathComponent("assets", isDirectory: true)
         let reactDir = root.appendingPathComponent("node_modules/react", isDirectory: true)
         try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: testsDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: apiDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: assetsDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: reactDir, withIntermediateDirectories: true)
 
         try """
@@ -422,6 +432,75 @@ enum UITestBootstrap {
           return { ok: true, endpoint: "m8-smoke-api" };
         }
         """.write(to: apiDir.appendingPathComponent("hello.ts"), atomically: true, encoding: .utf8)
+
+        let pngFormat = UIGraphicsImageRendererFormat()
+        pngFormat.scale = 1.0
+        pngFormat.opaque = false
+        let pngRenderer = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64), format: pngFormat)
+        let pngData = pngRenderer.pngData { ctx in
+            UIColor.systemTeal.setFill()
+            ctx.fill(CGRect(x: 4, y: 4, width: 56, height: 56))
+            UIColor.systemOrange.setFill()
+            ctx.cgContext.fillEllipse(in: CGRect(x: 16, y: 16, width: 32, height: 32))
+        }
+        try pngData.write(to: assetsDir.appendingPathComponent("sample.png"), options: .atomic)
+
+        try """
+        <svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" viewBox="0 0 120 80">
+          <rect x="4" y="4" width="112" height="72" rx="12" fill="#1e3a5f"/>
+          <circle cx="40" cy="40" r="18" fill="#38bdf8"/>
+          <rect x="68" y="26" width="32" height="28" rx="6" fill="#f59e0b"/>
+        </svg>
+        """.write(to: assetsDir.appendingPathComponent("logo.svg"), atomically: true, encoding: .utf8)
+
+        let pdfBounds = CGRect(x: 0, y: 0, width: 300, height: 400)
+        let pdfRenderer = UIGraphicsPDFRenderer(bounds: pdfBounds)
+        let pdfData = pdfRenderer.pdfData { ctx in
+            for pageNumber in 1...2 {
+                ctx.beginPage()
+                let title = "VibeArbor Sample PDF — Page \(pageNumber)" as NSString
+                title.draw(
+                    at: CGPoint(x: 24, y: 36),
+                    withAttributes: [
+                        .font: UIFont.systemFont(ofSize: 16, weight: .semibold),
+                        .foregroundColor: UIColor.label,
+                    ]
+                )
+            }
+        }
+        try pdfData.write(to: assetsDir.appendingPathComponent("sample.pdf"), options: .atomic)
+
+        let binaryData = Data([0xFF, 0xFE, 0x00, 0x01, 0x80, 0x99])
+        try binaryData.write(to: assetsDir.appendingPathComponent("sample.bin"), options: .atomic)
+
+        // Minimal valid PCM WAV file (0.5 s silence, 8 kHz, mono, 16-bit LE)
+        let sampleRate: UInt32 = 8_000
+        let channels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let sampleCount: UInt32 = sampleRate / 2
+        let byteRate: UInt32 = sampleRate * UInt32(channels) * UInt32(bitsPerSample / 8)
+        let blockAlign: UInt16 = channels * (bitsPerSample / 8)
+        let pcmDataSize: UInt32 = sampleCount * UInt32(blockAlign)
+        var wavData = Data(capacity: 44 + Int(pcmDataSize))
+        func appendLE<T: FixedWidthInteger>(_ value: T) {
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { wavData.append(contentsOf: $0) }
+        }
+        wavData.append(contentsOf: "RIFF".utf8)
+        appendLE(UInt32(36) + pcmDataSize)
+        wavData.append(contentsOf: "WAVE".utf8)
+        wavData.append(contentsOf: "fmt ".utf8)
+        appendLE(UInt32(16))
+        appendLE(UInt16(1))
+        appendLE(channels)
+        appendLE(sampleRate)
+        appendLE(byteRate)
+        appendLE(blockAlign)
+        appendLE(bitsPerSample)
+        wavData.append(contentsOf: "data".utf8)
+        appendLE(pcmDataSize)
+        wavData.append(Data(count: Int(pcmDataSize)))
+        try wavData.write(to: assetsDir.appendingPathComponent("sample.wav"), options: .atomic)
     }
 }
 
@@ -568,6 +647,62 @@ final class MockUITestHTTPTransport: HTTPTransport, Sendable {
             return "data: {}\n"
         }
         return "data: \(jsonString)\n"
+    }
+
+    private func makeResponse(url: URL, statusCode: Int, contentType: String, body: String) -> (Data, HTTPURLResponse) {
+        let response = HTTPURLResponse(
+            url: url,
+            statusCode: statusCode,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": contentType]
+        )!
+        return (Data(body.utf8), response)
+    }
+}
+
+/// Deterministic offline `HTTPTransport` for `--ui-testing-mock-copilot`.
+final class MockCopilotHTTPTransport: HTTPTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _completionRequestCount: Int = 0
+
+    var completionRequestCount: Int {
+        lock.withLock { _completionRequestCount }
+    }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let url = request.url ?? URL(string: "https://github.com")!
+        let method = (request.httpMethod ?? "GET").uppercased()
+        let path = url.path.lowercased()
+
+        if method == "POST" && path.hasSuffix("/login/device/code") {
+            let body = #"{"device_code":"mock-device-code","user_code":"TEST-1234","verification_uri":"https://github.com/login/device","expires_in":900,"interval":1}"#
+            return makeResponse(url: url, statusCode: 200, contentType: "application/json", body: body)
+        }
+
+        if method == "POST" && path.hasSuffix("/login/oauth/access_token") {
+            let body = #"{"access_token":"ghu_mock_copilot_token","token_type":"bearer","scope":"read:user"}"#
+            return makeResponse(url: url, statusCode: 200, contentType: "application/json", body: body)
+        }
+
+        if method == "GET" && (path == "/user" || path.hasSuffix("/api/v3/user")) {
+            let body = #"{"login":"mock-copilot-dev"}"#
+            return makeResponse(url: url, statusCode: 200, contentType: "application/json", body: body)
+        }
+
+        if method == "GET" && path.hasSuffix("/copilot_internal/v2/token") {
+            let body = #"{"token":"tid=mock_session;exp=4102444800","expires_at":4102444800,"refresh_in":1500,"plan":"pro","sku":"copilot_for_individuals","endpoints":{"api":"https://api.githubcopilot.com","proxy":"https://proxy.individual.githubcopilot.com"}}"#
+            return makeResponse(url: url, statusCode: 200, contentType: "application/json", body: body)
+        }
+
+        if method == "POST" && path.contains("/v1/engines/") && path.hasSuffix("/completions") {
+            lock.withLock {
+                _completionRequestCount += 1
+            }
+            let sse = "data: {\"choices\":[{\"index\":0,\"text\":\"console.log('copilot ready');\"}]}\n\ndata: [DONE]\n\n"
+            return makeResponse(url: url, statusCode: 200, contentType: "text/event-stream", body: sse)
+        }
+
+        return makeResponse(url: url, statusCode: 404, contentType: "application/json", body: #"{"error":"Not found in mock copilot transport"}"#)
     }
 
     private func makeResponse(url: URL, statusCode: Int, contentType: String, body: String) -> (Data, HTTPURLResponse) {

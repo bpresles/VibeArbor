@@ -77,6 +77,21 @@ public enum VibeArborAccessibilityID {
         public static let symbolOutlineToggle = "editor.symbolOutlineToggle"
         public static let symbolOutlineContainer = "editor.symbolOutlineContainer"
         public static let symbolOutlineSearchField = "editor.symbolOutlineSearchField"
+        public static let copilotStatusButton = "editor.copilotStatusButton"
+        public static let copilotAcceptButton = "editor.copilotAcceptButton"
+        public static let copilotAcceptWordButton = "editor.copilotAcceptWordButton"
+        public static let copilotDismissButton = "editor.copilotDismissButton"
+        public static let mediaQuickLookButton = "editor.mediaQuickLookButton"
+        public static let mediaMetadataBar = "editor.mediaMetadataBar"
+        public static let imageZoomInButton = "editor.imageZoomInButton"
+        public static let imageZoomOutButton = "editor.imageZoomOutButton"
+        public static let imageZoomFitButton = "editor.imageZoomFitButton"
+        public static let imageZoomActualButton = "editor.imageZoomActualButton"
+        public static let imageCheckerboardToggle = "editor.imageCheckerboardToggle"
+        public static let svgViewModePicker = "editor.svgViewModePicker"
+        public static let pdfPageCounter = "editor.pdfPageCounter"
+        public static let audioPlayPauseButton = "editor.audioPlayPauseButton"
+        public static let binaryFallbackCard = "editor.binaryFallbackCard"
 
         public static func fileTreeRow(relativePath: String) -> String {
             "editor.fileTreeRow.\(sanitize(relativePath))"
@@ -191,9 +206,11 @@ public enum VibeArborAccessibilityID {
         public static let keepAwakeToggle = "settings.keepAwakeToggle"
         public static let terminalFontPicker = "settings.terminalFontPicker"
         public static let terminalFontSizeStepper = "settings.terminalFontSizeStepper"
+        public static let editorFontPicker = "settings.editorFontPicker"
         public static let editorFontSizeStepper = "settings.editorFontSizeStepper"
         public static let formatterPicker = "settings.formatterPicker"
         public static let formatOnSaveToggle = "settings.formatOnSaveToggle"
+        public static let resetCodeEditorButton = "settings.resetCodeEditorButton"
         public static let terminalOptionAsMetaToggle = "settings.terminalOptionAsMetaToggle"
         public static let resetGeneralButton = "settings.resetGeneralButton"
         public static let gitUserNameField = "settings.gitUserNameField"
@@ -214,6 +231,28 @@ public enum VibeArborAccessibilityID {
         public static func categoryRow(id: String) -> String {
             "settings.categoryRow.\(sanitize(id))"
         }
+    }
+
+    public enum Copilot {
+        public static let enabledToggle = "copilot.enabledToggle"
+        public static let signInButton = "copilot.signInButton"
+        public static let cancelSignInButton = "copilot.cancelSignInButton"
+        public static let userCodeLabel = "copilot.userCodeLabel"
+        public static let copyCodeButton = "copilot.copyCodeButton"
+        public static let openGitHubButton = "copilot.openGitHubButton"
+        public static let statusBadge = "copilot.statusBadge"
+        public static let planBadge = "copilot.planBadge"
+        public static let testConnectionButton = "copilot.testConnectionButton"
+        public static let signOutButton = "copilot.signOutButton"
+        public static let advancedDisclosure = "copilot.advancedDisclosure"
+        public static let oauthClientIDField = "copilot.oauthClientIDField"
+        public static let githubHostField = "copilot.githubHostField"
+        public static let modelPicker = "copilot.modelPicker"
+        public static let customModelField = "copilot.customModelField"
+        public static let debounceStepper = "copilot.debounceStepper"
+        public static let blockSensitiveFilesToggle = "copilot.blockSensitiveFilesToggle"
+        public static let statusBanner = "copilot.statusBanner"
+        public static let errorBanner = "copilot.errorBanner"
     }
 
     public enum LLMProviders {

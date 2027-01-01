@@ -6,6 +6,7 @@ import VibeArborCore
 /// Top-level categories displayed in the modular iPadOS Settings split view.
 public enum SettingsCategory: String, CaseIterable, Identifiable, Hashable, Sendable {
     case general
+    case codeEditor
     case gitAndForges
     case ohMyPi
     case runtimeAndNetwork
@@ -18,6 +19,8 @@ public enum SettingsCategory: String, CaseIterable, Identifiable, Hashable, Send
         switch self {
         case .general:
             return "General & Appearance"
+        case .codeEditor:
+            return "Code Editor"
         case .gitAndForges:
             return "Git & Forges"
         case .ohMyPi:
@@ -35,6 +38,8 @@ public enum SettingsCategory: String, CaseIterable, Identifiable, Hashable, Send
         switch self {
         case .general:
             return "gear"
+        case .codeEditor:
+            return "chevron.left.forwardslash.chevron.right"
         case .gitAndForges:
             return "arrow.triangle.branch"
         case .ohMyPi:
@@ -52,6 +57,8 @@ public enum SettingsCategory: String, CaseIterable, Identifiable, Hashable, Send
         switch self {
         case .general:
             return .gray
+        case .codeEditor:
+            return .indigo
         case .gitAndForges:
             return .orange
         case .ohMyPi:
@@ -69,7 +76,7 @@ public enum SettingsCategory: String, CaseIterable, Identifiable, Hashable, Send
         switch self {
         case .general:
             return "Appearance"
-        case .gitAndForges, .ohMyPi, .runtimeAndNetwork:
+        case .codeEditor, .gitAndForges, .ohMyPi, .runtimeAndNetwork:
             return "Development"
         case .subscription, .diagnostics:
             return "Account & System"
@@ -81,9 +88,15 @@ public enum SettingsCategory: String, CaseIterable, Identifiable, Hashable, Send
         case .general:
             return [
                 "theme", "dark", "light", "appearance", "screen", "awake",
-                "font", "terminal", "editor", "size", "hack", "menlo", "sf mono",
-                "format", "formatter", "biome", "prettier", "format on save",
+                "font", "terminal", "size", "hack", "menlo", "sf mono",
                 "option", "alt", "meta", "keyboard", "azerty",
+            ]
+        case .codeEditor:
+            return [
+                "editor", "code", "typography", "font", "size", "sf mono", "hack", "menlo",
+                "format", "formatter", "biome", "prettier", "format on save",
+                "copilot", "github copilot", "ai", "autocomplete", "inline", "ghost",
+                "completion", "sensitive", "env", "debounce", "model",
             ]
         case .gitAndForges:
             return [
@@ -160,6 +173,8 @@ public struct SettingsView: View {
     private let ompConfigStore: OmpConfigurationStore
     private let githubClient: GitHubForgeClient
     private let gitlabClient: GitLabForgeClient
+    private let copilotAuthStore: GitHubCopilotAuthStore
+    private let copilotClient: GitHubCopilotClient
     private let llmClient: UnifiedLLMClient
     private let modelCatalogService: ProviderModelCatalogService
     private let rtkFilter: any RTKOutputFiltering
@@ -202,6 +217,8 @@ public struct SettingsView: View {
         ompConfigStore: OmpConfigurationStore = OmpConfigurationStore(),
         githubClient: GitHubForgeClient = GitHubForgeClient(),
         gitlabClient: GitLabForgeClient = GitLabForgeClient(),
+        copilotAuthStore: GitHubCopilotAuthStore = GitHubCopilotAuthStore(),
+        copilotClient: GitHubCopilotClient = GitHubCopilotClient(),
         llmClient: UnifiedLLMClient = UnifiedLLMClient(),
         modelCatalogService: ProviderModelCatalogService = ProviderModelCatalogService(),
         rtkFilter: any RTKOutputFiltering = FallbackRTKOutputFilter(),
@@ -236,6 +253,8 @@ public struct SettingsView: View {
         self.ompConfigStore = ompConfigStore
         self.githubClient = githubClient
         self.gitlabClient = gitlabClient
+        self.copilotAuthStore = copilotAuthStore
+        self.copilotClient = copilotClient
         self.llmClient = llmClient
         self.modelCatalogService = modelCatalogService
         self.rtkFilter = rtkFilter
@@ -392,6 +411,8 @@ public struct SettingsView: View {
         switch category {
         case .general:
             return "\(activePreferencesStore.appearanceMode.displayName) · \(Int(activePreferencesStore.terminalFontSize)) pt"
+        case .codeEditor:
+            return "\(activePreferencesStore.editorFont.displayName) · \(Int(activePreferencesStore.editorFontSize)) pt"
         case .gitAndForges:
             let total = sshKeysCount + forgeAccountsCount
             return total > 0 ? "\(sshKeysCount) keys · \(forgeAccountsCount) accounts" : "Identity · SSH · Forges"
@@ -428,6 +449,12 @@ public struct SettingsView: View {
                 switch selectedCategory ?? .general {
                 case .general:
                     GeneralSettingsSectionView(preferencesStore: activePreferencesStore)
+                case .codeEditor:
+                    CodeEditorSettingsSectionView(
+                        preferencesStore: activePreferencesStore,
+                        copilotAuthStore: copilotAuthStore,
+                        copilotClient: copilotClient
+                    )
                 case .gitAndForges:
                     GitForgesSettingsSectionView(
                         preferencesStore: activePreferencesStore,

@@ -55,7 +55,9 @@ struct RootIDEView: View {
     private let runtimeMaintenanceService: RuntimeMaintenanceService
     private let llmClient: UnifiedLLMClient
     private let webFetchService = WebFetchService()
-    private let networkAuditLog = NetworkAuditLog()
+    private let networkAuditLog: NetworkAuditLog
+    private let copilotAuthStore: GitHubCopilotAuthStore
+    private let copilotClient: GitHubCopilotClient
     @State private var permissionPolicy: ACPPermissionPolicy
     private let liveOrchestratorBox: LiveOrchestratorBox
     private let githubClient = GitHubForgeClient()
@@ -159,6 +161,7 @@ struct RootIDEView: View {
     @State private var isShowingPaywallSheet: Bool = false
     @State private var isShowingCommandPalette: Bool = false
     @State private var isShowingSettingsSheet: Bool = false
+    @State private var copilotAuthRevision: Int = 0
     @State private var isShowingOrchestrationSheet: Bool = false
     @State private var cloneRequestTrigger: Int = 0
     @State private var newWorktreeRequestTrigger: Int = 0
@@ -188,20 +191,31 @@ struct RootIDEView: View {
         appGroupContainer: AppGroupContainer = AppGroupContainer(),
         keychainStore: any KeychainStoring = SecurityKeychainStore(),
         preferencesStore: AppPreferencesStore? = nil,
-        llmHTTPTransport: (any HTTPTransport)? = nil
+        llmHTTPTransport: (any HTTPTransport)? = nil,
+        copilotHTTPTransport: (any HTTPTransport)? = nil
     ) {
         let container = appGroupContainer
         let layoutURLs = container.layoutURLs()
         let keychain = keychainStore
+        let auditLog = NetworkAuditLog()
         let policy = ACPPermissionPolicy(appGroupContainer: container)
         let providerStore = LLMProviderStore(keychain: keychain, appGroupContainer: container)
         let searchStore = WebSearchConfigStore(keychain: keychain, appGroupContainer: container)
+        let resolvedCopilotAuthStore = GitHubCopilotAuthStore(keychain: keychain, appGroupContainer: container)
+        let resolvedCopilotClient = GitHubCopilotClient(
+            transport: copilotHTTPTransport ?? URLSessionHTTPTransport(),
+            authStore: resolvedCopilotAuthStore,
+            auditLog: auditLog
+        )
         let ompConfigRoot = layoutURLs.internalRoot
             .appendingPathComponent("omp", isDirectory: true)
         let resolvedLLMClient = llmHTTPTransport.map { UnifiedLLMClient(transport: $0) } ?? UnifiedLLMClient()
 
         self.appGroupContainer = container
         self.keychainStore = keychain
+        self.networkAuditLog = auditLog
+        self.copilotAuthStore = resolvedCopilotAuthStore
+        self.copilotClient = resolvedCopilotClient
         self.sshKeyManager = SSHKeyManager(keychain: keychain, appGroupContainer: container)
         self.knownHostsStore = KnownHostsStore(appGroupContainer: container)
         self.forgeAccountStore = ForgeAccountStore(keychain: keychain, appGroupContainer: container)
@@ -726,6 +740,8 @@ struct RootIDEView: View {
                 ompConfigStore: ompConfigStore,
                 githubClient: githubClient,
                 gitlabClient: gitlabClient,
+                copilotAuthStore: copilotAuthStore,
+                copilotClient: copilotClient,
                 llmClient: llmClient,
                 modelCatalogService: providerModelCatalogService,
                 rtkFilter: rtkFilter,
@@ -787,11 +803,17 @@ struct RootIDEView: View {
                     }
                 },
                 onDismiss: {
+                    copilotAuthRevision &+= 1
                     isShowingSettingsSheet = false
                 }
             )
             .presentationSizing(.page)
             .preferredColorScheme(preferencesStore.appearanceMode.swiftUIColorScheme)
+        }
+        .onChange(of: isShowingSettingsSheet) { wasShowing, isShowing in
+            if wasShowing && !isShowing {
+                copilotAuthRevision &+= 1
+            }
         }
         .sheet(isPresented: $isShowingOrchestrationSheet) {
             NavigationStack {
@@ -1749,6 +1771,7 @@ struct RootIDEView: View {
             worktreePath: workspacePath,
             initialFilePath: initialFilePath,
             isReadOnly: entitlementGate.isReadOnly,
+            editorFont: preferencesStore.editorFont,
             fontSize: CGFloat(preferencesStore.editorFontSize),
             isFocused: isFocused,
             externalRefreshToken: editorExternalRefreshToken,
@@ -1757,6 +1780,17 @@ struct RootIDEView: View {
             moduleCompiler: moduleCompiler,
             formatterPreference: preferencesStore.editorFormatter,
             formatOnSave: preferencesStore.editorFormatOnSave,
+            copilotEnabled: preferencesStore.editorCopilotEnabled,
+            copilotModel: preferencesStore.editorCopilotModel,
+            copilotDebounceMs: preferencesStore.editorCopilotDebounceMs,
+            copilotBlockSensitiveFiles: preferencesStore.editorCopilotBlockSensitiveFiles,
+            copilotAuthStore: copilotAuthStore,
+            copilotClient: copilotClient,
+            copilotAuthRevision: copilotAuthRevision,
+            onOpenCodeEditorSettings: {
+                settingsInitialCategory = .codeEditor
+                isShowingSettingsSheet = true
+            },
             gitStatusProvider: {
                 guard !workspacePath.isEmpty else { return [:] }
                 switch gitService.status(repoPath: workspacePath) {

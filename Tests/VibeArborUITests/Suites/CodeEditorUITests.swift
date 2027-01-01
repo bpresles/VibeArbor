@@ -117,4 +117,162 @@ final class CodeEditorUITests: VibeArborUITestCase {
         tapWhenReady(editor.symbolOutlineToggle)
         XCTAssertTrue(waitUntil(timeout: 6) { !editor.symbolOutlineContainer.exists }, "Expected Symbol Outline to collapse when toggled")
     }
+
+    func testMediaViewerImagesSVGPDFAndBinaryFallback() {
+        launchApp()
+        let splitPane = SplitPaneRobot(testCase: self)
+        let editor = EditorRobot(testCase: self)
+
+        splitPane.openRightSidebarEditor()
+
+        // 1. PNG image viewer
+        editor.openFile("assets/sample.png", expectTextView: false)
+        XCTAssertTrue(editor.mediaMetadataBar.waitForExistence(timeout: 8), "Expected media metadata bar for sample.png")
+        XCTAssertTrue(editor.mediaQuickLookButton.waitForExistence(timeout: 8), "Expected Quick Look button for sample.png")
+        XCTAssertTrue(
+            waitUntil(timeout: 8) {
+                self.app.staticTexts["PNG"].exists && self.app.staticTexts["64 × 64"].exists
+            },
+            "Expected PNG badge and 64 × 64 dimensions in metadata bar"
+        )
+        XCTAssertFalse(
+            app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Unable to read UTF-8'")).firstMatch.exists,
+            "Did not expect raw UTF-8 error banner for sample.png"
+        )
+        XCTAssertFalse(editor.saveButton.isEnabled, "Save button should be disabled for image tab")
+        XCTAssertFalse(editor.formatButton.isEnabled, "Format button should be disabled for image tab")
+        XCTAssertFalse(editor.findToggleButton.isEnabled, "Find button should be disabled for image tab")
+
+        XCTAssertTrue(editor.imageCheckerboardToggle.waitForExistence(timeout: 6), "Expected checkerboard toggle")
+        tapWhenReady(editor.imageCheckerboardToggle)
+        XCTAssertTrue(editor.imageCheckerboardToggle.isSelected, "Expected checkerboard toggle to become selected")
+
+        // 2. SVG dual-mode viewer
+        editor.openFile("assets/logo.svg", expectTextView: true)
+        XCTAssertTrue(editor.svgViewModePicker.waitForExistence(timeout: 8), "Expected SVG view mode picker")
+        let previewSegment = editor.svgViewModePicker.buttons["Preview"].firstMatch
+        let splitSegment = editor.svgViewModePicker.buttons["Split"].firstMatch
+        XCTAssertTrue(previewSegment.waitForExistence(timeout: 6), "Expected Preview segment in svgViewModePicker")
+        tapWhenReady(previewSegment)
+        XCTAssertTrue(editor.imageCheckerboardToggle.waitForExistence(timeout: 6), "Expected checkerboard toggle in SVG Preview")
+        XCTAssertTrue(splitSegment.waitForExistence(timeout: 6), "Expected Split segment in svgViewModePicker")
+        tapWhenReady(splitSegment)
+        XCTAssertTrue(editor.textView.waitForExistence(timeout: 6), "Expected code editor textView in SVG Split mode")
+
+        // 3. PDF viewer
+        editor.openFile("assets/sample.pdf", expectTextView: false)
+        XCTAssertTrue(editor.pdfPageCounter.waitForExistence(timeout: 8), "Expected PDF page counter badge")
+        XCTAssertTrue(
+            waitUntil(timeout: 8) {
+                editor.pdfPageCounter.label.contains("/ 2")
+            },
+            "Expected PDF page counter to show '/ 2', got: \(editor.pdfPageCounter.label)"
+        )
+
+        // 4. Binary fallback card
+        editor.openFile("assets/sample.bin", expectTextView: false)
+        XCTAssertTrue(editor.binaryFallbackCard.waitForExistence(timeout: 8), "Expected binary fallback card for sample.bin")
+        XCTAssertTrue(editor.mediaQuickLookButton.waitForExistence(timeout: 8), "Expected Quick Look button for sample.bin")
+        XCTAssertFalse(
+            app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Unable to read UTF-8'")).firstMatch.exists,
+            "Did not expect raw UTF-8 error banner for sample.bin"
+        )
+
+        // 5. Audio player (.wav) and switching back across media tabs
+        editor.openFile("assets/sample.wav", expectTextView: false)
+        XCTAssertTrue(editor.audioPlayPauseButton.waitForExistence(timeout: 8), "Expected audio play/pause button for sample.wav")
+        XCTAssertTrue(editor.mediaMetadataBar.waitForExistence(timeout: 6), "Expected media metadata bar for sample.wav")
+        XCTAssertFalse(editor.saveButton.isEnabled, "Save button should be disabled for audio tab")
+
+        tapWhenReady(editor.tab("sample.png"), timeout: 6)
+        XCTAssertTrue(
+            waitUntil(timeout: 8) {
+                self.app.staticTexts["PNG"].exists && self.app.staticTexts["64 × 64"].exists
+            },
+            "Expected clean switch back from audio tab to image tab"
+        )
+    }
+
+    func testGitHubCopilotDeviceFlowGhostTextAndSensitiveFileGuard() {
+        launchApp(extraArgs: ["--ui-testing-mock-copilot"])
+        let sidebar = SidebarRobot(testCase: self)
+        let settings = SettingsRobot(testCase: self)
+        let splitPane = SplitPaneRobot(testCase: self)
+        let editor = EditorRobot(testCase: self)
+
+        // 1. Sign in via mocked GitHub Copilot Device Flow and enable inline suggestions
+        sidebar.openSettings()
+        XCTAssertTrue(settings.doneButton.waitForExistence(timeout: 10))
+        settings.selectCategory("codeEditor")
+        XCTAssertTrue(settings.copilotEnabledToggle.waitForExistence(timeout: 8), "Expected Copilot enabled toggle")
+
+        settings.scrollTo(settings.copilotSignInButton)
+        XCTAssertTrue(settings.copilotSignInButton.waitForExistence(timeout: 6), "Expected Sign in with GitHub Copilot button")
+        tapWhenReady(settings.copilotSignInButton)
+
+        XCTAssertTrue(settings.copilotStatusBadge.waitForExistence(timeout: 10), "Expected connected Copilot status badge")
+        XCTAssertTrue(
+            settings.copilotStatusBadge.label.contains("@mock-copilot-dev"),
+            "Expected @mock-copilot-dev status badge, got: \(settings.copilotStatusBadge.label)"
+        )
+        XCTAssertTrue(settings.copilotPlanBadge.waitForExistence(timeout: 6), "Expected Copilot plan badge")
+        XCTAssertTrue(
+            settings.copilotPlanBadge.label.localizedCaseInsensitiveContains("pro"),
+            "Expected Pro plan badge, got: \(settings.copilotPlanBadge.label)"
+        )
+
+        settings.scrollTo(settings.copilotEnabledToggle)
+        if (settings.copilotEnabledToggle.value as? String) != "1" {
+            settings.copilotEnabledToggle.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        }
+        XCTAssertTrue(waitUntil(timeout: 5) {
+            (settings.copilotEnabledToggle.value as? String) == "1"
+        }, "Expected Copilot enabled toggle to switch ON")
+
+        settings.closeSettings()
+
+        // 2. Open src/App.tsx, trigger ghost text, accept word then accept all
+        splitPane.openRightSidebarEditor()
+        editor.openFile("src/App.tsx")
+
+        appendText("\n", into: editor.textView)
+        XCTAssertTrue(
+            editor.copilotAcceptButton.waitForExistence(timeout: 10),
+            "Expected Copilot Accept pill after typing in App.tsx"
+        )
+        XCTAssertTrue(editor.copilotAcceptWordButton.exists, "Expected Copilot Word accept pill button")
+
+        tapWhenReady(editor.copilotAcceptWordButton)
+        XCTAssertTrue(waitUntil(timeout: 6) {
+            let text = (editor.textView.value as? String) ?? ""
+            return text.contains("console")
+        }, "Expected partial word 'console' to be inserted, got: \((editor.textView.value as? String) ?? "")")
+        XCTAssertTrue(
+            editor.copilotAcceptButton.exists,
+            "Expected Copilot Accept pill to remain visible for the remaining suggestion tail"
+        )
+
+        tapWhenReady(editor.copilotAcceptButton)
+        XCTAssertTrue(waitUntil(timeout: 6) {
+            let text = (editor.textView.value as? String) ?? ""
+            return text.contains("console.log('copilot ready');")
+        }, "Expected full Copilot suggestion to be inserted, got: \((editor.textView.value as? String) ?? "")")
+        XCTAssertTrue(editor.saveButton.isEnabled, "Expected Save button to be enabled after accepting Copilot suggestion")
+
+        // 3. Open .env and verify sensitive file guard blocks Copilot
+        editor.openFile(".env")
+        XCTAssertTrue(editor.copilotStatusButton.waitForExistence(timeout: 8), "Expected Copilot status button in editor toolbar")
+        XCTAssertTrue(waitUntil(timeout: 6) {
+            let label = editor.copilotStatusButton.label
+            return label.localizedCaseInsensitiveContains("sensitive")
+                || label.localizedCaseInsensitiveContains("blocked")
+        }, "Expected Copilot status button to report blocked sensitive file, got: '\(editor.copilotStatusButton.label)'")
+
+        appendText("\n# sensitive", into: editor.textView)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.8))
+        XCTAssertFalse(
+            editor.copilotAcceptButton.exists,
+            "Copilot must NOT display ghost suggestions for sensitive .env files"
+        )
+    }
 }

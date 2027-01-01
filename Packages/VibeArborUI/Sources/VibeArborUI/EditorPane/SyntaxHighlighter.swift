@@ -64,6 +64,7 @@ public struct SyntaxHighlighter: Sendable {
         _ text: String,
         filePath: String,
         baseFont: UIFont,
+        boldFont: UIFont? = nil,
         visibleRange: NSRange? = nil,
         userInterfaceStyle: UIUserInterfaceStyle = .unspecified
     ) -> NSAttributedString {
@@ -79,6 +80,7 @@ public struct SyntaxHighlighter: Sendable {
             to: attributed,
             filePath: filePath,
             baseFont: baseFont,
+            boldFont: boldFont,
             visibleRange: visibleRange,
             userInterfaceStyle: userInterfaceStyle
         )
@@ -93,6 +95,7 @@ public struct SyntaxHighlighter: Sendable {
         to attributedString: NSMutableAttributedString,
         filePath: String,
         baseFont: UIFont,
+        boldFont: UIFont? = nil,
         visibleRange: NSRange? = nil,
         userInterfaceStyle: UIUserInterfaceStyle = .unspecified
     ) -> NSRange? {
@@ -140,7 +143,15 @@ public struct SyntaxHighlighter: Sendable {
         }
 
         let rules = CompiledRuleSet.rules(for: language)
-        let boldFont = UIFont.monospacedSystemFont(ofSize: baseFont.pointSize, weight: .semibold)
+        let resolvedBoldFont: UIFont = boldFont ?? {
+            if let descriptor = baseFont.fontDescriptor.withSymbolicTraits(.traitBold) {
+                let candidate = UIFont(descriptor: descriptor, size: baseFont.pointSize)
+                if candidate.familyName == baseFont.familyName {
+                    return candidate
+                }
+            }
+            return baseFont
+        }()
         for rule in rules {
             let resolvedColor = Palette.resolve(rule.color, for: userInterfaceStyle)
             rule.regex.enumerateMatches(in: string, options: [], range: targetRange) { match, _, _ in
@@ -149,7 +160,7 @@ public struct SyntaxHighlighter: Sendable {
                 guard range.location != NSNotFound, range.length > 0 else { return }
                 attributedString.addAttribute(.foregroundColor, value: resolvedColor, range: range)
                 if rule.isBold {
-                    attributedString.addAttribute(.font, value: boldFont, range: range)
+                    attributedString.addAttribute(.font, value: resolvedBoldFont, range: range)
                 }
             }
         }

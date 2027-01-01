@@ -149,10 +149,16 @@ public final class EditorPaneStateStore {
 public struct CodeEditorPaneView: View {
     private static let statusBannerAutoDismissDelay: Duration = .seconds(10)
 
-    private enum MarkdownViewMode: String, CaseIterable {
+    private enum DualPaneViewMode: String, CaseIterable {
         case code
         case split
         case preview
+    }
+
+    private struct MediaFileStamp: Equatable {
+        var modificationDate: Date?
+        var fileSize: Int64
+        var revision: Int
     }
 
     private enum FindBarField: Hashable {
@@ -181,6 +187,7 @@ public struct CodeEditorPaneView: View {
     private let worktreePath: String
     private let initialFilePath: String?
     private let isReadOnly: Bool
+    private let editorFont: EditorFontChoice
     private let fontSize: CGFloat
     private let isFocused: Bool
     private let externalRefreshToken: Int
@@ -189,6 +196,14 @@ public struct CodeEditorPaneView: View {
     private let formattingService: EditorFormattingService
     private let formatterPreference: EditorFormatterPreference
     private let formatOnSave: Bool
+    private let copilotEnabled: Bool
+    private let copilotModel: String
+    private let copilotDebounceMs: Int
+    private let copilotBlockSensitiveFiles: Bool
+    private let copilotAuthStore: GitHubCopilotAuthStore
+    private let copilotClient: GitHubCopilotClient?
+    private let copilotAuthRevision: Int
+    private let onOpenCodeEditorSettings: (@MainActor () -> Void)?
     private let gitStatusProvider: (@Sendable () -> [String: WorktreeGitBadge])?
     private let onWorkspaceFilesMutated: (@MainActor (_ paths: [String]) async -> Void)?
     private let onSaveFile: (@MainActor (_ filePath: String, _ content: String) async throws -> Void)?
@@ -213,7 +228,8 @@ public struct CodeEditorPaneView: View {
     @State private var documentSymbols: [DocumentSymbolItem] = []
     @State private var showDiagnosticsPanel: Bool = true
     @State private var showGlobalSearchSheet: Bool = false
-    @State private var markdownViewMode: MarkdownViewMode = .code
+    @State private var dualPaneViewMode: DualPaneViewMode = .code
+    @State private var mediaFileStamps: [UUID: MediaFileStamp] = [:]
     @State private var fileTreeNodes: [WorktreeFileTreeNode] = []
     @State private var expandedDirectoryPaths: Set<String> = []
     @State private var selectedDirectoryPath: String?
@@ -245,6 +261,13 @@ public struct CodeEditorPaneView: View {
     @State private var statusDismissTask: Task<Void, Never>?
     @State private var statusBannerVersion: Int = 0
     @State private var completionVersion: Int = 0
+    @State private var copilotSuggestion: CopilotGhostSuggestion?
+    @State private var copilotStatus: CopilotStatusState = .disabled
+    @State private var showCopilotPopover: Bool = false
+    @State private var copilotTask: Task<Void, Never>?
+    @State private var copilotRequestVersion: Int = 0
+    @State private var copilotAuthConnected: Bool = false
+    @State private var hasSelectionOrMarkedText: Bool = false
     @State private var viewportTracker = EditorViewportTracker()
 
     public init(
@@ -253,6 +276,7 @@ public struct CodeEditorPaneView: View {
         worktreePath: String,
         initialFilePath: String? = nil,
         isReadOnly: Bool = false,
+        editorFont: EditorFontChoice = .sfMono,
         fontSize: CGFloat = 13.5,
         isFocused: Bool = true,
         externalRefreshToken: Int = 0,
@@ -261,6 +285,14 @@ public struct CodeEditorPaneView: View {
         moduleCompiler: (any JSModuleCompiling)? = nil,
         formatterPreference: EditorFormatterPreference = .auto,
         formatOnSave: Bool = false,
+        copilotEnabled: Bool = false,
+        copilotModel: String = "auto",
+        copilotDebounceMs: Int = 350,
+        copilotBlockSensitiveFiles: Bool = true,
+        copilotAuthStore: GitHubCopilotAuthStore = GitHubCopilotAuthStore(),
+        copilotClient: GitHubCopilotClient? = nil,
+        copilotAuthRevision: Int = 0,
+        onOpenCodeEditorSettings: (@MainActor () -> Void)? = nil,
         gitStatusProvider: (@Sendable () -> [String: WorktreeGitBadge])? = nil,
         onWorkspaceFilesMutated: (@MainActor (_ paths: [String]) async -> Void)? = nil,
         onSaveFile: (@MainActor (_ filePath: String, _ content: String) async throws -> Void)? = nil,
@@ -271,6 +303,7 @@ public struct CodeEditorPaneView: View {
         self.worktreePath = worktreePath
         self.initialFilePath = initialFilePath
         self.isReadOnly = isReadOnly
+        self.editorFont = editorFont
         self.fontSize = fontSize
         self.isFocused = isFocused
         self.externalRefreshToken = externalRefreshToken
@@ -286,6 +319,14 @@ public struct CodeEditorPaneView: View {
         )
         self.formatterPreference = formatterPreference
         self.formatOnSave = formatOnSave
+        self.copilotEnabled = copilotEnabled
+        self.copilotModel = copilotModel
+        self.copilotDebounceMs = copilotDebounceMs
+        self.copilotBlockSensitiveFiles = copilotBlockSensitiveFiles
+        self.copilotAuthStore = copilotAuthStore
+        self.copilotClient = copilotClient
+        self.copilotAuthRevision = copilotAuthRevision
+        self.onOpenCodeEditorSettings = onOpenCodeEditorSettings
         self.gitStatusProvider = gitStatusProvider
         self.onWorkspaceFilesMutated = onWorkspaceFilesMutated
         self.onSaveFile = onSaveFile
@@ -301,8 +342,8 @@ public struct CodeEditorPaneView: View {
             self._bufferVersions = State(initialValue: saved.bufferVersions)
             self._showFileBrowser = State(initialValue: saved.showFileBrowser)
             self._showDiagnosticsPanel = State(initialValue: saved.showDiagnosticsPanel)
-            self._markdownViewMode = State(
-                initialValue: MarkdownViewMode(rawValue: saved.markdownViewModeRawValue) ?? .code
+            self._dualPaneViewMode = State(
+                initialValue: DualPaneViewMode(rawValue: saved.markdownViewModeRawValue) ?? .code
             )
             self._expandedDirectoryPaths = State(initialValue: saved.expandedDirectoryPaths)
             self._selectedDirectoryPath = State(initialValue: saved.selectedDirectoryPath)
@@ -327,7 +368,7 @@ public struct CodeEditorPaneView: View {
         PersistedUIFlagsKey(
             showFileBrowser: showFileBrowser,
             showDiagnosticsPanel: showDiagnosticsPanel,
-            markdownViewModeRawValue: markdownViewMode.rawValue,
+            markdownViewModeRawValue: dualPaneViewMode.rawValue,
             expandedDirectoryPaths: expandedDirectoryPaths,
             selectedDirectoryPath: selectedDirectoryPath,
             showFindBar: showFindBar,
@@ -404,8 +445,8 @@ public struct CodeEditorPaneView: View {
                             Divider()
 
                             SymbolOutlinePanelView(
-                                symbols: documentSymbols,
-                                hasOpenFile: activeTab != nil,
+                                symbols: activeTab?.isMediaOnly == true ? [] : documentSymbols,
+                                hasOpenFile: activeTab?.supportsTextEditing == true,
                                 activeSymbolID: activeSymbolID,
                                 isExpanded: $showSymbolOutline,
                                 panelHeight: $symbolOutlineHeight,
@@ -426,7 +467,7 @@ public struct CodeEditorPaneView: View {
                 }
 
                 VStack(spacing: 0) {
-                    if showFindBar && activeTab != nil {
+                    if showFindBar && activeTab?.supportsTextEditing == true {
                         findReplaceBar
                         Divider()
                     }
@@ -436,7 +477,7 @@ public struct CodeEditorPaneView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            if showDiagnosticsPanel && !diagnostics.isEmpty {
+            if showDiagnosticsPanel && !diagnostics.isEmpty && activeTab?.supportsTextEditing == true {
                 Divider()
                 diagnosticsPanel
             }
@@ -462,20 +503,31 @@ public struct CodeEditorPaneView: View {
                 }
             }
             let didSyncActiveTab = syncWithDiskAndWorkspace()
+            refreshCopilotAuthState()
             if tabs.isEmpty, let initialFilePath {
                 openFile(atPath: initialFilePath)
             } else if let active = activeTab {
-                if !didSyncActiveTab {
-                    runDiagnosticsNow(filePath: active.filePath, content: buffers[active.id] ?? "")
-                    runOutlineExtractionNow()
-                    if showFindBar && !findQuery.isEmpty {
-                        recomputeFindMatches(selectNearest: false)
+                if active.supportsTextEditing {
+                    if !didSyncActiveTab {
+                        runDiagnosticsNow(filePath: active.filePath, content: buffers[active.id] ?? "")
+                        runOutlineExtractionNow()
+                        if showFindBar && !findQuery.isEmpty {
+                            recomputeFindMatches(selectNearest: false)
+                        }
                     }
-                }
-                let hasSavedViewport = viewportTracker.cursorSelectionsByTabID[active.id] != nil
-                    || viewportTracker.scrollOffsetsByTabID[active.id] != nil
-                if !hasSavedViewport && active.cursorLine > 1 && jumpRequest == nil && currentCursorUTF16Offset == 0 {
-                    jumpRequest = EditorJumpRequest(line: active.cursorLine, column: 1)
+                    let hasSavedViewport = viewportTracker.cursorSelectionsByTabID[active.id] != nil
+                        || viewportTracker.scrollOffsetsByTabID[active.id] != nil
+                    if !hasSavedViewport && active.cursorLine > 1 && jumpRequest == nil && currentCursorUTF16Offset == 0 {
+                        jumpRequest = EditorJumpRequest(line: active.cursorLine, column: 1)
+                    }
+                } else {
+                    ensureMediaFileStamp(for: active)
+                    diagnosticsTask?.cancel()
+                    tier2DiagnosticsTask?.cancel()
+                    diagnostics = []
+                    outlineTask?.cancel()
+                    outlineGeneration &+= 1
+                    documentSymbols = []
                 }
             }
         }
@@ -485,6 +537,7 @@ public struct CodeEditorPaneView: View {
             activeTabID = nil
             buffers = [:]
             bufferVersions = [:]
+            mediaFileStamps = [:]
             viewportTracker.scrollOffsetsByTabID.removeAll()
             viewportTracker.cursorSelectionsByTabID.removeAll()
             outlineTask?.cancel()
@@ -494,14 +547,33 @@ public struct CodeEditorPaneView: View {
             expandedDirectoryPaths.removeAll()
             closeFindBar()
             dismissCompletions()
+            dismissCopilotSuggestion()
             refreshWorkspaceFiles()
             persistState()
         }
         .onChange(of: isReadOnly) { _, newValue in
             if newValue {
                 dismissCompletions()
+                dismissCopilotSuggestion()
                 showReplaceRow = false
             }
+        }
+        .onChange(of: copilotEnabled) { _, newValue in
+            refreshCopilotAuthState()
+            if !newValue {
+                dismissCopilotSuggestion()
+                copilotStatus = .disabled
+            } else {
+                copilotStatus = .idle
+            }
+        }
+        .onChange(of: copilotBlockSensitiveFiles) { _, newValue in
+            if newValue && isActiveTabSensitiveBlocked {
+                dismissCopilotSuggestion()
+            }
+        }
+        .onChange(of: copilotAuthRevision) { _, _ in
+            refreshCopilotAuthState()
         }
         .onChange(of: externalRefreshToken) { _, _ in
             syncWithDiskAndWorkspace()
@@ -510,7 +582,9 @@ public struct CodeEditorPaneView: View {
             if !newValue {
                 focusedFindField = nil
                 dismissCompletions()
+                dismissCopilotSuggestion()
             } else {
+                refreshCopilotAuthState()
                 syncWithDiskAndWorkspace()
             }
         }
@@ -518,6 +592,7 @@ public struct CodeEditorPaneView: View {
             if isPresented {
                 focusedFindField = nil
                 dismissCompletions()
+                dismissCopilotSuggestion()
             }
         }
         .onChange(of: findQuery) { _, _ in
@@ -527,13 +602,33 @@ public struct CodeEditorPaneView: View {
             recomputeFindMatches(selectNearest: true)
         }
         .onChange(of: activeTabID) { _, _ in
-            if activeTab == nil {
+            dismissCopilotSuggestion()
+            refreshCopilotAuthState()
+            if let active = activeTab, active.supportsTextEditing {
+                if showFindBar {
+                    recomputeFindMatches(selectNearest: true)
+                }
+                runOutlineExtractionNow()
+            } else {
                 closeFindBar()
-            } else if showFindBar {
-                recomputeFindMatches(selectNearest: true)
+                dismissCompletions()
+                diagnosticsTask?.cancel()
+                tier2DiagnosticsTask?.cancel()
+                diagnostics = []
+                outlineTask?.cancel()
+                outlineGeneration &+= 1
+                documentSymbols = []
+                if let active = activeTab {
+                    ensureMediaFileStamp(for: active)
+                }
             }
-            runOutlineExtractionNow()
             persistState()
+        }
+        .onChange(of: dualPaneViewMode) { _, newMode in
+            if newMode == .preview {
+                dismissCompletions()
+                dismissCopilotSuggestion()
+            }
         }
         .onChange(of: persistedUIFlagsKey) { _, _ in
             persistState()
@@ -544,14 +639,15 @@ public struct CodeEditorPaneView: View {
             tier2DiagnosticsTask?.cancel()
             outlineTask?.cancel()
             completionTask?.cancel()
+            dismissCopilotSuggestion()
             statusDismissTask?.cancel()
         }
         .onReceive(NotificationCenter.default.publisher(for: VibeArborEditorNotifications.formatDocument)) { _ in
-            guard isFocused && !isReadOnly && activeTab != nil else { return }
+            guard isFocused && !isReadOnly && activeTab?.supportsTextEditing == true else { return }
             formatActiveDocument()
         }
         .onReceive(NotificationCenter.default.publisher(for: VibeArborEditorNotifications.organizeImports)) { _ in
-            guard isFocused && !isReadOnly && activeTab != nil else { return }
+            guard isFocused && !isReadOnly && activeTab?.supportsTextEditing == true else { return }
             organizeActiveDocumentImports()
         }
         .sheet(isPresented: $showGlobalSearchSheet) {
@@ -613,7 +709,8 @@ public struct CodeEditorPaneView: View {
             if warningCount > 0 { return .orange }
             return .secondary
         }()
-        let canSave = !isReadOnly && !isSaving && activeTab?.isDirty == true
+        let supportsTextEditing = activeTab?.supportsTextEditing == true
+        let canSave = !isReadOnly && !isSaving && supportsTextEditing && activeTab?.isDirty == true
 
         return HStack(spacing: 6) {
             PaneIconButton(
@@ -659,41 +756,51 @@ public struct CodeEditorPaneView: View {
                 HStack(spacing: 4) {
                     PaneIconButton(
                         systemImage: "chevron.left.forwardslash.chevron.right",
-                        variant: markdownViewMode == .code ? .active : .standard,
+                        variant: dualPaneViewMode == .code ? .active : .standard,
                         size: 32,
                         accessibilityLabel: "Markdown Code View",
                         help: "Markdown Code View"
                     ) {
-                        markdownViewMode = .code
+                        dualPaneViewMode = .code
                     }
 
                     PaneIconButton(
                         systemImage: "rectangle.split.2x1",
-                        variant: markdownViewMode == .split ? .active : .standard,
+                        variant: dualPaneViewMode == .split ? .active : .standard,
                         size: 32,
                         accessibilityLabel: "Markdown Split View",
                         help: "Markdown Split View"
                     ) {
-                        markdownViewMode = .split
+                        dualPaneViewMode = .split
                     }
 
                     PaneIconButton(
                         systemImage: "eye",
-                        variant: markdownViewMode == .preview ? .active : .standard,
+                        variant: dualPaneViewMode == .preview ? .active : .standard,
                         size: 32,
                         accessibilityLabel: "Markdown Preview",
                         help: "Markdown Preview"
                     ) {
                         dismissCompletions()
-                        markdownViewMode = .preview
+                        dualPaneViewMode = .preview
                     }
                 }
+            } else if let tab = activeTab, EditorMediaClassifier.isEditableDualMode(tab.fileKind) {
+                Picker("SVG View Mode", selection: $dualPaneViewMode) {
+                    Text("Code").tag(DualPaneViewMode.code)
+                    Text("Split").tag(DualPaneViewMode.split)
+                    Text("Preview").tag(DualPaneViewMode.preview)
+                }
+                .pickerStyle(.segmented)
+                .fixedSize()
+                .accessibilityIdentifier(VibeArborAccessibilityID.Editor.svgViewModePicker)
+                .help("SVG View Mode")
             }
 
             PaneIconButton(
                 systemImage: "magnifyingglass",
                 variant: showFindBar ? .active : .standard,
-                isDisabled: activeTab == nil,
+                isDisabled: !supportsTextEditing,
                 accessibilityLabel: "Find in File",
                 accessibilityIdentifier: VibeArborAccessibilityID.Editor.findToggleButton,
                 help: "Find & Replace in File (⌘F)"
@@ -704,7 +811,7 @@ public struct CodeEditorPaneView: View {
             PaneIconButton(
                 systemImage: "wand.and.stars",
                 variant: .standard,
-                isDisabled: isReadOnly || activeTab == nil,
+                isDisabled: isReadOnly || !supportsTextEditing,
                 accessibilityLabel: "Format Document",
                 accessibilityIdentifier: VibeArborAccessibilityID.Editor.formatButton,
                 help: "Format Document (⇧⌥F)"
@@ -715,7 +822,7 @@ public struct CodeEditorPaneView: View {
             PaneIconButton(
                 systemImage: "arrow.up.arrow.down",
                 variant: .standard,
-                isDisabled: isReadOnly || activeTab == nil,
+                isDisabled: isReadOnly || !supportsTextEditing,
                 accessibilityLabel: "Organize Imports",
                 help: "Organize Imports (Biome)"
             ) {
@@ -727,12 +834,17 @@ public struct CodeEditorPaneView: View {
                 iconTint: diagnosticsTint,
                 badgeText: "\(totalDiagnosticsCount)",
                 badgeTextColor: errorCount > 0 ? .red : (warningCount > 0 ? .orange : .secondary),
-                variant: showDiagnosticsPanel && !diagnostics.isEmpty ? .active : .standard,
+                variant: showDiagnosticsPanel && !diagnostics.isEmpty && supportsTextEditing ? .active : .standard,
+                isDisabled: !supportsTextEditing,
                 accessibilityLabel: "Diagnostics: \(errorCount) errors, \(warningCount) warnings",
                 accessibilityIdentifier: VibeArborAccessibilityID.Editor.diagnosticsBadge,
                 help: "Toggle Diagnostics Panel"
             ) {
                 showDiagnosticsPanel.toggle()
+            }
+
+            if copilotEnabled {
+                copilotStatusToolbarButton
             }
 
             PaneIconButton(
@@ -808,8 +920,40 @@ public struct CodeEditorPaneView: View {
     @ViewBuilder
     private var editorBody: some View {
         if let tab = activeTab {
-            if MarkdownDocumentParser.isMarkdownFile(path: tab.filePath) {
-                switch markdownViewMode {
+            if tab.isMediaOnly {
+                EditorMediaHostView(
+                    filePath: tab.filePath,
+                    fileKind: tab.fileKind,
+                    fileRevision: mediaFileStamps[tab.id]?.revision ?? 0
+                )
+            } else if tab.fileKind == .svg {
+                switch dualPaneViewMode {
+                case .code:
+                    codeEditorCanvas(for: tab)
+                case .preview:
+                    EditorSVGPreviewView(
+                        svgContent: buffers[tab.id] ?? "",
+                        filePath: tab.filePath
+                    )
+                case .split:
+                    GeometryReader { geo in
+                        let layout = geo.size.width >= 640
+                            ? AnyLayout(HStackLayout(spacing: 0))
+                            : AnyLayout(VStackLayout(spacing: 0))
+                        layout {
+                            codeEditorCanvas(for: tab)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            Divider()
+                            EditorSVGPreviewView(
+                                svgContent: buffers[tab.id] ?? "",
+                                filePath: tab.filePath
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                    }
+                }
+            } else if MarkdownDocumentParser.isMarkdownFile(path: tab.filePath) {
+                switch dualPaneViewMode {
                 case .code:
                     codeEditorCanvas(for: tab)
                 case .preview:
@@ -1097,30 +1241,31 @@ public struct CodeEditorPaneView: View {
     }
 
     private var editorKeyboardShortcutsView: some View {
-        ZStack {
+        let hasTextTab = activeTab?.supportsTextEditing == true
+        return ZStack {
             Button("Save File") {
                 triggerSaveActiveTab()
             }
             .keyboardShortcut("s", modifiers: .command)
-            .disabled(!isFocused || isReadOnly || activeTab == nil || showGlobalSearchSheet)
+            .disabled(!isFocused || isReadOnly || !hasTextTab || showGlobalSearchSheet)
 
             Button("Find in File") {
                 openFindBar(showReplace: false, prefillQuery: nil)
             }
             .keyboardShortcut("f", modifiers: .command)
-            .disabled(!isFocused || activeTab == nil || showGlobalSearchSheet)
+            .disabled(!isFocused || !hasTextTab || showGlobalSearchSheet)
 
             Button("Find & Replace") {
                 openFindBar(showReplace: true, prefillQuery: nil)
             }
             .keyboardShortcut("f", modifiers: [.command, .option])
-            .disabled(!isFocused || isReadOnly || activeTab == nil || showGlobalSearchSheet)
+            .disabled(!isFocused || isReadOnly || !hasTextTab || showGlobalSearchSheet)
 
             Button("Format Document") {
                 formatActiveDocument()
             }
             .keyboardShortcut("f", modifiers: [.shift, .option])
-            .disabled(!isFocused || isReadOnly || activeTab == nil || showGlobalSearchSheet)
+            .disabled(!isFocused || isReadOnly || !hasTextTab || showGlobalSearchSheet)
 
             Button("Search Across Workspace") {
                 showGlobalSearchSheet = true
@@ -1132,19 +1277,19 @@ public struct CodeEditorPaneView: View {
                 stepFindMatch(direction: .next)
             }
             .keyboardShortcut("g", modifiers: .command)
-            .disabled(!isFocused || !showFindBar || findMatches.isEmpty || showGlobalSearchSheet)
+            .disabled(!isFocused || !hasTextTab || !showFindBar || findMatches.isEmpty || showGlobalSearchSheet)
 
             Button("Find Previous") {
                 stepFindMatch(direction: .previous)
             }
             .keyboardShortcut("g", modifiers: [.command, .shift])
-            .disabled(!isFocused || !showFindBar || findMatches.isEmpty || showGlobalSearchSheet)
+            .disabled(!isFocused || !hasTextTab || !showFindBar || findMatches.isEmpty || showGlobalSearchSheet)
 
             Button("Close Find") {
                 closeFindBar()
             }
             .keyboardShortcut(.escape, modifiers: [])
-            .disabled(!isFocused || !showFindBar || showGlobalSearchSheet)
+            .disabled(!isFocused || !hasTextTab || !showFindBar || showGlobalSearchSheet)
         }
         .opacity(0)
         .frame(width: 0, height: 0)
@@ -1154,6 +1299,8 @@ public struct CodeEditorPaneView: View {
 
     private func codeEditorCanvas(for tab: EditorTabModel) -> some View {
         let isPopupVisible = !isReadOnly && !completions.isEmpty
+        let isCopilotGhostVisible = !isReadOnly && completions.isEmpty && copilotSuggestion?.tabID == tab.id
+        let activeGhostText = isCopilotGhostVisible ? copilotSuggestion?.remainingText : nil
         let isPaneFocused = isFocused && !showGlobalSearchSheet
         let activeHighlight: EditorTextRange? = showFindBar
             ? activeFindMatchIndex.flatMap { findMatches.indices.contains($0) ? findMatches[$0] : nil }
@@ -1163,10 +1310,14 @@ public struct CodeEditorPaneView: View {
             activeTabID: tab.id,
             filePath: tab.filePath,
             isReadOnly: isReadOnly,
+            editorFont: editorFont,
             fontSize: fontSize,
             colorScheme: colorScheme,
             isPaneFocused: isPaneFocused,
             isCompletionPopupVisible: isPopupVisible,
+            isCopilotEnabled: copilotEnabled,
+            isCopilotGhostVisible: isCopilotGhostVisible,
+            copilotGhostText: activeGhostText,
             isFindBarVisible: showFindBar,
             findHighlights: showFindBar ? findMatches : [],
             activeFindHighlight: activeHighlight,
@@ -1191,22 +1342,26 @@ public struct CodeEditorPaneView: View {
             onViewportRestored: { utf16Offset in
                 currentCursorUTF16Offset = utf16Offset
             },
-            onCursorContextChanged: { line, cursorUTF16Offset, caretRect, isTypingEdit in
-                updateCursorLine(tab.id, line: line)
-                currentCursorUTF16Offset = cursorUTF16Offset
-                completionCaretRect = caretRect
-                if isReadOnly || !isTypingEdit {
+            onCursorContextChanged: { context in
+                updateCursorLine(tab.id, line: context.line)
+                currentCursorUTF16Offset = context.cursorUTF16Offset
+                completionCaretRect = context.caretRect
+                if isReadOnly || !context.isTypingEdit {
                     dismissCompletions()
                 } else {
                     refreshCompletions(
                         for: tab,
-                        cursorUTF16Offset: cursorUTF16Offset,
+                        cursorUTF16Offset: context.cursorUTF16Offset,
                         explicitTrigger: false
                     )
                 }
+                handleCopilotCursorContext(context, for: tab)
             },
             onCompletionKeyAction: { action in
                 handleCompletionKeyAction(action, for: tab)
+            },
+            onCopilotKeyAction: { action in
+                handleCopilotKeyAction(action, for: tab)
             },
             onSaveRequested: {
                 guard isFocused && !showGlobalSearchSheet else { return }
@@ -1229,10 +1384,12 @@ public struct CodeEditorPaneView: View {
                 formatActiveDocument()
             },
             onEditorFocus: {
+                refreshCopilotAuthState()
                 onRequestFocus?()
             },
             onEditorBlur: {
                 dismissCompletions()
+                dismissCopilotSuggestion()
             }
         )
         .id(tab.id)
@@ -1244,6 +1401,12 @@ public struct CodeEditorPaneView: View {
         .overlay(alignment: .topLeading) {
             if isPopupVisible {
                 floatingCompletionPopover
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if isCopilotGhostVisible && !showGlobalSearchSheet {
+                copilotFloatingActionPill(for: tab)
+                    .padding(12)
             }
         }
     }
@@ -1426,6 +1589,7 @@ public struct CodeEditorPaneView: View {
     }
 
     private func acceptCompletion(_ item: EditorCompletionItem) {
+        dismissCopilotSuggestion()
         completionInsertRequest = EditorCompletionInsertRequest(
             prefixLength: completionReplaceLengthUTF16,
             insertText: item.insertText
@@ -1440,6 +1604,432 @@ public struct CodeEditorPaneView: View {
         completions = []
         completionReplaceLengthUTF16 = 0
         selectedCompletionIndex = 0
+    }
+
+    // MARK: - GitHub Copilot Inline Suggestions
+
+    private var isActiveTabSensitiveBlocked: Bool {
+        guard copilotBlockSensitiveFiles, let tab = activeTab else { return false }
+        return CopilotSensitiveFileGuard.isSensitiveFile(path: tab.filePath)
+    }
+
+    private var effectiveCopilotStatus: CopilotStatusState {
+        if !copilotEnabled {
+            return .disabled
+        }
+        if !copilotAuthConnected {
+            return .signedOut
+        }
+        if isActiveTabSensitiveBlocked {
+            return .blockedSensitiveFile
+        }
+        return copilotStatus
+    }
+
+    private var copilotStatusToolbarButton: some View {
+        let status = effectiveCopilotStatus
+        let config: (icon: String, variant: PaneIconButtonStyleVariant, isBusy: Bool, label: String, help: String) = {
+            switch status {
+            case .disabled:
+                return ("sparkles", .standard, false, "Copilot Disabled", "Copilot Disabled")
+            case .signedOut:
+                return ("person.crop.circle.badge.exclamationmark", .standard, false, "Copilot Signed Out", "Sign in to Copilot in Settings")
+            case .blockedSensitiveFile:
+                return ("shield.slash", .warning, false, "Copilot Blocked: Sensitive File", "Sensitive file protected from Copilot")
+            case .fetching:
+                return ("sparkles", .active, true, "Copilot Fetching Suggestion", "Fetching Copilot suggestion…")
+            case .authExpired:
+                return ("exclamationmark.triangle", .warning, false, "Copilot Authentication Expired", "Copilot session expired")
+            case .error:
+                return ("exclamationmark.triangle", .destructive, false, "Copilot Error", "Copilot request error")
+            case .idle:
+                let isActive = copilotSuggestion != nil
+                return ("sparkles", isActive ? .active : .standard, false, isActive ? "Copilot Suggestion Active" : "Copilot Ready", "GitHub Copilot Status")
+            }
+        }()
+
+        return PaneIconButton(
+            systemImage: config.icon,
+            variant: config.variant,
+            isBusy: config.isBusy,
+            accessibilityLabel: config.label,
+            accessibilityIdentifier: VibeArborAccessibilityID.Editor.copilotStatusButton,
+            help: config.help
+        ) {
+            refreshCopilotAuthState()
+            showCopilotPopover = true
+        }
+        .popover(isPresented: $showCopilotPopover) {
+            copilotStatusPopover
+        }
+    }
+
+    private var copilotStatusPopover: some View {
+        let status = effectiveCopilotStatus
+        let canTrigger = activeTab.map { isCopilotEligible(for: $0) } ?? false
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles")
+                    .foregroundStyle(Color.accentColor)
+                Text("GitHub Copilot")
+                    .font(.headline)
+            }
+
+            Text(copilotPopoverDescription(for: status))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Divider()
+
+            Button {
+                showCopilotPopover = false
+                triggerCopilotCompletionNow()
+            } label: {
+                Label("Suggest Now", systemImage: "wand.and.sparkles")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(!canTrigger)
+
+            if let onOpenCodeEditorSettings {
+                Button {
+                    showCopilotPopover = false
+                    onOpenCodeEditorSettings()
+                } label: {
+                    Label("Code Editor Settings…", systemImage: "gearshape")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .frame(width: 260)
+    }
+
+    private func copilotPopoverDescription(for status: CopilotStatusState) -> String {
+        switch status {
+        case .disabled:
+            return "Inline AI suggestions are disabled."
+        case .signedOut:
+            return "Sign in with GitHub Copilot in Code Editor Settings to enable inline suggestions."
+        case .blockedSensitiveFile:
+            return "Blocked on sensitive files (.env, keys, credentials) while protection is enabled."
+        case .fetching:
+            return "Requesting inline suggestion…"
+        case let .authExpired(detail):
+            return detail
+        case let .error(detail):
+            return detail
+        case .idle:
+            if let suggestion = copilotSuggestion {
+                return "Suggestion active (\(suggestion.engineUsed)). Press Tab to accept, ⌥→ for word, or Esc to dismiss."
+            }
+            return "Ready. Start typing or press ⌥\\ to request an inline suggestion."
+        }
+    }
+
+    private func copilotFloatingActionPill(for tab: EditorTabModel) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "sparkles")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.accentColor)
+
+            Button {
+                handleCopilotKeyAction(.acceptAll, for: tab)
+            } label: {
+                Label("Accept", systemImage: "checkmark")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color.accentColor.opacity(0.16), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.accentColor)
+            .accessibilityIdentifier(VibeArborAccessibilityID.Editor.copilotAcceptButton)
+
+            Button {
+                handleCopilotKeyAction(.acceptWord, for: tab)
+            } label: {
+                Text("Word")
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color(.tertiarySystemFill), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.primary)
+            .accessibilityIdentifier(VibeArborAccessibilityID.Editor.copilotAcceptWordButton)
+
+            Button {
+                handleCopilotKeyAction(.dismiss, for: tab)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .padding(6)
+                    .background(Color(.tertiarySystemFill), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .accessibilityLabel("Dismiss Suggestion")
+            .accessibilityIdentifier(VibeArborAccessibilityID.Editor.copilotDismissButton)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(Color(.separator).opacity(0.65), lineWidth: 0.75)
+        )
+        .shadow(color: Color.black.opacity(0.16), radius: 10, x: 0, y: 4)
+    }
+
+    private func refreshCopilotAuthState() {
+        let wasConnected = copilotAuthConnected
+        let isNowConnected = (try? copilotAuthStore.loadAccount()) != nil
+        copilotAuthConnected = isNowConnected
+        if wasConnected != isNowConnected {
+            dismissCopilotSuggestion()
+            copilotStatus = copilotEnabled ? .idle : .disabled
+        } else if isNowConnected {
+            switch copilotStatus {
+            case .authExpired, .error:
+                copilotStatus = copilotEnabled ? .idle : .disabled
+            default:
+                break
+            }
+        }
+    }
+
+    private func isCopilotEligible(for tab: EditorTabModel) -> Bool {
+        copilotEnabled
+            && copilotAuthConnected
+            && copilotClient != nil
+            && !isReadOnly
+            && isFocused
+            && !showGlobalSearchSheet
+            && tab.supportsTextEditing
+            && dualPaneViewMode != .preview
+            && !(copilotBlockSensitiveFiles && CopilotSensitiveFileGuard.isSensitiveFile(path: tab.filePath))
+    }
+
+    private func handleCopilotCursorContext(_ context: EditorCursorContext, for tab: EditorTabModel) {
+        hasSelectionOrMarkedText = context.hasSelectionOrMarkedText
+        if context.hasSelectionOrMarkedText || !isCopilotEligible(for: tab) {
+            dismissCopilotSuggestion()
+            return
+        }
+
+        if context.isTypingEdit {
+            if let suggestion = copilotSuggestion,
+               suggestion.tabID == tab.id,
+               let delta = context.insertedDelta,
+               delta.location == suggestion.anchorUTF16Offset,
+               let nextRemaining = CopilotFIMPromptBuilder.advanceGhostText(
+                   remaining: suggestion.remainingText,
+                   insertedText: delta.text
+               )
+            {
+                copilotTask?.cancel()
+                copilotTask = nil
+                if nextRemaining.isEmpty {
+                    copilotSuggestion = nil
+                } else {
+                    copilotSuggestion = CopilotGhostSuggestion(
+                        id: suggestion.id,
+                        tabID: suggestion.tabID,
+                        anchorUTF16Offset: context.cursorUTF16Offset,
+                        fullText: suggestion.fullText,
+                        remainingText: nextRemaining,
+                        engineUsed: suggestion.engineUsed
+                    )
+                }
+                return
+            }
+
+            dismissCopilotSuggestion()
+            scheduleCopilotCompletion(
+                for: tab,
+                cursorUTF16Offset: context.cursorUTF16Offset,
+                debounceMs: copilotDebounceMs
+            )
+        } else {
+            if let suggestion = copilotSuggestion,
+               suggestion.tabID == tab.id,
+               suggestion.anchorUTF16Offset == context.cursorUTF16Offset
+            {
+                return
+            }
+            dismissCopilotSuggestion()
+        }
+    }
+
+    private func triggerCopilotCompletionNow() {
+        guard let tab = activeTab else { return }
+        refreshCopilotAuthState()
+        guard !hasSelectionOrMarkedText, isCopilotEligible(for: tab) else { return }
+        dismissCopilotSuggestion()
+        scheduleCopilotCompletion(
+            for: tab,
+            cursorUTF16Offset: currentCursorUTF16Offset,
+            debounceMs: 0
+        )
+    }
+
+    private func scheduleCopilotCompletion(
+        for tab: EditorTabModel,
+        cursorUTF16Offset: Int,
+        debounceMs: Int
+    ) {
+        guard isCopilotEligible(for: tab), let client = copilotClient else {
+            return
+        }
+
+        copilotTask?.cancel()
+        copilotRequestVersion &+= 1
+        let requestVersion = copilotRequestVersion
+        let targetTabID = tab.id
+        let filePath = tab.filePath
+        let content = buffers[tab.id] ?? ""
+        let modelSetting = copilotModel
+        let anchorOffset = cursorUTF16Offset
+
+        if debounceMs <= 0 {
+            copilotStatus = .fetching
+        }
+
+        copilotTask = Task {
+            if debounceMs > 0 {
+                try? await Task.sleep(for: .milliseconds(debounceMs))
+                guard !Task.isCancelled else { return }
+            }
+
+            guard !Task.isCancelled,
+                  copilotRequestVersion == requestVersion,
+                  let currentTab = activeTab,
+                  currentTab.id == targetTabID,
+                  currentCursorUTF16Offset == anchorOffset,
+                  isCopilotEligible(for: currentTab)
+            else {
+                return
+            }
+
+            copilotStatus = .fetching
+
+            let request = CopilotFIMPromptBuilder.buildRequest(
+                content: content,
+                cursorUTF16Offset: anchorOffset,
+                filePath: filePath,
+                modelSetting: modelSetting
+            )
+
+            do {
+                let result = try await client.fetchInlineCompletion(request)
+                guard !Task.isCancelled,
+                      copilotRequestVersion == requestVersion,
+                      let currentTab = activeTab,
+                      currentTab.id == targetTabID,
+                      currentCursorUTF16Offset == anchorOffset,
+                      isCopilotEligible(for: currentTab)
+                else {
+                    return
+                }
+
+                copilotStatus = .idle
+                if let result, !result.text.isEmpty {
+                    copilotSuggestion = CopilotGhostSuggestion(
+                        tabID: targetTabID,
+                        anchorUTF16Offset: anchorOffset,
+                        fullText: result.text,
+                        remainingText: result.text,
+                        engineUsed: result.engineUsed
+                    )
+                } else {
+                    copilotSuggestion = nil
+                }
+            } catch is CancellationError {
+                if copilotRequestVersion == requestVersion {
+                    copilotStatus = .idle
+                }
+            } catch let authError as CopilotAuthError {
+                guard !Task.isCancelled, copilotRequestVersion == requestVersion else { return }
+                switch authError {
+                case .tokenRevoked, .notAuthenticated, .noCopilotSubscription:
+                    copilotStatus = .authExpired(authError.localizedDescription)
+                default:
+                    copilotStatus = .error(authError.localizedDescription)
+                }
+            } catch {
+                guard !Task.isCancelled, copilotRequestVersion == requestVersion else { return }
+                copilotStatus = .error(error.localizedDescription)
+            }
+        }
+    }
+
+    private func handleCopilotKeyAction(_ action: CopilotKeyAction, for tab: EditorTabModel) {
+        switch action {
+        case .triggerExplicit:
+            triggerCopilotCompletionNow()
+        case .dismiss:
+            dismissCopilotSuggestion()
+        case .acceptAll:
+            guard completionInsertRequest == nil,
+                  let suggestion = copilotSuggestion,
+                  suggestion.tabID == tab.id,
+                  !suggestion.remainingText.isEmpty
+            else {
+                return
+            }
+            let textToInsert = suggestion.remainingText
+            dismissCopilotSuggestion()
+            completionInsertRequest = EditorCompletionInsertRequest(
+                prefixLength: 0,
+                insertText: textToInsert
+            )
+        case .acceptWord:
+            guard completionInsertRequest == nil,
+                  let suggestion = copilotSuggestion,
+                  suggestion.tabID == tab.id,
+                  !suggestion.remainingText.isEmpty
+            else {
+                return
+            }
+            let chunk = CopilotFIMPromptBuilder.nextWordChunk(in: suggestion.remainingText)
+            guard !chunk.isEmpty else { return }
+            let nextRemaining = String(suggestion.remainingText.dropFirst(chunk.count))
+            let nextAnchor = suggestion.anchorUTF16Offset + chunk.utf16.count
+            copilotTask?.cancel()
+            copilotTask = nil
+            if nextRemaining.isEmpty {
+                copilotSuggestion = nil
+            } else {
+                copilotSuggestion = CopilotGhostSuggestion(
+                    id: suggestion.id,
+                    tabID: suggestion.tabID,
+                    anchorUTF16Offset: nextAnchor,
+                    fullText: suggestion.fullText,
+                    remainingText: nextRemaining,
+                    engineUsed: suggestion.engineUsed
+                )
+            }
+            completionInsertRequest = EditorCompletionInsertRequest(
+                prefixLength: 0,
+                insertText: chunk
+            )
+        }
+    }
+
+    private func dismissCopilotSuggestion() {
+        copilotTask?.cancel()
+        copilotTask = nil
+        copilotRequestVersion &+= 1
+        copilotSuggestion = nil
+        if case .fetching = copilotStatus {
+            copilotStatus = .idle
+        }
     }
 
     private var diagnosticsPanel: some View {
@@ -1622,11 +2212,46 @@ public struct CodeEditorPaneView: View {
             if let safePath = WorktreeFileTreeEngine.resolveSafePath(tab.filePath, insideRoot: worktreePath),
                FileManager.default.fileExists(atPath: safePath)
             {
-                if let diskContent = try? String(contentsOfFile: safePath, encoding: .utf8),
-                   diskContent != (buffers[tab.id] ?? "")
-                {
-                    buffers[tab.id] = diskContent
-                    bufferVersions[tab.id] = (bufferVersions[tab.id] ?? 0) + 1
+                if tab.isMediaOnly {
+                    let diskStamp = Self.readMediaFileStamp(atPath: safePath)
+                    if let existingStamp = mediaFileStamps[tab.id] {
+                        if let diskStamp,
+                           diskStamp.modificationDate != existingStamp.modificationDate
+                           || diskStamp.fileSize != existingStamp.fileSize
+                        {
+                            mediaFileStamps[tab.id] = MediaFileStamp(
+                                modificationDate: diskStamp.modificationDate,
+                                fileSize: diskStamp.fileSize,
+                                revision: existingStamp.revision + 1
+                            )
+                            didMutateTabsOrBuffers = true
+                        }
+                    } else if let diskStamp {
+                        mediaFileStamps[tab.id] = diskStamp
+                    }
+                } else if let diskContent = try? String(contentsOfFile: safePath, encoding: .utf8) {
+                    if diskContent != (buffers[tab.id] ?? "") {
+                        buffers[tab.id] = diskContent
+                        bufferVersions[tab.id] = (bufferVersions[tab.id] ?? 0) + 1
+                        didMutateTabsOrBuffers = true
+                        if tab.id == previousActiveTabID {
+                            didReloadActiveTabBuffer = true
+                        }
+                    }
+                } else if let idx = tabs.firstIndex(where: { $0.id == tab.id }) {
+                    tabs[idx] = EditorTabModel(
+                        id: tab.id,
+                        filePath: safePath,
+                        displayName: tab.displayName,
+                        isDirty: false,
+                        cursorLine: 1,
+                        fileKind: .binary
+                    )
+                    buffers.removeValue(forKey: tab.id)
+                    bufferVersions.removeValue(forKey: tab.id)
+                    if let diskStamp = Self.readMediaFileStamp(atPath: safePath) {
+                        mediaFileStamps[tab.id] = diskStamp
+                    }
                     didMutateTabsOrBuffers = true
                     if tab.id == previousActiveTabID {
                         didReloadActiveTabBuffer = true
@@ -1644,6 +2269,7 @@ public struct CodeEditorPaneView: View {
             for id in deletedSet {
                 buffers.removeValue(forKey: id)
                 bufferVersions.removeValue(forKey: id)
+                mediaFileStamps.removeValue(forKey: id)
                 viewportTracker.scrollOffsetsByTabID.removeValue(forKey: id)
                 viewportTracker.cursorSelectionsByTabID.removeValue(forKey: id)
             }
@@ -1661,12 +2287,24 @@ public struct CodeEditorPaneView: View {
             didMutateActiveTab = didReloadActiveTabBuffer || didDeleteActiveTab
             if didMutateActiveTab {
                 dismissCompletions()
-                runDiagnosticsNow(filePath: active.filePath, content: buffers[active.id] ?? "")
-                if didReloadActiveTabBuffer && !didDeleteActiveTab {
-                    runOutlineExtractionNow()
-                }
-                if showFindBar && !findQuery.isEmpty {
-                    recomputeFindMatches(selectNearest: false)
+                dismissCopilotSuggestion()
+                if active.supportsTextEditing {
+                    runDiagnosticsNow(filePath: active.filePath, content: buffers[active.id] ?? "")
+                    if didReloadActiveTabBuffer && !didDeleteActiveTab {
+                        runOutlineExtractionNow()
+                    }
+                    if showFindBar && !findQuery.isEmpty {
+                        recomputeFindMatches(selectNearest: false)
+                    }
+                } else {
+                    diagnosticsTask?.cancel()
+                    tier2DiagnosticsTask?.cancel()
+                    diagnostics = []
+                    outlineTask?.cancel()
+                    outlineGeneration &+= 1
+                    documentSymbols = []
+                    closeFindBar()
+                    ensureMediaFileStamp(for: active)
                 }
             }
         } else {
@@ -1679,6 +2317,7 @@ public struct CodeEditorPaneView: View {
             documentSymbols = []
             closeFindBar()
             dismissCompletions()
+            dismissCopilotSuggestion()
         }
         persistStateIfNotPruned()
         return didMutateActiveTab
@@ -1839,12 +2478,47 @@ public struct CodeEditorPaneView: View {
             ) else {
                 return tab
             }
+
+            let reclassified = EditorMediaClassifier.classify(path: remapped)
+            var resolvedKind = reclassified
+            var resolvedDirty = tab.isDirty
+
+            if reclassified == .text || reclassified == .svg {
+                if tab.isMediaOnly {
+                    if let content = try? String(contentsOfFile: remapped, encoding: .utf8) {
+                        buffers[tab.id] = content
+                        bufferVersions[tab.id] = 0
+                        mediaFileStamps.removeValue(forKey: tab.id)
+                        resolvedDirty = false
+                    } else {
+                        resolvedKind = .binary
+                        resolvedDirty = false
+                        buffers.removeValue(forKey: tab.id)
+                        bufferVersions.removeValue(forKey: tab.id)
+                        mediaFileStamps[tab.id] = Self.readMediaFileStamp(
+                            atPath: remapped,
+                            revision: (mediaFileStamps[tab.id]?.revision ?? 0) + 1
+                        ) ?? MediaFileStamp(modificationDate: nil, fileSize: 0, revision: 0)
+                    }
+                }
+            } else {
+                buffers.removeValue(forKey: tab.id)
+                bufferVersions.removeValue(forKey: tab.id)
+                viewportTracker.scrollOffsetsByTabID.removeValue(forKey: tab.id)
+                viewportTracker.cursorSelectionsByTabID.removeValue(forKey: tab.id)
+                resolvedDirty = false
+                let nextRev = (mediaFileStamps[tab.id]?.revision ?? 0) + 1
+                mediaFileStamps[tab.id] = Self.readMediaFileStamp(atPath: remapped, revision: nextRev)
+                    ?? MediaFileStamp(modificationDate: nil, fileSize: 0, revision: nextRev)
+            }
+
             return EditorTabModel(
                 id: tab.id,
                 filePath: remapped,
                 displayName: URL(fileURLWithPath: remapped).lastPathComponent,
-                isDirty: tab.isDirty,
-                cursorLine: tab.cursorLine
+                isDirty: resolvedDirty,
+                cursorLine: tab.cursorLine,
+                fileKind: resolvedKind
             )
         }
         if let selected = selectedDirectoryPath,
@@ -1858,8 +2532,19 @@ public struct CodeEditorPaneView: View {
             }
         )
         if let active = activeTab {
-            runDiagnosticsNow(filePath: active.filePath, content: buffers[active.id] ?? "")
-            runOutlineExtractionNow()
+            if active.supportsTextEditing {
+                runDiagnosticsNow(filePath: active.filePath, content: buffers[active.id] ?? "")
+                runOutlineExtractionNow()
+            } else {
+                diagnosticsTask?.cancel()
+                tier2DiagnosticsTask?.cancel()
+                diagnostics = []
+                outlineTask?.cancel()
+                outlineGeneration &+= 1
+                documentSymbols = []
+                closeFindBar()
+                dismissCompletions()
+            }
         }
         persistState()
     }
@@ -1875,7 +2560,7 @@ public struct CodeEditorPaneView: View {
             cursorSelectionsByTabID: viewportTracker.cursorSelectionsByTabID,
             showFileBrowser: showFileBrowser,
             showDiagnosticsPanel: showDiagnosticsPanel,
-            markdownViewModeRawValue: markdownViewMode.rawValue,
+            markdownViewModeRawValue: dualPaneViewMode.rawValue,
             expandedDirectoryPaths: expandedDirectoryPaths,
             selectedDirectoryPath: selectedDirectoryPath,
             showFindBar: showFindBar,
@@ -1921,42 +2606,98 @@ public struct CodeEditorPaneView: View {
 
         if let existing = tabs.first(where: { $0.filePath == safePath }) {
             selectTab(existing)
-            if let jumpToLine {
+            if existing.supportsTextEditing, let jumpToLine {
+                if (MarkdownDocumentParser.isMarkdownFile(path: existing.filePath) || existing.fileKind == .svg)
+                    && dualPaneViewMode == .preview
+                {
+                    dualPaneViewMode = .split
+                }
                 jumpRequest = EditorJumpRequest(line: jumpToLine, column: 1)
             }
             return
         }
 
-        guard let content = try? String(contentsOfFile: safePath, encoding: .utf8) else {
-            showErrorMessage("Unable to read UTF-8 file: \(relativeDisplayPath(for: safePath))")
+        let displayName = URL(fileURLWithPath: safePath).lastPathComponent
+        let classifiedKind = EditorMediaClassifier.classify(path: safePath)
+
+        if classifiedKind != .text && classifiedKind != .svg {
+            guard FileManager.default.fileExists(atPath: safePath) else {
+                showErrorMessage("Unable to find file: \(relativeDisplayPath(for: safePath))")
+                return
+            }
+            let newTab = EditorTabModel(
+                filePath: safePath,
+                displayName: displayName,
+                isDirty: false,
+                cursorLine: 1,
+                fileKind: classifiedKind
+            )
+            tabs.append(newTab)
+            mediaFileStamps[newTab.id] = Self.readMediaFileStamp(atPath: safePath)
+                ?? MediaFileStamp(modificationDate: nil, fileSize: 0, revision: 0)
+            activeTabID = newTab.id
+            errorMessage = nil
+            dismissCompletions()
+            clearTextAnalysisStateForMediaTab()
+            persistState()
             return
         }
 
-        let displayName = URL(fileURLWithPath: safePath).lastPathComponent
-        let newTab = EditorTabModel(
+        if let content = try? String(contentsOfFile: safePath, encoding: .utf8) {
+            let newTab = EditorTabModel(
+                filePath: safePath,
+                displayName: displayName,
+                isDirty: false,
+                cursorLine: jumpToLine ?? 1,
+                fileKind: classifiedKind
+            )
+            tabs.append(newTab)
+            buffers[newTab.id] = content
+            bufferVersions[newTab.id] = 0
+            activeTabID = newTab.id
+            errorMessage = nil
+            dismissCompletions()
+            runDiagnosticsNow(filePath: safePath, content: content)
+            if let jumpToLine {
+                jumpRequest = EditorJumpRequest(line: jumpToLine, column: 1)
+            }
+            persistState()
+            return
+        }
+
+        guard FileManager.default.fileExists(atPath: safePath) else {
+            showErrorMessage("Unable to open file: \(relativeDisplayPath(for: safePath))")
+            return
+        }
+
+        let binaryTab = EditorTabModel(
             filePath: safePath,
             displayName: displayName,
             isDirty: false,
-            cursorLine: jumpToLine ?? 1
+            cursorLine: 1,
+            fileKind: .binary
         )
-        tabs.append(newTab)
-        buffers[newTab.id] = content
-        bufferVersions[newTab.id] = 0
-        activeTabID = newTab.id
+        tabs.append(binaryTab)
+        mediaFileStamps[binaryTab.id] = Self.readMediaFileStamp(atPath: safePath)
+            ?? MediaFileStamp(modificationDate: nil, fileSize: 0, revision: 0)
+        activeTabID = binaryTab.id
         errorMessage = nil
         dismissCompletions()
-        runDiagnosticsNow(filePath: safePath, content: content)
-        if let jumpToLine {
-            jumpRequest = EditorJumpRequest(line: jumpToLine, column: 1)
-        }
+        clearTextAnalysisStateForMediaTab()
         persistState()
     }
 
     private func selectTab(_ tab: EditorTabModel) {
         activeTabID = tab.id
         dismissCompletions()
-        let content = buffers[tab.id] ?? ""
-        runDiagnosticsNow(filePath: tab.filePath, content: content)
+        dismissCopilotSuggestion()
+        if tab.supportsTextEditing {
+            let content = buffers[tab.id] ?? ""
+            runDiagnosticsNow(filePath: tab.filePath, content: content)
+        } else {
+            ensureMediaFileStamp(for: tab)
+            clearTextAnalysisStateForMediaTab()
+        }
         persistState()
     }
 
@@ -1964,20 +2705,50 @@ public struct CodeEditorPaneView: View {
         tabs.removeAll { $0.id == tabID }
         buffers.removeValue(forKey: tabID)
         bufferVersions.removeValue(forKey: tabID)
+        mediaFileStamps.removeValue(forKey: tabID)
         viewportTracker.scrollOffsetsByTabID.removeValue(forKey: tabID)
         viewportTracker.cursorSelectionsByTabID.removeValue(forKey: tabID)
         if activeTabID == tabID {
             activeTabID = tabs.first?.id
             dismissCompletions()
-            if let next = activeTab {
+            dismissCopilotSuggestion()
+            if let next = activeTab, next.supportsTextEditing {
                 runDiagnosticsNow(filePath: next.filePath, content: buffers[next.id] ?? "")
             } else {
-                diagnosticsTask?.cancel()
-                tier2DiagnosticsTask?.cancel()
-                diagnostics = []
+                clearTextAnalysisStateForMediaTab()
             }
         }
         persistState()
+    }
+
+    private func clearTextAnalysisStateForMediaTab() {
+        diagnosticsTask?.cancel()
+        tier2DiagnosticsTask?.cancel()
+        diagnostics = []
+        outlineTask?.cancel()
+        outlineGeneration &+= 1
+        documentSymbols = []
+        closeFindBar()
+    }
+
+    private func ensureMediaFileStamp(for tab: EditorTabModel) {
+        guard tab.isMediaOnly, mediaFileStamps[tab.id] == nil else { return }
+        if let safePath = WorktreeFileTreeEngine.resolveSafePath(tab.filePath, insideRoot: worktreePath),
+           let stamp = Self.readMediaFileStamp(atPath: safePath)
+        {
+            mediaFileStamps[tab.id] = stamp
+        } else {
+            mediaFileStamps[tab.id] = MediaFileStamp(modificationDate: nil, fileSize: 0, revision: 0)
+        }
+    }
+
+    private static func readMediaFileStamp(atPath path: String, revision: Int = 0) -> MediaFileStamp? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else {
+            return nil
+        }
+        let modDate = attrs[.modificationDate] as? Date
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        return MediaFileStamp(modificationDate: modDate, fileSize: size, revision: revision)
     }
 
     private func markTabDirty(_ tabID: UUID, isDirty: Bool) {
@@ -1989,7 +2760,8 @@ public struct CodeEditorPaneView: View {
             filePath: existing.filePath,
             displayName: existing.displayName,
             isDirty: isDirty,
-            cursorLine: existing.cursorLine
+            cursorLine: existing.cursorLine,
+            fileKind: existing.fileKind
         )
     }
 
@@ -2002,7 +2774,8 @@ public struct CodeEditorPaneView: View {
             filePath: existing.filePath,
             displayName: existing.displayName,
             isDirty: existing.isDirty,
-            cursorLine: line
+            cursorLine: line,
+            fileKind: existing.fileKind
         )
         persistState()
     }
@@ -2035,7 +2808,7 @@ public struct CodeEditorPaneView: View {
     }
 
     private func triggerSaveActiveTab() {
-        guard !isReadOnly, !isSaving, activeTab != nil else { return }
+        guard !isReadOnly, !isSaving, activeTab?.supportsTextEditing == true else { return }
         dismissCompletions()
         isSaving = true
         Task {
@@ -2045,7 +2818,7 @@ public struct CodeEditorPaneView: View {
     }
 
     private func saveActiveTab() async {
-        guard !isReadOnly, let tab = activeTab else { return }
+        guard !isReadOnly, let tab = activeTab, tab.supportsTextEditing else { return }
         guard let safePath = WorktreeFileTreeEngine.resolveSafePath(tab.filePath, insideRoot: worktreePath) else {
             showErrorMessage("Blocked saving outside worktree sandbox.")
             return
@@ -2081,7 +2854,7 @@ public struct CodeEditorPaneView: View {
     // MARK: - Formatting & Import Organization
 
     private func formatActiveDocument() {
-        guard !isReadOnly, let tab = activeTab else { return }
+        guard !isReadOnly, let tab = activeTab, tab.supportsTextEditing else { return }
         let content = buffers[tab.id] ?? ""
         let startVersion = bufferVersions[tab.id] ?? 0
         let service = formattingService
@@ -2122,7 +2895,7 @@ public struct CodeEditorPaneView: View {
     }
 
     private func organizeActiveDocumentImports() {
-        guard !isReadOnly, let tab = activeTab else { return }
+        guard !isReadOnly, let tab = activeTab, tab.supportsTextEditing else { return }
         let content = buffers[tab.id] ?? ""
         let startVersion = bufferVersions[tab.id] ?? 0
         let service = formattingService
@@ -2236,7 +3009,7 @@ public struct CodeEditorPaneView: View {
     // MARK: - In-File Find & Replace
 
     private func toggleFindBar(showReplace: Bool) {
-        guard activeTab != nil else { return }
+        guard activeTab?.supportsTextEditing == true else { return }
         if showFindBar && !showReplace {
             closeFindBar()
             return
@@ -2245,10 +3018,12 @@ public struct CodeEditorPaneView: View {
     }
 
     private func openFindBar(showReplace: Bool, prefillQuery: String?) {
-        guard let tab = activeTab else { return }
+        guard let tab = activeTab, tab.supportsTextEditing else { return }
         dismissCompletions()
-        if MarkdownDocumentParser.isMarkdownFile(path: tab.filePath) && markdownViewMode == .preview {
-            markdownViewMode = .split
+        if (MarkdownDocumentParser.isMarkdownFile(path: tab.filePath) || tab.fileKind == .svg)
+            && dualPaneViewMode == .preview
+        {
+            dualPaneViewMode = .split
         }
         showFindBar = true
         if showReplace && !isReadOnly {
@@ -2514,9 +3289,11 @@ public struct CodeEditorPaneView: View {
     }
 
     private func jumpToOutlineSymbol(_ symbol: DocumentSymbolItem) {
-        guard let tab = activeTab else { return }
-        if MarkdownDocumentParser.isMarkdownFile(path: tab.filePath) && markdownViewMode == .preview {
-            markdownViewMode = .split
+        guard let tab = activeTab, tab.supportsTextEditing else { return }
+        if (MarkdownDocumentParser.isMarkdownFile(path: tab.filePath) || tab.fileKind == .svg)
+            && dualPaneViewMode == .preview
+        {
+            dualPaneViewMode = .split
         }
         dismissCompletions()
         updateCursorLine(tab.id, line: symbol.line)
@@ -2610,6 +3387,22 @@ private enum CompletionKeyAction {
     case triggerExplicit
 }
 
+private enum CopilotKeyAction {
+    case acceptAll
+    case acceptWord
+    case dismiss
+    case triggerExplicit
+}
+
+private struct EditorCursorContext {
+    let line: Int
+    let cursorUTF16Offset: Int
+    let caretRect: CGRect
+    let isTypingEdit: Bool
+    let insertedDelta: (location: Int, text: String)?
+    let hasSelectionOrMarkedText: Bool
+}
+
 private enum EditorScrollAlignment: Equatable, Sendable {
     case nearest
     case upperThird
@@ -2695,10 +3488,14 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
     let activeTabID: UUID?
     let filePath: String
     let isReadOnly: Bool
+    let editorFont: EditorFontChoice
     let fontSize: CGFloat
     let colorScheme: ColorScheme
     let isPaneFocused: Bool
     let isCompletionPopupVisible: Bool
+    let isCopilotEnabled: Bool
+    let isCopilotGhostVisible: Bool
+    let copilotGhostText: String?
     let isFindBarVisible: Bool
     let findHighlights: [EditorTextRange]
     let activeFindHighlight: EditorTextRange?
@@ -2711,8 +3508,9 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
     let onScrollOffsetChanged: @MainActor (UUID, CGFloat) -> Void
     let onCursorSelectionChanged: @MainActor (UUID, EditorSavedTextSelection) -> Void
     let onViewportRestored: @MainActor (Int) -> Void
-    let onCursorContextChanged: @MainActor (Int, Int, CGRect, Bool) -> Void
+    let onCursorContextChanged: @MainActor (EditorCursorContext) -> Void
     let onCompletionKeyAction: @MainActor (CompletionKeyAction) -> Void
+    let onCopilotKeyAction: @MainActor (CopilotKeyAction) -> Void
     let onSaveRequested: @MainActor () -> Void
     let onFindRequested: @MainActor (Bool, String?) -> Void
     let onWorkspaceSearchRequested: @MainActor () -> Void
@@ -2726,10 +3524,14 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         activeTabID: UUID? = nil,
         filePath: String,
         isReadOnly: Bool,
+        editorFont: EditorFontChoice = .sfMono,
         fontSize: CGFloat = 13.5,
         colorScheme: ColorScheme = .light,
         isPaneFocused: Bool = true,
         isCompletionPopupVisible: Bool = false,
+        isCopilotEnabled: Bool = false,
+        isCopilotGhostVisible: Bool = false,
+        copilotGhostText: String? = nil,
         isFindBarVisible: Bool = false,
         findHighlights: [EditorTextRange] = [],
         activeFindHighlight: EditorTextRange? = nil,
@@ -2742,8 +3544,9 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         onScrollOffsetChanged: @escaping @MainActor (UUID, CGFloat) -> Void = { _, _ in },
         onCursorSelectionChanged: @escaping @MainActor (UUID, EditorSavedTextSelection) -> Void = { _, _ in },
         onViewportRestored: @escaping @MainActor (Int) -> Void = { _ in },
-        onCursorContextChanged: @escaping @MainActor (Int, Int, CGRect, Bool) -> Void,
+        onCursorContextChanged: @escaping @MainActor (EditorCursorContext) -> Void,
         onCompletionKeyAction: @escaping @MainActor (CompletionKeyAction) -> Void,
+        onCopilotKeyAction: @escaping @MainActor (CopilotKeyAction) -> Void,
         onSaveRequested: @escaping @MainActor () -> Void,
         onFindRequested: @escaping @MainActor (Bool, String?) -> Void,
         onWorkspaceSearchRequested: @escaping @MainActor () -> Void,
@@ -2756,10 +3559,14 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         self.activeTabID = activeTabID
         self.filePath = filePath
         self.isReadOnly = isReadOnly
+        self.editorFont = editorFont
         self.fontSize = fontSize
         self.colorScheme = colorScheme
         self.isPaneFocused = isPaneFocused
         self.isCompletionPopupVisible = isCompletionPopupVisible
+        self.isCopilotEnabled = isCopilotEnabled
+        self.isCopilotGhostVisible = isCopilotGhostVisible
+        self.copilotGhostText = copilotGhostText
         self.isFindBarVisible = isFindBarVisible
         self.findHighlights = findHighlights
         self.activeFindHighlight = activeFindHighlight
@@ -2774,6 +3581,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         self.onViewportRestored = onViewportRestored
         self.onCursorContextChanged = onCursorContextChanged
         self.onCompletionKeyAction = onCompletionKeyAction
+        self.onCopilotKeyAction = onCopilotKeyAction
         self.onSaveRequested = onSaveRequested
         self.onFindRequested = onFindRequested
         self.onWorkspaceSearchRequested = onWorkspaceSearchRequested
@@ -2802,10 +3610,17 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         textView.isSelectable = true
         textView.isPaneFocused = isPaneFocused
         textView.isCompletionPopupVisible = isCompletionPopupVisible
+        textView.isCopilotEnabled = isCopilotEnabled
+        textView.isCopilotGhostVisible = isCopilotGhostVisible
+        textView.ghostRemainingText = copilotGhostText
+        textView.ghostColorScheme = colorScheme
         textView.isFindBarVisible = isFindBarVisible
         textView.hasFindMatches = !findHighlights.isEmpty
         textView.onCompletionKeyAction = { [weak coordinator = context.coordinator] action in
             coordinator?.parent.onCompletionKeyAction(action)
+        }
+        textView.onCopilotKeyAction = { [weak coordinator = context.coordinator] action in
+            coordinator?.parent.onCopilotKeyAction(action)
         }
         textView.onSaveRequested = { [weak coordinator = context.coordinator] in
             coordinator?.parent.onSaveRequested()
@@ -2822,11 +3637,12 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         textView.onFormatRequested = { [weak coordinator = context.coordinator] in
             coordinator?.parent.onFormatRequested()
         }
-        container.updateEditorFont(size: fontSize)
+        container.updateEditorFont(choice: editorFont, size: fontSize)
         container.applyTheme(colorScheme: colorScheme)
         context.coordinator.isSyncingFromSwiftUI = true
         context.coordinator.lastIsPaneFocused = isPaneFocused
         context.coordinator.lastColorScheme = colorScheme
+        context.coordinator.lastEditorFont = editorFont
         context.coordinator.lastFontSize = fontSize
         textView.text = text
         context.coordinator.lastSyncedText = text
@@ -2838,6 +3654,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         container.gutterView.invalidateLineCache()
         container.gutterView.setNeedsDisplay()
         container.recalculateScrollContentSize()
+        textView.updateGhostOverlay()
         if let activeTabID, (savedScrollOffsetY != nil || savedCursorSelection != nil) {
             context.coordinator.pendingViewportRestore = PendingViewportRestore(
                 tabID: activeTabID,
@@ -2888,10 +3705,17 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         context.coordinator.lastIsPaneFocused = isPaneFocused
         textView.isPaneFocused = isPaneFocused
         textView.isCompletionPopupVisible = isCompletionPopupVisible
+        textView.isCopilotEnabled = isCopilotEnabled
+        textView.isCopilotGhostVisible = isCopilotGhostVisible
+        textView.ghostRemainingText = copilotGhostText
+        textView.ghostColorScheme = colorScheme
         textView.isFindBarVisible = isFindBarVisible
         textView.hasFindMatches = !findHighlights.isEmpty
         textView.onCompletionKeyAction = { [weak coordinator = context.coordinator] action in
             coordinator?.parent.onCompletionKeyAction(action)
+        }
+        textView.onCopilotKeyAction = { [weak coordinator = context.coordinator] action in
+            coordinator?.parent.onCopilotKeyAction(action)
         }
         textView.onSaveRequested = { [weak coordinator = context.coordinator] in
             coordinator?.parent.onSaveRequested()
@@ -2914,11 +3738,13 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
             coordinator?.flushPendingViewportRestoreIfReady(in: container)
         }
 
-        let fontChanged = abs(context.coordinator.lastFontSize - fontSize) > 0.01
+        let fontChanged = context.coordinator.lastEditorFont != editorFont
+            || abs(context.coordinator.lastFontSize - fontSize) > 0.01
         if fontChanged {
+            context.coordinator.lastEditorFont = editorFont
             context.coordinator.lastFontSize = fontSize
             context.coordinator.lastHighlightedRange = nil
-            container.updateEditorFont(size: fontSize)
+            container.updateEditorFont(choice: editorFont, size: fontSize)
         }
 
         let themeChanged = context.coordinator.lastColorScheme != colorScheme
@@ -2976,7 +3802,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
                 container.setNeedsLayout()
             }
         } else if !replacedSynchronously && (themeChanged || fontChanged) && textView.markedTextRange == nil {
-            context.coordinator.applySyntaxHighlighting(in: container, forceFull: fontChanged)
+            context.coordinator.applySyntaxHighlighting(in: container, forceFull: false)
             if fontChanged {
                 container.gutterView.invalidateLineCache()
                 container.recalculateScrollContentSize()
@@ -3019,6 +3845,14 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
             forceReset: needsTextSync || replacedSynchronously || themeChanged
         )
 
+        let hasPendingInsert: Bool = {
+            guard let insertRequest = completionInsertRequest else { return false }
+            return context.coordinator.lastHandledInsertID != insertRequest.id
+        }()
+        if !hasPendingInsert {
+            textView.updateGhostOverlay()
+        }
+
         if let insertRequest = completionInsertRequest,
            context.coordinator.lastHandledInsertID != insertRequest.id
         {
@@ -3045,6 +3879,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         var lastHighlightedRange: NSRange?
         var lastTabID: UUID?
         var lastColorScheme: ColorScheme?
+        var lastEditorFont: EditorFontChoice = .sfMono
         var lastFontSize: CGFloat = 13.5
         var lastHandledJumpID: UUID?
         var lastHandledInsertID: UUID?
@@ -3053,6 +3888,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         var lastAppliedFindSignature: FindHighlightSignature?
         var lastAppliedFindRanges: [EditorTextRange] = []
         var suppressNextSelectionDismissalAtOffset: Int?
+        var pendingSingleInsertion: (location: Int, text: String)?
         var pendingDeferredJump: EditorJumpRequest?
         var pendingViewportRestore: PendingViewportRestore?
         weak var activeJumpHighlightView: UIView?
@@ -3062,8 +3898,30 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
             self.parent = parent
         }
 
+        func textView(
+            _ textView: UITextView,
+            shouldChangeTextIn range: NSRange,
+            replacementText text: String
+        ) -> Bool {
+            guard !parent.isReadOnly, !isSyncingFromSwiftUI, !isApplyingInternalEdit else {
+                pendingSingleInsertion = nil
+                return true
+            }
+            if range.length == 0 && !text.isEmpty && textView.markedTextRange == nil {
+                pendingSingleInsertion = (location: range.location, text: text)
+            } else {
+                pendingSingleInsertion = nil
+            }
+            return true
+        }
+
         func textViewDidChange(_ textView: UITextView) {
-            guard !parent.isReadOnly, !isSyncingFromSwiftUI, !isApplyingInternalEdit else { return }
+            guard !parent.isReadOnly, !isSyncingFromSwiftUI, !isApplyingInternalEdit else {
+                pendingSingleInsertion = nil
+                return
+            }
+            let insertedDelta = pendingSingleInsertion
+            pendingSingleInsertion = nil
             isApplyingInternalEdit = true
             let updatedText = textView.text ?? ""
             lastSyncedText = updatedText
@@ -3088,7 +3946,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
                     EditorSavedTextSelection(location: selected.location, length: selected.length)
                 )
             }
-            emitCursorContext(for: textView, isTypingEdit: true)
+            emitCursorContext(for: textView, isTypingEdit: true, insertedDelta: insertedDelta)
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) {
@@ -3131,6 +3989,9 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
             if scrollView.isDragging && parent.isCompletionPopupVisible {
                 parent.onEditorBlur()
             }
+            if container.textView.ghostRemainingText != nil {
+                container.textView.updateGhostOverlay()
+            }
             guard lastUTF8ByteCount > SyntaxHighlighter.maxFullHighlightByteCount else { return }
             if let visibleRange = visibleCharacterRange(in: container.textView),
                visibleRange.length > 0,
@@ -3152,6 +4013,7 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
                 to: textView.textStorage,
                 filePath: parent.filePath,
                 baseFont: container.editorFont,
+                boldFont: container.editorBoldFont,
                 visibleRange: visibleRange,
                 userInterfaceStyle: uiStyle
             )
@@ -3610,10 +4472,15 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
             container.gutterView.invalidateLineCache()
             container.gutterView.setNeedsDisplay()
             container.recalculateScrollContentSize()
+            container.textView.updateGhostOverlay()
             emitCursorContext(for: textView, isTypingEdit: false)
         }
 
-        private func emitCursorContext(for textView: UITextView, isTypingEdit: Bool) {
+        private func emitCursorContext(
+            for textView: UITextView,
+            isTypingEdit: Bool,
+            insertedDelta: (location: Int, text: String)? = nil
+        ) {
             let nsText = (textView.text ?? "") as NSString
             let caret = min(textView.selectedRange.location, nsText.length)
             let prefixSubstring = nsText.substring(to: caret)
@@ -3626,7 +4493,17 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
             } else {
                 caretRect = .zero
             }
-            parent.onCursorContextChanged(line, caret, caretRect, isTypingEdit)
+            let hasSelectionOrMarkedText = textView.markedTextRange != nil || textView.selectedRange.length > 0
+            parent.onCursorContextChanged(
+                EditorCursorContext(
+                    line: line,
+                    cursorUTF16Offset: caret,
+                    caretRect: caretRect,
+                    isTypingEdit: isTypingEdit,
+                    insertedDelta: insertedDelta,
+                    hasSelectionOrMarkedText: hasSelectionOrMarkedText
+                )
+            )
         }
 
         private func visibleCharacterRange(in textView: UITextView) -> NSRange? {
@@ -3645,16 +4522,77 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
 }
 
 private final class CodeEditorTextView: UITextView {
+    private var _ghostOverlay: CopilotGhostOverlayView?
     var isPaneFocused: Bool = true
     var isCompletionPopupVisible: Bool = false
+    var isCopilotEnabled: Bool = false
+    var isCopilotGhostVisible: Bool = false
+    var ghostRemainingText: String?
+    var ghostColorScheme: ColorScheme = .light
     var isFindBarVisible: Bool = false
     var hasFindMatches: Bool = false
     var onCompletionKeyAction: ((CompletionKeyAction) -> Void)?
+    var onCopilotKeyAction: ((CopilotKeyAction) -> Void)?
     var onSaveRequested: (() -> Void)?
     var onFindRequested: ((Bool, String?) -> Void)?
     var onWorkspaceSearchRequested: (() -> Void)?
     var onFindStepRequested: ((EditorFindDirection) -> Void)?
     var onFormatRequested: (() -> Void)?
+
+    private func ensureGhostOverlay() -> CopilotGhostOverlayView {
+        if let existing = _ghostOverlay {
+            if existing.superview !== self {
+                addSubview(existing)
+            }
+            return existing
+        }
+        let overlay = CopilotGhostOverlayView()
+        addSubview(overlay)
+        _ghostOverlay = overlay
+        return overlay
+    }
+
+    func updateGhostOverlay() {
+        guard isEditable,
+              let remaining = ghostRemainingText,
+              !remaining.isEmpty,
+              bounds.width > 0
+        else {
+            _ghostOverlay?.clear()
+            return
+        }
+
+        let ghostOverlay = ensureGhostOverlay()
+        let contentWidth = max(bounds.width, contentSize.width)
+        let contentHeight = max(bounds.height, contentSize.height) + 320
+        ghostOverlay.frame = CGRect(x: 0, y: 0, width: contentWidth, height: contentHeight)
+
+        let nsText = (text ?? "") as NSString
+        let safeCaretOffset = min(max(0, selectedRange.location), nsText.length)
+        let caretPosition: UITextPosition? = selectedTextRange?.end
+            ?? position(from: beginningOfDocument, offset: safeCaretOffset)
+        guard let caretPosition else {
+            ghostOverlay.clear()
+            return
+        }
+        let rawCaretRect = caretRect(for: caretPosition)
+        let lineRange = nsText.lineRange(for: NSRange(location: safeCaretOffset, length: 0))
+        let trailingLen = max(0, NSMaxRange(lineRange) - safeCaretOffset)
+        let trailingOnLine = trailingLen > 0
+            ? nsText.substring(with: NSRange(location: safeCaretOffset, length: trailingLen))
+            : ""
+        let isMidLine = trailingOnLine.contains { !$0.isWhitespace }
+
+        let resolvedFont = font ?? EditorFontResolver.uiFont(for: .sfMono, size: 13.5, weight: .regular)
+        ghostOverlay.update(
+            remainingText: remaining,
+            caretRect: rawCaretRect,
+            textView: self,
+            font: resolvedFont,
+            isMidLine: isMidLine,
+            colorScheme: ghostColorScheme
+        )
+    }
 
     override var keyCommands: [UIKeyCommand]? {
         var commands: [UIKeyCommand] = super.keyCommands ?? []
@@ -3774,6 +4712,40 @@ private final class CodeEditorTextView: UITextView {
             esc.wantsPriorityOverSystemBehavior = true
 
             commands.append(contentsOf: [down, up, tab, ret, esc])
+        } else if isEditable && isCopilotGhostVisible {
+            let acceptAll = UIKeyCommand(
+                input: "\t",
+                modifierFlags: [],
+                action: #selector(handleCopilotAcceptAll)
+            )
+            acceptAll.wantsPriorityOverSystemBehavior = true
+
+            let acceptWord = UIKeyCommand(
+                input: UIKeyCommand.inputRightArrow,
+                modifierFlags: .alternate,
+                action: #selector(handleCopilotAcceptWord)
+            )
+            acceptWord.wantsPriorityOverSystemBehavior = true
+
+            let dismissGhost = UIKeyCommand(
+                input: UIKeyCommand.inputEscape,
+                modifierFlags: [],
+                action: #selector(handleCopilotDismiss)
+            )
+            dismissGhost.wantsPriorityOverSystemBehavior = true
+
+            commands.append(contentsOf: [acceptAll, acceptWord, dismissGhost])
+        }
+
+        if isEditable && isCopilotEnabled {
+            let triggerCopilot = UIKeyCommand(
+                input: "\\",
+                modifierFlags: .alternate,
+                action: #selector(handleCopilotTriggerExplicit)
+            )
+            // Keep false so AZERTY/international Option key combinations continue working.
+            triggerCopilot.wantsPriorityOverSystemBehavior = false
+            commands.append(triggerCopilot)
         }
         return commands
     }
@@ -3803,6 +4775,15 @@ private final class CodeEditorTextView: UITextView {
             || action == #selector(handleCompletionDismiss)
         {
             return isPaneFocused && isEditable && isCompletionPopupVisible && isKeyCommandSender
+        }
+        if action == #selector(handleCopilotAcceptAll)
+            || action == #selector(handleCopilotAcceptWord)
+            || action == #selector(handleCopilotDismiss)
+        {
+            return isPaneFocused && isEditable && !isCompletionPopupVisible && isCopilotGhostVisible && isKeyCommandSender
+        }
+        if action == #selector(handleCopilotTriggerExplicit) {
+            return isPaneFocused && isEditable && isCopilotEnabled && isKeyCommandSender
         }
         return super.canPerformAction(action, withSender: sender)
     }
@@ -3866,13 +4847,29 @@ private final class CodeEditorTextView: UITextView {
         isCompletionPopupVisible = false
         onCompletionKeyAction?(.dismiss)
     }
+
+    @objc private func handleCopilotAcceptAll() {
+        onCopilotKeyAction?(.acceptAll)
+    }
+
+    @objc private func handleCopilotAcceptWord() {
+        onCopilotKeyAction?(.acceptWord)
+    }
+
+    @objc private func handleCopilotDismiss() {
+        onCopilotKeyAction?(.dismiss)
+    }
+
+    @objc private func handleCopilotTriggerExplicit() {
+        onCopilotKeyAction?(.triggerExplicit)
+    }
 }
 
 private final class CodeEditorContainerView: UIView {
-    static let gutterFont = UIFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
     private static let gutterWidth: CGFloat = 46
 
-    var editorFont: UIFont = UIFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
+    var editorFont: UIFont = EditorFontResolver.uiFont(for: .sfMono, size: 13.5, weight: .regular)
+    var editorBoldFont: UIFont = EditorFontResolver.uiFont(for: .sfMono, size: 13.5, weight: .semibold)
     let gutterView: LineNumberGutterView
     let textView: CodeEditorTextView
     var onDidLayout: ((CodeEditorContainerView) -> Void)?
@@ -3939,6 +4936,9 @@ private final class CodeEditorContainerView: UIView {
                 recalculateScrollContentSize()
             }
             gutterView.setNeedsDisplay()
+            if textView.ghostRemainingText != nil {
+                textView.updateGhostOverlay()
+            }
         }
         onDidLayout?(self)
     }
@@ -3970,13 +4970,18 @@ private final class CodeEditorContainerView: UIView {
         }
     }
 
-    func updateEditorFont(size: CGFloat) {
-        let updatedFont = UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
+    func updateEditorFont(choice: EditorFontChoice, size: CGFloat) {
+        let updatedFont = EditorFontResolver.uiFont(for: choice, size: size, weight: .regular)
+        let updatedBoldFont = EditorFontResolver.uiFont(for: choice, size: size, weight: .semibold)
         editorFont = updatedFont
+        editorBoldFont = updatedBoldFont
         textView.font = updatedFont
         var attributes = textView.typingAttributes
         attributes[.font] = updatedFont
         textView.typingAttributes = attributes
+        gutterView.gutterFont = EditorFontResolver.gutterFont(forEditorFont: choice, editorFontSize: size)
+        gutterView.invalidateLineCache()
+        gutterView.setNeedsDisplay()
     }
 
     func applyTheme(colorScheme: ColorScheme) {
@@ -4013,6 +5018,7 @@ private final class CodeEditorContainerView: UIView {
 
 private final class LineNumberGutterView: UIView {
     private weak var textView: UITextView?
+    var gutterFont: UIFont = EditorFontResolver.gutterFont(forEditorFont: .sfMono, editorFontSize: 13.5)
     private var gutterBackgroundColor: UIColor = UIColor(red: 0.957, green: 0.965, blue: 0.976, alpha: 1.0)
     private var gutterSeparatorColor: UIColor = .separator
     private var gutterTextColor: UIColor = UIColor(red: 0.486, green: 0.529, blue: 0.596, alpha: 1.0)
@@ -4072,7 +5078,7 @@ private final class LineNumberGutterView: UIView {
         let offsetY = textView.textContainerInset.top - textView.contentOffset.y
 
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: CodeEditorContainerView.gutterFont,
+            .font: gutterFont,
             .foregroundColor: gutterTextColor,
         ]
 

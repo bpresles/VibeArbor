@@ -11,6 +11,7 @@ public final class AppPreferencesBacking: @unchecked Sendable {
         public static let keepAwakeDuringAgentRuns = "\(keyPrefix)keepAwakeDuringAgentRuns"
         public static let terminalFont = "\(keyPrefix)terminalFont"
         public static let terminalFontSize = "\(keyPrefix)terminalFontSize"
+        public static let editorFont = "\(keyPrefix)editorFont"
         public static let editorFontSize = "\(keyPrefix)editorFontSize"
         public static let defaultDevServerAllowLAN = "\(keyPrefix)defaultDevServerAllowLAN"
         public static let ompStatuslineEnabled = "\(keyPrefix)ompStatuslineEnabled"
@@ -22,6 +23,10 @@ public final class AppPreferencesBacking: @unchecked Sendable {
         public static let editorFormatter = "\(keyPrefix)editorFormatter"
         public static let editorFormatOnSave = "\(keyPrefix)editorFormatOnSave"
         public static let terminalOptionAsMetaKey = "\(keyPrefix)terminalOptionAsMetaKey"
+        public static let editorCopilotEnabled = "\(keyPrefix)editorCopilotEnabled"
+        public static let editorCopilotModel = "\(keyPrefix)editorCopilotModel"
+        public static let editorCopilotDebounceMs = "\(keyPrefix)editorCopilotDebounceMs"
+        public static let editorCopilotBlockSensitiveFiles = "\(keyPrefix)editorCopilotBlockSensitiveFiles"
         public static let lastSelectedProviderID = "\(keyPrefix)lastSelectedProviderID"
         public static let lastSelectedModelID = "\(keyPrefix)lastSelectedModelID"
         public static let rightSidebarWidthFraction = "\(keyPrefix)rightSidebarWidthFraction"
@@ -32,6 +37,7 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             keepAwakeDuringAgentRuns,
             terminalFont,
             terminalFontSize,
+            editorFont,
             editorFontSize,
             defaultDevServerAllowLAN,
             ompStatuslineEnabled,
@@ -43,6 +49,10 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             editorFormatter,
             editorFormatOnSave,
             terminalOptionAsMetaKey,
+            editorCopilotEnabled,
+            editorCopilotModel,
+            editorCopilotDebounceMs,
+            editorCopilotBlockSensitiveFiles,
             lastSelectedProviderID,
             lastSelectedModelID,
             rightSidebarWidthFraction,
@@ -69,6 +79,7 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             keepAwakeDuringAgentRuns: snapshot.keepAwakeDuringAgentRuns,
             terminalFont: snapshot.terminalFont,
             terminalFontSize: snapshot.terminalFontSize,
+            editorFont: snapshot.editorFont,
             editorFontSize: snapshot.editorFontSize,
             defaultDevServerAllowLAN: snapshot.defaultDevServerAllowLAN,
             ompStatuslineEnabled: snapshot.ompStatuslineEnabled,
@@ -79,7 +90,11 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             gitUserEmail: snapshot.gitUserEmail,
             editorFormatter: snapshot.editorFormatter,
             editorFormatOnSave: snapshot.editorFormatOnSave,
-            terminalOptionAsMetaKey: snapshot.terminalOptionAsMetaKey
+            terminalOptionAsMetaKey: snapshot.terminalOptionAsMetaKey,
+            editorCopilotEnabled: snapshot.editorCopilotEnabled,
+            editorCopilotModel: snapshot.editorCopilotModel,
+            editorCopilotDebounceMs: snapshot.editorCopilotDebounceMs,
+            editorCopilotBlockSensitiveFiles: snapshot.editorCopilotBlockSensitiveFiles
         )
 
         lock.withLock {
@@ -87,6 +102,7 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             defaults.set(clamped.keepAwakeDuringAgentRuns, forKey: Keys.keepAwakeDuringAgentRuns)
             defaults.set(clamped.terminalFont.rawValue, forKey: Keys.terminalFont)
             defaults.set(clamped.terminalFontSize, forKey: Keys.terminalFontSize)
+            defaults.set(clamped.editorFont.rawValue, forKey: Keys.editorFont)
             defaults.set(clamped.editorFontSize, forKey: Keys.editorFontSize)
             defaults.set(clamped.defaultDevServerAllowLAN, forKey: Keys.defaultDevServerAllowLAN)
             defaults.set(clamped.ompStatuslineEnabled, forKey: Keys.ompStatuslineEnabled)
@@ -98,6 +114,10 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             defaults.set(clamped.editorFormatter.rawValue, forKey: Keys.editorFormatter)
             defaults.set(clamped.editorFormatOnSave, forKey: Keys.editorFormatOnSave)
             defaults.set(clamped.terminalOptionAsMetaKey, forKey: Keys.terminalOptionAsMetaKey)
+            defaults.set(clamped.editorCopilotEnabled, forKey: Keys.editorCopilotEnabled)
+            defaults.set(clamped.editorCopilotModel, forKey: Keys.editorCopilotModel)
+            defaults.set(clamped.editorCopilotDebounceMs, forKey: Keys.editorCopilotDebounceMs)
+            defaults.set(clamped.editorCopilotBlockSensitiveFiles, forKey: Keys.editorCopilotBlockSensitiveFiles)
         }
     }
 
@@ -145,6 +165,12 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             defaults.set(clamped, forKey: Keys.editorFontSize)
         }
         return clamped
+    }
+
+    public func setEditorFont(_ font: EditorFontChoice) {
+        lock.withLock {
+            defaults.set(font.rawValue, forKey: Keys.editorFont)
+        }
     }
 
     public func setDefaultDevServerAllowLAN(_ allow: Bool) {
@@ -234,6 +260,36 @@ public final class AppPreferencesBacking: @unchecked Sendable {
     public func setTerminalOptionAsMetaKey(_ enabled: Bool) {
         lock.withLock {
             defaults.set(enabled, forKey: Keys.terminalOptionAsMetaKey)
+        }
+    }
+
+    public func setEditorCopilotEnabled(_ enabled: Bool) {
+        lock.withLock {
+            defaults.set(enabled, forKey: Keys.editorCopilotEnabled)
+        }
+    }
+
+    @discardableResult
+    public func setEditorCopilotModel(_ model: String) -> String {
+        let sanitized = AppSettingsSnapshot.sanitizeCopilotModel(model)
+        lock.withLock {
+            defaults.set(sanitized, forKey: Keys.editorCopilotModel)
+        }
+        return sanitized
+    }
+
+    @discardableResult
+    public func setEditorCopilotDebounceMs(_ ms: Int) -> Int {
+        let clamped = AppSettingsSnapshot.clampCopilotDebounceMs(ms)
+        lock.withLock {
+            defaults.set(clamped, forKey: Keys.editorCopilotDebounceMs)
+        }
+        return clamped
+    }
+
+    public func setEditorCopilotBlockSensitiveFiles(_ block: Bool) {
+        lock.withLock {
+            defaults.set(block, forKey: Keys.editorCopilotBlockSensitiveFiles)
         }
     }
 
@@ -364,6 +420,15 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             return parsed
         }()
 
+        let editorFont: EditorFontChoice = {
+            guard let raw = defaults.string(forKey: Keys.editorFont),
+                  let parsed = EditorFontChoice(rawValue: raw)
+            else {
+                return defaultsSnap.editorFont
+            }
+            return parsed
+        }()
+
         let editorFormatter: EditorFormatterPreference = {
             guard let raw = defaults.string(forKey: Keys.editorFormatter),
                   let parsed = EditorFormatterPreference(rawValue: raw)
@@ -378,6 +443,7 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             keepAwakeDuringAgentRuns: readBool(forKey: Keys.keepAwakeDuringAgentRuns, default: defaultsSnap.keepAwakeDuringAgentRuns),
             terminalFont: terminalFont,
             terminalFontSize: readDouble(forKey: Keys.terminalFontSize, default: defaultsSnap.terminalFontSize),
+            editorFont: editorFont,
             editorFontSize: readDouble(forKey: Keys.editorFontSize, default: defaultsSnap.editorFontSize),
             defaultDevServerAllowLAN: readBool(forKey: Keys.defaultDevServerAllowLAN, default: defaultsSnap.defaultDevServerAllowLAN),
             ompStatuslineEnabled: readBool(forKey: Keys.ompStatuslineEnabled, default: defaultsSnap.ompStatuslineEnabled),
@@ -388,7 +454,14 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             gitUserEmail: defaults.string(forKey: Keys.gitUserEmail) ?? defaultsSnap.gitUserEmail,
             editorFormatter: editorFormatter,
             editorFormatOnSave: readBool(forKey: Keys.editorFormatOnSave, default: defaultsSnap.editorFormatOnSave),
-            terminalOptionAsMetaKey: readBool(forKey: Keys.terminalOptionAsMetaKey, default: defaultsSnap.terminalOptionAsMetaKey)
+            terminalOptionAsMetaKey: readBool(forKey: Keys.terminalOptionAsMetaKey, default: defaultsSnap.terminalOptionAsMetaKey),
+            editorCopilotEnabled: readBool(forKey: Keys.editorCopilotEnabled, default: defaultsSnap.editorCopilotEnabled),
+            editorCopilotModel: defaults.string(forKey: Keys.editorCopilotModel) ?? defaultsSnap.editorCopilotModel,
+            editorCopilotDebounceMs: readInt(forKey: Keys.editorCopilotDebounceMs, default: defaultsSnap.editorCopilotDebounceMs),
+            editorCopilotBlockSensitiveFiles: readBool(
+                forKey: Keys.editorCopilotBlockSensitiveFiles,
+                default: defaultsSnap.editorCopilotBlockSensitiveFiles
+            )
         )
     }
 
@@ -404,6 +477,13 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             return fallback
         }
         return defaults.double(forKey: key)
+    }
+
+    private func readInt(forKey key: String, default fallback: Int) -> Int {
+        guard defaults.object(forKey: key) != nil else {
+            return fallback
+        }
+        return defaults.integer(forKey: key)
     }
 }
 
@@ -439,6 +519,13 @@ public final class AppPreferencesStore {
             if clamped != terminalFontSize {
                 withSynchronizing { terminalFontSize = clamped }
             }
+        }
+    }
+
+    public var editorFont: EditorFontChoice {
+        didSet {
+            guard !isSynchronizing else { return }
+            backing.setEditorFont(editorFont)
         }
     }
 
@@ -537,6 +624,40 @@ public final class AppPreferencesStore {
         }
     }
 
+    public var editorCopilotEnabled: Bool {
+        didSet {
+            guard !isSynchronizing else { return }
+            backing.setEditorCopilotEnabled(editorCopilotEnabled)
+        }
+    }
+
+    public var editorCopilotModel: String {
+        didSet {
+            guard !isSynchronizing else { return }
+            let sanitized = backing.setEditorCopilotModel(editorCopilotModel)
+            if sanitized != editorCopilotModel {
+                withSynchronizing { editorCopilotModel = sanitized }
+            }
+        }
+    }
+
+    public var editorCopilotDebounceMs: Int {
+        didSet {
+            guard !isSynchronizing else { return }
+            let clamped = backing.setEditorCopilotDebounceMs(editorCopilotDebounceMs)
+            if clamped != editorCopilotDebounceMs {
+                withSynchronizing { editorCopilotDebounceMs = clamped }
+            }
+        }
+    }
+
+    public var editorCopilotBlockSensitiveFiles: Bool {
+        didSet {
+            guard !isSynchronizing else { return }
+            backing.setEditorCopilotBlockSensitiveFiles(editorCopilotBlockSensitiveFiles)
+        }
+    }
+
     public var lastSelectedProviderID: String? {
         didSet {
             guard !isSynchronizing else { return }
@@ -590,6 +711,7 @@ public final class AppPreferencesStore {
         self.keepAwakeDuringAgentRuns = initial.keepAwakeDuringAgentRuns
         self.terminalFont = initial.terminalFont
         self.terminalFontSize = initial.terminalFontSize
+        self.editorFont = initial.editorFont
         self.editorFontSize = initial.editorFontSize
         self.defaultDevServerAllowLAN = initial.defaultDevServerAllowLAN
         self.ompStatuslineEnabled = initial.ompStatuslineEnabled
@@ -601,6 +723,10 @@ public final class AppPreferencesStore {
         self.editorFormatter = initial.editorFormatter
         self.editorFormatOnSave = initial.editorFormatOnSave
         self.terminalOptionAsMetaKey = initial.terminalOptionAsMetaKey
+        self.editorCopilotEnabled = initial.editorCopilotEnabled
+        self.editorCopilotModel = initial.editorCopilotModel
+        self.editorCopilotDebounceMs = initial.editorCopilotDebounceMs
+        self.editorCopilotBlockSensitiveFiles = initial.editorCopilotBlockSensitiveFiles
         self.lastSelectedProviderID = backing.lastSelectedProviderID()
         self.lastSelectedModelID = backing.lastSelectedModelID()
         self.rightSidebarWidthFraction = backing.rightSidebarWidthFraction()
@@ -617,6 +743,7 @@ public final class AppPreferencesStore {
             keepAwakeDuringAgentRuns: keepAwakeDuringAgentRuns,
             terminalFont: terminalFont,
             terminalFontSize: terminalFontSize,
+            editorFont: editorFont,
             editorFontSize: editorFontSize,
             defaultDevServerAllowLAN: defaultDevServerAllowLAN,
             ompStatuslineEnabled: ompStatuslineEnabled,
@@ -627,7 +754,11 @@ public final class AppPreferencesStore {
             gitUserEmail: gitUserEmail,
             editorFormatter: editorFormatter,
             editorFormatOnSave: editorFormatOnSave,
-            terminalOptionAsMetaKey: terminalOptionAsMetaKey
+            terminalOptionAsMetaKey: terminalOptionAsMetaKey,
+            editorCopilotEnabled: editorCopilotEnabled,
+            editorCopilotModel: editorCopilotModel,
+            editorCopilotDebounceMs: editorCopilotDebounceMs,
+            editorCopilotBlockSensitiveFiles: editorCopilotBlockSensitiveFiles
         )
     }
 
@@ -638,6 +769,7 @@ public final class AppPreferencesStore {
             keepAwakeDuringAgentRuns = defaults.keepAwakeDuringAgentRuns
             terminalFont = defaults.terminalFont
             terminalFontSize = defaults.terminalFontSize
+            editorFont = defaults.editorFont
             editorFontSize = defaults.editorFontSize
             defaultDevServerAllowLAN = defaults.defaultDevServerAllowLAN
             ompStatuslineEnabled = defaults.ompStatuslineEnabled
@@ -649,6 +781,10 @@ public final class AppPreferencesStore {
             editorFormatter = defaults.editorFormatter
             editorFormatOnSave = defaults.editorFormatOnSave
             terminalOptionAsMetaKey = defaults.terminalOptionAsMetaKey
+            editorCopilotEnabled = defaults.editorCopilotEnabled
+            editorCopilotModel = defaults.editorCopilotModel
+            editorCopilotDebounceMs = defaults.editorCopilotDebounceMs
+            editorCopilotBlockSensitiveFiles = defaults.editorCopilotBlockSensitiveFiles
             lastSelectedProviderID = nil
             lastSelectedModelID = nil
             rightSidebarWidthFraction = SplitPaneTreeEngine.defaultSidebarWidthFraction
