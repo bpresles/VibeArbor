@@ -127,6 +127,7 @@ struct RootIDEView: View {
     @State private var layoutsByWorkspacePath: [String: WorkspaceLayoutState]
     @State private var workspaceIDsByPath: [String: UUID]
     @State private var vcsRefreshGeneration: UInt64 = 0
+    @State private var workspaceActivationOmpTask: Task<Void, Never>?
     @State private var detectedPorts: [PortConfig] = []
     @State private var primaryBrowserPaneID = UUID()
     @State private var database: VibeArborDatabase?
@@ -5474,13 +5475,31 @@ struct RootIDEView: View {
         scheduleWorkspaceDiffSummaryRefresh()
 
         #if os(iOS)
+        workspaceActivationOmpTask?.cancel()
+        workspaceActivationOmpTask = nil
         if !newPath.isEmpty, !isContainerRootWorkspacePath(newPath) {
             vcsRefreshGeneration &+= 1
             let generation = vcsRefreshGeneration
-            Task { @MainActor in
+            workspaceActivationOmpTask = Task { @MainActor in
+                guard !Task.isCancelled,
+                      generation == vcsRefreshGeneration,
+                      selectedWorkspacePath == newPath
+                else {
+                    return
+                }
+                if pathChanged {
+                    await ompHost.stopTUI()
+                }
+                guard !Task.isCancelled,
+                      generation == vcsRefreshGeneration,
+                      selectedWorkspacePath == newPath
+                else {
+                    return
+                }
                 await ompHost.rehydrateWorkspace(worktreeRoot: newPath)
                 if let snap = await ompHost.vcsSnapshotCache.refresh(worktreeRoot: newPath) {
-                    guard generation == vcsRefreshGeneration,
+                    guard !Task.isCancelled,
+                          generation == vcsRefreshGeneration,
                           selectedWorkspacePath == newPath
                     else {
                         return

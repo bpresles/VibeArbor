@@ -51,6 +51,7 @@ const {
 	VfsFileHandle,
 	applyExternalChange,
 	capToolOutput,
+	cfgSessionWorktreeScope,
 	complete,
 	completeSimple,
 	createInteractiveDriver,
@@ -1354,26 +1355,29 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 		);
 	}
 
-	// Graceful exit via Ctrl+D preserves AgentSession + flushes VFS writes + allows TUI reopen
-	const sessionBeforeExit = runtime.session;
+	// Graceful exit via Ctrl+D flushes VFS writes, tears down AgentSession (no auto-resume), and allows fresh TUI reopen
+	const sessionBeforeExit = runtime.session!;
 	runtime.sendTUIInput("\x04");
 	await new Promise(r => setTimeout(r, 120));
 	assert.equal(tuiExited, true, "Expected Ctrl+D to emit tui.exit");
 	assert.equal(runtime.status().tuiRunning, false);
-	assert.equal(runtime.session, sessionBeforeExit, "Ctrl+D must keep AgentSession warm");
-	assert.equal(runtime.session!.isDisposed, false, "AgentSession must NOT be disposed on Ctrl+D");
+	assert.equal(runtime.session, null, "Ctrl+D must tear down AgentSession to prevent auto-resume");
+	assert.equal(sessionBeforeExit.isDisposed, true, "AgentSession must be disposed on Ctrl+D");
 
-	// Reopen TUI on the warm session and exit via /exit
+	// Reopen TUI with a fresh isolated session and exit via /exit
 	tuiExited = false;
 	await runtime.startTUI({ columns: 100, rows: 30, dark: true, worktreeRoot: "/workspace/demo" });
 	await new Promise(r => setTimeout(r, 80));
 	assert.equal(runtime.status().tuiRunning, true);
+	const reopenedSession = runtime.session!;
+	assert.notEqual(reopenedSession, sessionBeforeExit, "Reopened TUI must create a fresh AgentSession");
+	assert.equal(reopenedSession.messages.length, 0);
 	runtime.sendTUIInput("/exit\r");
 	for (let i = 0; i < 20 && !tuiExited; i++) {
 		await new Promise(r => setTimeout(r, 25));
 	}
 	assert.equal(tuiExited, true, "Expected /exit to emit tui.exit");
-	assert.equal(runtime.session!.isDisposed, false, "AgentSession must NOT be disposed on /exit");
+	assert.equal(reopenedSession.isDisposed, true, "AgentSession must be disposed on /exit");
 
 	// Concurrent stopTUI(true) calls must serialize cleanly and emit tui.exit once
 	await runtime.startTUI({ columns: 100, rows: 30, dark: true, worktreeRoot: "/workspace/demo" });
@@ -3064,11 +3068,32 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 		await new Promise(r => setTimeout(r, 30));
 		assert.equal(guardRuntime.status().worktreeRoot, "/workspace");
 
-		// Append a user message to active session, then emit runtime.hydrate with different roots -> must NOT wipe session or messages!
+		// Idle non-TUI session with messages: runtime.hydrate to a different worktree must flush & replace session so Worktree A never leaks into Worktree B
+		handleHostMessage({
+			type: "runtime.hydrate",
+			vfs: { ompConfigRoot: "/var/mobile/idle-switch/omp", worktreeRoot: "/var/mobile/idle-switch/wt-a", entries: [] },
+		});
+		await new Promise(r => setTimeout(r, 30));
 		const sessionBeforeHydrate = guardRuntime.session!;
+		const sessionFileBeforeHydrate = guardRuntime.sessionManager!.getSessionFile()!;
+		guardRuntime.sessionManager!.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "Flush before idle worktree switch" }],
+			timestamp: Date.now(),
+		});
+		guardRuntime.sessionManager!.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "Assistant reply before switch" }],
+			api: "openai-completions",
+			provider: "mock",
+			model: "mock/model",
+			usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "stop",
+			timestamp: Date.now(),
+		});
 		sessionBeforeHydrate.agent.appendMessage({
 			role: "user",
-			content: [{ type: "text", text: "Preserve active message" }],
+			content: [{ type: "text", text: "Flush before idle worktree switch" }],
 			timestamp: Date.now(),
 		});
 		assert.equal(sessionBeforeHydrate.messages.length, 1);
@@ -3076,19 +3101,41 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 		handleHostMessage({
 			type: "runtime.hydrate",
 			vfs: {
-				ompConfigRoot: "/var/mobile/should-not-wipe/omp",
-				worktreeRoot: "/var/mobile/should-not-wipe/wt",
+				ompConfigRoot: "/var/mobile/idle-switch/omp",
+				worktreeRoot: "/var/mobile/idle-switch/wt-b",
+				entries: [],
+			},
+		});
+		await new Promise(r => setTimeout(r, 40));
+		assert.notEqual(guardRuntime.session, sessionBeforeHydrate, "runtime.hydrate must replace idle non-TUI session on worktree switch");
+		assert.equal(sessionBeforeHydrate.isDisposed, true);
+		assert.equal(guardRuntime.session!.messages.length, 0);
+		assert.equal(guardRuntime.status().worktreeRoot, "/var/mobile/idle-switch/wt-b");
+		const flushedIdleContent = vfsStore.readFileSync(sessionFileBeforeHydrate, "utf8") as string;
+		assert.ok(flushedIdleContent.includes("Flush before idle worktree switch"));
+
+		// Active TUI session: runtime.hydrate must NOT wipe an active running TUI session mid-flight
+		await guardRuntime.startTUI({ worktreeRoot: "/var/mobile/idle-switch/wt-b" });
+		const activeTuiSession = guardRuntime.session!;
+		activeTuiSession.agent.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "Preserve active TUI message" }],
+			timestamp: Date.now(),
+		});
+		handleHostMessage({
+			type: "runtime.hydrate",
+			vfs: {
+				ompConfigRoot: "/var/mobile/idle-switch/omp",
+				worktreeRoot: "/var/mobile/other-wt",
 				entries: [],
 			},
 		});
 		await new Promise(r => setTimeout(r, 30));
-		assert.equal(guardRuntime.session, sessionBeforeHydrate, "runtime.hydrate must NOT replace session when messages exist");
+		assert.equal(guardRuntime.session, activeTuiSession, "runtime.hydrate must not replace active TUI session mid-flight");
 		assert.equal(guardRuntime.session!.isDisposed, false);
 		assert.equal(guardRuntime.session!.messages.length, 1);
-		assert.equal((guardRuntime.session!.messages[0] as any).content[0].text, "Preserve active message");
 
 		// Also verify stopTUI completes teardown & emits tui.exit even if flushVfsWrites rejects
-		await guardRuntime.startTUI({ worktreeRoot: "/workspace" });
 		const origFlushVfs = guardRuntime.flushVfsWrites.bind(guardRuntime);
 		guardRuntime.flushVfsWrites = async () => {
 			throw new Error("Simulated VFS flush failure");
@@ -3096,10 +3143,299 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 		await guardRuntime.stopTUI(true);
 		assert.equal(guardRuntime.mode, null);
 		assert.equal(guardRuntime.driver, null);
+		assert.equal(guardRuntime.session, null, "stopTUI must tear down session to prevent auto-resume");
 		assert.ok(bridgeOut.some(m => m.type === "tui.exit"), "stopTUI(true) must emit tui.exit even if flushVfsWrites fails");
 		guardRuntime.flushVfsWrites = origFlushVfs;
 
 		await guardRuntime.dispose();
+		modelRegistryShim.resetForTest();
+	}
+
+	// 7e. Per-worktree session isolation, no auto-resume across pane reopen & worktree switch, and /resume directory vs View-all scoping
+	{
+		resetVfsForTest();
+		resetVcsForTest();
+		modelRegistryShim.resetForTest();
+		setVfsTransport(null);
+
+		const isoOmpRoot = "/var/mobile/Containers/Shared/AppGroup/iso-test/omp";
+		const isoAgentDir = `${isoOmpRoot}/agent`;
+		const isoSessionsDir = `${isoAgentDir}/sessions`;
+		// Sibling worktrees under the same repo path prefix to verify directory scoping excludes sibling worktrees by default
+		const worktreeA = "/var/mobile/Containers/Shared/AppGroup/iso-test/repo/wt-a";
+		const worktreeB = "/var/mobile/Containers/Shared/AppGroup/iso-test/repo/wt-b";
+
+		const runtime = new OmpAgentRuntime({
+			dark: true,
+			columns: 90,
+			rows: 26,
+			transport: () => {},
+		});
+		setDefaultHostBridge(runtime.bridge);
+		await runtime.init(wasmBytes);
+
+		// 1. Hydrate Worktree A & start TUI
+		handleHostMessage({
+			type: "runtime.hydrate",
+			vfs: {
+				ompConfigRoot: isoOmpRoot,
+				worktreeRoot: worktreeA,
+				entries: [
+					{ path: isoOmpRoot, isDirectory: true, size: 0, mtimeMs: 1000 },
+					{ path: isoAgentDir, isDirectory: true, size: 0, mtimeMs: 1000 },
+					{ path: worktreeA, isDirectory: true, size: 0, mtimeMs: 1000 },
+					{ path: worktreeB, isDirectory: true, size: 0, mtimeMs: 1000 },
+				],
+			},
+		});
+		await runtime.startTUI({ worktreeRoot: worktreeA });
+		assert.equal(runtime.session!.messages.length, 0);
+		assert.equal(cfgSessionWorktreeScope.get(runtime.settings!), "directory");
+		assert.ok(runtime.sessionManager!.getLaunchSessionDir().startsWith(`${isoSessionsDir}/`));
+
+		runtime.session!.agent.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "Message in Worktree A" }],
+			timestamp: Date.now(),
+		});
+		runtime.sessionManager!.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "Message in Worktree A" }],
+			timestamp: Date.now(),
+		});
+		runtime.sessionManager!.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "Reply in Worktree A" }],
+			api: "openai-completions",
+			provider: "mock",
+			model: "mock/model",
+			usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "stop",
+			timestamp: Date.now(),
+		});
+		await runtime.sessionManager!.setSessionName("Worktree A Session");
+		const sessionAId = runtime.sessionManager!.getSessionId();
+		const sessionAPath = runtime.sessionManager!.getSessionFile()!;
+		const sessionADir = runtime.sessionManager!.getSessionDir();
+		assert.ok(sessionADir.includes("wt-a"), `Expected Worktree A sessionDir (${sessionADir}) to be scoped to wt-a`);
+
+		// Stop TUI -> persists Worktree A .jsonl & disposes in-memory session
+		await runtime.stopTUI(true);
+		assert.equal(runtime.session, null);
+		assert.equal(runtime.sessionManager, null);
+		const persistedA = vfsStore.readFileSync(sessionAPath, "utf8") as string;
+		assert.ok(persistedA.includes("Message in Worktree A"));
+
+		// 2. Switch to Worktree B -> must start fresh with 0 messages & sessionDir anchored to Worktree B
+		handleHostMessage({
+			type: "runtime.hydrate",
+			vfs: {
+				ompConfigRoot: isoOmpRoot,
+				worktreeRoot: worktreeB,
+				entries: [],
+			},
+		});
+		await runtime.startTUI({ worktreeRoot: worktreeB });
+		assert.equal(runtime.session!.messages.length, 0, "Worktree B must start with 0 messages (no auto-resume / no leak)");
+		assert.equal(runtime.status().worktreeRoot, worktreeB);
+		assert.notEqual(runtime.sessionManager!.getSessionDir(), sessionADir);
+		assert.ok(runtime.sessionManager!.getSessionDir().includes("wt-b"));
+		assert.ok(runtime.sessionManager!.getLaunchSessionDir().startsWith(`${isoSessionsDir}/`));
+		assert.equal(cfgSessionWorktreeScope.get(runtime.settings!), "directory");
+
+		runtime.session!.agent.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "Message in Worktree B" }],
+			timestamp: Date.now(),
+		});
+		runtime.sessionManager!.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "Message in Worktree B" }],
+			timestamp: Date.now(),
+		});
+		runtime.sessionManager!.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "Reply in Worktree B" }],
+			api: "openai-completions",
+			provider: "mock",
+			model: "mock/model",
+			usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "stop",
+			timestamp: Date.now(),
+		});
+		await runtime.sessionManager!.setSessionName("Worktree B Session");
+		const sessionBId = runtime.sessionManager!.getSessionId();
+		const sessionBPath = runtime.sessionManager!.getSessionFile()!;
+
+		// Stop TUI in Worktree B, then switch back & reopen in Worktree A -> still 0 messages (no auto-resume)
+		await runtime.stopTUI(true);
+		assert.ok((vfsStore.readFileSync(sessionBPath, "utf8") as string).includes("Message in Worktree B"));
+
+		handleHostMessage({
+			type: "runtime.hydrate",
+			vfs: {
+				ompConfigRoot: isoOmpRoot,
+				worktreeRoot: worktreeA,
+				entries: [],
+			},
+		});
+		await runtime.startTUI({ worktreeRoot: worktreeA });
+		assert.equal(runtime.session!.messages.length, 0, "Reopening OMP in Worktree A must start fresh (no auto-resume)");
+		assert.equal(cfgSessionWorktreeScope.get(runtime.settings!), "directory");
+
+		// 3. /resume Current Folder lists Worktree A's previous session and excludes Worktree B's session
+		const currentFolderListing = await SessionManager.listForPicker(
+			worktreeA,
+			runtime.sessionManager!.getSessionDir(),
+			undefined,
+			cfgSessionWorktreeScope.get(runtime.settings!),
+			runtime.settings!,
+		);
+		const currentFolderSessions = await currentFolderListing.complete;
+		assert.ok(
+			currentFolderSessions.some((s: any) => s.id === sessionAId),
+			`Expected Worktree A session (${sessionAId}) in Current Folder /resume`,
+		);
+		assert.ok(
+			!currentFolderSessions.some((s: any) => s.id === sessionBId),
+			`Worktree B session (${sessionBId}) must NOT appear in Worktree A Current Folder /resume`,
+		);
+
+		// 4. Tab ("View all") lists BOTH Worktree A and Worktree B sessions
+		const allListing = await SessionManager.listAllForPicker(undefined, runtime.sessionManager!.getLaunchSessionDir());
+		const allSessions = await allListing.complete;
+		assert.ok(
+			allSessions.some((s: any) => s.id === sessionAId),
+			`Expected Worktree A session (${sessionAId}) in View all`,
+		);
+		assert.ok(
+			allSessions.some((s: any) => s.id === sessionBId),
+			`Expected Worktree B session (${sessionBId}) in View all`,
+		);
+
+		// 5. Direct startTUI(worktreeB) while TUI is running on worktreeA also flushes & isolates cleanly
+		runtime.session!.agent.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "Direct switch from A" }],
+			timestamp: Date.now(),
+		});
+		runtime.sessionManager!.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "Direct switch from A" }],
+			timestamp: Date.now(),
+		});
+		runtime.sessionManager!.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "Direct switch reply" }],
+			api: "openai-completions",
+			provider: "mock",
+			model: "mock/model",
+			usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "stop",
+			timestamp: Date.now(),
+		});
+		const directSessionAPath = runtime.sessionManager!.getSessionFile()!;
+		await runtime.startTUI({ worktreeRoot: worktreeB });
+		assert.equal(runtime.session!.messages.length, 0);
+		assert.equal(runtime.status().worktreeRoot, worktreeB);
+		assert.ok((vfsStore.readFileSync(directSessionAPath, "utf8") as string).includes("Direct switch from A"));
+
+		await runtime.stopTUI(false);
+		await runtime.dispose();
+		modelRegistryShim.resetForTest();
+	}
+
+	// 7f. Concurrent stopTUI() + runtime.hydrate + sendPrompt coalesce teardown cleanly without using a disposed session
+	{
+		resetVfsForTest();
+		resetVcsForTest();
+		modelRegistryShim.resetForTest();
+		setVfsTransport(null);
+
+		const raceOmpRoot = "/var/mobile/Containers/Shared/AppGroup/race-test/omp";
+		const raceWorktreeA = "/var/mobile/Containers/Shared/AppGroup/race-test/wt-a";
+		const raceWorktreeB = "/var/mobile/Containers/Shared/AppGroup/race-test/wt-b";
+
+		const raceRuntime = new OmpAgentRuntime({
+			dark: true,
+			columns: 80,
+			rows: 24,
+			transport: () => {},
+		});
+		setDefaultHostBridge(raceRuntime.bridge);
+		await raceRuntime.init(wasmBytes);
+
+		handleHostMessage({
+			type: "runtime.hydrate",
+			vfs: { ompConfigRoot: raceOmpRoot, worktreeRoot: raceWorktreeA, entries: [] },
+		});
+		await raceRuntime.startTUI({ worktreeRoot: raceWorktreeA });
+
+		const oldSession = raceRuntime.session!;
+		let disposeCount = 0;
+		const origDispose = oldSession.dispose.bind(oldSession);
+		oldSession.dispose = async () => {
+			disposeCount += 1;
+			return origDispose();
+		};
+
+		let releaseFlush!: () => void;
+		const flushGate = new Promise<void>(resolve => {
+			releaseFlush = resolve;
+		});
+		const origFlushVfs = raceRuntime.flushVfsWrites.bind(raceRuntime);
+		let delayedOnce = false;
+		raceRuntime.flushVfsWrites = async () => {
+			if (!delayedOnce) {
+				delayedOnce = true;
+				await flushGate;
+			}
+			return origFlushVfs();
+		};
+
+		// Start stopTUI (enters slow flush), then fire concurrent runtime.hydrate + sendPrompt during the teardown flush window
+		const stopPromise = raceRuntime.stopTUI(false);
+		await new Promise(r => setTimeout(r, 10));
+		handleHostMessage({
+			type: "runtime.hydrate",
+			vfs: { ompConfigRoot: raceOmpRoot, worktreeRoot: raceWorktreeB, entries: [] },
+		});
+		const promptPromise = raceRuntime.sendPrompt({ prompt: "", worktreeRoot: raceWorktreeB });
+		await new Promise(r => setTimeout(r, 10));
+
+		releaseFlush();
+		const [_, promptRes] = await Promise.all([stopPromise, promptPromise]);
+		assert.deepEqual(promptRes, { text: "", error: null });
+		assert.equal(disposeCount, 1, "Concurrent stopTUI + runtime.hydrate must coalesce into a single session dispose");
+		assert.equal(oldSession.isDisposed, true);
+		assert.ok(raceRuntime.session !== null && raceRuntime.session !== oldSession, "sendPrompt must obtain a fresh non-disposed session");
+		assert.equal(raceRuntime.session!.isDisposed, false);
+		assert.equal(raceRuntime.status().worktreeRoot, raceWorktreeB);
+
+		// Also verify #handleRuntimeHydrated preserves session while a sendPrompt turn is pending (#pendingTurnReply != null)
+		const activeSession = raceRuntime.session!;
+		let releasePrompt!: () => void;
+		const promptGate = new Promise<void>(resolve => {
+			releasePrompt = resolve;
+		});
+		activeSession.prompt = async () => {
+			await promptGate;
+		};
+		const inFlightTurn = raceRuntime.sendPrompt({ prompt: "Wait for turn", worktreeRoot: raceWorktreeB });
+		await new Promise(r => setTimeout(r, 10));
+		handleHostMessage({
+			type: "runtime.hydrate",
+			vfs: { ompConfigRoot: raceOmpRoot, worktreeRoot: raceWorktreeA, entries: [] },
+		});
+		await new Promise(r => setTimeout(r, 20));
+		assert.equal(raceRuntime.session, activeSession, "runtime.hydrate must not tear down session while sendPrompt turn is pending");
+		assert.equal(activeSession.isDisposed, false);
+		releasePrompt();
+		await inFlightTurn;
+
+		raceRuntime.flushVfsWrites = origFlushVfs;
+		await raceRuntime.stopTUI(false);
+		await raceRuntime.dispose();
 		modelRegistryShim.resetForTest();
 	}
 

@@ -66,6 +66,9 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
     @ObservationIgnored private let contentControllerBox: OmpUncheckedSendableBox<WKUserContentController>
     @ObservationIgnored private let lifecycleBox = OmpHostLifecycleBox()
     @ObservationIgnored private var cachedOmpConfig: [String: Any]?
+    @ObservationIgnored private var lastHydratedWorktreeRoot: String?
+    @ObservationIgnored private var hasReceivedRuntimeReady = false
+    @ObservationIgnored private var runtimeEpoch: UInt64 = 0
 
     private static let entryURL = URL(string: "vibearbor-omp://local/index.html")!
     private static let messageHandlerName = "vaOmp"
@@ -247,6 +250,12 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
         )
     }
 
+    /// Canonicalizes `worktreeRoot` identically to `OmpVfsBridge.buildHydrationPayload`
+    /// so `/private/var` vs `/var` aliases never split session directories.
+    private func canonicalizeWorktreeRoot(_ worktreeRoot: String) -> String {
+        vfsBridge.containment.canonicalizeAllowedWorktreeRoot(worktreeRoot)?.path ?? worktreeRoot
+    }
+
     /// Starts the ANSI TUI surface inside `OmpAgentRuntime`.
     @discardableResult
     public func startTUI(
@@ -259,12 +268,19 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
         approvalMode: OmpApprovalMode? = nil,
         isApprovalModeOverride: Bool = false
     ) async -> Bool {
+        let canonicalWorktreeRoot = canonicalizeWorktreeRoot(worktreeRoot)
+        worktreeRootBox.updateCachedRoot(canonicalWorktreeRoot)
+        await lifecycleBox.waitForCurrentVfsQueue()
+        if lastHydratedWorktreeRoot != canonicalWorktreeRoot {
+            await rehydrateWorkspace(worktreeRoot: canonicalWorktreeRoot)
+        }
+
         var args: [String: Any] = [
             "columns": columns,
             "rows": rows,
             "dark": dark,
             "modelId": modelID,
-            "worktreeRoot": worktreeRoot,
+            "worktreeRoot": canonicalWorktreeRoot,
             "files": files,
         ]
         if let approvalMode {
@@ -310,7 +326,7 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
         }
     }
 
-    /// Stops the active ANSI TUI surface.
+    /// Stops the active ANSI TUI surface and flushes pending VFS writes.
     public func stopTUI() async {
         _ = try? await webView.callAsyncJavaScript(
             "return await window.__vaOmp?.stopTUI()",
@@ -318,6 +334,7 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
             in: nil,
             contentWorld: .page
         )
+        await flushVfsWrites()
     }
 
     /// Applies or clears a transient per-session approval mode override in `OmpAgentRuntime`.
@@ -424,10 +441,23 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
 
     /// Rehydrates the JS VFS and `omp_kv` store for a newly selected or refreshed workspace worktree.
     public func rehydrateWorkspace(worktreeRoot: String) async {
-        worktreeRootBox.updateCachedRoot(worktreeRoot)
+        let canonicalWorktreeRoot = canonicalizeWorktreeRoot(worktreeRoot)
+        worktreeRootBox.updateCachedRoot(canonicalWorktreeRoot)
         let generation = lifecycleBox.nextHydrationGeneration()
+        let capturedEpoch = runtimeEpoch
         let task = scheduleTrackedVfsTask { host in
-            await host.pushHydrationPayload(worktreeRoot: worktreeRoot, generation: generation)
+            await host.pushHydrationPayload(worktreeRoot: canonicalWorktreeRoot, generation: generation)
+            guard !Task.isCancelled,
+                  host.hasReceivedRuntimeReady,
+                  host.runtimeEpoch == capturedEpoch,
+                  generation == host.lifecycleBox.currentHydrationGeneration(),
+                  !host.isReady
+            else {
+                return
+            }
+            host.isReady = true
+            host.lastError = nil
+            host.lifecycleBox.resumeAllReadinessWaiters(with: true)
         }
         await task.value
     }
@@ -509,6 +539,7 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
                 contentWorld: .page
             )
         }
+        await lifecycleBox.waitForCurrentVfsQueue()
         if !lifecycleBox.hasPendingVfsTasks() {
             return
         }
@@ -545,13 +576,19 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
         didFailProvisionalNavigation navigation: WKNavigation!,
         withError error: Error
     ) {
+        runtimeEpoch &+= 1
+        hasReceivedRuntimeReady = false
         isReady = false
+        lastHydratedWorktreeRoot = nil
         lastError = error.localizedDescription
         lifecycleBox.resumeAllReadinessWaiters(with: false)
     }
 
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        runtimeEpoch &+= 1
+        hasReceivedRuntimeReady = false
         isReady = false
+        lastHydratedWorktreeRoot = nil
         lastError = "OmpWebKitHost WebContent process terminated"
         _ = lifecycleBox.nextHydrationGeneration()
         lifecycleBox.cancelAllStreamTasks()
@@ -586,20 +623,36 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
             if let decoded = Self.decodeCodable(OmpRuntimeStatus.self, from: body) {
                 runtimeStatus = decoded
             }
-            isReady = true
-            lastError = nil
-            lifecycleBox.resumeAllReadinessWaiters(with: true)
-            let worktreeRoot = currentWorktreeRootProvider?() ?? "/workspace"
+            hasReceivedRuntimeReady = true
+            lastHydratedWorktreeRoot = nil
+            let readyEpoch = runtimeEpoch
+            let rawWorktreeRoot = currentWorktreeRootProvider?() ?? "/workspace"
+            let canonicalWorktreeRoot = canonicalizeWorktreeRoot(rawWorktreeRoot)
+            worktreeRootBox.updateCachedRoot(canonicalWorktreeRoot)
             let generation = lifecycleBox.nextHydrationGeneration()
             scheduleTrackedVfsTask { host in
-                await host.pushHydrationPayload(worktreeRoot: worktreeRoot, generation: generation)
+                await host.pushHydrationPayload(worktreeRoot: canonicalWorktreeRoot, generation: generation)
+                guard !Task.isCancelled,
+                      host.hasReceivedRuntimeReady,
+                      host.runtimeEpoch == readyEpoch,
+                      generation == host.lifecycleBox.currentHydrationGeneration()
+                else {
+                    return
+                }
+                host.isReady = true
+                host.lastError = nil
+                host.lifecycleBox.resumeAllReadinessWaiters(with: true)
             }
 
         case "runtime.error":
             let kind = body["kind"] as? String ?? "error"
             let message = body["message"] as? String ?? "Unknown JS runtime error"
             lastError = "[\(kind)] \(message)"
-            lifecycleBox.resumeAllReadinessWaiters(with: false)
+            if !isReady {
+                runtimeEpoch &+= 1
+                hasReceivedRuntimeReady = false
+                lifecycleBox.resumeAllReadinessWaiters(with: false)
+            }
 
         case "llm.streamStart":
             handleLLMStreamStart(body)
@@ -715,11 +768,16 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
     // MARK: - Private Bridge Helpers
 
     private func loadRuntime() {
+        runtimeEpoch &+= 1
+        hasReceivedRuntimeReady = false
+        isReady = false
+        lastHydratedWorktreeRoot = nil
         lastError = nil
         webView.load(URLRequest(url: Self.entryURL))
     }
 
-    private func sendToJS(_ payload: [String: Any]) async {
+    @discardableResult
+    private func sendToJS(_ payload: [String: Any]) async -> Bool {
         do {
             _ = try await webView.callAsyncJavaScript(
                 "window.__vaOmpReceive?.(payload)",
@@ -727,21 +785,24 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
                 in: nil,
                 contentWorld: .page
             )
+            return true
         } catch {
             if !Task.isCancelled {
                 lastError = error.localizedDescription
             }
+            return false
         }
     }
 
     private func pushHydrationPayload(worktreeRoot: String, generation: UInt64) async {
+        let canonicalWorktreeRoot = canonicalizeWorktreeRoot(worktreeRoot)
         guard !Task.isCancelled, generation == lifecycleBox.currentHydrationGeneration() else {
             return
         }
         let bridge = vfsBridge
         let kvLoader = ompKVLoader
         let vfsPayloadBox = await Task.detached(priority: .userInitiated) {
-            OmpUncheckedSendableBox(await bridge.buildHydrationPayload(worktreeRoot: worktreeRoot))
+            OmpUncheckedSendableBox(await bridge.buildHydrationPayload(worktreeRoot: canonicalWorktreeRoot))
         }.value
         guard !Task.isCancelled, generation == lifecycleBox.currentHydrationGeneration() else {
             return
@@ -760,16 +821,19 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
             hydratePayload["ompConfig"] = ompConfig
         }
 
-        await sendToJS(hydratePayload)
+        let delivered = await sendToJS(hydratePayload)
+        if delivered, !Task.isCancelled, generation == lifecycleBox.currentHydrationGeneration() {
+            lastHydratedWorktreeRoot = canonicalWorktreeRoot
+        }
     }
 
-    private func handleVfsMessage(_ body: [String: Any], explicitOp: String?) {
+    internal func handleVfsMessage(_ body: [String: Any], explicitOp: String?) {
         var normalized = body
         if let explicitOp {
             normalized["op"] = explicitOp
         }
         let requestId = normalized["requestId"] as? String
-        let worktreeRoot = currentWorktreeRootProvider?() ?? "/workspace"
+        let worktreeRoot = canonicalizeWorktreeRoot(currentWorktreeRootProvider?() ?? "/workspace")
         let canMutate = canMutateWorktreeProvider?() ?? true
         let bridge = vfsBridge
         let bodyBox = OmpUncheckedSendableBox(normalized)
@@ -1794,6 +1858,14 @@ private final class OmpHostLifecycleBox: @unchecked Sendable {
     func hasPendingVfsTasks() -> Bool {
         lock.withLock {
             !vfsTasks.isEmpty
+        }
+    }
+
+    func waitForCurrentVfsQueue() async {
+        while true {
+            let tail = lock.withLock { vfsQueueTail }
+            guard let tail else { return }
+            await tail.value
         }
     }
 

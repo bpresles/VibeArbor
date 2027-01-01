@@ -142,6 +142,7 @@ import {
 	cfgHideThinkingBlock,
 	cfgSessionMaxCost,
 	cfgSessionWarnCost,
+	cfgSessionWorktreeScope,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { BUILTIN_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import {
@@ -834,6 +835,8 @@ export class OmpAgentRuntime {
 	#unsubs: Array<() => void> = [];
 	#sessionUnsubs: Array<() => void> = [];
 	#ensureSessionPromise: Promise<AgentSession> | null = null;
+	#teardownPromise: Promise<void> | null = null;
+	#activeStopPromise: Promise<void> | null = null;
 	#reanchorPromise: Promise<void> = Promise.resolve();
 	#workspaceFiles: string[] = [];
 	#toolUiContext: ExtensionUIContext | null = null;
@@ -936,6 +939,9 @@ export class OmpAgentRuntime {
 
 	async #handleRuntimeHydrated(payload: Record<string, unknown>): Promise<void> {
 		if (this.#disposed) return;
+		if (this.#activeStopPromise) {
+			await this.#activeStopPromise.catch(() => {});
+		}
 		if (this.#ensureSessionPromise) {
 			await this.#ensureSessionPromise.catch(() => {});
 		}
@@ -946,10 +952,10 @@ export class OmpAgentRuntime {
 			this.session &&
 			!this.#tuiRunning &&
 			!this.session.isStreaming &&
-			this.session.messages.length === 0 &&
+			!this.#pendingTurnReply &&
 			(this.#agentDir !== expectedAgentDir || this.#worktreeRoot !== expectedWorktreeRoot)
 		) {
-			await this.#teardownIdleSession();
+			await this.#teardownSession();
 			await this.#ensureSession().catch(() => {});
 		}
 		if (payload.ompConfig && typeof payload.ompConfig === "object") {
@@ -957,7 +963,25 @@ export class OmpAgentRuntime {
 		}
 	}
 
-	async #teardownIdleSession(): Promise<void> {
+	async #teardownSession(): Promise<void> {
+		if (this.#teardownPromise) return this.#teardownPromise;
+		const promise = this.#performTeardownSession().finally(() => {
+			if (this.#teardownPromise === promise) {
+				this.#teardownPromise = null;
+			}
+		});
+		this.#teardownPromise = promise;
+		return promise;
+	}
+
+	async #performTeardownSession(): Promise<void> {
+		if (this.#ensureSessionPromise) {
+			await this.#ensureSessionPromise.catch(() => {});
+		}
+		await this.sessionManager?.flush?.().catch(() => {});
+		await this.settings?.flush?.().catch(() => {});
+		await this.flushVfsWrites().catch(() => {});
+
 		for (const unsub of this.#sessionUnsubs) {
 			try {
 				unsub();
@@ -972,15 +996,24 @@ export class OmpAgentRuntime {
 		this.agent = null;
 		this.settings = null;
 		this.mcpManager = null;
+		this.#activeAssistantEntryId = null;
+		this.#pendingTurnReply = null;
+		this.#status = "idle";
 		if (oldSession) {
 			await oldSession.dispose().catch(() => {});
 		}
 	}
 
-	async #ensureSession(): Promise<AgentSession> {
+	async #ensureSession(preferredWorktreeRoot?: string): Promise<AgentSession> {
+		if (this.#activeStopPromise) {
+			await this.#activeStopPromise.catch(() => {});
+		}
+		if (this.#teardownPromise) {
+			await this.#teardownPromise.catch(() => {});
+		}
 		if (this.session) return this.session;
 		if (this.#ensureSessionPromise) return this.#ensureSessionPromise;
-		this.#ensureSessionPromise = this.#createSession();
+		this.#ensureSessionPromise = this.#createSession(preferredWorktreeRoot);
 		try {
 			return await this.#ensureSessionPromise;
 		} finally {
@@ -988,12 +1021,13 @@ export class OmpAgentRuntime {
 		}
 	}
 
-	async #createSession(): Promise<AgentSession> {
+	async #createSession(preferredWorktreeRoot?: string): Promise<AgentSession> {
 		if (this.session) return this.session;
 
 		const aliases = vfsStore.getRootAliases();
-		if (aliases.worktreeRoot) {
-			this.#worktreeRoot = aliases.worktreeRoot;
+		const targetWorktreeRoot = preferredWorktreeRoot || aliases.worktreeRoot || this.#worktreeRoot;
+		if (targetWorktreeRoot) {
+			this.#worktreeRoot = targetWorktreeRoot;
 		}
 		if (aliases.ompConfigRoot) {
 			this.#agentDir = path.posix.join(aliases.ompConfigRoot, "agent");
@@ -1009,7 +1043,13 @@ export class OmpAgentRuntime {
 		if (cfgSymbolPreset.provenance(this.settings) === "default") {
 			await setSymbolPreset("nerd");
 		}
-		this.sessionManager = SessionManager.create(this.#worktreeRoot);
+		if (cfgSessionWorktreeScope.provenance(this.settings) === "default") {
+			applyGlobalSetting(this.settings, cfgSessionWorktreeScope, "directory");
+		}
+		const encodedWorktreeDir = `--${path.posix.resolve(this.#worktreeRoot).replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+		const sessionDir = path.posix.join(sessionsDir, encodedWorktreeDir);
+		vfsStore.mkdirSync(sessionDir, { recursive: true });
+		this.sessionManager = SessionManager.create(this.#worktreeRoot, sessionDir);
 
 		const access = await mcpHostAccess();
 		this.mcpManager = new MCPManager(this.#worktreeRoot, undefined, undefined, access);
@@ -1701,7 +1741,56 @@ export class OmpAgentRuntime {
 		} = {},
 	): Promise<void> {
 		await this.#reanchorPromise;
-		const session = await this.#ensureSession();
+		const aliases = vfsStore.getRootAliases();
+		const targetWorktreeRoot = args.worktreeRoot || aliases.worktreeRoot || this.#worktreeRoot;
+		const expectedAgentDir = path.posix.join(aliases.ompConfigRoot, "agent");
+
+		if (this.#tuiRunning && this.mode && this.driver) {
+			if (
+				(args.worktreeRoot && args.worktreeRoot !== this.#worktreeRoot) ||
+				targetWorktreeRoot !== this.#worktreeRoot ||
+				this.#agentDir !== expectedAgentDir
+			) {
+				await this.#stopTuiImpl(false);
+			} else {
+				if (this.settings && isValidApprovalMode(args.approvalMode)) {
+					if (args.isApprovalModeOverride) {
+						cfgToolsApprovalMode.override(this.settings, args.approvalMode);
+					} else {
+						applyGlobalSetting(this.settings, cfgToolsApprovalMode, args.approvalMode);
+					}
+				}
+				if (typeof args.columns === "number") this.#columns = Math.max(20, Math.floor(args.columns));
+				if (typeof args.rows === "number") this.#rows = Math.max(6, Math.floor(args.rows));
+				if (typeof args.dark === "boolean") this.#dark = args.dark;
+				if (args.modelId) this.#modelId = args.modelId;
+				if (Array.isArray(args.files)) {
+					this.setWorkspaceFiles(args.files);
+				}
+				this.driver.resize(this.#columns, this.#rows);
+				this.driver.setDark(this.#dark);
+				this.mode.statusLine.refreshVcs();
+				this.mode.statusLine.refresh();
+				this.#pastelStatusline?.resize(this.#columns);
+				this.#pastelStatusline?.refresh(true);
+				if (args.worktreeRoot) {
+					void this.mode.refreshSlashCommandState(this.#worktreeRoot);
+				}
+				return;
+			}
+		}
+
+		if (
+			!this.#tuiRunning &&
+			this.session &&
+			(this.#worktreeRoot !== targetWorktreeRoot ||
+				this.#agentDir !== expectedAgentDir ||
+				this.session.messages.length > 0)
+		) {
+			await this.#teardownSession();
+		}
+
+		const session = await this.#ensureSession(targetWorktreeRoot);
 		if (this.settings && isValidApprovalMode(args.approvalMode)) {
 			if (args.isApprovalModeOverride) {
 				cfgToolsApprovalMode.override(this.settings, args.approvalMode);
@@ -1713,29 +1802,9 @@ export class OmpAgentRuntime {
 		if (typeof args.rows === "number") this.#rows = Math.max(6, Math.floor(args.rows));
 		if (typeof args.dark === "boolean") this.#dark = args.dark;
 		if (args.modelId) this.#modelId = args.modelId;
-		if (args.worktreeRoot) {
-			this.#syncWorktreeRoot(args.worktreeRoot);
-		} else {
-			const aliases = vfsStore.getRootAliases();
-			if (aliases.worktreeRoot && aliases.worktreeRoot !== this.#worktreeRoot) {
-				this.#syncWorktreeRoot(aliases.worktreeRoot);
-			}
-		}
+		this.#syncWorktreeRoot(targetWorktreeRoot);
 		if (Array.isArray(args.files)) {
 			this.setWorkspaceFiles(args.files);
-		}
-
-		if (this.#tuiRunning && this.mode && this.driver) {
-			this.driver.resize(this.#columns, this.#rows);
-			this.driver.setDark(this.#dark);
-			this.mode.statusLine.refreshVcs();
-			this.mode.statusLine.refresh();
-			this.#pastelStatusline?.resize(this.#columns);
-			this.#pastelStatusline?.refresh(true);
-			if (args.worktreeRoot) {
-				void this.mode.refreshSlashCommandState(this.#worktreeRoot);
-			}
-			return;
 		}
 
 		if (this.settings && cfgStatusLinePreset.provenance(this.settings) === "default") {
@@ -2284,6 +2353,17 @@ export class OmpAgentRuntime {
 	}
 
 	async #stopTuiImpl(emitExit = false): Promise<void> {
+		if (this.#activeStopPromise) return this.#activeStopPromise;
+		const promise = this.#performStopTuiImpl(emitExit).finally(() => {
+			if (this.#activeStopPromise === promise) {
+				this.#activeStopPromise = null;
+			}
+		});
+		this.#activeStopPromise = promise;
+		return promise;
+	}
+
+	async #performStopTuiImpl(emitExit = false): Promise<void> {
 		this.#pendingApprovalModeOverride = undefined;
 		if (this.settings) {
 			cfgToolsApprovalMode.clearOverride(this.settings);
@@ -2322,6 +2402,7 @@ export class OmpAgentRuntime {
 		if (driver) {
 			driver.dispose();
 		}
+		await this.#teardownSession();
 		if (emitExit && wasActive) {
 			this.bridge.post({ type: "tui.exit" });
 		}
@@ -2661,6 +2742,7 @@ export {
 	SessionManager,
 	Settings,
 	applyExternalChange,
+	cfgSessionWorktreeScope,
 	complete,
 	completeSimple,
 	createInteractiveDriver,

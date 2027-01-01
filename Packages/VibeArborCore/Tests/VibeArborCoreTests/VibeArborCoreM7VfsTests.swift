@@ -784,4 +784,123 @@ struct VibeArborCoreM7VfsTests {
         #expect(try await upgradedDB.getOmpKV(namespace: "agent", key: "settings") == "{\"v\":2}")
         #expect(try await upgradedDB.loadAllOmpKV() == ["agent": ["settings": "{\"v\":2}"]])
     }
+
+    // MARK: - FIFO Session Persistence & Canonical WorktreeRoot
+
+    @Test("OmpVfsBridge FIFO session sequence mkdir -> write(.tmp) -> rename(.jsonl) -> append(.jsonl) and canonical worktreeRoot")
+    func sessionJsonlFifoAndCanonicalWorktreeRoot() async throws {
+        let sandbox = try makeSandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+
+        let bridge = makeBridge(container: sandbox.container)
+        let ompRoot = try bridge.ensureOmpConfigRoot()
+        let sessionDir = ompRoot.appendingPathComponent("agent/sessions/--wt-demo--", isDirectory: true)
+        let tmpPath = sessionDir.appendingPathComponent("sess-1.jsonl.tmp", isDirectory: false).path
+        let jsonlPath = sessionDir.appendingPathComponent("sess-1.jsonl", isDirectory: false).path
+
+        let mkdirRes = await bridge.handleAsyncOp(
+            ["op": "mkdir", "path": sessionDir.path, "recursive": true],
+            worktreeRoot: sandbox.worktree.path,
+            canMutateWorktree: true
+        )
+        #expect(mkdirRes["ok"] as? Bool == true)
+
+        let headerLine = "{\"type\":\"session\",\"id\":\"sess-1\"}\n"
+        let writeRes = await bridge.handleAsyncOp(
+            [
+                "op": "write",
+                "path": tmpPath,
+                "contentBase64": Data(headerLine.utf8).base64EncodedString(),
+            ],
+            worktreeRoot: sandbox.worktree.path,
+            canMutateWorktree: true
+        )
+        #expect(writeRes["ok"] as? Bool == true)
+
+        let renameRes = await bridge.handleAsyncOp(
+            ["op": "rename", "path": tmpPath, "newPath": jsonlPath],
+            worktreeRoot: sandbox.worktree.path,
+            canMutateWorktree: true
+        )
+        #expect(renameRes["ok"] as? Bool == true)
+
+        for idx in 0..<25 {
+            let line = "{\"type\":\"message\",\"seq\":\(idx)}\n"
+            let appendRes = await bridge.handleAsyncOp(
+                [
+                    "op": "append",
+                    "path": jsonlPath,
+                    "contentBase64": Data(line.utf8).base64EncodedString(),
+                ],
+                worktreeRoot: sandbox.worktree.path,
+                canMutateWorktree: true
+            )
+            #expect(appendRes["ok"] as? Bool == true)
+        }
+
+        let finalContent = try String(contentsOfFile: jsonlPath, encoding: .utf8)
+        let lines = finalContent.split(separator: "\n").map(String.init)
+        #expect(lines.count == 26)
+        #expect(lines.first == "{\"type\":\"session\",\"id\":\"sess-1\"}")
+        for idx in 0..<25 {
+            #expect(lines[idx + 1] == "{\"type\":\"message\",\"seq\":\(idx)}")
+        }
+
+        // Canonical worktreeRoot equivalence across symlink aliases (e.g. /var vs /private/var)
+        let aliasWorktree = sandbox.root.appendingPathComponent("wt-alias", isDirectory: false)
+        try FileManager.default.createSymbolicLink(at: aliasWorktree, withDestinationURL: sandbox.worktree)
+        let canonicalFromReal = bridge.containment.canonicalizeAllowedWorktreeRoot(sandbox.worktree.path)?.path
+        let canonicalFromAlias = bridge.containment.canonicalizeAllowedWorktreeRoot(aliasWorktree.path)?.path
+        #expect(canonicalFromReal != nil)
+        #expect(canonicalFromReal == canonicalFromAlias)
+
+        let payloadFromReal = await bridge.buildHydrationPayload(worktreeRoot: sandbox.worktree.path)
+        let payloadFromAlias = await bridge.buildHydrationPayload(worktreeRoot: aliasWorktree.path)
+        #expect(payloadFromReal["worktreeRoot"] as? String == canonicalFromReal)
+        #expect(payloadFromAlias["worktreeRoot"] as? String == canonicalFromReal)
+    }
+
+    #if os(iOS)
+    @Test("OmpWebKitHost serializes rapid burst of mkdir -> write(.tmp) -> rename(.jsonl) -> append(.jsonl) in strict FIFO order")
+    @MainActor
+    func webKitHostFifoBurstOrdering() async throws {
+        let sandbox = try makeSandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+
+        let bridge = makeBridge(container: sandbox.container)
+        let ompRoot = try bridge.ensureOmpConfigRoot()
+        let host = OmpWebKitHost(vfsBridge: bridge)
+        let canonicalRoot = bridge.containment.canonicalizeAllowedWorktreeRoot(sandbox.worktree.path)?.path ?? sandbox.worktree.path
+        host.currentWorktreeRootProvider = { canonicalRoot }
+
+        let sessionDir = ompRoot.appendingPathComponent("agent/sessions/--burst--", isDirectory: true)
+        let tmpPath = sessionDir.appendingPathComponent("burst.jsonl.tmp", isDirectory: false).path
+        let jsonlPath = sessionDir.appendingPathComponent("burst.jsonl", isDirectory: false).path
+
+        // Fire rapid unawaited burst without awaiting between messages
+        host.handleVfsMessage(["path": sessionDir.path, "recursive": true], explicitOp: "mkdir")
+        host.handleVfsMessage(
+            ["path": tmpPath, "contentBase64": Data("{\"type\":\"session\",\"id\":\"burst\"}\n".utf8).base64EncodedString()],
+            explicitOp: "write"
+        )
+        host.handleVfsMessage(["path": tmpPath, "newPath": jsonlPath], explicitOp: "rename")
+        for idx in 0..<20 {
+            let line = "{\"type\":\"message\",\"seq\":\(idx)}\n"
+            host.handleVfsMessage(
+                ["path": jsonlPath, "contentBase64": Data(line.utf8).base64EncodedString()],
+                explicitOp: "append"
+            )
+        }
+
+        await host.flushVfsWrites()
+
+        let finalContent = try String(contentsOfFile: jsonlPath, encoding: .utf8)
+        let lines = finalContent.split(separator: "\n").map(String.init)
+        #expect(lines.count == 21)
+        #expect(lines.first == "{\"type\":\"session\",\"id\":\"burst\"}")
+        for idx in 0..<20 {
+            #expect(lines[idx + 1] == "{\"type\":\"message\",\"seq\":\(idx)}")
+        }
+    }
+    #endif
 }
