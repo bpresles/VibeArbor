@@ -56,10 +56,11 @@ public struct BrowserPaneStateKey: Hashable, Sendable {
     }
 }
 
-/// Retains `EnhancedBrowserPaneView` state per pane and workspace across workspace switches.
+/// Retains `EnhancedBrowserPaneView` state and live `WKWebView` sessions per pane and workspace across workspace switches and tab reparenting.
 @MainActor
 public final class BrowserPaneStateStore {
     private var states: [BrowserPaneStateKey: BrowserPaneSavedState] = [:]
+    private var cachedSessions: [BrowserPaneStateKey: CachedBrowserSession] = [:]
     private var activeRegisteredKeys: Set<BrowserPaneStateKey> = []
     private var prunedKeys: Set<BrowserPaneStateKey> = []
 
@@ -71,6 +72,20 @@ public final class BrowserPaneStateStore {
 
     public func state(for key: BrowserPaneStateKey) -> BrowserPaneSavedState? {
         states[key]
+    }
+
+    fileprivate func cachedSession(for key: BrowserPaneStateKey) -> CachedBrowserSession? {
+        cachedSessions[key]
+    }
+
+    fileprivate func storeCachedSession(_ session: CachedBrowserSession, for key: BrowserPaneStateKey) {
+        prunedKeys.remove(key)
+        if let previous = cachedSessions[key], previous !== session {
+            previous.coordinator.isRetainedInStateStore = false
+            previous.coordinator.teardown(webView: previous.webView)
+        }
+        session.coordinator.isRetainedInStateStore = true
+        cachedSessions[key] = session
     }
 
     public func register(paneID: UUID, workspaceID: UUID) {
@@ -92,13 +107,27 @@ public final class BrowserPaneStateStore {
     }
 
     public func prune(keeping activeKeys: Set<BrowserPaneStateKey>) {
-        let removed = Set(states.keys).union(activeRegisteredKeys).subtracting(activeKeys)
+        let removed = Set(states.keys)
+            .union(activeRegisteredKeys)
+            .union(cachedSessions.keys)
+            .subtracting(activeKeys)
+        for key in removed {
+            if let session = cachedSessions.removeValue(forKey: key) {
+                session.coordinator.isRetainedInStateStore = false
+                session.coordinator.teardown(webView: session.webView)
+            }
+        }
         prunedKeys.formUnion(removed)
         activeRegisteredKeys.formIntersection(activeKeys)
         states = states.filter { activeKeys.contains($0.key) }
     }
 
     public func removeAll() {
+        for session in cachedSessions.values {
+            session.coordinator.isRetainedInStateStore = false
+            session.coordinator.teardown(webView: session.webView)
+        }
+        cachedSessions.removeAll()
         prunedKeys.formUnion(states.keys)
         prunedKeys.formUnion(activeRegisteredKeys)
         activeRegisteredKeys.removeAll()
@@ -651,6 +680,7 @@ public struct EnhancedBrowserPaneView: View {
             reloadToken: reloadToken,
             allowLAN: allowLAN,
             browserBridge: browserBridge,
+            stateStore: stateStore,
             navigationHandle: navigationHandle,
             onNavigationStateChanged: { back, forward, loading, currentURL in
                 canGoBack = back
@@ -1147,6 +1177,23 @@ private final class WebViewNavigationHandle {
     }
 }
 
+@MainActor
+fileprivate final class CachedBrowserSession {
+    let webView: WKWebView
+    let coordinator: BrowserWebCoordinator
+
+    init(webView: WKWebView, coordinator: BrowserWebCoordinator) {
+        self.webView = webView
+        self.coordinator = coordinator
+    }
+}
+
+@MainActor
+private final class BrowserWebRepresentableCoordinator {
+    let ownerID = UUID()
+    var sessionCoordinator: BrowserWebCoordinator?
+}
+
 #if os(iOS)
 private struct EmbeddedBrowserWebView: UIViewRepresentable {
     let paneID: UUID
@@ -1157,58 +1204,25 @@ private struct EmbeddedBrowserWebView: UIViewRepresentable {
     let reloadToken: Int
     let allowLAN: Bool
     let browserBridge: BrowserBridge
+    let stateStore: BrowserPaneStateStore?
     let navigationHandle: WebViewNavigationHandle
     let onNavigationStateChanged: @MainActor (Bool, Bool, Bool, URL?) -> Void
     let onNavigationError: @MainActor (String) -> Void
 
-    func makeCoordinator() -> BrowserWebCoordinator {
-        BrowserWebCoordinator(
-            paneID: paneID,
-            workspaceID: workspaceID,
-            browserBridge: browserBridge,
-            onNavigationStateChanged: onNavigationStateChanged,
-            onNavigationError: onNavigationError
-        )
+    func makeCoordinator() -> BrowserWebRepresentableCoordinator {
+        BrowserWebRepresentableCoordinator()
     }
 
     func makeUIView(context: Context) -> WKWebView {
-        let webView = context.coordinator.makeConfiguredWebView()
-        navigationHandle.webView = webView
-        browserBridge.registerPane(
-            paneID: paneID,
-            workspaceID: workspaceID,
-            title: title,
-            currentURL: url.absoluteString,
-            allowLAN: allowLAN,
-            webView: webView,
-            registrationToken: context.coordinator.registrationToken
-        )
-        context.coordinator.lastLoadedURL = url
-        context.coordinator.lastNavigationRequestID = navigationRequestID
-        context.coordinator.lastReloadToken = reloadToken
-        webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
-        return webView
+        makeWebView(context: context.coordinator)
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
-        navigationHandle.webView = webView
-        context.coordinator.onNavigationStateChanged = onNavigationStateChanged
-        context.coordinator.onNavigationError = onNavigationError
-
-        if context.coordinator.lastNavigationRequestID != navigationRequestID || context.coordinator.lastLoadedURL != url {
-            context.coordinator.lastLoadedURL = url
-            context.coordinator.lastNavigationRequestID = navigationRequestID
-            context.coordinator.lastReloadToken = reloadToken
-            browserBridge.updateCurrentURL(paneID: paneID, urlString: url.absoluteString)
-            webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
-        } else if context.coordinator.lastReloadToken != reloadToken {
-            context.coordinator.lastReloadToken = reloadToken
-            webView.reloadFromOrigin()
-        }
+        updateWebView(webView, context: context.coordinator)
     }
 
-    static func dismantleUIView(_ uiView: WKWebView, coordinator: BrowserWebCoordinator) {
-        coordinator.teardown(webView: uiView)
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: BrowserWebRepresentableCoordinator) {
+        dismantleWebView(uiView, coordinator: coordinator)
     }
 }
 #elseif os(macOS)
@@ -1221,22 +1235,86 @@ private struct EmbeddedBrowserWebView: NSViewRepresentable {
     let reloadToken: Int
     let allowLAN: Bool
     let browserBridge: BrowserBridge
+    let stateStore: BrowserPaneStateStore?
     let navigationHandle: WebViewNavigationHandle
     let onNavigationStateChanged: @MainActor (Bool, Bool, Bool, URL?) -> Void
     let onNavigationError: @MainActor (String) -> Void
 
-    func makeCoordinator() -> BrowserWebCoordinator {
-        BrowserWebCoordinator(
+    func makeCoordinator() -> BrowserWebRepresentableCoordinator {
+        BrowserWebRepresentableCoordinator()
+    }
+
+    func makeNSView(context: Context) -> WKWebView {
+        makeWebView(context: context.coordinator)
+    }
+
+    func updateNSView(_ webView: WKWebView, context: Context) {
+        updateWebView(webView, context: context.coordinator)
+    }
+
+    static func dismantleNSView(_ nsView: WKWebView, coordinator: BrowserWebRepresentableCoordinator) {
+        dismantleWebView(nsView, coordinator: coordinator)
+    }
+}
+#endif
+
+@MainActor
+private extension EmbeddedBrowserWebView {
+    func makeWebView(context representableCoordinator: BrowserWebRepresentableCoordinator) -> WKWebView {
+        let key = BrowserPaneStateKey(paneID: paneID, workspaceID: workspaceID)
+        if let stateStore, let cached = stateStore.cachedSession(for: key) {
+            if cached.webView.superview != nil {
+                cached.webView.removeFromSuperview()
+            }
+            let sessionCoordinator = cached.coordinator
+            representableCoordinator.sessionCoordinator = sessionCoordinator
+            sessionCoordinator.activeOwnerID = representableCoordinator.ownerID
+            sessionCoordinator.isRetainedInStateStore = true
+            sessionCoordinator.onNavigationStateChanged = onNavigationStateChanged
+            sessionCoordinator.onNavigationError = onNavigationError
+            navigationHandle.webView = cached.webView
+            browserBridge.registerPane(
+                paneID: paneID,
+                workspaceID: workspaceID,
+                title: title,
+                currentURL: cached.webView.url?.absoluteString ?? url.absoluteString,
+                allowLAN: allowLAN,
+                webView: cached.webView,
+                registrationToken: sessionCoordinator.registrationToken
+            )
+
+            let currentCanGoBack = cached.webView.canGoBack
+            let currentCanGoForward = cached.webView.canGoForward
+            let currentIsLoading = cached.webView.isLoading
+            let currentURL = cached.webView.url
+            Task { @MainActor in
+                onNavigationStateChanged(currentCanGoBack, currentCanGoForward, currentIsLoading, currentURL)
+            }
+
+            let matchesLoaded = sessionCoordinator.lastLoadedURL == url || cached.webView.url == url
+            if matchesLoaded {
+                sessionCoordinator.lastNavigationRequestID = navigationRequestID
+                sessionCoordinator.lastReloadToken = reloadToken
+            } else {
+                sessionCoordinator.lastLoadedURL = url
+                sessionCoordinator.lastNavigationRequestID = navigationRequestID
+                sessionCoordinator.lastReloadToken = reloadToken
+                browserBridge.updateCurrentURL(paneID: paneID, urlString: url.absoluteString)
+                cached.webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+            }
+            return cached.webView
+        }
+
+        let sessionCoordinator = BrowserWebCoordinator(
             paneID: paneID,
             workspaceID: workspaceID,
             browserBridge: browserBridge,
             onNavigationStateChanged: onNavigationStateChanged,
             onNavigationError: onNavigationError
         )
-    }
-
-    func makeNSView(context: Context) -> WKWebView {
-        let webView = context.coordinator.makeConfiguredWebView()
+        let webView = sessionCoordinator.makeConfiguredWebView()
+        representableCoordinator.sessionCoordinator = sessionCoordinator
+        sessionCoordinator.activeOwnerID = representableCoordinator.ownerID
         navigationHandle.webView = webView
         browserBridge.registerPane(
             paneID: paneID,
@@ -1245,40 +1323,57 @@ private struct EmbeddedBrowserWebView: NSViewRepresentable {
             currentURL: url.absoluteString,
             allowLAN: allowLAN,
             webView: webView,
-            registrationToken: context.coordinator.registrationToken
+            registrationToken: sessionCoordinator.registrationToken
         )
-        context.coordinator.lastLoadedURL = url
-        context.coordinator.lastNavigationRequestID = navigationRequestID
-        context.coordinator.lastReloadToken = reloadToken
+        sessionCoordinator.lastLoadedURL = url
+        sessionCoordinator.lastNavigationRequestID = navigationRequestID
+        sessionCoordinator.lastReloadToken = reloadToken
+        if let stateStore {
+            stateStore.storeCachedSession(
+                CachedBrowserSession(webView: webView, coordinator: sessionCoordinator),
+                for: key
+            )
+        }
         webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
         return webView
     }
 
-    func updateNSView(_ webView: WKWebView, context: Context) {
+    func updateWebView(_ webView: WKWebView, context representableCoordinator: BrowserWebRepresentableCoordinator) {
+        guard let sessionCoordinator = representableCoordinator.sessionCoordinator else { return }
+        sessionCoordinator.activeOwnerID = representableCoordinator.ownerID
         navigationHandle.webView = webView
-        context.coordinator.onNavigationStateChanged = onNavigationStateChanged
-        context.coordinator.onNavigationError = onNavigationError
+        sessionCoordinator.onNavigationStateChanged = onNavigationStateChanged
+        sessionCoordinator.onNavigationError = onNavigationError
 
-        if context.coordinator.lastNavigationRequestID != navigationRequestID || context.coordinator.lastLoadedURL != url {
-            context.coordinator.lastLoadedURL = url
-            context.coordinator.lastNavigationRequestID = navigationRequestID
-            context.coordinator.lastReloadToken = reloadToken
+        if sessionCoordinator.lastNavigationRequestID != navigationRequestID || sessionCoordinator.lastLoadedURL != url {
+            sessionCoordinator.lastLoadedURL = url
+            sessionCoordinator.lastNavigationRequestID = navigationRequestID
+            sessionCoordinator.lastReloadToken = reloadToken
             browserBridge.updateCurrentURL(paneID: paneID, urlString: url.absoluteString)
             webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
-        } else if context.coordinator.lastReloadToken != reloadToken {
-            context.coordinator.lastReloadToken = reloadToken
+        } else if sessionCoordinator.lastReloadToken != reloadToken {
+            sessionCoordinator.lastReloadToken = reloadToken
             webView.reloadFromOrigin()
         }
     }
 
-    static func dismantleNSView(_ nsView: WKWebView, coordinator: BrowserWebCoordinator) {
-        coordinator.teardown(webView: nsView)
+    static func dismantleWebView(_ webView: WKWebView, coordinator representableCoordinator: BrowserWebRepresentableCoordinator) {
+        guard let sessionCoordinator = representableCoordinator.sessionCoordinator else { return }
+        representableCoordinator.sessionCoordinator = nil
+        if sessionCoordinator.isRetainedInStateStore {
+            if sessionCoordinator.activeOwnerID == representableCoordinator.ownerID {
+                sessionCoordinator.onNavigationStateChanged = { _, _, _, _ in }
+                sessionCoordinator.onNavigationError = { _ in }
+                sessionCoordinator.activeOwnerID = nil
+            }
+        } else {
+            sessionCoordinator.teardown(webView: webView)
+        }
     }
 }
-#endif
 
 @MainActor
-private final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+fileprivate final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     static let consoleHandlerName = "vaConsole"
     static let networkHandlerName = "vaNetwork"
 
@@ -1286,6 +1381,9 @@ private final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKScr
     let workspaceID: UUID
     let browserBridge: BrowserBridge
     let registrationToken = UUID()
+    var activeOwnerID: UUID?
+    var isRetainedInStateStore = false
+    private var isTornDown = false
     var onNavigationStateChanged: @MainActor (Bool, Bool, Bool, URL?) -> Void
     var onNavigationError: @MainActor (String) -> Void
     var lastLoadedURL: URL?
@@ -1334,10 +1432,14 @@ private final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKScr
     }
 
     func teardown(webView: WKWebView) {
+        guard !isTornDown else { return }
+        isTornDown = true
         webView.stopLoading()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.consoleHandlerName)
         webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.networkHandlerName)
         webView.navigationDelegate = nil
+        onNavigationStateChanged = { _, _, _, _ in }
+        onNavigationError = { _ in }
         browserBridge.unregisterPane(paneID: paneID, registrationToken: registrationToken)
     }
 
@@ -1424,6 +1526,9 @@ private final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKScr
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if let finishedURL = webView.url {
+            lastLoadedURL = finishedURL
+        }
         browserBridge.updateCurrentURL(paneID: paneID, urlString: webView.url?.absoluteString)
         onNavigationStateChanged(webView.canGoBack, webView.canGoForward, false, webView.url)
     }

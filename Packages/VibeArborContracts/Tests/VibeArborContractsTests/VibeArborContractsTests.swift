@@ -166,6 +166,158 @@ struct VibeArborContractsTests {
         #expect(argvClasses.contains { ($0 as? AnyClass) === NSString.self })
     }
 
+    @Test("Git history contracts Codable round-trips and Rust JSON schema compatibility")
+    func gitHistoryContractsRoundTrip() throws {
+        let refsJSON = Data("""
+        {
+          "headOID": "0123456789abcdef0123456789abcdef01234567",
+          "headBranch": "main",
+          "isDetached": false,
+          "refs": [
+            {
+              "name": "main",
+              "fullName": "refs/heads/main",
+              "kind": "localBranch",
+              "targetOID": "0123456789abcdef0123456789abcdef01234567",
+              "shortOID": "0123456",
+              "isCurrent": true,
+              "remoteName": null
+            },
+            {
+              "name": "origin/main",
+              "fullName": "refs/remotes/origin/main",
+              "kind": "remoteBranch",
+              "targetOID": "0123456789abcdef0123456789abcdef01234567",
+              "shortOID": "0123456",
+              "isCurrent": false,
+              "remoteName": "origin"
+            },
+            {
+              "name": "v1.0.0",
+              "fullName": "refs/tags/v1.0.0",
+              "kind": "tag",
+              "targetOID": "fedcba9876543210fedcba9876543210fedcba98",
+              "shortOID": "fedcba9",
+              "isCurrent": false,
+              "remoteName": null
+            }
+          ]
+        }
+        """.utf8)
+
+        let snapshot = try JSONDecoder().decode(GitRefsSnapshot.self, from: refsJSON)
+        #expect(snapshot.headBranch == "main")
+        #expect(snapshot.refs.count == 3)
+        #expect(snapshot.refs[0].kind == .localBranch)
+        #expect(snapshot.refs[1].remoteName == "origin")
+        #expect(snapshot.refs[2].kind == .tag)
+        let reencodedRefs = try JSONEncoder().encode(snapshot)
+        #expect(try JSONDecoder().decode(GitRefsSnapshot.self, from: reencodedRefs) == snapshot)
+
+        let pageJSON = Data("""
+        {
+          "commits": [
+            {
+              "oid": "0123456789abcdef0123456789abcdef01234567",
+              "shortOID": "0123456",
+              "parentOIDs": ["fedcba9876543210fedcba9876543210fedcba98"],
+              "subject": "feat: add git history",
+              "body": "Detailed body",
+              "authorName": "Dev",
+              "authorEmail": "dev@example.com",
+              "authorTimestamp": 1700000100,
+              "committerTimestamp": 1700000200,
+              "refs": [
+                {
+                  "name": "HEAD",
+                  "fullName": "HEAD",
+                  "kind": "head",
+                  "isCurrent": true
+                }
+              ]
+            }
+          ],
+          "hasMore": true,
+          "nextSkip": 1,
+          "headOID": "0123456789abcdef0123456789abcdef01234567"
+        }
+        """.utf8)
+
+        let page = try JSONDecoder().decode(GitCommitPage.self, from: pageJSON)
+        #expect(page.commits.count == 1)
+        #expect(page.hasMore)
+        #expect(page.nextSkip == 1)
+        #expect(page.commits[0].id == page.commits[0].oid)
+        #expect(page.commits[0].refs[0].kind == .head)
+        let reencodedPage = try JSONEncoder().encode(page)
+        #expect(try JSONDecoder().decode(GitCommitPage.self, from: reencodedPage) == page)
+
+        let detail = GitCommitDetail(
+            commit: page.commits[0],
+            files: [
+                GitDiffEntry(path: "Sources/A.swift", oldPath: nil, patch: "@@ -1 +1 @@\n+hi\n", additions: 1, deletions: 0)
+            ],
+            truncated: false
+        )
+        let detailData = try JSONEncoder().encode(detail)
+        #expect(try JSONDecoder().decode(GitCommitDetail.self, from: detailData) == detail)
+
+        let query = GitHistoryQuery(refFilter: "main", allRefs: false, sortMode: .firstParent, skip: 20, limit: 50)
+        #expect(GitCommitSortMode.date.rawValue == 0)
+        #expect(GitCommitSortMode.topological.rawValue == 1)
+        #expect(GitCommitSortMode.firstParent.rawValue == 2)
+        let queryData = try JSONEncoder().encode(query)
+        #expect(try JSONDecoder().decode(GitHistoryQuery.self, from: queryData) == query)
+
+        // Detached / unborn GitRefsSnapshot JSON (headBranch: null, headOID: null, isDetached: true)
+        let detachedUnbornJSON = Data("""
+        {
+          "headOID": null,
+          "headBranch": null,
+          "isDetached": true,
+          "refs": []
+        }
+        """.utf8)
+        let detachedSnapshot = try JSONDecoder().decode(GitRefsSnapshot.self, from: detachedUnbornJSON)
+        #expect(detachedSnapshot.headOID == nil)
+        #expect(detachedSnapshot.headBranch == nil)
+        #expect(detachedSnapshot.isDetached)
+        #expect(detachedSnapshot.refs.isEmpty)
+
+        // GitCommitDetail JSON with truncated: true and oldPath populated
+        let truncatedDetailJSON = Data("""
+        {
+          "commit": {
+            "oid": "0123456789abcdef0123456789abcdef01234567",
+            "shortOID": "0123456",
+            "parentOIDs": [],
+            "subject": "refactor: rename file",
+            "body": "",
+            "authorName": "Dev",
+            "authorEmail": "dev@example.com",
+            "authorTimestamp": 1700000100,
+            "committerTimestamp": 1700000200,
+            "refs": []
+          },
+          "files": [
+            {
+              "path": "Sources/NewName.swift",
+              "oldPath": "Sources/OldName.swift",
+              "patch": "@@ -1 +1 @@\\n-a\\n+b\\n",
+              "additions": 1,
+              "deletions": 1
+            }
+          ],
+          "truncated": true
+        }
+        """.utf8)
+        let decodedTruncatedDetail = try JSONDecoder().decode(GitCommitDetail.self, from: truncatedDetailJSON)
+        #expect(decodedTruncatedDetail.truncated)
+        #expect(decodedTruncatedDetail.files.count == 1)
+        #expect(decodedTruncatedDetail.files[0].path == "Sources/NewName.swift")
+        #expect(decodedTruncatedDetail.files[0].oldPath == "Sources/OldName.swift")
+    }
+
     @Test("SSHContracts, ForgeContracts, and TerminalContracts Codable round-trips")
     func sshForgeAndTerminalContractsRoundTrip() throws {
         let now = Date(timeIntervalSince1970: 1_766_930_000)
@@ -383,7 +535,11 @@ struct VibeArborContractsTests {
         #expect(SplitInsertionDirection.right.rawValue == "right")
         #expect(SplitInsertionDirection.up.rawValue == "up")
         #expect(SplitInsertionDirection.down.rawValue == "down")
-        #expect(PaneKind.allCases == [.terminal, .omp, .editor, .changes, .browser])
+        #expect(PaneKind.allCases == [.terminal, .omp, .editor, .changes, .gitHistory, .browser])
+        let legacyEditorData = Data(#""editor""#.utf8)
+        #expect(try JSONDecoder().decode(PaneKind.self, from: legacyEditorData) == .editor)
+        let gitHistoryData = try JSONEncoder().encode(PaneKind.gitHistory)
+        #expect(try JSONDecoder().decode(PaneKind.self, from: gitHistoryData) == .gitHistory)
 
         let p1 = PaneDescriptor(id: pane1ID, kind: .terminal, title: "Shell", terminalID: terminalID)
         let p2 = PaneDescriptor(id: pane2ID, kind: .editor, title: "App.swift", filePath: "Apps/App.swift")

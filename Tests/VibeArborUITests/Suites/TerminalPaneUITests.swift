@@ -8,7 +8,7 @@ final class TerminalPaneUITests: VibeArborUITestCase {
         let splitPane = SplitPaneRobot(testCase: self)
         let terminal = TerminalRobot(testCase: self)
 
-        splitPane.splitRight(kindLabel: "Terminal")
+        splitPane.openFromEmptyLauncher(.terminal)
         XCTAssertTrue(terminal.surfaceShell.waitForExistence(timeout: 15))
         XCTAssertTrue(terminal.accessoryOptionAsMeta.waitForExistence(timeout: 6), "Expected ⌥ Meta button in Terminal accessory bar")
         XCTAssertTrue(waitUntil(timeout: 10) {
@@ -39,11 +39,9 @@ final class TerminalPaneUITests: VibeArborUITestCase {
         // Switch away to a new main tab and back to confirm shell session persists
         let newMainTabMenu = app.buttons["New Main Tab"].firstMatch
         tapWhenReady(newMainTabMenu)
-        let editorMenuItem = app.buttons.matching(
-            NSPredicate(format: "label == 'Code Editor' AND identifier != %@", VibeArborAccessibilityID.SplitPane.quickOpenEditor)
-        ).firstMatch
+        let editorMenuItem = app.buttons["Code Editor"].firstMatch
         tapWhenReady(editorMenuItem, timeout: 6)
-        splitPane.selectTab("Oh My Pi")
+        splitPane.selectTab("Terminal")
         XCTAssertTrue(terminal.surfaceShell.waitForExistence(timeout: 10))
         terminal.runCommand("echo STILL_ALIVE")
         XCTAssertTrue(terminal.waitForShellOutput(containing: "STILL_ALIVE"))

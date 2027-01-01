@@ -5,10 +5,13 @@ import XCTest
 final class ChangesPaneUITests: VibeArborUITestCase {
     func testModifyUntrackedDiscardFilterStageCommitAndPush() {
         launchApp()
-        let sidebar = SidebarRobot(testCase: self)
         let splitPane = SplitPaneRobot(testCase: self)
         let editor = EditorRobot(testCase: self)
         let changes = ChangesRobot(testCase: self)
+
+        XCTAssertTrue(splitPane.quickOpenChanges.waitForExistence(timeout: 10))
+        XCTAssertEqual(splitPane.quickOpenChanges.label, "Changes")
+        XCTAssertTrue((splitPane.quickOpenChanges.value as? String ?? "").isEmpty)
 
         splitPane.openRightSidebarEditor()
         editor.openFile("src/App.tsx")
@@ -23,10 +26,15 @@ final class ChangesPaneUITests: VibeArborUITestCase {
         XCTAssertTrue(waitUntil(timeout: 8) { !editor.saveButton.isEnabled })
 
         XCTAssertTrue(waitUntil(timeout: 10) {
-            sidebar.changesCounterButton.exists && !sidebar.changesCounterButton.label.contains("0 additions")
-        }, "Sidebar Changes counter did not update")
+            guard splitPane.quickOpenChanges.exists else { return false }
+            let value = splitPane.quickOpenChanges.value as? String ?? ""
+            return !value.isEmpty
+                && value != "0 additions, 0 deletions"
+                && value.contains("additions")
+                && value.contains("deletions")
+        }, "Toolbar Changes counter did not update")
 
-        sidebar.openChanges()
+        splitPane.openRightSidebarChanges()
         XCTAssertTrue(changes.diffCard("src/App.tsx").waitForExistence(timeout: 10))
         XCTAssertTrue(changes.diffCard("scratch.txt").waitForExistence(timeout: 10))
 
@@ -37,14 +45,35 @@ final class ChangesPaneUITests: VibeArborUITestCase {
         XCTAssertTrue(changes.expandAllButton.isEnabled, "Expected Expand All button enabled after collapsing diffs")
         tapWhenReady(changes.expandAllButton)
 
-        let appRow = changes.fileRow("src/App.tsx")
-        tapWhenReady(appRow, timeout: 8)
-        XCTAssertTrue(changes.diffCard("src/App.tsx").waitForExistence(timeout: 6))
-        XCTAssertTrue(waitUntil(timeout: 6) { !changes.diffCard("scratch.txt").exists })
+        XCTAssertTrue(waitUntil(timeout: 8) {
+            changes.fileRow("src/App.tsx").exists || changes.fileFilterMenu.exists
+        }, "Expected either file list row or compact file filter menu in Changes pane")
 
-        let allFilesRow = element(VibeArborAccessibilityID.Changes.allFilesButton)
-        tapWhenReady(allFilesRow, timeout: 8)
-        XCTAssertTrue(changes.diffCard("scratch.txt").waitForExistence(timeout: 6))
+        if changes.fileRow("src/App.tsx").exists {
+            let appRow = changes.fileRow("src/App.tsx")
+            tapWhenReady(appRow, timeout: 8)
+            XCTAssertTrue(changes.diffCard("src/App.tsx").waitForExistence(timeout: 6))
+            XCTAssertTrue(waitUntil(timeout: 6) { !changes.diffCard("scratch.txt").exists })
+
+            let allFilesRow = element(VibeArborAccessibilityID.Changes.allFilesButton)
+            tapWhenReady(allFilesRow, timeout: 8)
+            XCTAssertTrue(changes.diffCard("scratch.txt").waitForExistence(timeout: 6))
+        } else {
+            XCTAssertTrue(changes.fileFilterMenu.waitForExistence(timeout: 8))
+            tapWhenReady(changes.fileFilterMenu)
+            let appFilterItem = app.buttons["src/App.tsx"].firstMatch
+            tapWhenReady(appFilterItem, timeout: 6)
+            XCTAssertTrue(waitUntil(timeout: 6) {
+                changes.fileFilterMenu.label.contains("src/App.tsx")
+            }, "Expected file filter menu label to reflect src/App.tsx")
+            XCTAssertTrue(changes.diffCard("src/App.tsx").waitForExistence(timeout: 6))
+            XCTAssertTrue(waitUntil(timeout: 6) { !changes.diffCard("scratch.txt").exists })
+
+            tapWhenReady(changes.fileFilterMenu)
+            let allFilesItem = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'All Files'")).firstMatch
+            tapWhenReady(allFilesItem, timeout: 6)
+            XCTAssertTrue(changes.diffCard("scratch.txt").waitForExistence(timeout: 6))
+        }
 
         changes.discardFile("scratch.txt")
         XCTAssertTrue(waitUntil(timeout: 10) { !changes.diffCard("scratch.txt").exists })

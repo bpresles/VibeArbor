@@ -253,6 +253,7 @@ public struct TerminalPaneView: View {
                     PaneIconButton(
                         systemImage: "arrow.clockwise",
                         variant: .active,
+                        isSelected: false,
                         accessibilityLabel: "Restart oh-my-pi TUI",
                         accessibilityIdentifier: VibeArborAccessibilityID.Terminal.restartOmpButton,
                         help: "Restart oh-my-pi TUI"

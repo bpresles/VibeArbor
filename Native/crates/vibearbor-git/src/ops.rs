@@ -2,7 +2,7 @@ use crate::models::{
     GitDiffEntry, GitFileChange, GitFileChangeStatus, GitRepoStatus, GitWorktreeInfo,
 };
 use git2::{
-    BranchType, Delta, DiffOptions, ErrorCode, Patch, Repository, Status, StatusOptions,
+    BranchType, Delta, Diff, DiffOptions, ErrorCode, Patch, Repository, Status, StatusOptions,
     WorktreeAddOptions, WorktreeLockStatus, WorktreePruneOptions,
 };
 use std::path::{Path, PathBuf};
@@ -182,8 +182,65 @@ pub fn repo_diff(
     }
     .map_err(|e| format!("failed to compute diff: {}", e))?;
 
-    let mut entries = Vec::with_capacity(diff.deltas().len());
-    for idx in 0..diff.deltas().len() {
+    let (entries, _) = collect_diff_entries(&diff, usize::MAX, usize::MAX)?;
+    Ok(entries)
+}
+
+fn truncate_utf8_to_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn render_bounded_patch(p: &mut Patch<'_>, max_bytes: usize) -> Result<(String, bool), String> {
+    let mut patch_buf = String::new();
+    let mut hit_limit = false;
+
+    let res = p.print(&mut |_delta, _hunk, line| {
+        if patch_buf.len() >= max_bytes {
+            hit_limit = true;
+            return false;
+        }
+        let origin = line.origin();
+        if origin == '+' || origin == '-' || origin == ' ' {
+            patch_buf.push(origin);
+        }
+        let avail = max_bytes.saturating_sub(patch_buf.len());
+        let content = String::from_utf8_lossy(line.content());
+        if content.len() > avail {
+            patch_buf.push_str(truncate_utf8_to_bytes(&content, avail));
+            hit_limit = true;
+            return false;
+        }
+        patch_buf.push_str(&content);
+        true
+    });
+
+    match res {
+        Ok(()) => Ok((patch_buf, hit_limit)),
+        Err(_) if hit_limit => Ok((patch_buf, true)),
+        Err(e) if e.code() == ErrorCode::User => Ok((patch_buf, true)),
+        Err(e) => Err(format!("failed to render patch: {}", e)),
+    }
+}
+
+pub(crate) fn collect_diff_entries(
+    diff: &Diff<'_>,
+    max_files: usize,
+    max_patch_bytes: usize,
+) -> Result<(Vec<GitDiffEntry>, bool), String> {
+    let total_deltas = diff.deltas().len();
+    let cap = total_deltas.min(max_files);
+    let mut entries = Vec::with_capacity(cap);
+    let mut truncated = total_deltas > max_files;
+    let mut total_patch_bytes = 0usize;
+
+    for idx in 0..cap {
         let delta = diff
             .get_delta(idx)
             .ok_or_else(|| format!("missing diff delta at index {}", idx))?;
@@ -202,19 +259,36 @@ pub fn repo_diff(
         };
 
         let mut patch =
-            Patch::from_diff(&diff, idx).map_err(|e| format!("failed to build patch: {}", e))?;
+            Patch::from_diff(diff, idx).map_err(|e| format!("failed to build patch: {}", e))?;
         let (additions, deletions, patch_text) = if let Some(ref mut p) = patch {
             let (_, adds, dels) = p
                 .line_stats()
                 .map_err(|e| format!("failed to read patch stats: {}", e))?;
-            let buf = p
-                .to_buf()
-                .map_err(|e| format!("failed to render patch: {}", e))?;
-            (
-                adds,
-                dels,
-                String::from_utf8_lossy(buf.as_ref()).into_owned(),
-            )
+            if max_patch_bytes == usize::MAX {
+                let buf = p
+                    .to_buf()
+                    .map_err(|e| format!("failed to render patch: {}", e))?;
+                (
+                    adds,
+                    dels,
+                    String::from_utf8_lossy(buf.as_ref()).into_owned(),
+                )
+            } else {
+                let remaining = max_patch_bytes.saturating_sub(total_patch_bytes);
+                if remaining == 0 {
+                    truncated = true;
+                    (adds, dels, String::new())
+                } else {
+                    let (rendered, was_truncated) = render_bounded_patch(p, remaining)?;
+                    if was_truncated {
+                        truncated = true;
+                        total_patch_bytes = max_patch_bytes;
+                    } else {
+                        total_patch_bytes = total_patch_bytes.saturating_add(rendered.len());
+                    }
+                    (adds, dels, rendered)
+                }
+            }
         } else {
             (0, 0, String::new())
         };
@@ -228,7 +302,7 @@ pub fn repo_diff(
         });
     }
 
-    Ok(entries)
+    Ok((entries, truncated))
 }
 
 fn clean_path_string(path: &Path) -> String {

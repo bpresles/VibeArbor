@@ -96,10 +96,10 @@ public struct SplitPaneTreeEngine: Sendable {
     /// Pane kinds allowed in the primary split area. Defaults to Oh My Pi on new worktrees while
     /// allowing users to split/open any workspace component, with the Right Sidebar serving as the
     /// 1-tap host for secondary panes.
-    public static let mainAreaPaneKinds: [PaneKind] = [.omp, .terminal, .browser, .editor, .changes]
+    public static let mainAreaPaneKinds: [PaneKind] = [.omp, .terminal, .browser, .editor, .changes, .gitHistory]
 
     /// Pane kinds allowed in the right sidebar area.
-    public static let rightSidebarPaneKinds: [PaneKind] = [.editor, .changes, .browser, .terminal]
+    public static let rightSidebarPaneKinds: [PaneKind] = [.editor, .changes, .gitHistory, .browser, .terminal]
 
     public init() {}
 
@@ -129,6 +129,17 @@ public struct SplitPaneTreeEngine: Sendable {
         initialLayout(
             workspaceID: workspaceID,
             initialPane: PaneDescriptor(kind: .omp, title: "Oh My Pi")
+        )
+    }
+
+    /// Creates an empty workspace layout (no open main tabs, closed empty right sidebar)
+    /// so the user chooses which pane to open when selecting or creating a worktree.
+    public static func emptyWorkspaceLayout(workspaceID: UUID) -> WorkspaceLayoutState {
+        WorkspaceLayoutState(
+            workspaceID: workspaceID,
+            activeTabID: nil,
+            tabs: [],
+            sidebar: SidebarLayoutState()
         )
     }
 
@@ -425,7 +436,8 @@ public struct SplitPaneTreeEngine: Sendable {
     }
 
     /// Opens or focuses a pane in the right sidebar.
-    /// Reuses an existing matching Changes/Editor tab; always creates a new tab for `.browser`.
+    /// Reuses an existing matching tab in the right sidebar OR central workspace (exiting
+    /// `sidebar.fullScreen` when focusing a central tab); always creates a new tab for `.browser`.
     public static func openSidebarPane(
         in state: WorkspaceLayoutState,
         kind: PaneKind,
@@ -437,6 +449,27 @@ public struct SplitPaneTreeEngine: Sendable {
         background: Bool = false
     ) -> (state: WorkspaceLayoutState, paneID: UUID) {
         if kind != .browser {
+            for tab in state.tabs {
+                if let matched = tab.panes.first(where: {
+                    matchesCentralWorkspacePane($0, kind: kind, filePath: filePath)
+                }) {
+                    let sidebar = SidebarLayoutState(
+                        open: state.sidebar.open,
+                        fullScreen: background ? state.sidebar.fullScreen : false,
+                        activeTabID: state.sidebar.activeTabID,
+                        tabs: state.sidebar.tabs,
+                        widthFraction: state.sidebar.widthFraction
+                    )
+                    let updated = WorkspaceLayoutState(
+                        workspaceID: state.workspaceID,
+                        activeTabID: background ? (state.activeTabID ?? tab.id) : tab.id,
+                        tabs: state.tabs,
+                        sidebar: sidebar
+                    )
+                    return (updated, matched.id)
+                }
+            }
+
             for tab in state.sidebar.tabs {
                 if let matched = tab.panes.first(where: {
                     matchesSidebarPane($0, kind: kind, filePath: filePath)
@@ -754,6 +787,139 @@ public struct SplitPaneTreeEngine: Sendable {
         return (created.state, paneID)
     }
 
+    /// Moves `tabID` from the right sidebar into the central workspace (at `insertionIndex` or end).
+    /// Sets `activeTabID = tabID`, exits `sidebar.fullScreen`, and closes the sidebar if it becomes empty.
+    public static func moveTabToMain(
+        in state: WorkspaceLayoutState,
+        tabID: UUID,
+        at insertionIndex: Int? = nil
+    ) -> WorkspaceLayoutState {
+        guard let removedIndex = state.sidebar.tabs.firstIndex(where: { $0.id == tabID }) else {
+            return state
+        }
+
+        var remainingSidebarTabs = state.sidebar.tabs
+        let movedTab = remainingSidebarTabs.remove(at: removedIndex)
+
+        var updatedMainTabs = state.tabs
+        let targetIndex = clampedInsertionIndex(insertionIndex, count: updatedMainTabs.count)
+        updatedMainTabs.insert(movedTab, at: targetIndex)
+
+        let sidebarHasTabs = !remainingSidebarTabs.isEmpty
+        let nextSidebarActiveTabID: UUID?
+        if !sidebarHasTabs {
+            nextSidebarActiveTabID = nil
+        } else if state.sidebar.activeTabID == tabID {
+            nextSidebarActiveTabID = neighborTabID(in: remainingSidebarTabs, removedIndex: removedIndex)
+        } else {
+            nextSidebarActiveTabID = state.sidebar.activeTabID
+        }
+
+        let updatedSidebar = SidebarLayoutState(
+            open: sidebarHasTabs ? state.sidebar.open : false,
+            fullScreen: false,
+            activeTabID: nextSidebarActiveTabID,
+            tabs: remainingSidebarTabs,
+            widthFraction: state.sidebar.widthFraction
+        )
+
+        return WorkspaceLayoutState(
+            workspaceID: state.workspaceID,
+            activeTabID: tabID,
+            tabs: updatedMainTabs,
+            sidebar: updatedSidebar
+        )
+    }
+
+    /// Moves `tabID` from the central workspace into the right sidebar (at `insertionIndex` or end).
+    /// Sets `sidebar.open = true` and `sidebar.activeTabID = tabID`, selecting a neighbor tab in main (or `nil` if main becomes empty).
+    public static func moveTabToSidebar(
+        in state: WorkspaceLayoutState,
+        tabID: UUID,
+        at insertionIndex: Int? = nil
+    ) -> WorkspaceLayoutState {
+        guard let removedIndex = state.tabs.firstIndex(where: { $0.id == tabID }) else {
+            return state
+        }
+
+        var remainingMainTabs = state.tabs
+        let movedTab = remainingMainTabs.remove(at: removedIndex)
+
+        var updatedSidebarTabs = state.sidebar.tabs
+        let targetIndex = clampedInsertionIndex(insertionIndex, count: updatedSidebarTabs.count)
+        updatedSidebarTabs.insert(movedTab, at: targetIndex)
+
+        let nextMainActiveTabID: UUID?
+        if remainingMainTabs.isEmpty {
+            nextMainActiveTabID = nil
+        } else if state.activeTabID == tabID {
+            nextMainActiveTabID = neighborTabID(in: remainingMainTabs, removedIndex: removedIndex)
+        } else {
+            nextMainActiveTabID = state.activeTabID
+        }
+
+        let updatedSidebar = SidebarLayoutState(
+            open: true,
+            fullScreen: state.sidebar.open ? state.sidebar.fullScreen : false,
+            activeTabID: tabID,
+            tabs: updatedSidebarTabs,
+            widthFraction: state.sidebar.widthFraction
+        )
+
+        return WorkspaceLayoutState(
+            workspaceID: state.workspaceID,
+            activeTabID: nextMainActiveTabID,
+            tabs: remainingMainTabs,
+            sidebar: updatedSidebar
+        )
+    }
+
+    /// Reorders `tabID` to final index `targetIndex` (clamped to `0..<tabs.count`) inside `main` or `sidebar`.
+    /// Preserves `activeTabID` and `sidebar.activeTabID`.
+    public static func reorderTab(
+        in state: WorkspaceLayoutState,
+        tabID: UUID,
+        toIndex targetIndex: Int,
+        inSidebar: Bool
+    ) -> WorkspaceLayoutState {
+        let sourceTabs = inSidebar ? state.sidebar.tabs : state.tabs
+        guard let sourceIndex = sourceTabs.firstIndex(where: { $0.id == tabID }) else {
+            return state
+        }
+
+        let clampedTargetIndex = min(max(0, targetIndex), sourceTabs.count - 1)
+        guard clampedTargetIndex != sourceIndex else {
+            return state
+        }
+
+        var reorderedTabs = sourceTabs
+        let movedTab = reorderedTabs.remove(at: sourceIndex)
+        reorderedTabs.insert(movedTab, at: clampedTargetIndex)
+
+        if inSidebar {
+            let updatedSidebar = SidebarLayoutState(
+                open: state.sidebar.open,
+                fullScreen: state.sidebar.fullScreen,
+                activeTabID: state.sidebar.activeTabID,
+                tabs: reorderedTabs,
+                widthFraction: state.sidebar.widthFraction
+            )
+            return WorkspaceLayoutState(
+                workspaceID: state.workspaceID,
+                activeTabID: state.activeTabID,
+                tabs: state.tabs,
+                sidebar: updatedSidebar
+            )
+        } else {
+            return WorkspaceLayoutState(
+                workspaceID: state.workspaceID,
+                activeTabID: state.activeTabID,
+                tabs: reorderedTabs,
+                sidebar: state.sidebar
+            )
+        }
+    }
+
     /// Returns all pane descriptors across main tabs followed by sidebar tabs.
     public static func allPanes(in state: WorkspaceLayoutState) -> [PaneDescriptor] {
         state.tabs.flatMap(\.panes) + state.sidebar.tabs.flatMap(\.panes)
@@ -907,6 +1073,19 @@ public struct SplitPaneTreeEngine: Sendable {
 
     private static func clampRatio(_ ratio: Double) -> Double {
         min(maximumSplitRatio, max(minimumSplitRatio, ratio))
+    }
+
+    private static func clampedInsertionIndex(_ insertionIndex: Int?, count: Int) -> Int {
+        guard let insertionIndex else { return count }
+        return min(max(0, insertionIndex), count)
+    }
+
+    private static func neighborTabID(
+        in remainingTabs: [WorkspaceTabState],
+        removedIndex: Int
+    ) -> UUID? {
+        guard !remainingTabs.isEmpty else { return nil }
+        return remainingTabs[min(removedIndex, remainingTabs.count - 1)].id
     }
 
     private static func tabContainsPane(_ tab: WorkspaceTabState, paneID: UUID) -> Bool {
@@ -1179,7 +1358,7 @@ public struct SplitPaneTreeEngine: Sendable {
     ) -> Bool {
         guard pane.kind == kind else { return false }
         switch kind {
-        case .changes:
+        case .changes, .gitHistory:
             return true
         case .editor:
             if let filePath {
@@ -1191,6 +1370,23 @@ public struct SplitPaneTreeEngine: Sendable {
                 return pane.filePath == filePath
             }
             return true
+        case .browser:
+            return false
+        }
+    }
+
+    private static func matchesCentralWorkspacePane(
+        _ pane: PaneDescriptor,
+        kind: PaneKind,
+        filePath: String?
+    ) -> Bool {
+        guard pane.kind == kind else { return false }
+        switch kind {
+        case .changes, .gitHistory:
+            return true
+        case .editor, .terminal, .omp:
+            guard let filePath else { return false }
+            return pane.filePath == filePath
         case .browser:
             return false
         }

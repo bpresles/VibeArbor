@@ -20,6 +20,7 @@ public enum PaneKind: String, Codable, Sendable, Equatable, CaseIterable {
     case omp
     case editor
     case changes
+    case gitHistory
     case browser
 }
 
@@ -156,5 +157,24 @@ public struct WorkspaceLayoutState: Codable, Sendable, Equatable {
         self.activeTabID = activeTabID
         self.tabs = tabs
         self.sidebar = sidebar
+    }
+}
+
+/// Identifies which workspace tab strip hosts a tab.
+public enum WorkspaceTabZone: String, Codable, Sendable, Equatable {
+    case main
+    case sidebar
+}
+
+/// Transferable payload describing a tab being dragged within or across workspace zones.
+public struct WorkspaceTabDragPayload: Codable, Sendable, Equatable {
+    public let workspaceID: UUID
+    public let tabID: UUID
+    public let sourceZone: WorkspaceTabZone
+
+    public init(workspaceID: UUID, tabID: UUID, sourceZone: WorkspaceTabZone) {
+        self.workspaceID = workspaceID
+        self.tabID = tabID
+        self.sourceZone = sourceZone
     }
 }

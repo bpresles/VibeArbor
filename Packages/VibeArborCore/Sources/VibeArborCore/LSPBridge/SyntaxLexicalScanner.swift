@@ -23,9 +23,13 @@ public enum SyntaxLexicalMode: Equatable, Hashable, Sendable {
     case javascript
     case swift
     case rust
+    case python
+    case go
     case json
+    case yaml
     case css
     case toml
+    case html
     case sql
     case shell
 }
@@ -56,10 +60,19 @@ public enum SyntaxLexicalScanner {
     private static let openParen: UInt16 = 40     // (
     private static let closeParen: UInt16 = 41    // )
     private static let underscore: UInt16 = 95    // _
+    private static let openBracket: UInt16 = 91   // [
+    private static let comma: UInt16 = 44         // ,
     private static let letterB: UInt16 = 98       // b
+    private static let letterF: UInt16 = 102      // f
     private static let letterR: UInt16 = 114      // r
     private static let letterU: UInt16 = 117      // u
     private static let letterX: UInt16 = 120      // x
+    private static let lessThan: UInt16 = 60      // <
+    private static let greaterThan: UInt16 = 62   // >
+    private static let exclamation: UInt16 = 33   // !
+    private static let questionMark: UInt16 = 63  // ?
+    private static let scriptTagUnits: [UInt16] = [115, 99, 114, 105, 112, 116] // script
+    private static let styleTagUnits: [UInt16] = [115, 116, 121, 108, 101]       // style
 
     /// Scans `text` (or the clamped UTF-16 sub-range `range`) and returns non-overlapping tokens
     /// with global UTF-16 offsets relative to the full `text`.
@@ -95,18 +108,53 @@ public enum SyntaxLexicalScanner {
             scanSwift(units, baseOffset: baseOffset, into: &tokens)
         case .rust:
             scanRust(units, baseOffset: baseOffset, into: &tokens)
+        case .python:
+            scanPython(units, baseOffset: baseOffset, into: &tokens)
+        case .go:
+            scanGo(units, baseOffset: baseOffset, into: &tokens)
         case .json:
             scanJSON(units, baseOffset: baseOffset, into: &tokens)
+        case .yaml:
+            scanYAML(units, baseOffset: baseOffset, into: &tokens)
         case .css:
             scanCSS(units, baseOffset: baseOffset, into: &tokens)
         case .toml:
             scanTOML(units, baseOffset: baseOffset, into: &tokens)
+        case .html:
+            scanHTML(units, baseOffset: baseOffset, into: &tokens)
         case .sql:
             scanSQL(units, baseOffset: baseOffset, into: &tokens)
         case .shell:
             scanShell(units, baseOffset: baseOffset, into: &tokens)
         }
         return tokens
+    }
+
+    /// Replaces every UTF-16 code unit other than `\n` and `\r` inside a `.string` or `.comment`
+    /// token with an ASCII space (`' '`), preserving exact line numbers (LF and CRLF) and UTF-16 offsets.
+    public static func maskStringsAndComments(in text: String, mode: SyntaxLexicalMode) -> String {
+        let nsText = text as NSString
+        let totalLength = nsText.length
+        guard totalLength > 0 else { return text }
+
+        let tokens = scan(text, mode: mode)
+        guard tokens.contains(where: { $0.kind == .string || $0.kind == .comment }) else {
+            return text
+        }
+
+        var units = [UInt16](repeating: 0, count: totalLength)
+        nsText.getCharacters(&units, range: NSRange(location: 0, length: totalLength))
+
+        for token in tokens where token.kind == .string || token.kind == .comment {
+            let start = max(0, token.range.location)
+            let end = min(totalLength, token.range.upperBound)
+            guard start < end else { continue }
+            for idx in start..<end where units[idx] != newline && units[idx] != carriageReturn {
+                units[idx] = space
+            }
+        }
+
+        return String(utf16CodeUnits: units, count: totalLength)
     }
 
     // MARK: - Language Scanners
@@ -442,6 +490,186 @@ public enum SyntaxLexicalScanner {
         }
     }
 
+    private static func scanPython(
+        _ units: [UInt16],
+        baseOffset: Int,
+        into tokens: inout [SyntaxLexicalToken]
+    ) {
+        let count = units.count
+        var i = 0
+        while i < count {
+            let u = units[i]
+            if u == hash {
+                let end = scanLineCommentEnd(units, from: i + 1)
+                emit(.comment, start: i, end: end, baseOffset: baseOffset, into: &tokens)
+                i = end
+                continue
+            }
+            let precededByIdent = i > 0 && isASCIIIdentifierChar(units[i - 1])
+            if !precededByIdent, let prefixedEnd = tryScanPythonPrefixedStringEnd(units, at: i) {
+                emit(.string, start: i, end: prefixedEnd, baseOffset: baseOffset, into: &tokens)
+                i = prefixedEnd
+                continue
+            }
+            if u == doubleQuote || u == singleQuote {
+                if hasTripleQuote(units, at: i, quote: u) {
+                    let end = scanTripleQuotedStringEnd(units, from: i + 3, quote: u, backslashEscape: true)
+                    emit(.string, start: i, end: end, baseOffset: baseOffset, into: &tokens)
+                    i = end
+                    continue
+                }
+                let end = scanQuotedStringEnd(units, from: i + 1, quote: u, allowNewline: false, backslashEscape: true)
+                emit(.string, start: i, end: end, baseOffset: baseOffset, into: &tokens)
+                i = end
+                continue
+            }
+            i += 1
+        }
+    }
+
+    private static func scanGo(
+        _ units: [UInt16],
+        baseOffset: Int,
+        into tokens: inout [SyntaxLexicalToken]
+    ) {
+        let count = units.count
+        var i = 0
+        while i < count {
+            let u = units[i]
+            if u == slash && i + 1 < count {
+                let next = units[i + 1]
+                if next == slash {
+                    let end = scanLineCommentEnd(units, from: i + 2)
+                    emit(.comment, start: i, end: end, baseOffset: baseOffset, into: &tokens)
+                    i = end
+                    continue
+                }
+                if next == star {
+                    let end = scanBlockCommentEnd(units, from: i + 2, nested: false)
+                    emit(.comment, start: i, end: end, baseOffset: baseOffset, into: &tokens)
+                    i = end
+                    continue
+                }
+            }
+            if u == doubleQuote || u == singleQuote {
+                let end = scanQuotedStringEnd(units, from: i + 1, quote: u, allowNewline: false, backslashEscape: true)
+                emit(.string, start: i, end: end, baseOffset: baseOffset, into: &tokens)
+                i = end
+                continue
+            }
+            if u == backtick {
+                let end = scanQuotedStringEnd(units, from: i + 1, quote: backtick, allowNewline: true, backslashEscape: false)
+                emit(.string, start: i, end: end, baseOffset: baseOffset, into: &tokens)
+                i = end
+                continue
+            }
+            i += 1
+        }
+    }
+
+    private static func scanYAML(
+        _ units: [UInt16],
+        baseOffset: Int,
+        into tokens: inout [SyntaxLexicalToken]
+    ) {
+        let count = units.count
+        var i = 0
+        while i < count {
+            let u = units[i]
+            if u == hash && (i == 0 || isWhitespace(units[i - 1])) {
+                let end = scanLineCommentEnd(units, from: i + 1)
+                emit(.comment, start: i, end: end, baseOffset: baseOffset, into: &tokens)
+                i = end
+                continue
+            }
+            if (u == singleQuote || u == doubleQuote) && (i == 0 || isYAMLQuotedScalarPreceder(units[i - 1])) {
+                if u == singleQuote {
+                    let end = scanDoubledSingleQuoteStringEnd(units, from: i + 1)
+                    emit(.string, start: i, end: end, baseOffset: baseOffset, into: &tokens)
+                    i = end
+                } else {
+                    let end = scanQuotedStringEnd(units, from: i + 1, quote: doubleQuote, allowNewline: true, backslashEscape: true)
+                    emit(.string, start: i, end: end, baseOffset: baseOffset, into: &tokens)
+                    i = end
+                }
+                continue
+            }
+            i += 1
+        }
+    }
+
+    private static func scanHTML(
+        _ units: [UInt16],
+        baseOffset: Int,
+        into tokens: inout [SyntaxLexicalToken]
+    ) {
+        let count = units.count
+        var i = 0
+        var inTag = false
+        var currentOpeningRawTag: [UInt16]?
+        var rawTextEndTag: [UInt16]?
+        var lastNonWhitespaceUnitInTag: UInt16 = 0
+
+        while i < count {
+            let u = units[i]
+            if let expectedRawEnd = rawTextEndTag {
+                if u == lessThan,
+                   i + 1 < count,
+                   units[i + 1] == slash,
+                   let tagCloseIndex = matchHTMLClosingRawTagEnd(units, at: i + 2, tagLowerUnits: expectedRawEnd)
+                {
+                    rawTextEndTag = nil
+                    i = tagCloseIndex + 1
+                    continue
+                }
+                i += 1
+                continue
+            }
+
+            if !inTag {
+                if u == lessThan && i + 3 < count
+                    && units[i + 1] == exclamation
+                    && units[i + 2] == dash
+                    && units[i + 3] == dash
+                {
+                    let end = scanHTMLCommentEnd(units, from: i + 4)
+                    emit(.comment, start: i, end: end, baseOffset: baseOffset, into: &tokens)
+                    i = end
+                    continue
+                }
+                if u == lessThan && i + 1 < count && isHTMLTagStartChar(units[i + 1]) {
+                    inTag = true
+                    lastNonWhitespaceUnitInTag = 0
+                    currentOpeningRawTag = detectHTMLOpeningRawTag(units, nameStart: i + 1)
+                }
+                i += 1
+                continue
+            }
+
+            if u == singleQuote || u == doubleQuote {
+                let end = scanQuotedStringEnd(units, from: i + 1, quote: u, allowNewline: true, backslashEscape: false)
+                emit(.string, start: i, end: end, baseOffset: baseOffset, into: &tokens)
+                lastNonWhitespaceUnitInTag = u
+                i = end
+                continue
+            }
+            if u == greaterThan {
+                inTag = false
+                if let rawTag = currentOpeningRawTag, lastNonWhitespaceUnitInTag != slash {
+                    rawTextEndTag = rawTag
+                }
+                currentOpeningRawTag = nil
+                lastNonWhitespaceUnitInTag = 0
+                i += 1
+                continue
+            }
+            if !isWhitespace(u) {
+                lastNonWhitespaceUnitInTag = u
+            }
+            i += 1
+        }
+    }
+
     private static func scanSQL(
         _ units: [UInt16],
         baseOffset: Int,
@@ -464,20 +692,9 @@ public enum SyntaxLexicalScanner {
                 continue
             }
             if u == singleQuote {
-                var j = i + 1
-                while j < count {
-                    if units[j] == singleQuote {
-                        if j + 1 < count && units[j + 1] == singleQuote {
-                            j += 2
-                            continue
-                        }
-                        j += 1
-                        break
-                    }
-                    j += 1
-                }
-                emit(.string, start: i, end: j, baseOffset: baseOffset, into: &tokens)
-                i = j
+                let end = scanDoubledSingleQuoteStringEnd(units, from: i + 1)
+                emit(.string, start: i, end: end, baseOffset: baseOffset, into: &tokens)
+                i = end
                 continue
             }
             i += 1
@@ -577,7 +794,11 @@ public enum SyntaxLexicalScanner {
         while j < count {
             let u = units[j]
             if backslashEscape && u == backslash {
-                j = (j + 1 < count) ? j + 2 : count
+                if j + 2 < count && units[j + 1] == carriageReturn && units[j + 2] == newline {
+                    j += 3
+                } else {
+                    j = (j + 1 < count) ? j + 2 : count
+                }
                 continue
             }
             if !allowNewline && (u == newline || u == carriageReturn) {
@@ -609,7 +830,11 @@ public enum SyntaxLexicalScanner {
         let count = units.count
         while j < count {
             if backslashEscape && units[j] == backslash {
-                j = (j + 1 < count) ? j + 2 : count
+                if j + 2 < count && units[j + 1] == carriageReturn && units[j + 2] == newline {
+                    j += 3
+                } else {
+                    j = (j + 1 < count) ? j + 2 : count
+                }
                 continue
             }
             if hasTripleQuote(units, at: j, quote: quote) {
@@ -797,6 +1022,128 @@ public enum SyntaxLexicalScanner {
         }
         guard charEnd < count && units[charEnd] == singleQuote else { return nil }
         return charEnd + 1
+    }
+
+    private static func tryScanPythonPrefixedStringEnd(_ units: [UInt16], at index: Int) -> Int? {
+        let count = units.count
+        guard index + 1 < count else { return nil }
+        let c0 = units[index] | 32
+        let quoteIndex: Int
+        if c0 == letterR || c0 == letterF || c0 == letterB || c0 == letterU {
+            let next = units[index + 1]
+            if next == singleQuote || next == doubleQuote {
+                quoteIndex = index + 1
+            } else if index + 2 < count {
+                let c1 = next | 32
+                let isValidPair = (c0 == letterR && (c1 == letterF || c1 == letterB))
+                    || (c0 == letterF && c1 == letterR)
+                    || (c0 == letterB && c1 == letterR)
+                let afterPair = units[index + 2]
+                guard isValidPair, afterPair == singleQuote || afterPair == doubleQuote else {
+                    return nil
+                }
+                quoteIndex = index + 2
+            } else {
+                return nil
+            }
+        } else {
+            return nil
+        }
+
+        let quote = units[quoteIndex]
+        if hasTripleQuote(units, at: quoteIndex, quote: quote) {
+            return scanTripleQuotedStringEnd(units, from: quoteIndex + 3, quote: quote, backslashEscape: true)
+        }
+        return scanQuotedStringEnd(units, from: quoteIndex + 1, quote: quote, allowNewline: false, backslashEscape: true)
+    }
+
+    private static func isYAMLQuotedScalarPreceder(_ u: UInt16) -> Bool {
+        isWhitespace(u)
+            || u == colon
+            || u == dash
+            || u == openBracket
+            || u == openBrace
+            || u == comma
+    }
+
+    private static func detectHTMLOpeningRawTag(_ units: [UInt16], nameStart: Int) -> [UInt16]? {
+        let count = units.count
+        for candidate in [scriptTagUnits, styleTagUnits] {
+            let len = candidate.count
+            guard nameStart + len <= count else { continue }
+            var matched = true
+            for offset in 0..<len where (units[nameStart + offset] | 32) != candidate[offset] {
+                matched = false
+                break
+            }
+            guard matched else { continue }
+            if nameStart + len == count {
+                return candidate
+            }
+            let boundary = units[nameStart + len]
+            if isWhitespace(boundary) || boundary == greaterThan || boundary == slash {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    private static func matchHTMLClosingRawTagEnd(
+        _ units: [UInt16],
+        at nameStart: Int,
+        tagLowerUnits: [UInt16]
+    ) -> Int? {
+        let count = units.count
+        let len = tagLowerUnits.count
+        guard nameStart + len < count else { return nil }
+        for offset in 0..<len where (units[nameStart + offset] | 32) != tagLowerUnits[offset] {
+            return nil
+        }
+        var j = nameStart + len
+        let boundary = units[j]
+        guard isWhitespace(boundary) || boundary == greaterThan || boundary == slash else {
+            return nil
+        }
+        while j < count && units[j] != greaterThan {
+            j += 1
+        }
+        return j < count && units[j] == greaterThan ? j : nil
+    }
+
+    private static func scanDoubledSingleQuoteStringEnd(_ units: [UInt16], from start: Int) -> Int {
+        var j = start
+        let count = units.count
+        while j < count {
+            if units[j] == singleQuote {
+                if j + 1 < count && units[j + 1] == singleQuote {
+                    j += 2
+                    continue
+                }
+                return j + 1
+            }
+            j += 1
+        }
+        return count
+    }
+
+    private static func scanHTMLCommentEnd(_ units: [UInt16], from start: Int) -> Int {
+        var j = start
+        let count = units.count
+        while j + 2 < count {
+            if units[j] == dash && units[j + 1] == dash && units[j + 2] == greaterThan {
+                return j + 3
+            }
+            j += 1
+        }
+        return count
+    }
+
+    private static func isHTMLTagStartChar(_ u: UInt16) -> Bool {
+        (65...90).contains(u)        // A-Z
+            || (97...122).contains(u) // a-z
+            || u == slash
+            || u == exclamation
+            || u == questionMark
     }
 
     private static func isASCIIIdentifierChar(_ u: UInt16) -> Bool {

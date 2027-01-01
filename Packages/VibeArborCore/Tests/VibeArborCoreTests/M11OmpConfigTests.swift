@@ -486,7 +486,7 @@ struct M11OmpConfigTests {
         #expect(snap.agents[0].softRequestBudget == 120)
         #expect(snap.agents[0].isDisabled == true)
         #expect(snap.agents[0].spawnsMode == .allowlist(["scout"]))
-        #expect(snap.skills.map(\.slug) == ["mac-flat-skill", "swiftui-ipad-hig"])
+        #expect(snap.skills.map(\.slug) == ["mac-flat-skill", "web-ui-accessibility"])
         #expect(snap.prompts.count == 1)
         #expect(snap.prompts[0].slug == "review-pr")
 

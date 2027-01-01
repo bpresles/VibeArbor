@@ -156,6 +156,7 @@ final class LiveOMPOpenRouterUITests: VibeArborUITestCase {
             }
         }
         settings.closeSettings()
+        SplitPaneRobot(testCase: self).openFromEmptyLauncher(.omp)
 
         // Wait for OMP TUI ready and send live prompt (allow 1 clean retry on transient 429)
         XCTAssertTrue(omp.waitUntilReady(timeout: 35), "OMP TUI did not become ready. Text: '\(omp.currentText())'")

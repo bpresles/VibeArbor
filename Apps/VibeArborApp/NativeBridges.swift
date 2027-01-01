@@ -92,6 +92,133 @@ public struct NativeGitService: Sendable {
         return decodeJSONResult(raw, as: [GitWorktreeInfo].self)
     }
 
+    public func refs(repoPath: String) -> Result<GitRefsSnapshot, Error> {
+        let raw = repoPath.withCString { pathPtr in
+            vibearbor_git_refs_json(pathPtr)
+        }
+        defer { vibearbor_git_result_free(raw) }
+        return decodeJSONResult(raw, as: GitRefsSnapshot.self)
+    }
+
+    public func logGraph(
+        repoPath: String,
+        refFilter: String? = nil,
+        allRefs: Bool = true,
+        sortMode: GitCommitSortMode = .topological,
+        skip: Int = 0,
+        limit: Int = 100
+    ) -> Result<GitCommitPage, Error> {
+        let clampedSkip = UInt32(clamping: max(0, skip))
+        let clampedLimit = UInt32(clamping: max(1, limit))
+        let raw: VibeArborGitResult = repoPath.withCString { repoPtr in
+            Self.withOptionalCString(refFilter) { refPtr in
+                vibearbor_git_log_graph_json(
+                    repoPtr,
+                    refPtr,
+                    allRefs ? 1 : 0,
+                    sortMode.rawValue,
+                    clampedSkip,
+                    clampedLimit
+                )
+            }
+        }
+        defer { vibearbor_git_result_free(raw) }
+        return decodeJSONResult(raw, as: GitCommitPage.self)
+    }
+
+    public func logGraph(
+        repoPath: String,
+        query: GitHistoryQuery
+    ) -> Result<GitCommitPage, Error> {
+        logGraph(
+            repoPath: repoPath,
+            refFilter: query.refFilter,
+            allRefs: query.allRefs,
+            sortMode: query.sortMode,
+            skip: query.skip,
+            limit: query.limit
+        )
+    }
+
+    public func commitDetail(
+        repoPath: String,
+        oid: String,
+        parentIndex: Int = 0
+    ) -> Result<GitCommitDetail, Error> {
+        guard parentIndex >= 0 else {
+            return .failure(NativeGitError.commandFailed(code: 1, stderr: "parentIndex must be >= 0"))
+        }
+        let clampedParentIndex = UInt32(clamping: parentIndex)
+        let raw: VibeArborGitResult = repoPath.withCString { repoPtr in
+            oid.withCString { oidPtr in
+                vibearbor_git_commit_detail_json(repoPtr, oidPtr, clampedParentIndex)
+            }
+        }
+        defer { vibearbor_git_result_free(raw) }
+        return decodeJSONResult(raw, as: GitCommitDetail.self)
+    }
+
+    public func refsAsync(repoPath: String) async -> Result<GitRefsSnapshot, Error> {
+        await withCheckedContinuation { continuation in
+            Self.cliQueue.async {
+                continuation.resume(returning: self.refs(repoPath: repoPath))
+            }
+        }
+    }
+
+    public func logGraphAsync(
+        repoPath: String,
+        query: GitHistoryQuery
+    ) async -> Result<GitCommitPage, Error> {
+        await withCheckedContinuation { continuation in
+            Self.cliQueue.async {
+                continuation.resume(returning: self.logGraph(repoPath: repoPath, query: query))
+            }
+        }
+    }
+
+    public func logGraphAsync(
+        repoPath: String,
+        refFilter: String? = nil,
+        allRefs: Bool = true,
+        sortMode: GitCommitSortMode = .topological,
+        skip: Int = 0,
+        limit: Int = 100
+    ) async -> Result<GitCommitPage, Error> {
+        await withCheckedContinuation { continuation in
+            Self.cliQueue.async {
+                continuation.resume(
+                    returning: self.logGraph(
+                        repoPath: repoPath,
+                        refFilter: refFilter,
+                        allRefs: allRefs,
+                        sortMode: sortMode,
+                        skip: skip,
+                        limit: limit
+                    )
+                )
+            }
+        }
+    }
+
+    public func commitDetailAsync(
+        repoPath: String,
+        oid: String,
+        parentIndex: Int = 0
+    ) async -> Result<GitCommitDetail, Error> {
+        await withCheckedContinuation { continuation in
+            Self.cliQueue.async {
+                continuation.resume(
+                    returning: self.commitDetail(
+                        repoPath: repoPath,
+                        oid: oid,
+                        parentIndex: parentIndex
+                    )
+                )
+            }
+        }
+    }
+
     public func worktreeAdd(
         repoPath: String,
         name: String,

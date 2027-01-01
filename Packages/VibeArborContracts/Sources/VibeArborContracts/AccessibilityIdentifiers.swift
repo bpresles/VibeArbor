@@ -12,7 +12,6 @@ public enum VibeArborAccessibilityID {
         public static let newWorktreeButton = "sidebar.newWorktreeButton"
         public static let settingsButton = "sidebar.settingsButton"
         public static let orchestrationButton = "sidebar.orchestrationButton"
-        public static let changesCounterButton = "sidebar.changesCounterButton"
 
         public static func repoRow(name: String) -> String {
             "sidebar.repoRow.\(sanitize(name))"
@@ -37,14 +36,26 @@ public enum VibeArborAccessibilityID {
         public static let splitRightMenu = "splitPane.splitRightMenu"
         public static let splitDownMenu = "splitPane.splitDownMenu"
         public static let playMenu = "splitPane.playMenu"
-        public static let quickOpenEditor = "splitPane.quickOpenEditor"
+        public static let quickOpenGitHistory = "splitPane.quickOpenGitHistory"
         public static let quickOpenChanges = "splitPane.quickOpenChanges"
         public static let quickOpenBrowser = "splitPane.quickOpenBrowser"
         public static let openOmpStats = "splitPane.openOmpStats"
         public static let closeRightSidebar = "splitPane.closeRightSidebar"
+        public static let moveSidebarTabToCenter = "splitPane.moveSidebarTabToCenter"
+        public static let moveMainTabToSidebar = "splitPane.moveMainTabToSidebar"
+        public static let mainTabStripDropZone = "splitPane.mainTabStripDropZone"
+        public static let sidebarTabStripDropZone = "splitPane.sidebarTabStripDropZone"
 
         public static func tabButton(title: String) -> String {
             "splitPane.tabButton.\(sanitize(title))"
+        }
+
+        public static func emptyLauncher(inSidebar: Bool) -> String {
+            "splitPane.emptyLauncher.\(inSidebar ? "sidebar" : "main")"
+        }
+
+        public static func emptyLauncherOption(kind: String, inSidebar: Bool) -> String {
+            "splitPane.emptyLauncher.\(inSidebar ? "sidebar" : "main").\(kind)"
         }
     }
 
@@ -63,6 +74,9 @@ public enum VibeArborAccessibilityID {
         public static let replaceField = "editor.replaceField"
         public static let replaceAllButton = "editor.replaceAllButton"
         public static let textView = "editor.textView"
+        public static let symbolOutlineToggle = "editor.symbolOutlineToggle"
+        public static let symbolOutlineContainer = "editor.symbolOutlineContainer"
+        public static let symbolOutlineSearchField = "editor.symbolOutlineSearchField"
 
         public static func fileTreeRow(relativePath: String) -> String {
             "editor.fileTreeRow.\(sanitize(relativePath))"
@@ -70,6 +84,10 @@ public enum VibeArborAccessibilityID {
 
         public static func tab(name: String) -> String {
             "editor.tab.\(sanitize(name))"
+        }
+
+        public static func symbolOutlineRow(name: String, line: Int) -> String {
+            "editor.symbolOutlineRow.\(sanitize(name)).\(line)"
         }
     }
 
@@ -99,6 +117,35 @@ public enum VibeArborAccessibilityID {
 
         public static func discardButton(path: String) -> String {
             "changes.discardButton.\(sanitize(path))"
+        }
+    }
+
+    public enum GitHistory {
+        public static let branchSidebarToggle = "gitHistory.branchSidebarToggle"
+        public static let branchSidebar = "gitHistory.branchSidebar"
+        public static let scopeMenu = "gitHistory.scopeMenu"
+        public static let sortMenu = "gitHistory.sortMenu"
+        public static let jumpToRefButton = "gitHistory.jumpToRefButton"
+        public static let searchField = "gitHistory.searchField"
+        public static let refreshButton = "gitHistory.refreshButton"
+        public static let commitList = "gitHistory.commitList"
+        public static let loadMoreButton = "gitHistory.loadMoreButton"
+        public static let detailPanel = "gitHistory.detailPanel"
+        public static let detailCloseButton = "gitHistory.detailCloseButton"
+        public static let copySHAButton = "gitHistory.copySHAButton"
+        public static let emptyState = "gitHistory.emptyState"
+        public static let errorBanner = "gitHistory.errorBanner"
+
+        public static func branchTreeRow(id: String) -> String {
+            "gitHistory.branchTreeRow.\(sanitize(id))"
+        }
+
+        public static func commitRow(shortOID: String) -> String {
+            "gitHistory.commitRow.\(sanitize(shortOID))"
+        }
+
+        public static func parentButton(shortOID: String) -> String {
+            "gitHistory.parentButton.\(sanitize(shortOID))"
         }
     }
 

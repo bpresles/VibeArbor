@@ -128,11 +128,11 @@ enum M12SmokeRunner {
             throw SmokeError.failed("Check 1 failed: expected acpOrchestrator.mode == .terminalTUI, got \(context.acpOrchestrator.mode.rawValue)")
         }
 
-        guard SplitPaneTreeEngine.mainAreaPaneKinds == [.omp, .terminal, .browser, .editor, .changes] else {
+        guard SplitPaneTreeEngine.mainAreaPaneKinds == [.omp, .terminal, .browser, .editor, .changes, .gitHistory] else {
             throw SmokeError.failed("Check 1 failed: unexpected mainAreaPaneKinds \(SplitPaneTreeEngine.mainAreaPaneKinds)")
         }
 
-        guard SplitPaneTreeEngine.rightSidebarPaneKinds == [.editor, .changes, .browser, .terminal] else {
+        guard SplitPaneTreeEngine.rightSidebarPaneKinds == [.editor, .changes, .gitHistory, .browser, .terminal] else {
             throw SmokeError.failed("Check 1 failed: unexpected rightSidebarPaneKinds \(SplitPaneTreeEngine.rightSidebarPaneKinds)")
         }
 
@@ -162,12 +162,12 @@ enum M12SmokeRunner {
         context.activateWorkspacePath(wtA.path)
         let initialLayoutA = context.getWorkspaceLayout()
         guard context.getSelectedWorkspacePath() == wtA.path,
-              initialLayoutA.tabs.count == 1,
-              initialLayoutA.tabs[0].title == "Oh My Pi",
-              initialLayoutA.tabs[0].panes.first?.kind == .omp,
-              initialLayoutA.sidebar.open == false
+              initialLayoutA.tabs.isEmpty,
+              initialLayoutA.activeTabID == nil,
+              initialLayoutA.sidebar.open == false,
+              initialLayoutA.sidebar.tabs.isEmpty
         else {
-            throw SmokeError.failed("Check 2 failed: activating wtA did not auto-open fresh 'Oh My Pi' tab")
+            throw SmokeError.failed("Check 2 failed: activating wtA did not produce fresh emptyWorkspaceLayout")
         }
 
         // Mutate wtA's right sidebar
@@ -180,18 +180,17 @@ enum M12SmokeRunner {
             throw SmokeError.failed("Check 2 failed: opening Changes in right sidebar on wtA failed")
         }
 
-        // Switch to wtB -> gets a fresh default layout with closed sidebar
+        // Switch to wtB -> gets a fresh empty layout with closed sidebar
         context.activateWorkspacePath(wtB.path)
         let layoutB = context.getWorkspaceLayout()
         guard context.getSelectedWorkspacePath() == wtB.path,
-              layoutB.tabs.count == 1,
-              layoutB.tabs[0].title == "Oh My Pi",
-              layoutB.tabs[0].panes.first?.kind == .omp,
+              layoutB.tabs.isEmpty,
+              layoutB.activeTabID == nil,
               layoutB.sidebar.open == false,
               layoutB.sidebar.tabs.isEmpty,
               layoutB.workspaceID != mutatedLayoutA.workspaceID
         else {
-            throw SmokeError.failed("Check 2 failed: switching to wtB did not isolate layout or auto-open Oh My Pi")
+            throw SmokeError.failed("Check 2 failed: switching to wtB did not isolate layout to fresh emptyWorkspaceLayout")
         }
 
         // Switch back to wtA -> restores wtA's open Changes sidebar
@@ -273,6 +272,11 @@ enum M12SmokeRunner {
             throw SmokeError.failed("Check 3 failed: opening .changes in right sidebar did not mount a .changes pane")
         }
 
+        context.openRightSidebarPane(.gitHistory)
+        guard let gitHistory1ID = activeSidebarPaneID(matching: .gitHistory) else {
+            throw SmokeError.failed("Check 3 failed: opening .gitHistory in right sidebar did not mount a .gitHistory pane")
+        }
+
         context.openRightSidebarPane(.terminal)
         guard activeSidebarPaneID(matching: .terminal) != nil else {
             throw SmokeError.failed("Check 3 failed: opening .terminal in right sidebar did not mount a .terminal pane")
@@ -285,41 +289,44 @@ enum M12SmokeRunner {
 
         var state = context.getWorkspaceLayout()
         guard state.sidebar.open,
-              state.sidebar.tabs.count == 4,
+              state.sidebar.tabs.count == 5,
               state.tabs == originalMainTabs,
               state.activeTabID == originalActiveTabID
         else {
-            throw SmokeError.failed("Check 3 failed: opening 4 right sidebar panes altered main tab or produced wrong sidebar count (\(state.sidebar.tabs.count))")
+            throw SmokeError.failed("Check 3 failed: opening 5 right sidebar panes altered main tab or produced wrong sidebar count (\(state.sidebar.tabs.count))")
         }
 
-        // Reusing Editor / Changes should NOT create duplicate tabs
+        // Reusing Editor / Changes / Git History should NOT create duplicate tabs
         context.openRightSidebarPane(.editor)
         let editor2ID = activeSidebarPaneID(matching: .editor)
         context.openRightSidebarPane(.changes)
         let changes2ID = activeSidebarPaneID(matching: .changes)
+        context.openRightSidebarPane(.gitHistory)
+        let gitHistory2ID = activeSidebarPaneID(matching: .gitHistory)
 
         state = context.getWorkspaceLayout()
         guard editor2ID == editor1ID,
               changes2ID == changes1ID,
-              state.sidebar.tabs.count == 4
+              gitHistory2ID == gitHistory1ID,
+              state.sidebar.tabs.count == 5
         else {
-            throw SmokeError.failed("Check 3 failed: Editor/Changes did not reuse existing sidebar tab")
+            throw SmokeError.failed("Check 3 failed: Editor/Changes/Git History did not reuse existing sidebar tab")
         }
 
-        // Opening Browser again MUST create a 5th distinct tab
+        // Opening Browser again MUST create a 6th distinct tab
         context.openRightSidebarPane(.browser)
         let browser2ID = activeSidebarPaneID(matching: .browser)
         state = context.getWorkspaceLayout()
 
         guard let browser2ID,
               browser2ID != browser1ID,
-              state.sidebar.tabs.count == 5,
+              state.sidebar.tabs.count == 6,
               state.tabs == originalMainTabs
         else {
-            throw SmokeError.failed("Check 3 failed: second Browser open did not create a 5th distinct sidebar tab (tabs=\(state.sidebar.tabs.count))")
+            throw SmokeError.failed("Check 3 failed: second Browser open did not create a 6th distinct sidebar tab (tabs=\(state.sidebar.tabs.count))")
         }
 
-        logger.notice("Check 3/6 OK: Live Right Sidebar placement, tab reuse (Editor/Changes), and new Browser tab verified")
+        logger.notice("Check 3/6 OK: Live Right Sidebar placement, tab reuse (Editor/Changes/Git History), and new Browser tab verified")
     }
 
     // MARK: - Check 4: WorkspacesSidebarView Filtering & Sorting
@@ -411,6 +418,7 @@ enum M12SmokeRunner {
             "workspace.newOmpTab",
             "section.editor",
             "section.changes",
+            "section.gitHistory",
             "section.browser",
             "section.orchestration",
         ]

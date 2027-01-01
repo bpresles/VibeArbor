@@ -11,6 +11,17 @@ public enum VibeArborEditorNotifications {
     public static let organizeImports = Notification.Name("VibeArborEditorOrganizeImports")
 }
 
+/// UTF-16 cursor selection range persisted across `CodeEditorPaneView` reparenting or workspace switches.
+public struct EditorSavedTextSelection: Sendable, Equatable {
+    public var location: Int
+    public var length: Int
+
+    public init(location: Int, length: Int) {
+        self.location = location
+        self.length = length
+    }
+}
+
 /// Snapshot of a `CodeEditorPaneView`'s open tabs, buffers, and UI state preserved across workspace switches.
 public struct EditorPaneSavedState: Sendable {
     public var worktreePath: String
@@ -18,6 +29,8 @@ public struct EditorPaneSavedState: Sendable {
     public var activeTabID: UUID?
     public var buffers: [UUID: String]
     public var bufferVersions: [UUID: Int]
+    public var scrollOffsetsByTabID: [UUID: CGFloat]
+    public var cursorSelectionsByTabID: [UUID: EditorSavedTextSelection]
     public var showFileBrowser: Bool
     public var showDiagnosticsPanel: Bool
     public var markdownViewModeRawValue: String
@@ -28,6 +41,9 @@ public struct EditorPaneSavedState: Sendable {
     public var findQuery: String
     public var replaceQuery: String
     public var findCaseSensitive: Bool
+    public var showSymbolOutline: Bool
+    public var symbolOutlineHeight: CGFloat
+    public var symbolFilterQuery: String
 
     public init(
         worktreePath: String,
@@ -35,6 +51,8 @@ public struct EditorPaneSavedState: Sendable {
         activeTabID: UUID?,
         buffers: [UUID: String],
         bufferVersions: [UUID: Int],
+        scrollOffsetsByTabID: [UUID: CGFloat] = [:],
+        cursorSelectionsByTabID: [UUID: EditorSavedTextSelection] = [:],
         showFileBrowser: Bool,
         showDiagnosticsPanel: Bool,
         markdownViewModeRawValue: String,
@@ -44,13 +62,18 @@ public struct EditorPaneSavedState: Sendable {
         showReplaceRow: Bool,
         findQuery: String,
         replaceQuery: String,
-        findCaseSensitive: Bool
+        findCaseSensitive: Bool,
+        showSymbolOutline: Bool = false,
+        symbolOutlineHeight: CGFloat = 220,
+        symbolFilterQuery: String = ""
     ) {
         self.worktreePath = worktreePath
         self.tabs = tabs
         self.activeTabID = activeTabID
         self.buffers = buffers
         self.bufferVersions = bufferVersions
+        self.scrollOffsetsByTabID = scrollOffsetsByTabID
+        self.cursorSelectionsByTabID = cursorSelectionsByTabID
         self.showFileBrowser = showFileBrowser
         self.showDiagnosticsPanel = showDiagnosticsPanel
         self.markdownViewModeRawValue = markdownViewModeRawValue
@@ -61,6 +84,9 @@ public struct EditorPaneSavedState: Sendable {
         self.findQuery = findQuery
         self.replaceQuery = replaceQuery
         self.findCaseSensitive = findCaseSensitive
+        self.showSymbolOutline = showSymbolOutline
+        self.symbolOutlineHeight = symbolOutlineHeight
+        self.symbolFilterQuery = symbolFilterQuery
     }
 }
 
@@ -90,6 +116,16 @@ public final class EditorPaneStateStore {
     public func saveIfNotPruned(_ state: EditorPaneSavedState, for paneID: UUID) {
         guard !prunedIDs.contains(paneID) else { return }
         states[paneID] = state
+    }
+
+    public func updateScrollOffset(_ offsetY: CGFloat, forTabID tabID: UUID, paneID: UUID) {
+        guard !prunedIDs.contains(paneID) else { return }
+        states[paneID]?.scrollOffsetsByTabID[tabID] = offsetY
+    }
+
+    public func updateCursorSelection(_ selection: EditorSavedTextSelection, forTabID tabID: UUID, paneID: UUID) {
+        guard !prunedIDs.contains(paneID) else { return }
+        states[paneID]?.cursorSelectionsByTabID[tabID] = selection
     }
 
     public func prune(keeping activeIDs: Set<UUID>) {
@@ -135,6 +171,8 @@ public struct CodeEditorPaneView: View {
         let findQuery: String
         let replaceQuery: String
         let findCaseSensitive: Bool
+        let showSymbolOutline: Bool
+        let symbolFilterQuery: String
     }
 
     @Environment(\.colorScheme) private var colorScheme
@@ -169,6 +207,10 @@ public struct CodeEditorPaneView: View {
     @State private var currentCursorUTF16Offset: Int = 0
 
     @State private var showFileBrowser: Bool = false
+    @State private var showSymbolOutline: Bool = false
+    @State private var symbolOutlineHeight: CGFloat = 220
+    @State private var symbolFilterQuery: String = ""
+    @State private var documentSymbols: [DocumentSymbolItem] = []
     @State private var showDiagnosticsPanel: Bool = true
     @State private var showGlobalSearchSheet: Bool = false
     @State private var markdownViewMode: MarkdownViewMode = .code
@@ -197,10 +239,13 @@ public struct CodeEditorPaneView: View {
     @State private var findReplaceRequest: EditorRangeReplaceRequest?
     @State private var diagnosticsTask: Task<Void, Never>?
     @State private var tier2DiagnosticsTask: Task<Void, Never>?
+    @State private var outlineTask: Task<Void, Never>?
+    @State private var outlineGeneration: Int = 0
     @State private var completionTask: Task<Void, Never>?
     @State private var statusDismissTask: Task<Void, Never>?
     @State private var statusBannerVersion: Int = 0
     @State private var completionVersion: Int = 0
+    @State private var viewportTracker = EditorViewportTracker()
 
     public init(
         paneID: UUID? = nil,
@@ -266,6 +311,15 @@ public struct CodeEditorPaneView: View {
             self._findQuery = State(initialValue: saved.findQuery)
             self._replaceQuery = State(initialValue: saved.replaceQuery)
             self._findCaseSensitive = State(initialValue: saved.findCaseSensitive)
+            self._showSymbolOutline = State(initialValue: saved.showSymbolOutline)
+            self._symbolOutlineHeight = State(initialValue: saved.symbolOutlineHeight)
+            self._symbolFilterQuery = State(initialValue: saved.symbolFilterQuery)
+            self._viewportTracker = State(
+                initialValue: EditorViewportTracker(
+                    scrollOffsetsByTabID: saved.scrollOffsetsByTabID,
+                    cursorSelectionsByTabID: saved.cursorSelectionsByTabID
+                )
+            )
         }
     }
 
@@ -280,7 +334,9 @@ public struct CodeEditorPaneView: View {
             showReplaceRow: showReplaceRow,
             findQuery: findQuery,
             replaceQuery: replaceQuery,
-            findCaseSensitive: findCaseSensitive
+            findCaseSensitive: findCaseSensitive,
+            showSymbolOutline: showSymbolOutline,
+            symbolFilterQuery: symbolFilterQuery
         )
     }
 
@@ -308,38 +364,63 @@ public struct CodeEditorPaneView: View {
 
             HStack(spacing: 0) {
                 if showFileBrowser {
-                    WorktreeFileTreeSidebarView(
-                        worktreePath: worktreePath,
-                        nodes: fileTreeNodes,
-                        activeFilePath: activeTab?.filePath,
-                        isReadOnly: isReadOnly,
-                        expandedPaths: $expandedDirectoryPaths,
-                        selectedDirectoryPath: $selectedDirectoryPath,
-                        onRefresh: {
-                            syncWithDiskAndWorkspace()
-                        },
-                        onSelectFile: { path in
-                            openFile(atPath: path)
-                        },
-                        onCreateFile: { name, directoryPath in
-                            handleCreateFile(named: name, inDirectory: directoryPath)
-                        },
-                        onCreateFolder: { name, directoryPath in
-                            handleCreateFolder(named: name, inDirectory: directoryPath)
-                        },
-                        onRenameItem: { path, newName in
-                            handleRenameItem(atPath: path, toNewName: newName)
-                        },
-                        onMoveItem: { sourcePath, destinationDir in
-                            handleMoveItem(fromPath: sourcePath, toDirectory: destinationDir)
-                        },
-                        onDeleteItem: { path in
-                            handleDeleteItem(atPath: path)
-                        },
-                        onWorkspaceSearch: {
-                            showGlobalSearchSheet = true
+                    GeometryReader { sidebarGeo in
+                        let maxOutlineHeight = max(120, sidebarGeo.size.height * 0.65)
+                        VStack(spacing: 0) {
+                            WorktreeFileTreeSidebarView(
+                                worktreePath: worktreePath,
+                                nodes: fileTreeNodes,
+                                activeFilePath: activeTab?.filePath,
+                                isReadOnly: isReadOnly,
+                                expandedPaths: $expandedDirectoryPaths,
+                                selectedDirectoryPath: $selectedDirectoryPath,
+                                onRefresh: {
+                                    syncWithDiskAndWorkspace()
+                                },
+                                onSelectFile: { path in
+                                    openFile(atPath: path)
+                                },
+                                onCreateFile: { name, directoryPath in
+                                    handleCreateFile(named: name, inDirectory: directoryPath)
+                                },
+                                onCreateFolder: { name, directoryPath in
+                                    handleCreateFolder(named: name, inDirectory: directoryPath)
+                                },
+                                onRenameItem: { path, newName in
+                                    handleRenameItem(atPath: path, toNewName: newName)
+                                },
+                                onMoveItem: { sourcePath, destinationDir in
+                                    handleMoveItem(fromPath: sourcePath, toDirectory: destinationDir)
+                                },
+                                onDeleteItem: { path in
+                                    handleDeleteItem(atPath: path)
+                                },
+                                onWorkspaceSearch: {
+                                    showGlobalSearchSheet = true
+                                }
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                            Divider()
+
+                            SymbolOutlinePanelView(
+                                symbols: documentSymbols,
+                                hasOpenFile: activeTab != nil,
+                                activeSymbolID: activeSymbolID,
+                                isExpanded: $showSymbolOutline,
+                                panelHeight: $symbolOutlineHeight,
+                                filterQuery: $symbolFilterQuery,
+                                minHeight: 120,
+                                maxHeight: maxOutlineHeight,
+                                onSelectSymbol: { symbol in
+                                    jumpToOutlineSymbol(symbol)
+                                },
+                                onResizeEnded: {
+                                    persistState()
+                                }
+                            )
                         }
-                    )
+                    }
                     .frame(width: 240)
                     Divider()
                 }
@@ -369,6 +450,16 @@ public struct CodeEditorPaneView: View {
         .onAppear {
             if let paneID {
                 stateStore?.register(paneID)
+                if let saved = stateStore?.state(for: paneID),
+                   saved.worktreePath == worktreePath
+                {
+                    for (tabID, offsetY) in saved.scrollOffsetsByTabID where viewportTracker.scrollOffsetsByTabID[tabID] == nil {
+                        viewportTracker.scrollOffsetsByTabID[tabID] = offsetY
+                    }
+                    for (tabID, selection) in saved.cursorSelectionsByTabID where viewportTracker.cursorSelectionsByTabID[tabID] == nil {
+                        viewportTracker.cursorSelectionsByTabID[tabID] = selection
+                    }
+                }
             }
             let didSyncActiveTab = syncWithDiskAndWorkspace()
             if tabs.isEmpty, let initialFilePath {
@@ -376,11 +467,14 @@ public struct CodeEditorPaneView: View {
             } else if let active = activeTab {
                 if !didSyncActiveTab {
                     runDiagnosticsNow(filePath: active.filePath, content: buffers[active.id] ?? "")
+                    runOutlineExtractionNow()
                     if showFindBar && !findQuery.isEmpty {
                         recomputeFindMatches(selectNearest: false)
                     }
                 }
-                if active.cursorLine > 1 && jumpRequest == nil && currentCursorUTF16Offset == 0 {
+                let hasSavedViewport = viewportTracker.cursorSelectionsByTabID[active.id] != nil
+                    || viewportTracker.scrollOffsetsByTabID[active.id] != nil
+                if !hasSavedViewport && active.cursorLine > 1 && jumpRequest == nil && currentCursorUTF16Offset == 0 {
                     jumpRequest = EditorJumpRequest(line: active.cursorLine, column: 1)
                 }
             }
@@ -391,6 +485,11 @@ public struct CodeEditorPaneView: View {
             activeTabID = nil
             buffers = [:]
             bufferVersions = [:]
+            viewportTracker.scrollOffsetsByTabID.removeAll()
+            viewportTracker.cursorSelectionsByTabID.removeAll()
+            outlineTask?.cancel()
+            outlineGeneration &+= 1
+            documentSymbols = []
             selectedDirectoryPath = nil
             expandedDirectoryPaths.removeAll()
             closeFindBar()
@@ -433,6 +532,7 @@ public struct CodeEditorPaneView: View {
             } else if showFindBar {
                 recomputeFindMatches(selectNearest: true)
             }
+            runOutlineExtractionNow()
             persistState()
         }
         .onChange(of: persistedUIFlagsKey) { _, _ in
@@ -442,6 +542,7 @@ public struct CodeEditorPaneView: View {
             persistStateIfNotPruned()
             diagnosticsTask?.cancel()
             tier2DiagnosticsTask?.cancel()
+            outlineTask?.cancel()
             completionTask?.cancel()
             statusDismissTask?.cancel()
         }
@@ -486,6 +587,11 @@ public struct CodeEditorPaneView: View {
                     filePath: tab.filePath,
                     content: newValue,
                     version: nextVersion
+                )
+                scheduleOutlineExtraction(
+                    for: tab.id,
+                    filePath: tab.filePath,
+                    content: newValue
                 )
             }
         )
@@ -1068,6 +1174,23 @@ public struct CodeEditorPaneView: View {
             completionInsertRequest: $completionInsertRequest,
             findSelectionRequest: $findSelectionRequest,
             findReplaceRequest: $findReplaceRequest,
+            savedScrollOffsetY: viewportTracker.scrollOffsetsByTabID[tab.id],
+            savedCursorSelection: viewportTracker.cursorSelectionsByTabID[tab.id],
+            onScrollOffsetChanged: { tabID, offsetY in
+                viewportTracker.scrollOffsetsByTabID[tabID] = offsetY
+                if let paneID {
+                    stateStore?.updateScrollOffset(offsetY, forTabID: tabID, paneID: paneID)
+                }
+            },
+            onCursorSelectionChanged: { tabID, selection in
+                viewportTracker.cursorSelectionsByTabID[tabID] = selection
+                if let paneID {
+                    stateStore?.updateCursorSelection(selection, forTabID: tabID, paneID: paneID)
+                }
+            },
+            onViewportRestored: { utf16Offset in
+                currentCursorUTF16Offset = utf16Offset
+            },
             onCursorContextChanged: { line, cursorUTF16Offset, caretRect, isTypingEdit in
                 updateCursorLine(tab.id, line: line)
                 currentCursorUTF16Offset = cursorUTF16Offset
@@ -1521,6 +1644,8 @@ public struct CodeEditorPaneView: View {
             for id in deletedSet {
                 buffers.removeValue(forKey: id)
                 bufferVersions.removeValue(forKey: id)
+                viewportTracker.scrollOffsetsByTabID.removeValue(forKey: id)
+                viewportTracker.cursorSelectionsByTabID.removeValue(forKey: id)
             }
             if let previousActiveTabID, deletedSet.contains(previousActiveTabID) {
                 activeTabID = tabs.first?.id
@@ -1537,6 +1662,9 @@ public struct CodeEditorPaneView: View {
             if didMutateActiveTab {
                 dismissCompletions()
                 runDiagnosticsNow(filePath: active.filePath, content: buffers[active.id] ?? "")
+                if didReloadActiveTabBuffer && !didDeleteActiveTab {
+                    runOutlineExtractionNow()
+                }
                 if showFindBar && !findQuery.isEmpty {
                     recomputeFindMatches(selectNearest: false)
                 }
@@ -1546,6 +1674,9 @@ public struct CodeEditorPaneView: View {
             diagnosticsTask?.cancel()
             tier2DiagnosticsTask?.cancel()
             diagnostics = []
+            outlineTask?.cancel()
+            outlineGeneration &+= 1
+            documentSymbols = []
             closeFindBar()
             dismissCompletions()
         }
@@ -1728,6 +1859,7 @@ public struct CodeEditorPaneView: View {
         )
         if let active = activeTab {
             runDiagnosticsNow(filePath: active.filePath, content: buffers[active.id] ?? "")
+            runOutlineExtractionNow()
         }
         persistState()
     }
@@ -1739,6 +1871,8 @@ public struct CodeEditorPaneView: View {
             activeTabID: activeTabID,
             buffers: buffers,
             bufferVersions: bufferVersions,
+            scrollOffsetsByTabID: viewportTracker.scrollOffsetsByTabID,
+            cursorSelectionsByTabID: viewportTracker.cursorSelectionsByTabID,
             showFileBrowser: showFileBrowser,
             showDiagnosticsPanel: showDiagnosticsPanel,
             markdownViewModeRawValue: markdownViewMode.rawValue,
@@ -1748,7 +1882,9 @@ public struct CodeEditorPaneView: View {
             showReplaceRow: showReplaceRow,
             findQuery: findQuery,
             replaceQuery: replaceQuery,
-            findCaseSensitive: findCaseSensitive
+            findCaseSensitive: findCaseSensitive,
+            showSymbolOutline: showSymbolOutline,
+            symbolFilterQuery: symbolFilterQuery
         )
     }
 
@@ -1828,6 +1964,8 @@ public struct CodeEditorPaneView: View {
         tabs.removeAll { $0.id == tabID }
         buffers.removeValue(forKey: tabID)
         bufferVersions.removeValue(forKey: tabID)
+        viewportTracker.scrollOffsetsByTabID.removeValue(forKey: tabID)
+        viewportTracker.cursorSelectionsByTabID.removeValue(forKey: tabID)
         if activeTabID == tabID {
             activeTabID = tabs.first?.id
             dismissCompletions()
@@ -2084,6 +2222,12 @@ public struct CodeEditorPaneView: View {
             content: formatted,
             version: nextVersion
         )
+        scheduleOutlineExtraction(
+            for: tab.id,
+            filePath: tab.filePath,
+            content: formatted,
+            debounceMilliseconds: 0
+        )
         if let statusText {
             showStatusMessage(statusText)
         }
@@ -2197,6 +2341,11 @@ public struct CodeEditorPaneView: View {
             content: result.updatedText,
             version: nextVersion
         )
+        scheduleOutlineExtraction(
+            for: tab.id,
+            filePath: tab.filePath,
+            content: result.updatedText
+        )
 
         findMatches = result.remainingMatches
         activeFindMatchIndex = result.nextActiveMatchIndex
@@ -2235,6 +2384,11 @@ public struct CodeEditorPaneView: View {
             filePath: tab.filePath,
             content: result.updatedText,
             version: nextVersion
+        )
+        scheduleOutlineExtraction(
+            for: tab.id,
+            filePath: tab.filePath,
+            content: result.updatedText
         )
 
         let remaining = EditorFindReplaceEngine.findMatches(
@@ -2351,6 +2505,78 @@ public struct CodeEditorPaneView: View {
         )
     }
 
+    private var activeSymbolID: String? {
+        guard let tab = activeTab else { return nil }
+        return DocumentSymbolOutlineExtractor.activeSymbolID(
+            in: documentSymbols,
+            cursorLine: tab.cursorLine
+        )
+    }
+
+    private func jumpToOutlineSymbol(_ symbol: DocumentSymbolItem) {
+        guard let tab = activeTab else { return }
+        if MarkdownDocumentParser.isMarkdownFile(path: tab.filePath) && markdownViewMode == .preview {
+            markdownViewMode = .split
+        }
+        dismissCompletions()
+        updateCursorLine(tab.id, line: symbol.line)
+        jumpRequest = EditorJumpRequest(
+            line: symbol.line,
+            column: symbol.column,
+            scrollAlignment: .upperThird,
+            focusEditor: false
+        )
+    }
+
+    private func scheduleOutlineExtraction(
+        for tabID: UUID,
+        filePath: String,
+        content: String,
+        debounceMilliseconds: Int = 200
+    ) {
+        outlineTask?.cancel()
+        outlineGeneration &+= 1
+        let generation = outlineGeneration
+        outlineTask = Task {
+            if debounceMilliseconds > 0 {
+                try? await Task.sleep(for: .milliseconds(debounceMilliseconds))
+                guard !Task.isCancelled else { return }
+            }
+
+            let work = Task.detached(priority: .utility) {
+                DocumentSymbolOutlineExtractor.extract(text: content, filePath: filePath)
+            }
+            let extracted = await withTaskCancellationHandler {
+                await work.value
+            } onCancel: {
+                work.cancel()
+            }
+
+            guard !Task.isCancelled,
+                  activeTab?.id == tabID,
+                  outlineGeneration == generation
+            else {
+                return
+            }
+            documentSymbols = extracted
+        }
+    }
+
+    private func runOutlineExtractionNow() {
+        guard let tab = activeTab else {
+            outlineTask?.cancel()
+            outlineGeneration &+= 1
+            documentSymbols = []
+            return
+        }
+        scheduleOutlineExtraction(
+            for: tab.id,
+            filePath: tab.filePath,
+            content: buffers[tab.id] ?? "",
+            debounceMilliseconds: 0
+        )
+    }
+
     private func runGlobalSearch() {
         searchResults = diagnosticsService.searchWorkspace(
             rootPath: worktreePath,
@@ -2384,10 +2610,17 @@ private enum CompletionKeyAction {
     case triggerExplicit
 }
 
+private enum EditorScrollAlignment: Equatable, Sendable {
+    case nearest
+    case upperThird
+}
+
 private struct EditorJumpRequest: Equatable {
     let id = UUID()
     let line: Int
     let column: Int
+    var scrollAlignment: EditorScrollAlignment = .nearest
+    var focusEditor: Bool = true
 }
 
 private struct EditorCompletionInsertRequest: Equatable {
@@ -2437,6 +2670,26 @@ private extension EditorDiagnosticSeverity {
 
 // MARK: - Native UITextView + Synchronized Line Number Gutter
 
+@MainActor
+private final class EditorViewportTracker {
+    var scrollOffsetsByTabID: [UUID: CGFloat]
+    var cursorSelectionsByTabID: [UUID: EditorSavedTextSelection]
+
+    init(
+        scrollOffsetsByTabID: [UUID: CGFloat] = [:],
+        cursorSelectionsByTabID: [UUID: EditorSavedTextSelection] = [:]
+    ) {
+        self.scrollOffsetsByTabID = scrollOffsetsByTabID
+        self.cursorSelectionsByTabID = cursorSelectionsByTabID
+    }
+}
+
+private struct PendingViewportRestore {
+    let tabID: UUID
+    let scrollOffsetY: CGFloat?
+    let cursorSelection: EditorSavedTextSelection?
+}
+
 private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
     @Binding var text: String
     let activeTabID: UUID?
@@ -2453,6 +2706,11 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
     @Binding var completionInsertRequest: EditorCompletionInsertRequest?
     @Binding var findSelectionRequest: EditorRangeSelectionRequest?
     @Binding var findReplaceRequest: EditorRangeReplaceRequest?
+    let savedScrollOffsetY: CGFloat?
+    let savedCursorSelection: EditorSavedTextSelection?
+    let onScrollOffsetChanged: @MainActor (UUID, CGFloat) -> Void
+    let onCursorSelectionChanged: @MainActor (UUID, EditorSavedTextSelection) -> Void
+    let onViewportRestored: @MainActor (Int) -> Void
     let onCursorContextChanged: @MainActor (Int, Int, CGRect, Bool) -> Void
     let onCompletionKeyAction: @MainActor (CompletionKeyAction) -> Void
     let onSaveRequested: @MainActor () -> Void
@@ -2479,6 +2737,11 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         completionInsertRequest: Binding<EditorCompletionInsertRequest?>,
         findSelectionRequest: Binding<EditorRangeSelectionRequest?>,
         findReplaceRequest: Binding<EditorRangeReplaceRequest?>,
+        savedScrollOffsetY: CGFloat? = nil,
+        savedCursorSelection: EditorSavedTextSelection? = nil,
+        onScrollOffsetChanged: @escaping @MainActor (UUID, CGFloat) -> Void = { _, _ in },
+        onCursorSelectionChanged: @escaping @MainActor (UUID, EditorSavedTextSelection) -> Void = { _, _ in },
+        onViewportRestored: @escaping @MainActor (Int) -> Void = { _ in },
         onCursorContextChanged: @escaping @MainActor (Int, Int, CGRect, Bool) -> Void,
         onCompletionKeyAction: @escaping @MainActor (CompletionKeyAction) -> Void,
         onSaveRequested: @escaping @MainActor () -> Void,
@@ -2504,6 +2767,11 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         self._completionInsertRequest = completionInsertRequest
         self._findSelectionRequest = findSelectionRequest
         self._findReplaceRequest = findReplaceRequest
+        self.savedScrollOffsetY = savedScrollOffsetY
+        self.savedCursorSelection = savedCursorSelection
+        self.onScrollOffsetChanged = onScrollOffsetChanged
+        self.onCursorSelectionChanged = onCursorSelectionChanged
+        self.onViewportRestored = onViewportRestored
         self.onCursorContextChanged = onCursorContextChanged
         self.onCompletionKeyAction = onCompletionKeyAction
         self.onSaveRequested = onSaveRequested
@@ -2570,9 +2838,39 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         container.gutterView.invalidateLineCache()
         container.gutterView.setNeedsDisplay()
         container.recalculateScrollContentSize()
+        if let activeTabID, (savedScrollOffsetY != nil || savedCursorSelection != nil) {
+            context.coordinator.pendingViewportRestore = PendingViewportRestore(
+                tabID: activeTabID,
+                scrollOffsetY: savedScrollOffsetY,
+                cursorSelection: savedCursorSelection
+            )
+            container.setNeedsLayout()
+        }
+        container.onDidLayout = { [weak coordinator = context.coordinator] container in
+            coordinator?.flushPendingDeferredJumpIfReady(in: container)
+            coordinator?.flushPendingViewportRestoreIfReady(in: container)
+        }
         context.coordinator.isSyncingFromSwiftUI = false
         textView.delegate = context.coordinator
         return container
+    }
+
+    static func dismantleUIView(_ uiView: CodeEditorContainerView, coordinator: Coordinator) {
+        if coordinator.pendingViewportRestore == nil,
+           uiView.textView.bounds.height > 0,
+           let tabID = coordinator.lastTabID
+        {
+            let selected = uiView.textView.selectedRange
+            coordinator.parent.onScrollOffsetChanged(tabID, uiView.textView.contentOffset.y)
+            coordinator.parent.onCursorSelectionChanged(
+                tabID,
+                EditorSavedTextSelection(location: selected.location, length: selected.length)
+            )
+        }
+        uiView.onDidLayout = nil
+        coordinator.clearJumpHighlight()
+        coordinator.pendingDeferredJump = nil
+        coordinator.pendingViewportRestore = nil
     }
 
     func updateUIView(_ container: CodeEditorContainerView, context: Context) {
@@ -2611,6 +2909,11 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
             coordinator?.parent.onFormatRequested()
         }
 
+        container.onDidLayout = { [weak coordinator = context.coordinator] container in
+            coordinator?.flushPendingDeferredJumpIfReady(in: container)
+            coordinator?.flushPendingViewportRestoreIfReady(in: container)
+        }
+
         let fontChanged = abs(context.coordinator.lastFontSize - fontSize) > 0.01
         if fontChanged {
             context.coordinator.lastFontSize = fontSize
@@ -2639,8 +2942,17 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
             }
         }
 
-        let needsTextSync = text != context.coordinator.lastSyncedText
-            || context.coordinator.lastTabID != activeTabID
+        let tabChanged = context.coordinator.lastTabID != activeTabID
+        if tabChanged, let activeTabID {
+            context.coordinator.pendingViewportRestore = PendingViewportRestore(
+                tabID: activeTabID,
+                scrollOffsetY: savedScrollOffsetY ?? -textView.adjustedContentInset.top,
+                cursorSelection: savedCursorSelection ?? EditorSavedTextSelection(location: 0, length: 0)
+            )
+            container.setNeedsLayout()
+        }
+
+        let needsTextSync = text != context.coordinator.lastSyncedText || tabChanged
         if needsTextSync && !context.coordinator.isApplyingInternalEdit {
             let previousSelection = textView.selectedRange
             if textView.text != text {
@@ -2655,10 +2967,14 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
             context.coordinator.lastAppliedFindSignature = nil
             context.coordinator.lastAppliedFindRanges = []
             context.coordinator.lastTabID = activeTabID
+            context.coordinator.clearJumpHighlight()
             context.coordinator.applySyntaxHighlighting(in: container, forceFull: true)
             container.gutterView.invalidateLineCache()
             container.gutterView.setNeedsDisplay()
             container.recalculateScrollContentSize()
+            if tabChanged {
+                container.setNeedsLayout()
+            }
         } else if !replacedSynchronously && (themeChanged || fontChanged) && textView.markedTextRange == nil {
             context.coordinator.applySyntaxHighlighting(in: container, forceFull: fontChanged)
             if fontChanged {
@@ -2669,12 +2985,18 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         }
 
         if let request = jumpRequest, context.coordinator.lastHandledJumpID != request.id {
-            let handledID = request.id
-            context.coordinator.lastHandledJumpID = handledID
-            context.coordinator.jump(toLine: request.line, column: request.column, in: container)
-            Task { @MainActor in
-                if jumpRequest?.id == handledID {
-                    jumpRequest = nil
+            if request.scrollAlignment == .upperThird && textView.bounds.height <= 0 {
+                context.coordinator.pendingDeferredJump = request
+                container.setNeedsLayout()
+            } else {
+                let handledID = request.id
+                context.coordinator.lastHandledJumpID = handledID
+                context.coordinator.pendingDeferredJump = nil
+                context.coordinator.jump(request, in: container)
+                Task { @MainActor in
+                    if jumpRequest?.id == handledID {
+                        jumpRequest = nil
+                    }
                 }
             }
         }
@@ -2731,6 +3053,10 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         var lastAppliedFindSignature: FindHighlightSignature?
         var lastAppliedFindRanges: [EditorTextRange] = []
         var suppressNextSelectionDismissalAtOffset: Int?
+        var pendingDeferredJump: EditorJumpRequest?
+        var pendingViewportRestore: PendingViewportRestore?
+        weak var activeJumpHighlightView: UIView?
+        var jumpHighlightTask: Task<Void, Never>?
 
         init(parent: NativeCodeTextViewRepresentable) {
             self.parent = parent
@@ -2755,11 +3081,25 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
             }
             isApplyingInternalEdit = false
             suppressNextSelectionDismissalAtOffset = textView.selectedRange.location
+            if let tabID = parent.activeTabID {
+                let selected = textView.selectedRange
+                parent.onCursorSelectionChanged(
+                    tabID,
+                    EditorSavedTextSelection(location: selected.location, length: selected.length)
+                )
+            }
             emitCursorContext(for: textView, isTypingEdit: true)
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) {
             guard !isSyncingFromSwiftUI, !isApplyingInternalEdit else { return }
+            if pendingViewportRestore == nil, let tabID = parent.activeTabID {
+                let selected = textView.selectedRange
+                parent.onCursorSelectionChanged(
+                    tabID,
+                    EditorSavedTextSelection(location: selected.location, length: selected.length)
+                )
+            }
             if let expectedOffset = suppressNextSelectionDismissalAtOffset {
                 suppressNextSelectionDismissalAtOffset = nil
                 if textView.selectedRange.location == expectedOffset {
@@ -2780,6 +3120,14 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             guard let container = scrollView.superview as? CodeEditorContainerView else { return }
             container.gutterView.setNeedsDisplay()
+            if pendingViewportRestore == nil,
+               !isSyncingFromSwiftUI,
+               !isApplyingInternalEdit,
+               scrollView.bounds.height > 0,
+               let tabID = parent.activeTabID
+            {
+                parent.onScrollOffsetChanged(tabID, scrollView.contentOffset.y)
+            }
             if scrollView.isDragging && parent.isCompletionPopupVisible {
                 parent.onEditorBlur()
             }
@@ -2829,12 +3177,91 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
                 && NSMaxRange(inner) <= NSMaxRange(outer)
         }
 
-        func jump(toLine line: Int, column: Int, in container: CodeEditorContainerView) {
+        func flushPendingDeferredJumpIfReady(in container: CodeEditorContainerView) {
+            guard let request = pendingDeferredJump,
+                  container.textView.bounds.height > 0
+            else {
+                return
+            }
+            pendingDeferredJump = nil
+            lastHandledJumpID = request.id
+            let savedSync = isSyncingFromSwiftUI
+            isSyncingFromSwiftUI = true
+            jump(request, in: container)
+            isSyncingFromSwiftUI = savedSync
+            let handledID = request.id
+            Task { @MainActor in
+                if parent.jumpRequest?.id == handledID {
+                    parent.jumpRequest = nil
+                }
+            }
+        }
+
+        func flushPendingViewportRestoreIfReady(in container: CodeEditorContainerView) {
+            guard let pending = pendingViewportRestore,
+                  container.textView.bounds.width > 0,
+                  container.textView.bounds.height > 0
+            else {
+                return
+            }
+            guard pending.tabID == parent.activeTabID else {
+                pendingViewportRestore = nil
+                return
+            }
+            if pendingDeferredJump != nil || parent.jumpRequest != nil {
+                pendingViewportRestore = nil
+                return
+            }
+
+            pendingViewportRestore = nil
+            let textView = container.textView
+            let savedSync = isSyncingFromSwiftUI
+            isSyncingFromSwiftUI = true
+            defer { isSyncingFromSwiftUI = savedSync }
+
+            if let selection = pending.cursorSelection {
+                let nsLength = (textView.text as NSString?)?.length ?? 0
+                let safeLocation = max(0, min(selection.location, nsLength))
+                let safeLength = max(0, min(selection.length, nsLength - safeLocation))
+                let restoredRange = NSRange(location: safeLocation, length: safeLength)
+                if textView.selectedRange != restoredRange {
+                    textView.selectedRange = restoredRange
+                }
+                Task { @MainActor in
+                    parent.onViewportRestored(safeLocation)
+                }
+            }
+
+            if let savedOffsetY = pending.scrollOffsetY {
+                container.recalculateScrollContentSize()
+                let insets = textView.adjustedContentInset
+                let minOffsetY = -insets.top
+                let maxOffsetY = max(
+                    minOffsetY,
+                    textView.contentSize.height + insets.bottom - textView.bounds.height
+                )
+                let targetY = max(minOffsetY, min(maxOffsetY, savedOffsetY))
+                if abs(textView.contentOffset.y - targetY) > 0.5 {
+                    textView.setContentOffset(CGPoint(x: textView.contentOffset.x, y: targetY), animated: false)
+                }
+            }
+
+            container.gutterView.setNeedsDisplay()
+        }
+
+        func clearJumpHighlight() {
+            jumpHighlightTask?.cancel()
+            jumpHighlightTask = nil
+            activeJumpHighlightView?.removeFromSuperview()
+            activeJumpHighlightView = nil
+        }
+
+        func jump(_ request: EditorJumpRequest, in container: CodeEditorContainerView) {
             let textView = container.textView
             let nsText = (textView.text ?? "") as NSString
             var currentLine = 1
             var offset = 0
-            while currentLine < max(1, line) && offset < nsText.length {
+            while currentLine < max(1, request.line) && offset < nsText.length {
                 let lineRange = nsText.lineRange(for: NSRange(location: offset, length: 0))
                 offset = NSMaxRange(lineRange)
                 currentLine += 1
@@ -2842,12 +3269,133 @@ private struct NativeCodeTextViewRepresentable: UIViewRepresentable {
             let targetLineRange = offset < nsText.length
                 ? nsText.lineRange(for: NSRange(location: offset, length: 0))
                 : NSRange(location: nsText.length, length: 0)
-            let colOffset = max(0, column - 1)
+            let colOffset = max(0, request.column - 1)
             let finalOffset = min(nsText.length, min(NSMaxRange(targetLineRange), offset + colOffset))
             let range = NSRange(location: finalOffset, length: 0)
             textView.selectedRange = range
-            textView.scrollRangeToVisible(range)
+
+            switch request.scrollAlignment {
+            case .nearest:
+                textView.scrollRangeToVisible(range)
+            case .upperThird:
+                guard textView.bounds.height > 0 else {
+                    pendingDeferredJump = request
+                    container.setNeedsLayout()
+                    return
+                }
+                container.recalculateScrollContentSize()
+                let lineRect = lineHighlightRect(
+                    forLineStartOffset: offset,
+                    targetLineRange: targetLineRange,
+                    textLength: nsText.length,
+                    in: container
+                )
+                let insets = textView.adjustedContentInset
+                let visibleHeight = max(0, textView.bounds.height - insets.top - insets.bottom)
+                let minOffsetY = -insets.top
+                let maxOffsetY = max(minOffsetY, textView.contentSize.height + insets.bottom - textView.bounds.height)
+                let targetY = max(minOffsetY, min(maxOffsetY, lineRect.minY - insets.top - visibleHeight * 0.25))
+                let reduceMotion = UIAccessibility.isReduceMotionEnabled
+                // Do not call becomeFirstResponder() when focusEditor is false so outline taps do not raise the keyboard.
+                textView.setContentOffset(CGPoint(x: textView.contentOffset.x, y: targetY), animated: !reduceMotion)
+                flashJumpHighlight(at: lineRect, in: textView, reduceMotion: reduceMotion)
+            }
+
             container.gutterView.setNeedsDisplay()
+        }
+
+        private func lineHighlightRect(
+            forLineStartOffset offset: Int,
+            targetLineRange: NSRange,
+            textLength: Int,
+            in container: CodeEditorContainerView
+        ) -> CGRect {
+            let textView = container.textView
+            let defaultHeight = container.editorFont.lineHeight
+            guard textLength > 0 else {
+                return CGRect(
+                    x: 0,
+                    y: textView.textContainerInset.top,
+                    width: max(1, textView.bounds.width),
+                    height: defaultHeight
+                )
+            }
+
+            if offset >= textLength {
+                textView.layoutManager.ensureLayout(for: textView.textContainer)
+                var extraRect = textView.layoutManager.extraLineFragmentRect
+                if !extraRect.isEmpty {
+                    extraRect.origin.y += textView.textContainerInset.top
+                    return CGRect(
+                        x: 0,
+                        y: extraRect.minY,
+                        width: max(1, textView.bounds.width),
+                        height: max(extraRect.height, defaultHeight)
+                    )
+                }
+            }
+
+            let layoutEnd = min(textLength, max(1, NSMaxRange(targetLineRange)))
+            textView.layoutManager.ensureLayout(
+                forCharacterRange: NSRange(location: 0, length: layoutEnd)
+            )
+
+            let glyphCount = textView.layoutManager.numberOfGlyphs
+            guard glyphCount > 0 else {
+                return CGRect(
+                    x: 0,
+                    y: textView.textContainerInset.top,
+                    width: max(1, textView.bounds.width),
+                    height: defaultHeight
+                )
+            }
+
+            let safeCharIndex = min(offset, textLength - 1)
+            let glyphIndex = min(
+                textView.layoutManager.glyphIndexForCharacter(at: safeCharIndex),
+                glyphCount - 1
+            )
+            var fragmentRect = textView.layoutManager.lineFragmentRect(
+                forGlyphAt: glyphIndex,
+                effectiveRange: nil
+            )
+            fragmentRect.origin.y += textView.textContainerInset.top
+            return CGRect(
+                x: 0,
+                y: fragmentRect.minY,
+                width: max(1, textView.bounds.width),
+                height: max(fragmentRect.height, defaultHeight)
+            )
+        }
+
+        private func flashJumpHighlight(at lineRect: CGRect, in textView: UITextView, reduceMotion: Bool) {
+            clearJumpHighlight()
+
+            let highlightColor = (parent.colorScheme == .dark ? UIColor.systemCyan : UIColor.systemBlue)
+                .withAlphaComponent(0.16)
+            let highlightView = UIView(frame: lineRect)
+            highlightView.isUserInteractionEnabled = false
+            highlightView.backgroundColor = highlightColor
+            highlightView.layer.cornerRadius = 3
+            textView.addSubview(highlightView)
+            activeJumpHighlightView = highlightView
+
+            jumpHighlightTask = Task { @MainActor [weak self, weak highlightView] in
+                try? await Task.sleep(for: .milliseconds(reduceMotion ? 900 : 350))
+                guard !Task.isCancelled, let highlightView else { return }
+                if reduceMotion {
+                    highlightView.removeFromSuperview()
+                } else {
+                    UIView.animate(withDuration: 0.55, delay: 0, options: [.curveEaseOut]) {
+                        highlightView.alpha = 0
+                    } completion: { _ in
+                        highlightView.removeFromSuperview()
+                    }
+                }
+                if self?.activeJumpHighlightView === highlightView {
+                    self?.activeJumpHighlightView = nil
+                }
+            }
         }
 
         func selectRange(_ range: EditorTextRange, in container: CodeEditorContainerView) {
@@ -3327,6 +3875,7 @@ private final class CodeEditorContainerView: UIView {
     var editorFont: UIFont = UIFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
     let gutterView: LineNumberGutterView
     let textView: CodeEditorTextView
+    var onDidLayout: ((CodeEditorContainerView) -> Void)?
     private var lastLayoutSize: CGSize = .zero
 
     override init(frame: CGRect) {
@@ -3391,6 +3940,7 @@ private final class CodeEditorContainerView: UIView {
             }
             gutterView.setNeedsDisplay()
         }
+        onDidLayout?(self)
     }
 
     func recalculateScrollContentSize() {

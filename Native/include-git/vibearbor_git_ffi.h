@@ -70,6 +70,20 @@ VibeArborGitResult vibearbor_git_worktree_remove(
     const char *_Nonnull name,
     uint8_t force
 );
+VibeArborGitResult vibearbor_git_refs_json(const char *_Nonnull repo_path);
+VibeArborGitResult vibearbor_git_log_graph_json(
+    const char *_Nonnull repo_path,
+    const char *_Nullable ref_filter,
+    uint8_t all_refs,
+    uint8_t sort_mode,
+    uint32_t skip,
+    uint32_t limit
+);
+VibeArborGitResult vibearbor_git_commit_detail_json(
+    const char *_Nonnull repo_path,
+    const char *_Nonnull oid_hex,
+    uint32_t parent_index
+);
 void vibearbor_git_result_free(VibeArborGitResult result);
 void vibearbor_git_exec_result_free(VibeArborGitExecResult result);
 

@@ -1,5 +1,6 @@
 mod cli;
 mod cli_inspect;
+mod history;
 mod models;
 mod ops;
 mod remote;
@@ -395,6 +396,111 @@ pub unsafe extern "C" fn vibearbor_git_worktree_remove(
     })
 }
 
+/// # Safety
+/// `repo_path` must be null or point to a valid, NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_git_refs_json(repo_path: *const c_char) -> VibeArborGitResult {
+    guarded_ffi(|| {
+        let path_str = match unsafe { required_str(repo_path, "repo_path") } {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) => return error_result(1, "empty repo_path"),
+            Err(e) => return error_result(1, &e),
+        };
+
+        let repo = match ops::open_repo(Path::new(&path_str)) {
+            Ok(r) => r,
+            Err(e) => return error_result(1, &e),
+        };
+        let refs = match history::list_refs(&repo) {
+            Ok(r) => r,
+            Err(e) => return error_result(1, &e),
+        };
+        match serde_json::to_string(&refs) {
+            Ok(json) => result_from_parts(0, &json, ""),
+            Err(e) => error_result(1, &format!("failed to serialize refs JSON: {}", e)),
+        }
+    })
+}
+
+/// # Safety
+/// `repo_path` and non-null `ref_filter` must point to valid, NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_git_log_graph_json(
+    repo_path: *const c_char,
+    ref_filter: *const c_char,
+    all_refs: u8,
+    sort_mode: u8,
+    skip: u32,
+    limit: u32,
+) -> VibeArborGitResult {
+    guarded_ffi(|| {
+        let path_str = match unsafe { required_str(repo_path, "repo_path") } {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) => return error_result(1, "empty repo_path"),
+            Err(e) => return error_result(1, &e),
+        };
+        let ref_str = match unsafe { optional_str(ref_filter, "ref_filter") } {
+            Ok(v) => v,
+            Err(e) => return error_result(1, &e),
+        };
+
+        let repo = match ops::open_repo(Path::new(&path_str)) {
+            Ok(r) => r,
+            Err(e) => return error_result(1, &e),
+        };
+        let page = match history::log_graph(
+            &repo,
+            ref_str.as_deref(),
+            all_refs != 0,
+            sort_mode,
+            skip as usize,
+            limit as usize,
+        ) {
+            Ok(p) => p,
+            Err(e) => return error_result(1, &e),
+        };
+        match serde_json::to_string(&page) {
+            Ok(json) => result_from_parts(0, &json, ""),
+            Err(e) => error_result(1, &format!("failed to serialize log graph JSON: {}", e)),
+        }
+    })
+}
+
+/// # Safety
+/// `repo_path` and `oid_hex` must be null or point to valid, NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_git_commit_detail_json(
+    repo_path: *const c_char,
+    oid_hex: *const c_char,
+    parent_index: u32,
+) -> VibeArborGitResult {
+    guarded_ffi(|| {
+        let path_str = match unsafe { required_str(repo_path, "repo_path") } {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) => return error_result(1, "empty repo_path"),
+            Err(e) => return error_result(1, &e),
+        };
+        let oid_str = match unsafe { required_str(oid_hex, "oid_hex") } {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) => return error_result(1, "empty oid_hex"),
+            Err(e) => return error_result(1, &e),
+        };
+
+        let repo = match ops::open_repo(Path::new(&path_str)) {
+            Ok(r) => r,
+            Err(e) => return error_result(1, &e),
+        };
+        let detail = match history::commit_detail(&repo, &oid_str, parent_index as usize) {
+            Ok(d) => d,
+            Err(e) => return error_result(1, &e),
+        };
+        match serde_json::to_string(&detail) {
+            Ok(json) => result_from_parts(0, &json, ""),
+            Err(e) => error_result(1, &format!("failed to serialize commit detail JSON: {}", e)),
+        }
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn vibearbor_git_result_free(result: VibeArborGitResult) {
     let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
@@ -587,6 +693,178 @@ mod tests {
             stdout_utf8: ptr::null_mut(),
             stderr_utf8: ptr::null_mut(),
         });
+    }
+
+    #[test]
+    fn test_history_ffi_null_and_invalid_utf8_safety_and_json_roundtrip() {
+        let bad_utf8: [u8; 3] = [0xff, 0xfe, 0x00];
+        let bad_ptr = bad_utf8.as_ptr() as *const c_char;
+        let valid_tmp = CString::new("/tmp").unwrap();
+
+        // Null pointer checks
+        let (code, _, stderr) = unsafe { unpack_result(vibearbor_git_refs_json(ptr::null())) };
+        assert_ne!(code, 0);
+        assert!(stderr.contains("null pointer"));
+
+        let (code, _, stderr) = unsafe {
+            unpack_result(vibearbor_git_log_graph_json(
+                ptr::null(),
+                ptr::null(),
+                1,
+                1,
+                0,
+                50,
+            ))
+        };
+        assert_ne!(code, 0);
+        assert!(stderr.contains("null pointer"));
+
+        let (code, _, stderr) = unsafe {
+            unpack_result(vibearbor_git_commit_detail_json(
+                ptr::null(),
+                ptr::null(),
+                0,
+            ))
+        };
+        assert_ne!(code, 0);
+        assert!(stderr.contains("null pointer"));
+
+        let (code, _, stderr) = unsafe {
+            unpack_result(vibearbor_git_commit_detail_json(
+                valid_tmp.as_ptr(),
+                ptr::null(),
+                0,
+            ))
+        };
+        assert_ne!(code, 0);
+        assert!(stderr.contains("null pointer"));
+
+        // Invalid UTF-8 checks
+        let (code, _, stderr) = unsafe { unpack_result(vibearbor_git_refs_json(bad_ptr)) };
+        assert_ne!(code, 0);
+        assert!(stderr.contains("invalid UTF-8"));
+
+        let (code, _, stderr) = unsafe {
+            unpack_result(vibearbor_git_log_graph_json(
+                bad_ptr,
+                ptr::null(),
+                1,
+                1,
+                0,
+                50,
+            ))
+        };
+        assert_ne!(code, 0);
+        assert!(stderr.contains("invalid UTF-8"));
+
+        let (code, _, stderr) = unsafe {
+            unpack_result(vibearbor_git_log_graph_json(
+                valid_tmp.as_ptr(),
+                bad_ptr,
+                1,
+                1,
+                0,
+                50,
+            ))
+        };
+        assert_ne!(code, 0);
+        assert!(stderr.contains("invalid UTF-8"));
+
+        let (code, _, stderr) = unsafe {
+            unpack_result(vibearbor_git_commit_detail_json(
+                bad_ptr,
+                valid_tmp.as_ptr(),
+                0,
+            ))
+        };
+        assert_ne!(code, 0);
+        assert!(stderr.contains("invalid UTF-8"));
+
+        let (code, _, stderr) = unsafe {
+            unpack_result(vibearbor_git_commit_detail_json(
+                valid_tmp.as_ptr(),
+                bad_ptr,
+                0,
+            ))
+        };
+        assert_ne!(code, 0);
+        assert!(stderr.contains("invalid UTF-8"));
+
+        // Empty repo_path & oid_hex checks
+        let c_empty = CString::new("").unwrap();
+        let (code, _, stderr) = unsafe { unpack_result(vibearbor_git_refs_json(c_empty.as_ptr())) };
+        assert_ne!(code, 0);
+        assert!(stderr.contains("empty repo_path"));
+
+        let (code, _, stderr) = unsafe {
+            unpack_result(vibearbor_git_commit_detail_json(
+                valid_tmp.as_ptr(),
+                c_empty.as_ptr(),
+                0,
+            ))
+        };
+        assert_ne!(code, 0);
+        assert!(stderr.contains("empty oid_hex"));
+
+        // End-to-end FFI JSON schema check on a real repo
+        let tmp = TempDir::new("history_ffi");
+        let repo_dir = tmp.path.join("repo");
+        assert_eq!(
+            run_cli(
+                &tmp.path,
+                &["init", "-b", "main", repo_dir.to_str().unwrap()]
+            )
+            .0,
+            0
+        );
+        fs::write(repo_dir.join("file.txt"), "hello\n").unwrap();
+        assert_eq!(run_cli(&repo_dir, &["add", "file.txt"]).0, 0);
+        assert_eq!(run_cli(&repo_dir, &["commit", "-m", "init"]).0, 0);
+
+        let c_repo = CString::new(repo_dir.to_str().unwrap()).unwrap();
+        let (code, refs_json, err) =
+            unsafe { unpack_result(vibearbor_git_refs_json(c_repo.as_ptr())) };
+        assert_eq!(code, 0, "refs_json failed: {err}");
+        let refs_val: serde_json::Value = serde_json::from_str(&refs_json).unwrap();
+        assert_eq!(refs_val["headBranch"], "main");
+        assert_eq!(refs_val["isDetached"], false);
+        let head_oid = refs_val["headOID"].as_str().unwrap().to_string();
+        assert_eq!(head_oid.len(), 40);
+        assert_eq!(refs_val["refs"][0]["kind"], "localBranch");
+        assert_eq!(refs_val["refs"][0]["targetOID"], head_oid);
+
+        let (code, graph_json, err) = unsafe {
+            unpack_result(vibearbor_git_log_graph_json(
+                c_repo.as_ptr(),
+                ptr::null(),
+                1,
+                1,
+                0,
+                50,
+            ))
+        };
+        assert_eq!(code, 0, "log_graph_json failed: {err}");
+        let graph_val: serde_json::Value = serde_json::from_str(&graph_json).unwrap();
+        assert_eq!(graph_val["hasMore"], false);
+        assert_eq!(graph_val["nextSkip"], 1);
+        assert_eq!(graph_val["headOID"], head_oid);
+        assert_eq!(graph_val["commits"][0]["oid"], head_oid);
+        assert_eq!(graph_val["commits"][0]["shortOID"].as_str().unwrap().len(), 7);
+        assert!(graph_val["commits"][0]["parentOIDs"].is_array());
+
+        let c_oid = CString::new(head_oid.clone()).unwrap();
+        let (code, detail_json, err) = unsafe {
+            unpack_result(vibearbor_git_commit_detail_json(
+                c_repo.as_ptr(),
+                c_oid.as_ptr(),
+                0,
+            ))
+        };
+        assert_eq!(code, 0, "commit_detail_json failed: {err}");
+        let detail_val: serde_json::Value = serde_json::from_str(&detail_json).unwrap();
+        assert_eq!(detail_val["commit"]["oid"], head_oid);
+        assert_eq!(detail_val["truncated"], false);
+        assert_eq!(detail_val["files"][0]["path"], "file.txt");
     }
 
     #[test]

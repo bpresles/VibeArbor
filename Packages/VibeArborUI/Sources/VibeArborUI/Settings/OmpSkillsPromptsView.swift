@@ -447,7 +447,10 @@ public struct OmpSkillsPromptsView: View {
             if !explicit.isEmpty {
                 return explicit.lowercased()
             }
-            return trimmedName.lowercased().replacingOccurrences(of: " ", with: "-")
+            return trimmedName
+                .lowercased()
+                .replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
         }
 
         private var nameError: String? {
@@ -473,7 +476,7 @@ public struct OmpSkillsPromptsView: View {
             NavigationStack {
                 Form {
                     Section("Metadata") {
-                        TextField("Skill Name (e.g. SwiftUI iPad HIG)", text: $draft.name)
+                        TextField("Skill Name (e.g. Web UI & Accessibility)", text: $draft.name)
                         if draft.isNew {
                             TextField("Slug (optional, defaults from name)", text: $draft.slug)
                                 .font(.caption.monospaced())

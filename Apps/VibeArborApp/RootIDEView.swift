@@ -139,6 +139,7 @@ struct RootIDEView: View {
     @State private var terminalSessionStore = TerminalSessionStore()
     @State private var editorPaneStateStore = EditorPaneStateStore()
     @State private var changesPaneStateStore = ChangesPaneStateStore()
+    @State private var gitHistoryPaneStateStore = GitHistoryPaneStateStore()
     @State private var browserPaneStateStore = BrowserPaneStateStore()
     @State private var entitlementExpiryTask: Task<Void, Never>?
     @State private var llmProviders: [LLMProviderConfig] = []
@@ -171,6 +172,7 @@ struct RootIDEView: View {
     @State private var alertMessage: String?
     @State private var pendingTerminalLinkURL: URL?
     @State private var changesRefreshToken: Int = 0
+    @State private var gitHistoryRefreshToken: Int = 0
     @State private var editorExternalRefreshToken: Int = 0
     @State private var workspaceDiffSummary: GitDiffSummary = .zero
     @State private var diffSummaryRefreshTask: Task<Void, Never>?
@@ -278,7 +280,7 @@ struct RootIDEView: View {
         let initialWorkspacePath = layoutURLs.repos.path
         let initialWorkspaceID = UUID()
         let initialLayout = SplitPaneTreeEngine.resizeSidebar(
-            in: SplitPaneTreeEngine.defaultOmpWorkspaceLayout(workspaceID: initialWorkspaceID),
+            in: SplitPaneTreeEngine.emptyWorkspaceLayout(workspaceID: initialWorkspaceID),
             widthFraction: initialPreferencesStore.rightSidebarWidthFraction
         )
         self._selectedWorkspacePath = State(initialValue: initialWorkspacePath)
@@ -286,7 +288,7 @@ struct RootIDEView: View {
         self._lastActivatedWorkspacePath = State(initialValue: initialWorkspacePath)
         self._activeWorkspaceID = State(initialValue: initialWorkspaceID)
         self._workspaceLayout = State(initialValue: initialLayout)
-        self._focusedPaneID = State(initialValue: initialLayout.tabs.first?.panes.first?.id)
+        self._focusedPaneID = State(initialValue: nil)
         self._layoutsByWorkspacePath = State(initialValue: [initialWorkspacePath: initialLayout])
         self._workspaceIDsByPath = State(initialValue: [initialWorkspacePath: initialWorkspaceID])
     }
@@ -341,60 +343,68 @@ struct RootIDEView: View {
 
     @ViewBuilder
     private var resizableRootSplitContainer: some View {
-        GeometryReader { geometry in
-            let split = SplitPaneTreeEngine.computeLeftSidebarLayout(
-                totalWidth: geometry.size.width,
-                sidebarOpen: isLeftSidebarOpen,
-                requestedWidth: leftSidebarWidth,
-                dividerThickness: 10
-            )
-            if split.useOverlay {
-                ZStack(alignment: .leading) {
-                    detailContent
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        ZStack(alignment: .top) {
+            Color(.secondarySystemBackground)
+                .ignoresSafeArea(edges: .top)
 
-                    if split.showSidebar {
-                        Color.black.opacity(0.35)
-                            .ignoresSafeArea(.container, edges: .bottom)
-                            .onTapGesture {
-                                withAnimation(.easeInOut(duration: 0.18)) {
-                                    isLeftSidebarOpen = false
-                                }
+            GeometryReader { geometry in
+                let split = SplitPaneTreeEngine.computeLeftSidebarLayout(
+                    totalWidth: geometry.size.width,
+                    sidebarOpen: isLeftSidebarOpen,
+                    requestedWidth: leftSidebarWidth,
+                    dividerThickness: 10
+                )
+                Group {
+                    if split.useOverlay {
+                        ZStack(alignment: .leading) {
+                            detailContent
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                            if split.showSidebar {
+                                Color.black.opacity(0.35)
+                                    .ignoresSafeArea(.container, edges: .bottom)
+                                    .onTapGesture {
+                                        withAnimation(.easeInOut(duration: 0.18)) {
+                                            isLeftSidebarOpen = false
+                                        }
+                                    }
+
+                                sidebarContent
+                                    .frame(width: split.sidebarWidth)
+                                    .frame(maxHeight: .infinity)
+                                    .shadow(color: .black.opacity(0.28), radius: 12, x: 4, y: 0)
+                            }
+                        }
+                    } else {
+                        HStack(spacing: 0) {
+                            if split.showSidebar {
+                                sidebarContent
+                                    .frame(width: split.sidebarWidth)
+                                    .frame(maxHeight: .infinity)
+
+                                LeftSidebarResizeHandle(
+                                    currentSidebarWidth: split.sidebarWidth,
+                                    maxAllowedSidebarWidth: split.maxAllowedSidebarWidth,
+                                    onPreviewWidth: { width in
+                                        leftSidebarWidth = width
+                                    },
+                                    onCommitWidth: { width in
+                                        leftSidebarWidth = width
+                                        preferencesStore.leftSidebarWidth = Double(width)
+                                    }
+                                )
                             }
 
-                        sidebarContent
-                            .frame(width: split.sidebarWidth)
-                            .frame(maxHeight: .infinity)
-                            .shadow(color: .black.opacity(0.28), radius: 12, x: 4, y: 0)
+                            detailContent
+                                .frame(width: split.detailWidth)
+                                .frame(maxHeight: .infinity)
+                        }
                     }
                 }
-            } else {
-                HStack(spacing: 0) {
-                    if split.showSidebar {
-                        sidebarContent
-                            .frame(width: split.sidebarWidth)
-                            .frame(maxHeight: .infinity)
-
-                        LeftSidebarResizeHandle(
-                            currentSidebarWidth: split.sidebarWidth,
-                            maxAllowedSidebarWidth: split.maxAllowedSidebarWidth,
-                            onPreviewWidth: { width in
-                                leftSidebarWidth = width
-                            },
-                            onCommitWidth: { width in
-                                leftSidebarWidth = width
-                                preferencesStore.leftSidebarWidth = Double(width)
-                            }
-                        )
-                    }
-
-                    detailContent
-                        .frame(width: split.detailWidth)
-                        .frame(maxHeight: .infinity)
-                }
+                .background(Color(.systemBackground), ignoresSafeAreaEdges: .bottom)
             }
+            .ignoresSafeArea(.container, edges: .bottom)
         }
-        .ignoresSafeArea(.container, edges: .bottom)
     }
 
     private var rootSplitViewWithLifecycle: some View {
@@ -657,6 +667,7 @@ struct RootIDEView: View {
             terminalSessionStore.disposeAll()
             editorPaneStateStore.removeAll()
             changesPaneStateStore.removeAll()
+            gitHistoryPaneStateStore.removeAll()
             browserPaneStateStore.removeAll()
         }
         .onChange(of: selectedWorkspacePath) { _, newPath in
@@ -989,6 +1000,7 @@ struct RootIDEView: View {
                 PaneIconButton(
                     systemImage: entitlementGate.isReadOnly ? "crown" : "checkmark.seal.fill",
                     variant: entitlementGate.isReadOnly ? .warning : .active,
+                    isSelected: false,
                     accessibilityLabel: entitlementGate.isReadOnly ? "VibeArbor Pro" : entitlementGate.status.badgeText,
                     help: entitlementGate.isReadOnly ? "VibeArbor Pro" : entitlementGate.status.badgeText
                 ) {
@@ -1009,7 +1021,7 @@ struct RootIDEView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(Color(.secondarySystemBackground))
+        .background(Color(.secondarySystemBackground), ignoresSafeAreaEdges: [])
     }
 
     private var sidebarContent: some View {
@@ -1062,10 +1074,6 @@ struct RootIDEView: View {
                     try await checkoutPRAsWorktree(repoPath: repoPath, pullRequest: pr, account: account)
                 }
             )
-
-            if !isContainerRootWorkspacePath(selectedWorkspacePath) {
-                workspaceChangesCounterButton
-            }
 
             Divider()
 
@@ -1131,67 +1139,6 @@ struct RootIDEView: View {
             .background(Color(.secondarySystemGroupedBackground))
         }
         .background(Color(.secondarySystemGroupedBackground))
-    }
-
-    private var workspaceChangesCounterButton: some View {
-        let additions = workspaceDiffSummary.additions
-        let deletions = workspaceDiffSummary.deletions
-
-        return Button {
-            openChangesInMainWorkspace()
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "arrow.triangle.branch")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                Text("Changes")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                HStack(spacing: 6) {
-                    Text("+\(additions)")
-                        .foregroundStyle(additions > 0 ? Color.green : Color.secondary)
-                    Text("−\(deletions)")
-                        .foregroundStyle(deletions > 0 ? Color.red : Color.secondary)
-                }
-                .font(.subheadline.monospacedDigit().weight(.semibold))
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color(.tertiarySystemGroupedBackground))
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            #if os(iOS)
-            .hoverEffect(.automatic)
-            #endif
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .accessibilityLabel("Changes, \(additions) additions, \(deletions) deletions")
-        .accessibilityIdentifier(VibeArborAccessibilityID.Sidebar.changesCounterButton)
-        .help("Open Changes in Main Workspace")
-    }
-
-    @MainActor
-    private func openChangesInMainWorkspace() {
-        let alreadyHasMainChanges = workspaceLayout.tabs.contains {
-            $0.panes.contains { $0.kind == .changes }
-        }
-        let result = SplitPaneTreeEngine.openOrFocusMainTab(
-            in: workspaceLayout,
-            kind: .changes,
-            title: "Changes"
-        )
-        workspaceLayout = result.state
-        focusedPaneID = result.paneID
-        if alreadyHasMainChanges {
-            changesRefreshToken &+= 1
-        }
     }
 
     @MainActor
@@ -1303,6 +1250,7 @@ struct RootIDEView: View {
                                 }
                             }
                         },
+                        changesDiffSummary: isContainerRootWorkspacePath(selectedWorkspacePath) ? .zero : workspaceDiffSummary,
                         onQuickOpenSidebarPane: { kind in
                             openRightSidebarPane(kind: kind)
                         },
@@ -1458,6 +1406,9 @@ struct RootIDEView: View {
 
         case .changes:
             makeChangesPaneView(paneID: descriptor.id, isFocused: paneFocused)
+
+        case .gitHistory:
+            makeGitHistoryPaneView(paneID: descriptor.id, isFocused: paneFocused)
 
         case .browser:
             EnhancedBrowserPaneView(
@@ -1636,6 +1587,7 @@ struct RootIDEView: View {
         terminalSessionStore.prune(keeping: activeSessionKeys)
         editorPaneStateStore.prune(keeping: activeIDs)
         changesPaneStateStore.prune(keeping: activeIDs)
+        gitHistoryPaneStateStore.prune(keeping: activeIDs)
         browserPaneStateStore.prune(keeping: activeBrowserKeys)
         pendingInitialCommandByPaneID = pendingInitialCommandByPaneID.filter { activeIDs.contains($0.key) }
     }
@@ -1954,6 +1906,7 @@ struct RootIDEView: View {
                     await fileProviderSyncNotifier.scheduleWorkingSetSignal()
                     await MainActor.run {
                         self.editorExternalRefreshToken &+= 1
+                        self.gitHistoryRefreshToken &+= 1
                     }
                     return nil
                 }
@@ -1987,6 +1940,7 @@ struct RootIDEView: View {
                     await fileProviderSyncNotifier.scheduleWorkingSetSignal()
                     await MainActor.run {
                         self.editorExternalRefreshToken &+= 1
+                        self.gitHistoryRefreshToken &+= 1
                     }
                     return nil
                 }
@@ -2014,9 +1968,13 @@ struct RootIDEView: View {
                     httpsUsername: account?.username,
                     httpsToken: token
                 )
-                return output.exitCode == 0
-                    ? nil
-                    : (output.stderr.isEmpty ? output.stdout : output.stderr)
+                if output.exitCode == 0 {
+                    await MainActor.run {
+                        self.gitHistoryRefreshToken &+= 1
+                    }
+                    return nil
+                }
+                return output.stderr.isEmpty ? output.stdout : output.stderr
             },
             onCreatePR: { title, body, baseBranch in
                 let allowed = await MainActor.run { self.entitlementGate.canMutate }
@@ -2226,10 +2184,68 @@ struct RootIDEView: View {
                 await MainActor.run {
                     self.reloadWorkspacePackageScripts(for: repoPath)
                     self.editorExternalRefreshToken &+= 1
+                    self.gitHistoryRefreshToken &+= 1
                 }
                 return nil
             }
         )
+    }
+
+    private func makeGitHistoryPaneView(paneID: UUID, isFocused: Bool) -> GitHistoryPaneView {
+        GitHistoryPaneView(
+            paneID: paneID,
+            stateStore: gitHistoryPaneStateStore,
+            isFocused: isFocused,
+            workspacePath: selectedWorkspacePath,
+            refreshTrigger: gitHistoryRefreshToken,
+            onFetchRefs: { [nativeGit] repoPath in
+                let isContainerRoot = await MainActor.run {
+                    self.isContainerRootWorkspacePath(repoPath)
+                }
+                guard !isContainerRoot else {
+                    return .failure(ReadOnlyMutationError.blocked(Self.noRepositorySelectedMessage))
+                }
+                let result = await nativeGit.refsAsync(repoPath: repoPath)
+                return Self.normalizeGitHistoryError(result)
+            },
+            onFetchLogGraph: { [nativeGit] repoPath, query in
+                let isContainerRoot = await MainActor.run {
+                    self.isContainerRootWorkspacePath(repoPath)
+                }
+                guard !isContainerRoot else {
+                    return .failure(ReadOnlyMutationError.blocked(Self.noRepositorySelectedMessage))
+                }
+                let result = await nativeGit.logGraphAsync(repoPath: repoPath, query: query)
+                return Self.normalizeGitHistoryError(result)
+            },
+            onFetchCommitDetail: { [nativeGit] repoPath, oid, parentIndex in
+                let isContainerRoot = await MainActor.run {
+                    self.isContainerRootWorkspacePath(repoPath)
+                }
+                guard !isContainerRoot else {
+                    return .failure(ReadOnlyMutationError.blocked(Self.noRepositorySelectedMessage))
+                }
+                let result = await nativeGit.commitDetailAsync(
+                    repoPath: repoPath,
+                    oid: oid,
+                    parentIndex: parentIndex
+                )
+                return Self.normalizeGitHistoryError(result)
+            }
+        )
+    }
+
+    private nonisolated static func normalizeGitHistoryError<T>(_ result: Result<T, Error>) -> Result<T, Error> {
+        switch result {
+        case .success:
+            return result
+        case let .failure(error):
+            let lower = error.localizedDescription.lowercased()
+            if lower.contains("could not find repository") || lower.contains("not a git repository") {
+                return .failure(ReadOnlyMutationError.blocked(Self.noRepositorySelectedMessage))
+            }
+            return .failure(error)
+        }
     }
 
     // MARK: - Helpers & Shell / Git / Agent Orchestration
@@ -2404,6 +2420,8 @@ struct RootIDEView: View {
             return PaneDescriptor(kind: .editor, title: "Code Editor")
         case .changes:
             return PaneDescriptor(kind: .changes, title: "Changes")
+        case .gitHistory:
+            return PaneDescriptor(kind: .gitHistory, title: "Git History")
         case .browser:
             return PaneDescriptor(
                 kind: .browser,
@@ -3048,6 +3066,12 @@ struct RootIDEView: View {
                 termCols: context.termCols,
                 pagerPolicy: context.pagerPolicy
             )
+            if output.exitCode == 0, Self.isMutatingGitCommand(argv) {
+                await MainActor.run {
+                    self.changesRefreshToken &+= 1
+                    self.gitHistoryRefreshToken &+= 1
+                }
+            }
             return ExternalCommandExecutionResult(
                 exitCode: output.exitCode,
                 stdout: output.stdout,
@@ -5059,7 +5083,7 @@ struct RootIDEView: View {
         }
     }
 
-    private nonisolated static func isGitNetworkCommand(_ argv: [String]) -> Bool {
+    private nonisolated static func firstGitSubcommand(_ argv: [String]) -> String? {
         var index = 0
         while index < argv.count {
             let arg = argv[index]
@@ -5071,9 +5095,14 @@ struct RootIDEView: View {
                 index += 1
                 continue
             }
-            return gitNetworkSubcommands.contains(arg.lowercased())
+            return arg.lowercased()
         }
-        return false
+        return nil
+    }
+
+    private nonisolated static func isGitNetworkCommand(_ argv: [String]) -> Bool {
+        guard let subcommand = firstGitSubcommand(argv) else { return false }
+        return gitNetworkSubcommands.contains(subcommand)
     }
 
     private func fetchWorktrees(repoPath: String) async -> [GitWorktreeInfo] {
@@ -5147,6 +5176,7 @@ struct RootIDEView: View {
             worktreeName: worktreeName,
             createBranch: createBranch
         )
+        gitHistoryRefreshToken &+= 1
     }
 
     private func createWorktreeReturningPath(
@@ -5226,14 +5256,14 @@ struct RootIDEView: View {
                 } else {
                     let nextWorkspaceID = workspaceIDsByPath[newPath] ?? UUID()
                     let freshLayout = SplitPaneTreeEngine.resizeSidebar(
-                        in: SplitPaneTreeEngine.defaultOmpWorkspaceLayout(workspaceID: nextWorkspaceID),
+                        in: SplitPaneTreeEngine.emptyWorkspaceLayout(workspaceID: nextWorkspaceID),
                         widthFraction: preferencesStore.rightSidebarWidthFraction
                     )
                     workspaceIDsByPath[newPath] = nextWorkspaceID
                     layoutsByWorkspacePath[newPath] = freshLayout
                     activeWorkspaceID = nextWorkspaceID
                     workspaceLayout = freshLayout
-                    focusedPaneID = freshLayout.tabs.first?.panes.first?.id
+                    focusedPaneID = nil
                 }
             }
 
@@ -5919,11 +5949,23 @@ struct RootIDEView: View {
             return .editor
         case "changes", "diff", "git":
             return .changes
+        case "githistory", "git-history", "history", "log":
+            return .gitHistory
         case "browser", "web":
             return .browser
         default:
             return nil
         }
+    }
+
+    private nonisolated static func isMutatingGitCommand(_ argv: [String]) -> Bool {
+        guard let subcommand = firstGitSubcommand(argv) else { return false }
+        let readOnly: Set<String> = [
+            "status", "diff", "log", "show", "ls-files", "rev-parse",
+            "cat-file", "describe", "for-each-ref", "shortlog", "blame",
+            "grep", "--version", "help", "version",
+        ]
+        return !readOnly.contains(subcommand)
     }
 
     private nonisolated static func parseSplitDirection(_ raw: String) -> SplitInsertionDirection? {
@@ -7519,6 +7561,7 @@ struct RootIDEView: View {
         ("1", "Open Code Editor (Right Sidebar)", .editor),
         ("2", "Open Changes (Right Sidebar)", .changes),
         ("3", "Open Browser (Right Sidebar)", .browser),
+        ("4", "Open Git History (Right Sidebar)", .gitHistory),
     ]
 
     private var isModalOverlayActive: Bool {
@@ -7892,6 +7935,14 @@ struct RootIDEView: View {
                 shortcutHint: "⌘2"
             ),
             CommandPaletteItem(
+                id: "section.gitHistory",
+                title: "Open Git History (Right Sidebar)",
+                subtitle: "Open or focus Git commit history and branch graph (⌘4)",
+                category: "Right Sidebar",
+                systemImage: "clock.arrow.circlepath",
+                shortcutHint: "⌘4"
+            ),
+            CommandPaletteItem(
                 id: "section.browser",
                 title: "Open Browser (Right Sidebar)",
                 subtitle: "Open a Browser preview tab in the Right Sidebar (⌘3)",
@@ -7997,6 +8048,8 @@ struct RootIDEView: View {
             dispatchEditorCommand(VibeArborEditorNotifications.organizeImports)
         case "section.changes":
             openRightSidebarPane(kind: .changes)
+        case "section.gitHistory":
+            openRightSidebarPane(kind: .gitHistory)
         case "section.browser":
             openRightSidebarPane(kind: .browser)
         case "section.orchestration":

@@ -50,6 +50,7 @@ public struct PaneIconButton: View {
     private let size: CGFloat
     private let isBusy: Bool
     private let isDisabled: Bool
+    private let isSelected: Bool?
     private let accessibilityLabel: String
     private let accessibilityIdentifier: String?
     private let help: String
@@ -61,6 +62,7 @@ public struct PaneIconButton: View {
         size: CGFloat = 36,
         isBusy: Bool = false,
         isDisabled: Bool = false,
+        isSelected: Bool? = nil,
         accessibilityLabel: String,
         accessibilityIdentifier: String? = nil,
         help: String,
@@ -71,6 +73,7 @@ public struct PaneIconButton: View {
         self.size = size
         self.isBusy = isBusy
         self.isDisabled = isDisabled
+        self.isSelected = isSelected
         self.accessibilityLabel = accessibilityLabel
         self.accessibilityIdentifier = accessibilityIdentifier
         self.help = help
@@ -91,6 +94,7 @@ public struct PaneIconButton: View {
         .fixedSize()
         .disabled(isDisabled)
         .accessibilityLabel(accessibilityLabel)
+        .accessibilityAddTraits((isSelected ?? (variant == .active)) ? .isSelected : [])
         .modifier(OptionalAccessibilityIdentifierModifier(identifier: accessibilityIdentifier))
         .help(help)
     }
@@ -206,8 +210,112 @@ struct PaneIconBadgeButton: View {
         .fixedSize()
         .disabled(isDisabled)
         .accessibilityLabel(accessibilityLabel)
+        .accessibilityAddTraits(variant == .active ? .isSelected : [])
         .modifier(OptionalAccessibilityIdentifierModifier(identifier: accessibilityIdentifier))
         .help(help)
+    }
+}
+
+/// Touch-friendly toolbar button showing only an icon (`36×36`) when clean, or `+X −Y` diff counts when non-zero.
+internal struct PaneIconDiffCounterButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    private let systemImage: String
+    private let additions: Int
+    private let deletions: Int
+    private let variant: PaneIconButtonStyleVariant
+    private let isDisabled: Bool
+    private let accessibilityLabel: String
+    private let accessibilityIdentifier: String?
+    private let help: String?
+    private let action: () -> Void
+
+    init(
+        systemImage: String,
+        additions: Int,
+        deletions: Int,
+        variant: PaneIconButtonStyleVariant = .standard,
+        isDisabled: Bool = false,
+        accessibilityLabel: String,
+        accessibilityIdentifier: String? = nil,
+        help: String? = nil,
+        action: @escaping () -> Void
+    ) {
+        self.systemImage = systemImage
+        self.additions = additions
+        self.deletions = deletions
+        self.variant = variant
+        self.isDisabled = isDisabled
+        self.accessibilityLabel = accessibilityLabel
+        self.accessibilityIdentifier = accessibilityIdentifier
+        self.help = help
+        self.action = action
+    }
+
+    private var hasChanges: Bool {
+        additions > 0 || deletions > 0
+    }
+
+    private var additionsForegroundColor: Color {
+        if variant == .prominent {
+            return variant.foregroundColor
+        }
+        guard additions > 0 else { return .secondary }
+        return colorScheme == .dark ? .green : Color(red: 0.08, green: 0.45, blue: 0.18)
+    }
+
+    private var deletionsForegroundColor: Color {
+        if variant == .prominent {
+            return variant.foregroundColor
+        }
+        guard deletions > 0 else { return .secondary }
+        return colorScheme == .dark ? .red : Color(red: 0.72, green: 0.12, blue: 0.12)
+    }
+
+    var body: some View {
+        Button(action: action) {
+            Group {
+                if hasChanges {
+                    HStack(spacing: 6) {
+                        Image(systemName: systemImage)
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(variant.foregroundColor)
+
+                        HStack(spacing: 4) {
+                            Text("+\(additions)")
+                                .foregroundStyle(additionsForegroundColor)
+                            Text("−\(deletions)")
+                                .foregroundStyle(deletionsForegroundColor)
+                        }
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(minWidth: 36, minHeight: 36)
+                } else {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(variant.foregroundColor)
+                        .frame(width: 36, height: 36)
+                }
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(variant.backgroundColor)
+            )
+            .opacity(isDisabled ? 0.45 : 1.0)
+            .contentShape(Rectangle())
+            #if os(iOS)
+            .hoverEffect(.automatic)
+            #endif
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .disabled(isDisabled)
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityValue(hasChanges ? "\(additions) additions, \(deletions) deletions" : "")
+        .accessibilityAddTraits(variant == .active ? .isSelected : [])
+        .modifier(OptionalAccessibilityIdentifierModifier(identifier: accessibilityIdentifier))
+        .modifier(OptionalHelpModifier(help: help))
     }
 }
 
@@ -217,6 +325,18 @@ private struct OptionalAccessibilityIdentifierModifier: ViewModifier {
     func body(content: Content) -> some View {
         if let identifier {
             content.accessibilityIdentifier(identifier)
+        } else {
+            content
+        }
+    }
+}
+
+private struct OptionalHelpModifier: ViewModifier {
+    let help: String?
+
+    func body(content: Content) -> some View {
+        if let help {
+            content.help(help)
         } else {
             content
         }

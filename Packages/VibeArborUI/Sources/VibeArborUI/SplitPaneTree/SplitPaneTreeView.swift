@@ -1,12 +1,14 @@
+import CoreTransferable
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 import VibeArborContracts
 import VibeArborCore
 
 /// Recursive multi-tab and split-pane workspace container implementing `paradev-panes` semantics.
 public struct SplitPaneTreeView<PaneContent: View>: View {
     private static var quickOpenSidebarKinds: [PaneKind] {
-        [.editor, .changes, .browser]
+        [.gitHistory, .changes, .browser]
     }
 
     @Binding private var layout: WorkspaceLayoutState
@@ -24,10 +26,22 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
     private let onRunPackageScript: ((PackageScriptItem) -> Void)?
     private let isOmpStatsActive: Bool
     private let onOpenOmpStats: (() -> Void)?
+    private let changesDiffSummary: GitDiffSummary
     private let onQuickOpenSidebarPane: ((PaneKind) -> Void)?
     private let onSidebarWidthFractionChanged: ((Double) -> Void)?
     private let onCreatePane: (PaneKind) -> PaneDescriptor
     @ViewBuilder private let paneContent: (PaneDescriptor, Bool) -> PaneContent
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var activeTabDrag: ActiveTabDragState?
+    @State private var hoveredTabDropTarget: TabChipDropTarget?
+    @State private var isMainScrollDropTargeted: Bool = false
+    @State private var isMainTrailingDropTargeted: Bool = false
+    @State private var isSidebarScrollDropTargeted: Bool = false
+    @State private var isSidebarTrailingDropTargeted: Bool = false
+    @State private var isRightSidebarButtonDropTargeted: Bool = false
+    @State private var isMainEmptyDropTargeted: Bool = false
+    @State private var isSidebarEmptyDropTargeted: Bool = false
 
     public init(
         layout: Binding<WorkspaceLayoutState>,
@@ -45,6 +59,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         onRunPackageScript: ((PackageScriptItem) -> Void)? = nil,
         isOmpStatsActive: Bool = false,
         onOpenOmpStats: (() -> Void)? = nil,
+        changesDiffSummary: GitDiffSummary = .zero,
         onQuickOpenSidebarPane: ((PaneKind) -> Void)? = nil,
         onSidebarWidthFractionChanged: ((Double) -> Void)? = nil,
         onCreatePane: @escaping (PaneKind) -> PaneDescriptor,
@@ -65,6 +80,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         self.onRunPackageScript = onRunPackageScript
         self.isOmpStatsActive = isOmpStatsActive
         self.onOpenOmpStats = onOpenOmpStats
+        self.changesDiffSummary = changesDiffSummary
         self.onQuickOpenSidebarPane = onQuickOpenSidebarPane
         self.onSidebarWidthFractionChanged = onSidebarWidthFractionChanged
         self.onCreatePane = onCreatePane
@@ -72,6 +88,46 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
     }
 
     private static var sidebarResizeDividerThickness: CGFloat { 10 }
+
+    private var tabMotionAnimation: Animation? {
+        reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)
+    }
+
+    private var isAnyTabDropTargeted: Bool {
+        hoveredTabDropTarget != nil
+            || isMainScrollDropTargeted
+            || isMainTrailingDropTargeted
+            || isSidebarScrollDropTargeted
+            || isSidebarTrailingDropTargeted
+            || isRightSidebarButtonDropTargeted
+            || isMainEmptyDropTargeted
+            || isSidebarEmptyDropTargeted
+    }
+
+    private var draggedTabSlotWidth: CGFloat {
+        min(max(64, activeTabDrag?.width ?? 88), 180)
+    }
+
+    private func isDraggingLastTab(in zone: WorkspaceTabZone) -> Bool {
+        let zoneTabs = zone == .main ? layout.tabs : layout.sidebar.tabs
+        guard let activeTabDrag,
+              activeTabDrag.sourceZone == zone,
+              let sourceIndex = zoneTabs.firstIndex(where: { $0.id == activeTabDrag.tabID })
+        else {
+            return false
+        }
+        return sourceIndex == zoneTabs.count - 1
+    }
+
+    private func shouldShowTrailingInsertionSlot(in zone: WorkspaceTabZone) -> Bool {
+        let isZoneTrailingTargeted = zone == .main
+            ? (isMainTrailingDropTargeted || isMainScrollDropTargeted)
+            : (isSidebarTrailingDropTargeted || isSidebarScrollDropTargeted)
+        guard isZoneTrailingTargeted, hoveredTabDropTarget == nil else {
+            return false
+        }
+        return !isDraggingLastTab(in: zone)
+    }
 
     public var body: some View {
         GeometryReader { geometry in
@@ -92,7 +148,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                 : max(320, geometry.size.width * sidebarFraction)
 
             ZStack(alignment: .topLeading) {
-                mainArea(availableWidth: effectiveMainWidth, isAreaVisible: widths.showMain)
+                mainArea(isAreaVisible: widths.showMain)
                     .frame(width: max(1, effectiveMainWidth), height: totalH)
                     .position(x: max(1, effectiveMainWidth) / 2, y: totalH / 2)
                     .opacity(widths.showMain ? 1 : 0)
@@ -101,9 +157,14 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                     .zIndex(widths.showMain ? 1 : 0)
 
                 if widths.showSidebar || !layout.sidebar.tabs.isEmpty {
-                    let sidebarX = (widths.showMain && widths.showSidebar
-                        ? widths.mainWidth + Self.sidebarResizeDividerThickness
-                        : 0) + max(1, effectiveSidebarWidth) / 2
+                    let sidebarLeadingX: CGFloat = if !widths.showSidebar {
+                        max(0, geometry.size.width - effectiveSidebarWidth)
+                    } else if widths.showMain {
+                        widths.mainWidth + Self.sidebarResizeDividerThickness
+                    } else {
+                        0
+                    }
+                    let sidebarX = sidebarLeadingX + max(1, effectiveSidebarWidth) / 2
                     sidebarArea(isAreaVisible: widths.showSidebar)
                         .frame(width: max(1, effectiveSidebarWidth), height: totalH)
                         .position(x: sidebarX, y: totalH / 2)
@@ -134,12 +195,14 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                 }
             }
         }
-        .background(Color(.systemBackground))
+        .background(Color(.systemBackground), ignoresSafeAreaEdges: .bottom)
         .onAppear {
             ensureValidFocus()
         }
         .onChange(of: layout.sidebar.open) { _, isOpen in
-            if !isOpen {
+            if isOpen {
+                isRightSidebarButtonDropTargeted = false
+            } else {
                 shiftFocusToMainIfNeeded()
             }
         }
@@ -147,6 +210,9 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
             if isFullScreen {
                 shiftFocusToSidebarIfNeeded()
             }
+        }
+        .onChange(of: layout.workspaceID) { _, _ in
+            resetTabDropStates()
         }
     }
 
@@ -169,10 +235,10 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         return tab.panes.first?.id
     }
 
-    private func mainArea(availableWidth: CGFloat, isAreaVisible: Bool) -> some View {
+    private func mainArea(isAreaVisible: Bool) -> some View {
         let resolvedActiveID = activeMainTab?.id
         return VStack(spacing: 0) {
-            mainToolbar(availableWidth: availableWidth)
+            mainToolbar
             Divider()
             mainTabsStrip
             Divider()
@@ -229,17 +295,43 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                 emptyWorkspacePlaceholder(inSidebar: false)
             }
         }
+        .clipped()
     }
 
-    private func mainToolbar(availableWidth: CGFloat) -> some View {
-        let isCompactToolbar = availableWidth < 360
+    private var mainToolbar: some View {
         let hasMultipleMainPanes = (activeMainTab?.panes.count ?? 0) > 1
         let quickOpenKinds = Self.quickOpenSidebarKinds.filter { sidebarAllowedPaneKinds.contains($0) }
         let canRunBunInstall = onRunBunInstall != nil && (hasPackageManifest || !packageScripts.isEmpty)
         let hasPlayMenuActions = canRunBunInstall || !packageScripts.isEmpty
-        let isPlayDisabled = isRunScriptDisabled || !hasPlayMenuActions || mainTargetPaneID == nil
+        let isPlayDisabled = isRunScriptDisabled || !hasPlayMenuActions
 
-        return HStack(spacing: 6) {
+        return ViewThatFits(in: .horizontal) {
+            expandedMainToolbar(
+                hasMultipleMainPanes: hasMultipleMainPanes,
+                quickOpenKinds: quickOpenKinds,
+                canRunBunInstall: canRunBunInstall,
+                isPlayDisabled: isPlayDisabled
+            )
+
+            compactMainToolbar(
+                hasMultipleMainPanes: hasMultipleMainPanes,
+                quickOpenKinds: quickOpenKinds,
+                canRunBunInstall: canRunBunInstall,
+                isPlayDisabled: isPlayDisabled
+            )
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color(.secondarySystemBackground), ignoresSafeAreaEdges: [])
+    }
+
+    private func expandedMainToolbar(
+        hasMultipleMainPanes: Bool,
+        quickOpenKinds: [PaneKind],
+        canRunBunInstall: Bool,
+        isPlayDisabled: Bool
+    ) -> some View {
+        HStack(spacing: 6) {
             // Left-aligned pane layout controls
             HStack(spacing: 6) {
                 if !isLeftSidebarOpen, let onToggleLeftSidebar {
@@ -252,88 +344,162 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                     )
                 }
 
-                if isCompactToolbar {
-                    Menu {
-                        Menu {
-                            ForEach(mainAllowedPaneKinds, id: \.self) { kind in
-                                Button {
-                                    splitCurrentMainPane(.right, kind: kind)
-                                } label: {
-                                    Label(kind.displayName, systemImage: kind.symbolName)
-                                }
-                            }
-                        } label: {
-                            Label("Split Right", systemImage: "rectangle.split.2x1")
-                        }
-                        .disabled(mainTargetPaneID == nil)
-
-                        Menu {
-                            ForEach(mainAllowedPaneKinds, id: \.self) { kind in
-                                Button {
-                                    splitCurrentMainPane(.down, kind: kind)
-                                } label: {
-                                    Label(kind.displayName, systemImage: kind.symbolName)
-                                }
-                            }
-                        } label: {
-                            Label("Split Down", systemImage: "rectangle.split.1x2")
-                        }
-                        .disabled(mainTargetPaneID == nil)
-
-                        if hasMultipleMainPanes {
-                            Button {
-                                layout = SplitPaneTreeEngine.equalize(in: layout, tabID: activeMainTab?.id)
-                            } label: {
-                                Label("Equalize Splits", systemImage: "equal.square")
-                            }
-                            .disabled(activeMainTab == nil)
-                        }
-
+                Menu {
+                    ForEach(mainAllowedPaneKinds, id: \.self) { kind in
                         Button {
-                            toggleMaximizeMainView()
+                            splitCurrentMainPane(.right, kind: kind)
                         } label: {
-                            Label(
-                                isMainViewMaximized ? "Restore Workspace Sidebars" : "Maximize Central View",
-                                systemImage: isMainViewMaximized
-                                    ? "arrow.down.right.and.arrow.up.left"
-                                    : "arrow.up.left.and.arrow.down.right"
-                            )
+                            Label(kind.displayName, systemImage: kind.symbolName)
                         }
+                    }
+                } label: {
+                    PaneIconMenuLabel(
+                        systemImage: "rectangle.split.2x1",
+                        isDisabled: mainTargetPaneID == nil
+                    )
+                }
+                .menuIndicator(.hidden)
+                .disabled(mainTargetPaneID == nil)
+                .accessibilityLabel("Split Right")
+                .accessibilityIdentifier(VibeArborAccessibilityID.SplitPane.splitRightMenu)
+                .help("Split Right…")
 
-                        if !quickOpenKinds.isEmpty {
-                            Divider()
-                            ForEach(quickOpenKinds, id: \.self) { kind in
-                                if kind == .browser {
-                                    Button {
-                                        onOpenOmpStats?()
-                                    } label: {
-                                        Label("OMP Stats", systemImage: "chart.bar.fill")
-                                    }
-                                    .disabled(onOpenOmpStats == nil)
-                                }
-                                Button {
-                                    quickOpenSidebarPane(kind)
-                                } label: {
-                                    Label(kind.displayName, systemImage: kind.symbolName)
-                                }
-                            }
+                Menu {
+                    ForEach(mainAllowedPaneKinds, id: \.self) { kind in
+                        Button {
+                            splitCurrentMainPane(.down, kind: kind)
+                        } label: {
+                            Label(kind.displayName, systemImage: kind.symbolName)
                         }
+                    }
+                } label: {
+                    PaneIconMenuLabel(
+                        systemImage: "rectangle.split.1x2",
+                        isDisabled: mainTargetPaneID == nil
+                    )
+                }
+                .menuIndicator(.hidden)
+                .disabled(mainTargetPaneID == nil)
+                .accessibilityLabel("Split Down")
+                .accessibilityIdentifier(VibeArborAccessibilityID.SplitPane.splitDownMenu)
+                .help("Split Down…")
 
-                        if onRunPackageScript != nil || onRunBunInstall != nil {
-                            Menu {
-                                playScriptsMenuItems(canRunBunInstall: canRunBunInstall)
-                            } label: {
-                                Label("Run Script", systemImage: "play.fill")
-                            }
-                            .disabled(isPlayDisabled)
-                        }
+                if hasMultipleMainPanes {
+                    PaneIconButton(
+                        systemImage: "equal.square",
+                        isDisabled: activeMainTab == nil,
+                        accessibilityLabel: "Equalize Splits",
+                        help: "Equalize Splits"
+                    ) {
+                        layout = SplitPaneTreeEngine.equalize(in: layout, tabID: activeMainTab?.id)
+                    }
+                }
+
+                PaneIconButton(
+                    systemImage: "arrow.right",
+                    isDisabled: activeMainTab == nil,
+                    accessibilityLabel: "Move Tab to Sidebar",
+                    accessibilityIdentifier: VibeArborAccessibilityID.SplitPane.moveMainTabToSidebar,
+                    help: "Move Tab to Right Sidebar"
+                ) {
+                    moveActiveMainTabToSidebar()
+                }
+
+                let maximizeLabel = isMainViewMaximized
+                    ? "Restore Workspace Sidebars"
+                    : "Maximize Central View"
+                PaneIconButton(
+                    systemImage: isMainViewMaximized
+                        ? "arrow.up.right.and.arrow.down.left"
+                        : "arrow.down.left.and.arrow.up.right",
+                    variant: isMainViewMaximized ? .active : .standard,
+                    accessibilityLabel: maximizeLabel,
+                    accessibilityIdentifier: VibeArborAccessibilityID.SplitPane.maximizeButton,
+                    help: maximizeLabel
+                ) {
+                    toggleMaximizeMainView()
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            // Right-aligned quick-open, script runner, and sidebar toggle controls
+            HStack(spacing: 6) {
+                let gitQuickOpenKinds = quickOpenKinds.filter { $0 == .gitHistory || $0 == .changes }
+                let otherQuickOpenKinds = quickOpenKinds.filter { $0 != .gitHistory && $0 != .changes }
+
+                ForEach(gitQuickOpenKinds, id: \.self) { kind in
+                    quickOpenButton(for: kind)
+                }
+
+                if !gitQuickOpenKinds.isEmpty {
+                    Divider()
+                        .frame(height: 18)
+                        .padding(.horizontal, 2)
+                }
+
+                if otherQuickOpenKinds.contains(.browser) {
+                    PaneIconButton(
+                        systemImage: "chart.bar.fill",
+                        variant: isOmpStatsActive ? .active : .standard,
+                        isDisabled: onOpenOmpStats == nil,
+                        accessibilityLabel: "OMP Stats",
+                        accessibilityIdentifier: VibeArborAccessibilityID.SplitPane.openOmpStats,
+                        help: "Open Oh My Pi Stats Dashboard"
+                    ) {
+                        onOpenOmpStats?()
+                    }
+                }
+
+                ForEach(otherQuickOpenKinds, id: \.self) { kind in
+                    quickOpenButton(for: kind)
+                }
+
+                if onRunPackageScript != nil || onRunBunInstall != nil {
+                    Menu {
+                        playScriptsMenuItems(canRunBunInstall: canRunBunInstall)
                     } label: {
-                        PaneIconMenuLabel(systemImage: "ellipsis.circle")
+                        PaneIconMenuLabel(
+                            systemImage: "play.fill",
+                            variant: .standard,
+                            isDisabled: isPlayDisabled
+                        )
                     }
                     .menuIndicator(.hidden)
-                    .accessibilityLabel("Workspace Actions")
-                    .help("Workspace Actions")
-                } else {
+                    .disabled(isPlayDisabled)
+                    .accessibilityLabel("Run package.json Script")
+                    .accessibilityIdentifier(VibeArborAccessibilityID.SplitPane.playMenu)
+                    .help(playButtonHelp)
+                }
+
+                Divider()
+                    .frame(height: 18)
+                    .padding(.horizontal, 2)
+
+                rightSidebarToggleButton
+            }
+        }
+    }
+
+    private func compactMainToolbar(
+        hasMultipleMainPanes: Bool,
+        quickOpenKinds: [PaneKind],
+        canRunBunInstall: Bool,
+        isPlayDisabled: Bool
+    ) -> some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 6) {
+                if !isLeftSidebarOpen, let onToggleLeftSidebar {
+                    PaneIconButton(
+                        systemImage: "sidebar.left",
+                        accessibilityLabel: "Show Projects Sidebar",
+                        accessibilityIdentifier: VibeArborAccessibilityID.SplitPane.showLeftSidebarButton,
+                        help: "Show Projects Sidebar (⌃⌘S)",
+                        action: onToggleLeftSidebar
+                    )
+                }
+
+                Menu {
                     Menu {
                         ForEach(mainAllowedPaneKinds, id: \.self) { kind in
                             Button {
@@ -343,16 +509,9 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                             }
                         }
                     } label: {
-                        PaneIconMenuLabel(
-                            systemImage: "rectangle.split.2x1",
-                            isDisabled: mainTargetPaneID == nil
-                        )
+                        Label("Split Right", systemImage: "rectangle.split.2x1")
                     }
-                    .menuIndicator(.hidden)
                     .disabled(mainTargetPaneID == nil)
-                    .accessibilityLabel("Split Right")
-                    .accessibilityIdentifier(VibeArborAccessibilityID.SplitPane.splitRightMenu)
-                    .help("Split Right…")
 
                     Menu {
                         ForEach(mainAllowedPaneKinds, id: \.self) { kind in
@@ -363,79 +522,61 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                             }
                         }
                     } label: {
-                        PaneIconMenuLabel(
-                            systemImage: "rectangle.split.1x2",
-                            isDisabled: mainTargetPaneID == nil
-                        )
+                        Label("Split Down", systemImage: "rectangle.split.1x2")
                     }
-                    .menuIndicator(.hidden)
                     .disabled(mainTargetPaneID == nil)
-                    .accessibilityLabel("Split Down")
-                    .accessibilityIdentifier(VibeArborAccessibilityID.SplitPane.splitDownMenu)
-                    .help("Split Down…")
 
                     if hasMultipleMainPanes {
-                        PaneIconButton(
-                            systemImage: "equal.square",
-                            isDisabled: activeMainTab == nil,
-                            accessibilityLabel: "Equalize Splits",
-                            help: "Equalize Splits"
-                        ) {
+                        Button {
                             layout = SplitPaneTreeEngine.equalize(in: layout, tabID: activeMainTab?.id)
+                        } label: {
+                            Label("Equalize Splits", systemImage: "equal.square")
                         }
+                        .disabled(activeMainTab == nil)
                     }
 
-                    let maximizeLabel = isMainViewMaximized
-                        ? "Restore Workspace Sidebars"
-                        : "Maximize Central View"
-                    PaneIconButton(
-                        systemImage: isMainViewMaximized
-                            ? "arrow.down.right.and.arrow.up.left"
-                            : "arrow.up.left.and.arrow.down.right",
-                        variant: isMainViewMaximized ? .active : .standard,
-                        accessibilityLabel: maximizeLabel,
-                        accessibilityIdentifier: VibeArborAccessibilityID.SplitPane.maximizeButton,
-                        help: maximizeLabel
-                    ) {
+                    Button {
+                        moveActiveMainTabToSidebar()
+                    } label: {
+                        Label("Move Tab to Sidebar", systemImage: "arrow.right")
+                    }
+                    .disabled(activeMainTab == nil)
+                    .accessibilityIdentifier(VibeArborAccessibilityID.SplitPane.moveMainTabToSidebar)
+
+                    Button {
                         toggleMaximizeMainView()
+                    } label: {
+                        Label(
+                            isMainViewMaximized ? "Restore Workspace Sidebars" : "Maximize Central View",
+                            systemImage: isMainViewMaximized
+                                ? "arrow.up.right.and.arrow.down.left"
+                                : "arrow.down.left.and.arrow.up.right"
+                        )
                     }
-                }
-            }
 
-            Spacer(minLength: 8)
-
-            // Right-aligned quick-open, script runner, and sidebar toggle controls
-            HStack(spacing: 6) {
-                if !isCompactToolbar {
                     if !quickOpenKinds.isEmpty {
-                        ForEach(quickOpenKinds, id: \.self) { kind in
-                            if kind == .browser {
-                                PaneIconButton(
-                                    systemImage: "chart.bar.fill",
-                                    variant: isOmpStatsActive ? .active : .standard,
-                                    isDisabled: onOpenOmpStats == nil,
-                                    accessibilityLabel: "OMP Stats",
-                                    accessibilityIdentifier: VibeArborAccessibilityID.SplitPane.openOmpStats,
-                                    help: "Open Oh My Pi Stats Dashboard"
-                                ) {
+                        let gitQuickOpenKinds = quickOpenKinds.filter { $0 == .gitHistory || $0 == .changes }
+                        let otherQuickOpenKinds = quickOpenKinds.filter { $0 != .gitHistory && $0 != .changes }
+
+                        if !gitQuickOpenKinds.isEmpty {
+                            Divider()
+                            ForEach(gitQuickOpenKinds, id: \.self) { kind in
+                                compactQuickOpenMenuItem(for: kind)
+                            }
+                        }
+
+                        if !otherQuickOpenKinds.isEmpty {
+                            Divider()
+                            if otherQuickOpenKinds.contains(.browser) {
+                                Button {
                                     onOpenOmpStats?()
+                                } label: {
+                                    Label("OMP Stats", systemImage: "chart.bar.fill")
                                 }
+                                .disabled(onOpenOmpStats == nil)
                             }
-                            let isActive = isSidebarKindActive(kind)
-                            let quickOpenID: String? = switch kind {
-                            case .editor: VibeArborAccessibilityID.SplitPane.quickOpenEditor
-                            case .changes: VibeArborAccessibilityID.SplitPane.quickOpenChanges
-                            case .browser: VibeArborAccessibilityID.SplitPane.quickOpenBrowser
-                            default: nil
-                            }
-                            PaneIconButton(
-                                systemImage: kind.symbolName,
-                                variant: isActive ? .active : .standard,
-                                accessibilityLabel: kind.displayName,
-                                accessibilityIdentifier: quickOpenID,
-                                help: "Open \(kind.displayName)"
-                            ) {
-                                quickOpenSidebarPane(kind)
+                            ForEach(otherQuickOpenKinds, id: \.self) { kind in
+                                compactQuickOpenMenuItem(for: kind)
                             }
                         }
                     }
@@ -444,90 +585,208 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                         Menu {
                             playScriptsMenuItems(canRunBunInstall: canRunBunInstall)
                         } label: {
-                            PaneIconMenuLabel(
-                                systemImage: "play.fill",
-                                variant: .standard,
-                                isDisabled: isPlayDisabled
-                            )
+                            Label("Run Script", systemImage: "play.fill")
                         }
-                        .menuIndicator(.hidden)
                         .disabled(isPlayDisabled)
-                        .accessibilityLabel("Run package.json Script")
-                        .accessibilityIdentifier(VibeArborAccessibilityID.SplitPane.playMenu)
-                        .help(playButtonHelp)
                     }
-
-                    Divider()
-                        .frame(height: 18)
-                        .padding(.horizontal, 2)
+                } label: {
+                    PaneIconMenuLabel(systemImage: "ellipsis.circle")
                 }
+                .menuIndicator(.hidden)
+                .accessibilityLabel("Workspace Actions")
+                .help("Workspace Actions")
+            }
 
-                PaneIconButton(
-                    systemImage: layout.sidebar.open ? "sidebar.right" : "sidebar.trailing",
-                    variant: layout.sidebar.open ? .active : .standard,
-                    accessibilityLabel: "Toggle Right Sidebar",
-                    help: "Toggle Right Sidebar"
-                ) {
-                    let nextOpen = !layout.sidebar.open
-                    layout = SplitPaneTreeEngine.setSidebar(in: layout, open: nextOpen)
-                    if !nextOpen {
-                        shiftFocusToMainIfNeeded()
-                    }
-                }
+            Spacer(minLength: 8)
+
+            rightSidebarToggleButton
+        }
+    }
+
+    private var rightSidebarToggleButton: some View {
+        PaneIconButton(
+            systemImage: layout.sidebar.open ? "sidebar.right" : "sidebar.trailing",
+            variant: (layout.sidebar.open || isRightSidebarButtonDropTargeted) ? .active : .standard,
+            accessibilityLabel: "Toggle Right Sidebar",
+            help: "Toggle Right Sidebar"
+        ) {
+            let nextOpen = !layout.sidebar.open
+            layout = SplitPaneTreeEngine.setSidebar(in: layout, open: nextOpen)
+            if !nextOpen {
+                shiftFocusToMainIfNeeded()
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(Color(.secondarySystemBackground))
+        .scaleEffect(isRightSidebarButtonDropTargeted ? 1.08 : 1.0)
+        .animation(tabMotionAnimation, value: isRightSidebarButtonDropTargeted)
+        .modifier(
+            RightSidebarToggleDropModifier(
+                isEnabled: !layout.sidebar.open,
+                isTargeted: $isRightSidebarButtonDropTargeted,
+                onDropItem: { item in
+                    isRightSidebarButtonDropTargeted = false
+                    return handleTabDrop(
+                        payload: item.payload,
+                        targetZone: .sidebar,
+                        insertionGap: layout.sidebar.tabs.count
+                    )
+                }
+            )
+        )
+    }
+
+    @ViewBuilder
+    private func quickOpenButton(for kind: PaneKind) -> some View {
+        let isActive = isSidebarKindActive(kind)
+        let quickOpenID = quickOpenAccessibilityIdentifier(for: kind)
+        if kind == .changes {
+            PaneIconDiffCounterButton(
+                systemImage: kind.symbolName,
+                additions: changesDiffSummary.additions,
+                deletions: changesDiffSummary.deletions,
+                variant: isActive ? .active : .standard,
+                accessibilityLabel: kind.displayName,
+                accessibilityIdentifier: quickOpenID,
+                help: "Open \(kind.displayName)"
+            ) {
+                quickOpenSidebarPane(kind)
+            }
+        } else {
+            PaneIconButton(
+                systemImage: kind.symbolName,
+                variant: isActive ? .active : .standard,
+                accessibilityLabel: kind.displayName,
+                accessibilityIdentifier: quickOpenID,
+                help: "Open \(kind.displayName)"
+            ) {
+                quickOpenSidebarPane(kind)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func compactQuickOpenMenuItem(for kind: PaneKind) -> some View {
+        let labelTitle: String = if kind == .changes,
+                                  changesDiffSummary.additions > 0 || changesDiffSummary.deletions > 0
+        {
+            "\(kind.displayName) (+\(changesDiffSummary.additions) −\(changesDiffSummary.deletions))"
+        } else {
+            kind.displayName
+        }
+        if let quickOpenID = quickOpenAccessibilityIdentifier(for: kind) {
+            Button {
+                quickOpenSidebarPane(kind)
+            } label: {
+                Label(labelTitle, systemImage: kind.symbolName)
+            }
+            .accessibilityIdentifier(quickOpenID)
+        } else {
+            Button {
+                quickOpenSidebarPane(kind)
+            } label: {
+                Label(labelTitle, systemImage: kind.symbolName)
+            }
+        }
+    }
+
+    private func quickOpenAccessibilityIdentifier(for kind: PaneKind) -> String? {
+        switch kind {
+        case .gitHistory: VibeArborAccessibilityID.SplitPane.quickOpenGitHistory
+        case .changes: VibeArborAccessibilityID.SplitPane.quickOpenChanges
+        case .browser: VibeArborAccessibilityID.SplitPane.quickOpenBrowser
+        default: nil
+        }
     }
 
     private var mainTabsStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(layout.tabs) { tab in
-                    let isSelected = tab.id == activeMainTab?.id
-                    Button {
-                        selectMainTab(tab)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: tab.panes.first?.kind.symbolName ?? "square.split.2x1")
-                                .font(.caption)
-                            Text(tab.title)
-                                .font(.caption.weight(isSelected ? .semibold : .regular))
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7)
-                                .fill(isSelected ? Color.accentColor.opacity(0.16) : Color(.tertiarySystemBackground))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7)
-                                .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: 1)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier(VibeArborAccessibilityID.SplitPane.tabButton(title: tab.title))
-                }
-
-                Menu {
-                    ForEach(mainAllowedPaneKinds, id: \.self) { kind in
-                        Button {
-                            addNewTab(kind: kind, inSidebar: false)
-                        } label: {
-                            Label(kind.displayName, systemImage: kind.symbolName)
-                        }
-                    }
-                } label: {
-                    PaneIconMenuLabel(systemImage: "plus")
-                }
-                .menuIndicator(.hidden)
-                .accessibilityLabel("New Main Tab")
-                .help("New Main Tab")
-            }
+        let mainSourceTabIndex: Int? = if let activeTabDrag, activeTabDrag.sourceZone == .main {
+            layout.tabs.firstIndex(where: { $0.id == activeTabDrag.tabID })
+        } else {
+            nil
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        return HStack(spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(Array(layout.tabs.enumerated()), id: \.element.id) { index, tab in
+                        let isSelected = tab.id == activeMainTab?.id
+                        DraggableWorkspaceTabChip(
+                            workspaceID: layout.workspaceID,
+                            tab: tab,
+                            tabIndex: index,
+                            zone: .main,
+                            isSelected: isSelected,
+                            defaultSymbolName: "square.split.2x1",
+                            horizontalPadding: 10,
+                            verticalPadding: 6,
+                            font: .caption.weight(isSelected ? .semibold : .regular),
+                            activeTabDrag: activeTabDrag,
+                            isAnyDropTargeted: isAnyTabDropTargeted,
+                            insertionSlotWidth: draggedTabSlotWidth,
+                            sourceTabIndex: mainSourceTabIndex,
+                            hoveredTarget: $hoveredTabDropTarget,
+                            onDragStarted: { dragState in
+                                activeTabDrag = dragState
+                            },
+                            onSelect: {
+                                selectMainTab(tab)
+                            },
+                            onPerformDrop: { payload, targetZone, insertionGap in
+                                handleTabDrop(
+                                    payload: payload,
+                                    targetZone: targetZone,
+                                    insertionGap: insertionGap
+                                )
+                            }
+                        )
+                        .transition(
+                            .asymmetric(
+                                insertion: .scale(scale: 0.88).combined(with: .opacity),
+                                removal: .scale(scale: 0.88).combined(with: .opacity)
+                            )
+                        )
+                    }
+
+                    if shouldShowTrailingInsertionSlot(in: .main) {
+                        TabInsertionSlotPlaceholder(width: draggedTabSlotWidth, height: 28)
+                            .transition(.scale(scale: 0.82).combined(with: .opacity))
+                    }
+
+                    Menu {
+                        ForEach(mainAllowedPaneKinds, id: \.self) { kind in
+                            Button {
+                                addNewTab(kind: kind, inSidebar: false)
+                            } label: {
+                                Label(kind.displayName, systemImage: kind.symbolName)
+                            }
+                        }
+                    } label: {
+                        PaneIconMenuLabel(systemImage: "plus")
+                    }
+                    .menuIndicator(.hidden)
+                    .accessibilityLabel("New Main Tab")
+                    .help("New Main Tab")
+                }
+                .animation(tabMotionAnimation, value: hoveredTabDropTarget)
+                .animation(tabMotionAnimation, value: shouldShowTrailingInsertionSlot(in: .main))
+                .animation(tabMotionAnimation, value: layout.tabs.map(\.id))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .dropDestination(for: WorkspaceTabTransferItem.self) { items, _ in
+                guard let item = items.first else { return false }
+                return handleTabDrop(
+                    payload: item.payload,
+                    targetZone: .main,
+                    insertionGap: layout.tabs.count
+                )
+            } isTargeted: { targeted in
+                isMainScrollDropTargeted = targeted
+            }
+
+            tabStripTrailingDropZone(
+                zone: .main,
+                accessibilityIdentifier: VibeArborAccessibilityID.SplitPane.mainTabStripDropZone,
+                isTargeted: $isMainTrailingDropTargeted
+            )
+        }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
         .background(Color(.secondarySystemBackground).opacity(0.75))
@@ -565,9 +824,6 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         if !hasPackageManifest && packageScripts.isEmpty {
             return "No package.json found"
         }
-        if mainTargetPaneID == nil {
-            return "Open a main pane to run scripts"
-        }
         return "Run package.json Script…"
     }
 
@@ -585,8 +841,10 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
     private func sidebarArea(isAreaVisible: Bool) -> some View {
         let resolvedActiveSidebarID = activeSidebarTab?.id
         return VStack(spacing: 0) {
-            sidebarTabBar
-            Divider()
+            if isAreaVisible {
+                sidebarTabBar
+                Divider()
+            }
 
             if !layout.sidebar.tabs.isEmpty {
                 ZStack {
@@ -640,52 +898,60 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                 emptyWorkspacePlaceholder(inSidebar: true)
             }
         }
-        .background(Color(.systemBackground))
+        .background(Color(.systemBackground), ignoresSafeAreaEdges: .bottom)
     }
 
     private var sidebarTabBar: some View {
-        HStack(spacing: 6) {
+        let sidebarSourceTabIndex: Int? = if let activeTabDrag, activeTabDrag.sourceZone == .sidebar {
+            layout.sidebar.tabs.firstIndex(where: { $0.id == activeTabDrag.tabID })
+        } else {
+            nil
+        }
+        return HStack(spacing: 6) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    ForEach(layout.sidebar.tabs) { tab in
+                    ForEach(Array(layout.sidebar.tabs.enumerated()), id: \.element.id) { index, tab in
                         let isSelected = tab.id == activeSidebarTab?.id
-                        Button {
-                            layout = WorkspaceLayoutState(
-                                workspaceID: layout.workspaceID,
-                                activeTabID: layout.activeTabID,
-                                tabs: layout.tabs,
-                                sidebar: SidebarLayoutState(
-                                    open: true,
-                                    fullScreen: layout.sidebar.fullScreen,
-                                    activeTabID: tab.id,
-                                    tabs: layout.sidebar.tabs,
-                                    widthFraction: layout.sidebar.widthFraction
+                        DraggableWorkspaceTabChip(
+                            workspaceID: layout.workspaceID,
+                            tab: tab,
+                            tabIndex: index,
+                            zone: .sidebar,
+                            isSelected: isSelected,
+                            defaultSymbolName: "sidebar.right",
+                            horizontalPadding: 9,
+                            verticalPadding: 5,
+                            font: .caption.weight(isSelected ? .semibold : .regular),
+                            activeTabDrag: activeTabDrag,
+                            isAnyDropTargeted: isAnyTabDropTargeted,
+                            insertionSlotWidth: draggedTabSlotWidth,
+                            sourceTabIndex: sidebarSourceTabIndex,
+                            hoveredTarget: $hoveredTabDropTarget,
+                            onDragStarted: { dragState in
+                                activeTabDrag = dragState
+                            },
+                            onSelect: {
+                                selectSidebarTab(tab)
+                            },
+                            onPerformDrop: { payload, targetZone, insertionGap in
+                                handleTabDrop(
+                                    payload: payload,
+                                    targetZone: targetZone,
+                                    insertionGap: insertionGap
                                 )
-                            )
-                            if let firstPane = tab.panes.first {
-                                focusedPaneID = firstPane.id
                             }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: tab.panes.first?.kind.symbolName ?? "sidebar.right")
-                                    .font(.caption2)
-                                Text(tab.title)
-                                    .font(.caption.weight(isSelected ? .semibold : .regular))
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 7)
-                                    .fill(isSelected ? Color.accentColor.opacity(0.16) : Color(.tertiarySystemBackground))
+                        )
+                        .transition(
+                            .asymmetric(
+                                insertion: .scale(scale: 0.88).combined(with: .opacity),
+                                removal: .scale(scale: 0.88).combined(with: .opacity)
                             )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7)
-                                    .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: 1)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier(VibeArborAccessibilityID.SplitPane.tabButton(title: tab.title))
+                        )
+                    }
+
+                    if shouldShowTrailingInsertionSlot(in: .sidebar) {
+                        TabInsertionSlotPlaceholder(width: draggedTabSlotWidth, height: 26)
+                            .transition(.scale(scale: 0.82).combined(with: .opacity))
                     }
 
                     Menu {
@@ -703,15 +969,43 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
                     .accessibilityLabel("New Sidebar Pane")
                     .help("New Sidebar Pane")
                 }
+                .animation(tabMotionAnimation, value: hoveredTabDropTarget)
+                .animation(tabMotionAnimation, value: shouldShowTrailingInsertionSlot(in: .sidebar))
+                .animation(tabMotionAnimation, value: layout.sidebar.tabs.map(\.id))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .dropDestination(for: WorkspaceTabTransferItem.self) { items, _ in
+                guard let item = items.first else { return false }
+                return handleTabDrop(
+                    payload: item.payload,
+                    targetZone: .sidebar,
+                    insertionGap: layout.sidebar.tabs.count
+                )
+            } isTargeted: { targeted in
+                isSidebarScrollDropTargeted = targeted
             }
 
-            Spacer(minLength: 4)
+            tabStripTrailingDropZone(
+                zone: .sidebar,
+                accessibilityIdentifier: VibeArborAccessibilityID.SplitPane.sidebarTabStripDropZone,
+                isTargeted: $isSidebarTrailingDropTargeted
+            )
 
             HStack(spacing: 6) {
                 PaneIconButton(
+                    systemImage: "arrow.left",
+                    isDisabled: activeSidebarTab == nil,
+                    accessibilityLabel: "Move Tab to Center",
+                    accessibilityIdentifier: VibeArborAccessibilityID.SplitPane.moveSidebarTabToCenter,
+                    help: "Move Tab to Central Workspace"
+                ) {
+                    moveActiveSidebarTabToCenter()
+                }
+
+                PaneIconButton(
                     systemImage: layout.sidebar.fullScreen
-                        ? "arrow.down.right.and.arrow.up.left"
-                        : "arrow.up.left.and.arrow.down.right",
+                        ? "arrow.up.right.and.arrow.down.left"
+                        : "arrow.down.left.and.arrow.up.right",
                     variant: layout.sidebar.fullScreen ? .active : .standard,
                     accessibilityLabel: layout.sidebar.fullScreen ? "Exit Fullscreen Sidebar" : "Fullscreen Sidebar",
                     help: layout.sidebar.fullScreen ? "Exit Fullscreen Sidebar" : "Fullscreen Sidebar"
@@ -732,37 +1026,104 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(Color(.secondarySystemBackground))
+        .background(Color(.secondarySystemBackground), ignoresSafeAreaEdges: [])
+    }
+
+    private func tabStripTrailingDropZone(
+        zone: WorkspaceTabZone,
+        accessibilityIdentifier: String,
+        isTargeted: Binding<Bool>
+    ) -> some View {
+        let insertionCount = zone == .main ? layout.tabs.count : layout.sidebar.tabs.count
+        let suppressNoOp = isDraggingLastTab(in: zone)
+        let isScrollFallbackTargeted = !suppressNoOp
+            && (zone == .main ? isMainScrollDropTargeted : isSidebarScrollDropTargeted)
+            && hoveredTabDropTarget == nil
+        let isDirectlyTargeted = !suppressNoOp && isTargeted.wrappedValue
+        let isEffectivelyTargeted = isDirectlyTargeted || isScrollFallbackTargeted
+
+        return ZStack {
+            RoundedRectangle(cornerRadius: 7)
+                .fill(
+                    isDirectlyTargeted
+                        ? Color.accentColor.opacity(0.14)
+                        : (isScrollFallbackTargeted ? Color.accentColor.opacity(0.08) : Color.clear)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .stroke(
+                            isDirectlyTargeted
+                                ? Color.accentColor.opacity(0.45)
+                                : (isScrollFallbackTargeted ? Color.accentColor.opacity(0.28) : Color.clear),
+                            lineWidth: 1
+                        )
+                )
+                .scaleEffect(isEffectivelyTargeted ? 1.0 : 0.92)
+
+            if isEffectivelyTargeted {
+                Capsule()
+                    .fill(Color.accentColor.opacity(isDirectlyTargeted ? 1.0 : 0.65))
+                    .frame(width: 2.5)
+                    .padding(.vertical, 4)
+                    .transition(.scale(scale: 0.6).combined(with: .opacity))
+            }
+        }
+        .frame(width: zone == .main ? 44 : 36, height: 28)
+        .contentShape(Rectangle())
+        .animation(tabMotionAnimation, value: isEffectivelyTargeted)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(zone == .main ? "Main Tab Drop Zone" : "Sidebar Tab Drop Zone")
+        .accessibilityIdentifier(accessibilityIdentifier)
+        .dropDestination(for: WorkspaceTabTransferItem.self) { items, _ in
+            guard let item = items.first else { return false }
+            return handleTabDrop(
+                payload: item.payload,
+                targetZone: zone,
+                insertionGap: insertionCount
+            )
+        } isTargeted: { targeted in
+            isTargeted.wrappedValue = targeted
+        }
     }
 
     private func emptyWorkspacePlaceholder(inSidebar: Bool) -> some View {
         let allowedKinds = inSidebar ? sidebarAllowedPaneKinds : mainAllowedPaneKinds
-        return VStack(spacing: 12) {
-            Image(systemName: inSidebar ? "sidebar.right" : "rectangle.split.2x1")
-                .font(.largeTitle)
-                .foregroundStyle(.secondary)
-            Text(inSidebar ? "Sidebar is empty" : "No open panes")
-                .font(.headline)
-                .foregroundStyle(.secondary)
-            Menu("Open Pane") {
-                ForEach(allowedKinds, id: \.self) { kind in
-                    Button {
-                        addNewTab(kind: kind, inSidebar: inSidebar)
-                    } label: {
-                        Label(kind.displayName, systemImage: kind.symbolName)
-                    }
-                }
-            }
-            .buttonStyle(.borderedProminent)
+        let isTargeted = inSidebar ? isSidebarEmptyDropTargeted : isMainEmptyDropTargeted
+        let targetZone: WorkspaceTabZone = inSidebar ? .sidebar : .main
+        let insertionCount = inSidebar ? layout.sidebar.tabs.count : layout.tabs.count
+        return EmptyPaneLauncherView(
+            allowedKinds: allowedKinds,
+            isSidebar: inSidebar,
+            isDropTargeted: isTargeted
+        ) { kind in
+            addNewTab(kind: kind, inSidebar: inSidebar)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .dropDestination(for: WorkspaceTabTransferItem.self) { items, _ in
+            guard let item = items.first else { return false }
+            return handleTabDrop(
+                payload: item.payload,
+                targetZone: targetZone,
+                insertionGap: insertionCount
+            )
+        } isTargeted: { targeted in
+            if inSidebar {
+                isSidebarEmptyDropTargeted = targeted
+            } else {
+                isMainEmptyDropTargeted = targeted
+            }
+        }
     }
 
     // MARK: - Actions
 
     private func isSidebarKindActive(_ kind: PaneKind) -> Bool {
-        guard layout.sidebar.open else { return false }
-        return activeSidebarTab?.panes.contains(where: { $0.kind == kind }) == true
+        let activeInOpenSidebar = layout.sidebar.open
+            && activeSidebarTab?.panes.contains(where: { $0.kind == kind }) == true
+        let isMainAreaVisible = !layout.sidebar.open || !layout.sidebar.fullScreen
+        let activeInMainWorkspace = isMainAreaVisible
+            && activeMainTab?.panes.contains(where: { $0.kind == kind }) == true
+        return activeInOpenSidebar || activeInMainWorkspace
     }
 
     private func quickOpenSidebarPane(_ kind: PaneKind) {
@@ -774,6 +1135,7 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
     }
 
     private func selectMainTab(_ tab: WorkspaceTabState) {
+        activeTabDrag = nil
         layout = WorkspaceLayoutState(
             workspaceID: layout.workspaceID,
             activeTabID: tab.id,
@@ -782,6 +1144,120 @@ public struct SplitPaneTreeView<PaneContent: View>: View {
         )
         if let firstPane = tab.panes.first {
             focusedPaneID = firstPane.id
+        }
+    }
+
+    private func selectSidebarTab(_ tab: WorkspaceTabState) {
+        activeTabDrag = nil
+        layout = WorkspaceLayoutState(
+            workspaceID: layout.workspaceID,
+            activeTabID: layout.activeTabID,
+            tabs: layout.tabs,
+            sidebar: SidebarLayoutState(
+                open: true,
+                fullScreen: layout.sidebar.fullScreen,
+                activeTabID: tab.id,
+                tabs: layout.sidebar.tabs,
+                widthFraction: layout.sidebar.widthFraction
+            )
+        )
+        if let firstPane = tab.panes.first {
+            focusedPaneID = firstPane.id
+        }
+    }
+
+    private func moveActiveSidebarTabToCenter() {
+        guard let tab = activeSidebarTab else { return }
+        layout = SplitPaneTreeEngine.moveTabToMain(in: layout, tabID: tab.id)
+        preserveFocus(inside: tab)
+    }
+
+    private func moveActiveMainTabToSidebar() {
+        guard let tab = activeMainTab else { return }
+        layout = SplitPaneTreeEngine.moveTabToSidebar(in: layout, tabID: tab.id)
+        preserveFocus(inside: tab)
+    }
+
+    private func preserveFocus(inside tab: WorkspaceTabState) {
+        if let focusedPaneID, tab.panes.contains(where: { $0.id == focusedPaneID }) {
+            return
+        }
+        focusedPaneID = tab.panes.first?.id
+    }
+
+    private func resetTabDropStates() {
+        hoveredTabDropTarget = nil
+        activeTabDrag = nil
+        isMainScrollDropTargeted = false
+        isMainTrailingDropTargeted = false
+        isSidebarScrollDropTargeted = false
+        isSidebarTrailingDropTargeted = false
+        isRightSidebarButtonDropTargeted = false
+        isMainEmptyDropTargeted = false
+        isSidebarEmptyDropTargeted = false
+    }
+
+    @discardableResult
+    private func handleTabDrop(
+        payload: WorkspaceTabDragPayload,
+        targetZone: WorkspaceTabZone,
+        insertionGap: Int
+    ) -> Bool {
+        resetTabDropStates()
+        guard payload.workspaceID == layout.workspaceID else { return false }
+
+        switch (payload.sourceZone, targetZone) {
+        case (.main, .main):
+            guard let sourceIndex = layout.tabs.firstIndex(where: { $0.id == payload.tabID }) else {
+                return false
+            }
+            let targetIndex = sourceIndex < insertionGap ? insertionGap - 1 : insertionGap
+            guard targetIndex != sourceIndex else { return true }
+            layout = SplitPaneTreeEngine.reorderTab(
+                in: layout,
+                tabID: payload.tabID,
+                toIndex: targetIndex,
+                inSidebar: false
+            )
+            return true
+
+        case (.sidebar, .sidebar):
+            guard let sourceIndex = layout.sidebar.tabs.firstIndex(where: { $0.id == payload.tabID }) else {
+                return false
+            }
+            let targetIndex = sourceIndex < insertionGap ? insertionGap - 1 : insertionGap
+            guard targetIndex != sourceIndex else { return true }
+            layout = SplitPaneTreeEngine.reorderTab(
+                in: layout,
+                tabID: payload.tabID,
+                toIndex: targetIndex,
+                inSidebar: true
+            )
+            return true
+
+        case (.sidebar, .main):
+            guard let movedTab = layout.sidebar.tabs.first(where: { $0.id == payload.tabID }) else {
+                return false
+            }
+            layout = SplitPaneTreeEngine.moveTabToMain(
+                in: layout,
+                tabID: payload.tabID,
+                at: insertionGap
+            )
+            preserveFocus(inside: movedTab)
+            return true
+
+        case (.main, .sidebar):
+            guard let movedTab = layout.tabs.first(where: { $0.id == payload.tabID }) else {
+                return false
+            }
+            layout = SplitPaneTreeEngine.moveTabToSidebar(
+                in: layout,
+                tabID: payload.tabID,
+                at: insertionGap
+            )
+            preserveFocus(inside: movedTab)
+            return true
         }
     }
 
@@ -1164,24 +1640,286 @@ private struct SplitDividerView: View {
     }
 }
 
-private extension PaneKind {
-    var displayName: String {
-        switch self {
-        case .terminal: "Terminal"
-        case .omp: "Oh My Pi"
-        case .editor: "Code Editor"
-        case .changes: "Changes"
-        case .browser: "Browser"
+private struct ActiveTabDragState: Equatable {
+    let tabID: UUID
+    let sourceZone: WorkspaceTabZone
+    let width: CGFloat
+}
+
+private enum TabDropEdge: Equatable {
+    case leading
+    case trailing
+}
+
+private struct TabChipDropTarget: Equatable {
+    let zone: WorkspaceTabZone
+    let tabID: UUID
+    let edge: TabDropEdge
+}
+
+private struct TabInsertionSlotPlaceholder: View {
+    let width: CGFloat
+    let height: CGFloat
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 7)
+            .fill(Color.accentColor.opacity(0.12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .strokeBorder(
+                        Color.accentColor.opacity(0.65),
+                        style: StrokeStyle(lineWidth: 1.5, dash: [5, 3])
+                    )
+            )
+            .frame(width: width, height: height)
+    }
+}
+
+private struct DraggableWorkspaceTabChip: View {
+    let workspaceID: UUID
+    let tab: WorkspaceTabState
+    let tabIndex: Int
+    let zone: WorkspaceTabZone
+    let isSelected: Bool
+    let defaultSymbolName: String
+    let horizontalPadding: CGFloat
+    let verticalPadding: CGFloat
+    let font: Font
+    let activeTabDrag: ActiveTabDragState?
+    let isAnyDropTargeted: Bool
+    let insertionSlotWidth: CGFloat
+    let sourceTabIndex: Int?
+    @Binding var hoveredTarget: TabChipDropTarget?
+    let onDragStarted: (ActiveTabDragState) -> Void
+    let onSelect: () -> Void
+    let onPerformDrop: @MainActor @Sendable (WorkspaceTabDragPayload, WorkspaceTabZone, Int) -> Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var chipSize: CGSize = .zero
+
+    private var tabMotionAnimation: Animation? {
+        reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)
+    }
+
+    private var isBeingDragged: Bool {
+        activeTabDrag?.tabID == tab.id && isAnyDropTargeted
+    }
+
+    private var activeEdge: TabDropEdge? {
+        guard let hoveredTarget,
+              hoveredTarget.zone == zone,
+              hoveredTarget.tabID == tab.id
+        else {
+            return nil
+        }
+        return hoveredTarget.edge
+    }
+
+    private var effectiveActiveEdge: TabDropEdge? {
+        guard let activeEdge else { return nil }
+        if let activeTabDrag, activeTabDrag.sourceZone == zone {
+            if tab.id == activeTabDrag.tabID {
+                return nil
+            }
+            if activeEdge == .leading, sourceTabIndex == tabIndex - 1 {
+                return nil
+            }
+            if activeEdge == .trailing, sourceTabIndex == tabIndex + 1 {
+                return nil
+            }
+        }
+        return activeEdge
+    }
+
+    private var insertionSlotTotalWidth: CGFloat {
+        insertionSlotWidth + 6
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if effectiveActiveEdge == .leading {
+                insertionSlotPlaceholder
+            }
+
+            Button(action: onSelect) {
+                tabChipLabel
+                    .padding(.horizontal, horizontalPadding)
+                    .padding(.vertical, verticalPadding)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7)
+                            .fill(isSelected ? Color.accentColor.opacity(0.16) : Color(.tertiarySystemBackground))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7)
+                            .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: 1)
+                    )
+            }
+            .buttonStyle(.plain)
+            .opacity(isBeingDragged ? 0.35 : 1.0)
+            .accessibilityIdentifier(VibeArborAccessibilityID.SplitPane.tabButton(title: tab.title))
+            .onGeometryChange(for: CGSize.self) { proxy in
+                proxy.size
+            } action: { newSize in
+                chipSize = newSize
+            }
+            .onDrag {
+                let width = chipSize.width > 0 ? chipSize.width : 88
+                onDragStarted(
+                    ActiveTabDragState(
+                        tabID: tab.id,
+                        sourceZone: zone,
+                        width: width
+                    )
+                )
+                let item = WorkspaceTabTransferItem(
+                    payload: WorkspaceTabDragPayload(
+                        workspaceID: workspaceID,
+                        tabID: tab.id,
+                        sourceZone: zone
+                    )
+                )
+                let provider = NSItemProvider()
+                provider.register(item)
+                return provider
+            } preview: {
+                dragPreviewView
+            }
+
+            if effectiveActiveEdge == .trailing {
+                insertionSlotPlaceholder
+            }
+        }
+        .contentShape(Rectangle())
+        .animation(tabMotionAnimation, value: effectiveActiveEdge)
+        .animation(tabMotionAnimation, value: isBeingDragged)
+        .onDrop(
+            of: [.vibearborWorkspaceTab],
+            delegate: WorkspaceTabChipDropDelegate(
+                zone: zone,
+                tabIndex: tabIndex,
+                tabID: tab.id,
+                chipWidth: chipSize.width,
+                insertionSlotTotalWidth: insertionSlotTotalWidth,
+                isLeadingSlotExpanded: effectiveActiveEdge == .leading,
+                hoveredTarget: $hoveredTarget,
+                onPerformDrop: onPerformDrop
+            )
+        )
+        .onDisappear {
+            if hoveredTarget?.zone == zone && hoveredTarget?.tabID == tab.id {
+                hoveredTarget = nil
+            }
         }
     }
 
-    var symbolName: String {
-        switch self {
-        case .terminal: "terminal"
-        case .omp: "sparkles"
-        case .editor: "chevron.left.forwardslash.chevron.right"
-        case .changes: "arrow.triangle.branch"
-        case .browser: "globe"
+    private var tabChipLabel: some View {
+        HStack(spacing: zone == .main ? 6 : 5) {
+            Image(systemName: tab.panes.first?.kind.symbolName ?? defaultSymbolName)
+                .font(zone == .main ? .caption : .caption2)
+            Text(tab.title)
+                .font(font)
+                .lineLimit(1)
+        }
+    }
+
+    private var dragPreviewView: some View {
+        tabChipLabel
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical, verticalPadding)
+            .background(
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(Color(.secondarySystemBackground))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke(Color.accentColor.opacity(0.6), lineWidth: 1)
+            )
+    }
+
+    private var insertionSlotPlaceholder: some View {
+        TabInsertionSlotPlaceholder(
+            width: insertionSlotWidth,
+            height: chipSize.height > 0 ? chipSize.height : (zone == .main ? 28 : 26)
+        )
+        .padding(.horizontal, 3)
+        .transition(.scale(scale: 0.82).combined(with: .opacity))
+    }
+}
+
+private struct RightSidebarToggleDropModifier: ViewModifier {
+    let isEnabled: Bool
+    @Binding var isTargeted: Bool
+    let onDropItem: (WorkspaceTabTransferItem) -> Bool
+
+    func body(content: Content) -> some View {
+        content.dropDestination(for: WorkspaceTabTransferItem.self) { items, _ in
+            guard isEnabled, let item = items.first else { return false }
+            return onDropItem(item)
+        } isTargeted: { targeted in
+            isTargeted = isEnabled ? targeted : false
+        }
+    }
+}
+
+private struct WorkspaceTabChipDropDelegate: DropDelegate {
+    let zone: WorkspaceTabZone
+    let tabIndex: Int
+    let tabID: UUID
+    let chipWidth: CGFloat
+    let insertionSlotTotalWidth: CGFloat
+    let isLeadingSlotExpanded: Bool
+    @Binding var hoveredTarget: TabChipDropTarget?
+    let onPerformDrop: @MainActor @Sendable (WorkspaceTabDragPayload, WorkspaceTabZone, Int) -> Bool
+
+    func validateDrop(info: DropInfo) -> Bool {
+        info.hasItemsConforming(to: [.vibearborWorkspaceTab])
+    }
+
+    func dropEntered(info: DropInfo) {
+        updateTarget(for: info)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        updateTarget(for: info)
+        return DropProposal(operation: .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        if hoveredTarget?.zone == zone && hoveredTarget?.tabID == tabID {
+            hoveredTarget = nil
+        }
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        let edge = resolvedEdge(for: info)
+        if hoveredTarget?.zone == zone && hoveredTarget?.tabID == tabID {
+            hoveredTarget = nil
+        }
+        guard let provider = info.itemProviders(for: [.vibearborWorkspaceTab]).first else {
+            return false
+        }
+        let insertionGap = edge == .leading ? tabIndex : (tabIndex + 1)
+        let targetZone = zone
+        let handler = onPerformDrop
+        _ = provider.loadTransferable(type: WorkspaceTabTransferItem.self) { result in
+            guard case let .success(item) = result else { return }
+            Task { @MainActor in
+                _ = handler(item.payload, targetZone, insertionGap)
+            }
+        }
+        return true
+    }
+
+    private func resolvedEdge(for info: DropInfo) -> TabDropEdge {
+        guard chipWidth > 0 else { return .trailing }
+        let leadingOffset: CGFloat = isLeadingSlotExpanded ? insertionSlotTotalWidth : 0
+        return info.location.x < (leadingOffset + chipWidth * 0.5) ? .leading : .trailing
+    }
+
+    private func updateTarget(for info: DropInfo) {
+        let next = TabChipDropTarget(zone: zone, tabID: tabID, edge: resolvedEdge(for: info))
+        if hoveredTarget != next {
+            hoveredTarget = next
         }
     }
 }

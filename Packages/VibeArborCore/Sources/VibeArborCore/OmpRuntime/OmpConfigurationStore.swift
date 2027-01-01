@@ -1139,16 +1139,16 @@ public final class OmpConfigurationStore: @unchecked Sendable {
 
     public static let starterSkillTemplates: [OmpSkillDocument] = [
         OmpSkillDocument(
-            slug: "swiftui-ipad-hig",
-            name: "SwiftUI iPad HIG",
-            description: "Guidelines for responsive iPadOS multi-column layouts, pointer/keyboard shortcuts, and Apple HIG spacing.",
+            slug: "web-ui-accessibility",
+            name: "Web UI & Accessibility",
+            description: "Guidelines for responsive web layouts, semantic HTML, keyboard accessibility (ARIA/WCAG), and Core Web Vitals.",
             enabled: true,
             body: """
-            # SwiftUI iPad HIG
+            # Web UI & Accessibility
 
-            - Prefer `NavigationSplitView` or adaptable multi-pane layouts for regular width size classes.
-            - Support external hardware keyboard shortcuts (`keyboardShortcut`), hover effects, and accessible dynamic type.
-            - Keep destructive confirmations explicit and avoid blocking main-thread I/O from SwiftUI view bodies.
+            - Use semantic HTML landmarks (`main`, `nav`, `header`, `button`, `label`) and preserve logical heading order and focus rings.
+            - Build responsive layouts with modern CSS (`flex`, `grid`, container queries) and avoid layout shifts (CLS) with explicit media dimensions.
+            - Ensure interactive controls are keyboard-operable (`Tab`, `Enter`, `Space`, `Escape`), meet WCAG AA contrast, and respect `prefers-reduced-motion`.
             """
         ),
         OmpSkillDocument(

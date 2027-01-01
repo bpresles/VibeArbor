@@ -129,7 +129,7 @@ final class SettingsAndReadOnlyUITests: VibeArborUITestCase {
         settings.closeSettings()
 
         // Confirm RTK toggle state reflected in terminal `rtk status`
-        splitPane.splitRight(kindLabel: "Terminal")
+        splitPane.openFromEmptyLauncher(.terminal)
         XCTAssertTrue(terminal.surfaceShell.waitForExistence(timeout: 15))
         terminal.runCommand("rtk status")
         XCTAssertTrue(waitUntil(timeout: 15) {
@@ -164,7 +164,8 @@ final class SettingsAndReadOnlyUITests: VibeArborUITestCase {
         XCTAssertTrue(upgradeBtn.exists && upgradeBtn.isEnabled, "Unlock Pro button must be accessible")
 
         // Terminal/OMP execution locked
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Read & Export Only'")).firstMatch.exists)
+        splitPane.openFromEmptyLauncher(.omp)
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Read & Export Only'")).firstMatch.waitForExistence(timeout: 8))
         XCTAssertFalse(element(VibeArborAccessibilityID.Terminal.surfaceOmp).isHittable)
 
         // Changes pane blocks mutations

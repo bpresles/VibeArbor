@@ -15,7 +15,6 @@ struct SidebarRobot {
     var newWorktreeButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Sidebar.newWorktreeButton].firstMatch }
     var settingsButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Sidebar.settingsButton].firstMatch }
     var orchestrationButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Sidebar.orchestrationButton].firstMatch }
-    var changesCounterButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Sidebar.changesCounterButton].firstMatch }
 
     func repoRow(_ name: String) -> XCUIElement {
         app.buttons[VibeArborAccessibilityID.Sidebar.repoRow(name: name)].firstMatch
@@ -31,10 +30,6 @@ struct SidebarRobot {
         if !done.waitForExistence(timeout: 6), settingsButton.exists && settingsButton.isHittable {
             testCase.tapWhenReady(settingsButton)
         }
-    }
-
-    func openChanges() {
-        testCase.tapWhenReady(changesCounterButton)
     }
 
     func selectWorktree(_ name: String) {
@@ -70,18 +65,73 @@ struct SplitPaneRobot {
     var splitRightMenu: XCUIElement { testCase.element(VibeArborAccessibilityID.SplitPane.splitRightMenu) }
     var splitDownMenu: XCUIElement { testCase.element(VibeArborAccessibilityID.SplitPane.splitDownMenu) }
     var playMenu: XCUIElement { testCase.element(VibeArborAccessibilityID.SplitPane.playMenu) }
-    var quickOpenEditor: XCUIElement { app.buttons[VibeArborAccessibilityID.SplitPane.quickOpenEditor].firstMatch }
+    var quickOpenGitHistory: XCUIElement { app.buttons[VibeArborAccessibilityID.SplitPane.quickOpenGitHistory].firstMatch }
     var quickOpenChanges: XCUIElement { app.buttons[VibeArborAccessibilityID.SplitPane.quickOpenChanges].firstMatch }
     var quickOpenBrowser: XCUIElement { app.buttons[VibeArborAccessibilityID.SplitPane.quickOpenBrowser].firstMatch }
     var openOmpStats: XCUIElement { app.buttons[VibeArborAccessibilityID.SplitPane.openOmpStats].firstMatch }
     var closeRightSidebar: XCUIElement { app.buttons[VibeArborAccessibilityID.SplitPane.closeRightSidebar].firstMatch }
+    var moveSidebarTabToCenter: XCUIElement { app.buttons[VibeArborAccessibilityID.SplitPane.moveSidebarTabToCenter].firstMatch }
+    var moveMainTabToSidebar: XCUIElement { app.buttons[VibeArborAccessibilityID.SplitPane.moveMainTabToSidebar].firstMatch }
+    var mainTabStripDropZone: XCUIElement { testCase.element(VibeArborAccessibilityID.SplitPane.mainTabStripDropZone) }
+    var sidebarTabStripDropZone: XCUIElement { testCase.element(VibeArborAccessibilityID.SplitPane.sidebarTabStripDropZone) }
+    var toggleRightSidebarButton: XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label == 'Toggle Right Sidebar'"))
+            .allElementsBoundByIndex
+            .first(where: \.isHittable)
+            ?? app.buttons["Toggle Right Sidebar"].firstMatch
+    }
+    var newSidebarPaneMenu: XCUIElement { testCase.element("New Sidebar Pane") }
 
     func tabButton(_ title: String) -> XCUIElement {
         app.buttons[VibeArborAccessibilityID.SplitPane.tabButton(title: title)].firstMatch
     }
 
+    func emptyLauncher(inSidebar: Bool = false) -> XCUIElement {
+        testCase.element(VibeArborAccessibilityID.SplitPane.emptyLauncher(inSidebar: inSidebar))
+    }
+
+    func emptyLauncherOption(_ kind: PaneKind, inSidebar: Bool = false) -> XCUIElement {
+        app.buttons[VibeArborAccessibilityID.SplitPane.emptyLauncherOption(kind: kind.rawValue, inSidebar: inSidebar)].firstMatch
+    }
+
+    func openFromEmptyLauncher(_ kind: PaneKind, inSidebar: Bool = false) {
+        testCase.tapWhenReady(emptyLauncherOption(kind, inSidebar: inSidebar), timeout: 10)
+    }
+
     func openRightSidebarEditor() {
-        testCase.tapWhenReady(quickOpenEditor)
+        if !closeRightSidebar.exists || !closeRightSidebar.isHittable {
+            let togglePredicate = NSPredicate(format: "label == 'Toggle Right Sidebar'")
+            var hittableToggle: XCUIElement?
+            let foundToggle = testCase.waitUntil(timeout: 10) {
+                hittableToggle = app.buttons.matching(togglePredicate).allElementsBoundByIndex.first(where: \.isHittable)
+                return hittableToggle != nil
+            }
+            XCTAssertTrue(foundToggle, "Hittable 'Toggle Right Sidebar' button did not appear")
+            hittableToggle?.tap()
+            XCTAssertTrue(testCase.waitUntilHittable(closeRightSidebar, timeout: 8), "Right sidebar did not open")
+        }
+        let editorTab = tabButton("Code Editor")
+        if editorTab.exists && editorTab.isHittable {
+            editorTab.tap()
+            return
+        }
+        let emptyEditorOption = emptyLauncherOption(.editor, inSidebar: true)
+        if emptyLauncher(inSidebar: true).exists || (emptyEditorOption.exists && emptyEditorOption.isHittable) {
+            testCase.tapWhenReady(emptyEditorOption, timeout: 8)
+            return
+        }
+        testCase.tapWhenReady(newSidebarPaneMenu)
+        let menuItem = app.buttons.matching(
+            NSPredicate(
+                format: "label == 'Code Editor' AND identifier != %@",
+                VibeArborAccessibilityID.SplitPane.tabButton(title: "Code Editor")
+            )
+        ).firstMatch
+        testCase.tapWhenReady(menuItem)
+    }
+
+    func openRightSidebarGitHistory() {
+        testCase.tapWhenReady(quickOpenGitHistory)
     }
 
     func openRightSidebarChanges() {
@@ -132,6 +182,9 @@ struct EditorRobot {
     var replaceField: XCUIElement { app.textFields[VibeArborAccessibilityID.Editor.replaceField].firstMatch }
     var replaceAllButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Editor.replaceAllButton].firstMatch }
     var textView: XCUIElement { app.textViews[VibeArborAccessibilityID.Editor.textView].firstMatch }
+    var symbolOutlineToggle: XCUIElement { app.buttons[VibeArborAccessibilityID.Editor.symbolOutlineToggle].firstMatch }
+    var symbolOutlineContainer: XCUIElement { testCase.element(VibeArborAccessibilityID.Editor.symbolOutlineContainer) }
+    var symbolOutlineSearchField: XCUIElement { app.textFields[VibeArborAccessibilityID.Editor.symbolOutlineSearchField].firstMatch }
 
     func fileTreeRow(_ relativePath: String) -> XCUIElement {
         app.buttons[VibeArborAccessibilityID.Editor.fileTreeRow(relativePath: relativePath)].firstMatch
@@ -139,6 +192,10 @@ struct EditorRobot {
 
     func tab(_ name: String) -> XCUIElement {
         app.buttons[VibeArborAccessibilityID.Editor.tab(name: name)].firstMatch
+    }
+
+    func symbolOutlineRow(name: String, line: Int) -> XCUIElement {
+        app.buttons[VibeArborAccessibilityID.Editor.symbolOutlineRow(name: name, line: line)].firstMatch
     }
 
     func ensureFileTreeVisible() {
@@ -189,8 +246,17 @@ struct EditorRobot {
 
     func createNewFile(_ name: String) {
         ensureFileTreeVisible()
-        if !name.contains("/") && fileTreeRootBar.exists && fileTreeRootBar.isHittable {
-            fileTreeRootBar.tap()
+        if !name.contains("/") {
+            let clearSearchBtn = app.buttons["Clear File Search"].firstMatch
+            if clearSearchBtn.exists && clearSearchBtn.isHittable {
+                clearSearchBtn.tap()
+            }
+            for _ in 0..<4 where !(fileTreeRootBar.exists && fileTreeRootBar.isHittable) {
+                fileTreeContainer.swipeDown()
+            }
+            if fileTreeRootBar.exists && fileTreeRootBar.isHittable {
+                fileTreeRootBar.tap()
+            }
         }
         testCase.tapWhenReady(newFileButton)
         let alert = app.alerts["New File"].firstMatch
@@ -279,6 +345,47 @@ struct ChangesRobot {
         let alert = app.alerts["Discard Changes?"].firstMatch
         XCTAssertTrue(alert.waitForExistence(timeout: 6), "Discard Changes alert did not appear")
         alert.buttons["Discard"].tap()
+    }
+}
+
+@MainActor
+struct GitHistoryRobot {
+    let testCase: VibeArborUITestCase
+    var app: XCUIApplication { testCase.app }
+
+    var branchSidebarToggle: XCUIElement { app.buttons[VibeArborAccessibilityID.GitHistory.branchSidebarToggle].firstMatch }
+    var branchSidebar: XCUIElement { testCase.element(VibeArborAccessibilityID.GitHistory.branchSidebar) }
+    var scopeMenu: XCUIElement { testCase.element(VibeArborAccessibilityID.GitHistory.scopeMenu) }
+    var sortMenu: XCUIElement { testCase.element(VibeArborAccessibilityID.GitHistory.sortMenu) }
+    var jumpToRefButton: XCUIElement { testCase.element(VibeArborAccessibilityID.GitHistory.jumpToRefButton) }
+    var searchField: XCUIElement { app.textFields[VibeArborAccessibilityID.GitHistory.searchField].firstMatch }
+    var refreshButton: XCUIElement { app.buttons[VibeArborAccessibilityID.GitHistory.refreshButton].firstMatch }
+    var commitList: XCUIElement { testCase.element(VibeArborAccessibilityID.GitHistory.commitList) }
+    var loadMoreButton: XCUIElement { app.buttons[VibeArborAccessibilityID.GitHistory.loadMoreButton].firstMatch }
+    var detailPanel: XCUIElement { testCase.element(VibeArborAccessibilityID.GitHistory.detailPanel) }
+    var detailCloseButton: XCUIElement { app.buttons[VibeArborAccessibilityID.GitHistory.detailCloseButton].firstMatch }
+    var copySHAButton: XCUIElement { app.buttons[VibeArborAccessibilityID.GitHistory.copySHAButton].firstMatch }
+    var emptyState: XCUIElement { testCase.element(VibeArborAccessibilityID.GitHistory.emptyState) }
+    var errorBanner: XCUIElement { testCase.element(VibeArborAccessibilityID.GitHistory.errorBanner) }
+
+    func branchTreeRow(_ id: String) -> XCUIElement {
+        app.buttons[VibeArborAccessibilityID.GitHistory.branchTreeRow(id: id)].firstMatch
+    }
+
+    func commitRow(_ shortOID: String) -> XCUIElement {
+        app.buttons[VibeArborAccessibilityID.GitHistory.commitRow(shortOID: shortOID)].firstMatch
+    }
+
+    func parentButton(_ shortOID: String) -> XCUIElement {
+        app.buttons[VibeArborAccessibilityID.GitHistory.parentButton(shortOID: shortOID)].firstMatch
+    }
+
+    func toggleBranchSidebar() {
+        testCase.tapWhenReady(branchSidebarToggle)
+    }
+
+    func refresh() {
+        testCase.tapWhenReady(refreshButton)
     }
 }
 

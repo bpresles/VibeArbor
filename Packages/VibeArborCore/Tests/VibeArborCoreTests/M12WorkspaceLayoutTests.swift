@@ -27,8 +27,8 @@ struct M12WorkspaceLayoutTests {
 
     @Test("SplitPaneTreeEngine zone pane kinds match Paradev Desktop main vs right sidebar rules")
     func zonePaneKindsMatchDesktopRules() {
-        #expect(SplitPaneTreeEngine.mainAreaPaneKinds == [.omp, .terminal, .browser, .editor, .changes])
-        #expect(SplitPaneTreeEngine.rightSidebarPaneKinds == [.editor, .changes, .browser, .terminal])
+        #expect(SplitPaneTreeEngine.mainAreaPaneKinds == [.omp, .terminal, .browser, .editor, .changes, .gitHistory])
+        #expect(SplitPaneTreeEngine.rightSidebarPaneKinds == [.editor, .changes, .gitHistory, .browser, .terminal])
     }
 
     @Test("Splitting default Oh My Pi main pane with .browser produces a main tab containing both .omp and .browser")
@@ -233,5 +233,84 @@ struct M12WorkspaceLayoutTests {
         #expect(BrowserURLPolicy.normalizeTerminalLinkURL("file:///etc/passwd") == nil)
         #expect(BrowserURLPolicy.normalizeTerminalLinkURL("javascript:alert(1)") == nil)
         #expect(BrowserURLPolicy.normalizeTerminalLinkURL("index.ts") == nil)
+    }
+
+    @Test("Decision #5: openSidebarPane focuses existing central tab and exits sidebar.fullScreen without creating duplicate")
+    func openSidebarPaneFocusesExistingCentralTabAndExitsFullscreen() {
+        let workspaceID = UUID()
+        let initial = SplitPaneTreeEngine.defaultOmpWorkspaceLayout(workspaceID: workspaceID)
+        let ompTabID = initial.tabs[0].id
+
+        // Open Git History and Changes in the central workspace, and a Browser in fullscreen right sidebar.
+        let historyPane = PaneDescriptor(kind: .gitHistory, title: "Git History")
+        let withHistory = SplitPaneTreeEngine.newTab(in: initial, pane: historyPane, inSidebar: false)
+        let historyTabID = withHistory.tabID
+
+        let changesPane = PaneDescriptor(kind: .changes, title: "Changes")
+        let withChanges = SplitPaneTreeEngine.newTab(in: withHistory.state, pane: changesPane, inSidebar: false)
+        let changesTabID = withChanges.tabID
+
+        let withFullscreenBrowser = SplitPaneTreeEngine.openSidebarPane(
+            in: withChanges.state,
+            kind: .browser,
+            title: "Browser",
+            urlString: "http://127.0.0.1:3000"
+        )
+        let fullscreenState = SplitPaneTreeEngine.setSidebar(
+            in: withFullscreenBrowser.state,
+            open: true,
+            fullScreen: true
+        )
+        #expect(fullscreenState.sidebar.fullScreen == true)
+        #expect(fullscreenState.activeTabID == changesTabID)
+
+        // Clicking Git History focuses the central Git History tab, exits sidebar.fullScreen, and adds 0 sidebar tabs.
+        let focusedHistory = SplitPaneTreeEngine.openSidebarPane(
+            in: fullscreenState,
+            kind: .gitHistory,
+            title: "Git History"
+        )
+        #expect(focusedHistory.paneID == historyPane.id)
+        #expect(focusedHistory.state.activeTabID == historyTabID)
+        #expect(focusedHistory.state.sidebar.fullScreen == false)
+        #expect(focusedHistory.state.sidebar.tabs.count == 1)
+
+        // Clicking Changes focuses the central Changes tab cleanly.
+        let focusedChanges = SplitPaneTreeEngine.openSidebarPane(
+            in: focusedHistory.state,
+            kind: .changes,
+            title: "Changes"
+        )
+        #expect(focusedChanges.paneID == changesPane.id)
+        #expect(focusedChanges.state.activeTabID == changesTabID)
+        #expect(focusedChanges.state.sidebar.tabs.count == 1)
+
+        // Opening .editor without filePath when central only has .omp still opens in right sidebar.
+        let openedEditor = SplitPaneTreeEngine.openSidebarPane(
+            in: SplitPaneTreeEngine.focus(in: focusedChanges.state, paneID: initial.tabs[0].panes[0].id),
+            kind: .editor,
+            title: "Code Editor"
+        )
+        #expect(openedEditor.state.activeTabID == ompTabID)
+        #expect(openedEditor.state.sidebar.tabs.count == 2)
+    }
+
+    @Test("emptyWorkspaceLayout starts with empty tabs, nil activeTabID, closed empty sidebar, and opens chosen pane cleanly")
+    func emptyWorkspaceLayoutStartsEmptyAndOpensChosenPane() {
+        let workspaceID = UUID()
+        let empty = SplitPaneTreeEngine.emptyWorkspaceLayout(workspaceID: workspaceID)
+        #expect(empty.workspaceID == workspaceID)
+        #expect(empty.tabs.isEmpty)
+        #expect(empty.activeTabID == nil)
+        #expect(empty.sidebar.open == false)
+        #expect(empty.sidebar.fullScreen == false)
+        #expect(empty.sidebar.tabs.isEmpty)
+        #expect(empty.sidebar.activeTabID == nil)
+
+        let terminalPane = PaneDescriptor(kind: .terminal, title: "Terminal")
+        let opened = SplitPaneTreeEngine.newTab(in: empty, pane: terminalPane, inSidebar: false)
+        #expect(opened.state.tabs.count == 1)
+        #expect(opened.state.activeTabID == opened.tabID)
+        #expect(opened.state.tabs[0].panes == [terminalPane])
     }
 }

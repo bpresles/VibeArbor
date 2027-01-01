@@ -81,6 +81,9 @@ REQUIRED_SYMBOLS=(
   "_vibearbor_git_worktree_list_json"
   "_vibearbor_git_worktree_add"
   "_vibearbor_git_worktree_remove"
+  "_vibearbor_git_refs_json"
+  "_vibearbor_git_log_graph_json"
+  "_vibearbor_git_commit_detail_json"
   "_vibearbor_git_result_free"
   "_vibearbor_git_exec_result_free"
 )

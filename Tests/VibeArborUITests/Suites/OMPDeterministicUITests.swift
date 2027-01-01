@@ -10,6 +10,7 @@ final class OMPDeterministicUITests: VibeArborUITestCase {
         let changes = ChangesRobot(testCase: self)
         let browser = BrowserRobot(testCase: self)
 
+        splitPane.openFromEmptyLauncher(.omp)
         XCTAssertTrue(omp.waitUntilReady(timeout: 35), "OMP TUI did not become ready. Text: '\(omp.currentText())'")
 
         omp.sendInput("/help")

@@ -616,6 +616,13 @@ public struct WorkspacesSidebarView: View {
             .disabled(onOpenRightSidebarPane == nil)
 
             Button {
+                onOpenRightSidebarPane?(.gitHistory, path)
+            } label: {
+                Label("Open Git History in Right Sidebar", systemImage: "clock.arrow.circlepath")
+            }
+            .disabled(onOpenRightSidebarPane == nil)
+
+            Button {
                 onOpenRightSidebarPane?(.browser, path)
             } label: {
                 Label("Open Browser in Right Sidebar", systemImage: "globe")

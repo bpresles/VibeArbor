@@ -87,11 +87,13 @@ public struct WorktreeFileTreeSidebarView: View {
         return canonicalEqual(targetedDropDirectoryPath, worktreePath)
     }
 
+    private var isFiltering: Bool {
+        !filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             headerBar
-            Divider()
-            rootTargetBar
             Divider()
             treeContent
         }
@@ -365,32 +367,44 @@ public struct WorktreeFileTreeSidebarView: View {
     @ViewBuilder
     private var treeContent: some View {
         if flattenedRows.isEmpty {
-            VStack(spacing: 8) {
-                Spacer(minLength: 20)
-                Image(systemName: filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "folder" : "magnifyingglass")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-                Text(filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "No readable files" : "No matching files")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 20)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                selectedDirectoryPath = nil
-            }
-            .modifier(
-                OptionalRootDropModifier(
-                    enabled: !isReadOnly,
-                    rootPath: worktreePath,
-                    onHandleDrop: { items, dest in handleDrop(items: items, ontoDirectory: dest) },
-                    onTargetedChanged: { targeted in updateDropTarget(isTargeted: targeted, directoryPath: worktreePath) }
+            VStack(spacing: 0) {
+                if !isFiltering {
+                    rootTargetBar
+                    Divider()
+                }
+                VStack(spacing: 8) {
+                    Spacer(minLength: 20)
+                    Image(systemName: !isFiltering ? "folder" : "magnifyingglass")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                    Text(!isFiltering ? "No readable files" : "No matching files")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 20)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    selectedDirectoryPath = nil
+                }
+                .modifier(
+                    OptionalRootDropModifier(
+                        enabled: !isReadOnly,
+                        rootPath: worktreePath,
+                        onHandleDrop: { items, dest in handleDrop(items: items, ontoDirectory: dest) },
+                        onTargetedChanged: { targeted in updateDropTarget(isTargeted: targeted, directoryPath: worktreePath) }
+                    )
                 )
-            )
+            }
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 1) {
+                    if !isFiltering {
+                        rootTargetBar
+                        Divider()
+                            .padding(.bottom, 2)
+                    }
+
                     ForEach(flattenedRows) { row in
                         treeRowView(for: row)
                     }
