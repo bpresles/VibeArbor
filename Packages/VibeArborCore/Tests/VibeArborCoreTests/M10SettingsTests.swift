@@ -154,7 +154,7 @@ struct M10SettingsTests {
 
     // MARK: - GitIdentityInjector
 
-    @Test("GitIdentityInjector injects only for commit/tag commands and respects argv and repo/worktree config")
+    @Test("GitIdentityInjector injects only for commit/rebase/pull/tag commands and respects argv and repo/worktree config")
     func gitIdentityInjectorBehavior() throws {
         let root = try makeTempDirectory(prefix: "git-id")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -177,8 +177,8 @@ struct M10SettingsTests {
             ) == ["log", "-n", "5"]
         )
 
-        // 2. Commit/tag/merge subcommands receive sanitized identity when unconfigured
-        for subcommand in ["commit", "merge", "cherry-pick", "revert", "tag"] {
+        // 2. Commit/tag/merge/rebase/pull subcommands receive sanitized identity when unconfigured
+        for subcommand in ["commit", "merge", "cherry-pick", "revert", "rebase", "pull", "tag"] {
             let injected = GitIdentityInjector.injectIfNeeded(
                 argv: [subcommand, "-m", "msg"],
                 repoPath: nil,

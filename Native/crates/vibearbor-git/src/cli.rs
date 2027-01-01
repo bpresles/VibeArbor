@@ -7,9 +7,10 @@ use crate::models::GitFileChangeStatus;
 use crate::ops;
 use crate::remote::{self, AuthConfig};
 use git2::{
-    build::RepoBuilder, AnnotatedCommit, AutotagOption, BranchType, Commit, DiffOptions,
-    ErrorCode, FetchPrune, IndexAddOption, IndexEntry, IndexTime, ObjectType, Oid, Pathspec,
-    PathspecFlags, Repository, RepositoryInitOptions, RepositoryState, ResetType, Signature,
+    build::{CheckoutBuilder, RepoBuilder},
+    AnnotatedCommit, AutotagOption, BranchType, Commit, DiffOptions, ErrorCode, FetchPrune,
+    IndexAddOption, IndexEntry, IndexTime, ObjectType, Oid, Pathspec, PathspecFlags, Rebase,
+    RebaseOptions, Repository, RepositoryInitOptions, RepositoryState, ResetType, Signature,
     StashApplyOptions, StashFlags, Status, StatusOptions, TreeWalkMode, TreeWalkResult,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -175,7 +176,7 @@ fn help_string() -> String {
          init, clone, status, diff, diff-tree, show, log, rev-list, merge-base,\n  \
          cat-file, ls-files, ls-tree, config, rev-parse, symbolic-ref,\n  \
          add, rm, commit, branch, checkout, switch, restore, tag, reset,\n  \
-         merge, cherry-pick, clean, stash, worktree, remote, fetch, pull, push,\n  \
+         merge, rebase, cherry-pick, clean, stash, worktree, remote, fetch, pull, push,\n  \\
          write-tree, read-tree, commit-tree\n",
         version_string()
     )
@@ -300,6 +301,7 @@ pub fn execute_cli_with_options(
         "pull" => wrap_str(cmd_pull(&effective_cwd, rest, auth, &config_overrides)),
         "push" => wrap_str(cmd_push(&effective_cwd, rest, auth)),
         "merge" => wrap_str(cmd_merge(&effective_cwd, rest, &config_overrides)),
+        "rebase" => wrap_str(cmd_rebase(&effective_cwd, rest, &config_overrides)),
         "cherry-pick" => wrap_str(cmd_cherry_pick(&effective_cwd, rest, &config_overrides)),
         "clean" => wrap_str(cmd_clean(&effective_cwd, rest)),
         "rev-parse" => cmd_rev_parse(&effective_cwd, rest),
@@ -812,6 +814,9 @@ fn cmd_status(
     } else {
         format!("On branch {}\n", branch)
     };
+    if is_rebase_state(repo.state()) {
+        out = format!("rebase in progress\n{}", out);
+    }
     if is_unborn {
         out.push_str("\nNo commits yet\n\n");
     }
@@ -2719,6 +2724,782 @@ fn merge_annotated_commit(
     Err("merge failed: unsupported merge analysis state".to_string())
 }
 
+fn is_rebase_state(state: RepositoryState) -> bool {
+    matches!(
+        state,
+        RepositoryState::Rebase
+            | RepositoryState::RebaseInteractive
+            | RepositoryState::RebaseMerge
+    )
+}
+
+fn parse_git_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_pull_rebase_value(raw: &str, key: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" | "merges" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        "interactive" => Err(format!("error: '{}=interactive' is not supported", key)),
+        other => Err(format!("error: invalid value '{}' for '{}'", other, key)),
+    }
+}
+
+fn resolve_pull_rebase(
+    repo: &Repository,
+    current_branch: &str,
+    config_overrides: &HashMap<String, String>,
+    cli_flag: Option<bool>,
+) -> Result<bool, String> {
+    if let Some(val) = cli_flag {
+        return Ok(val);
+    }
+    let branch_key = format!("branch.{}.rebase", current_branch);
+    if let Some(raw) = config_overrides.get(&branch_key.to_ascii_lowercase()) {
+        return parse_pull_rebase_value(raw, &branch_key);
+    }
+    let cfg = repo.config().ok();
+    if let Some(c) = cfg.as_ref() {
+        if let Ok(raw) = c.get_string(&branch_key) {
+            return parse_pull_rebase_value(&raw, &branch_key);
+        }
+        if let Ok(val) = c.get_bool(&branch_key) {
+            return Ok(val);
+        }
+    }
+    if let Some(raw) = config_overrides.get("pull.rebase") {
+        return parse_pull_rebase_value(raw, "pull.rebase");
+    }
+    if let Some(c) = cfg.as_ref() {
+        if let Ok(raw) = c.get_string("pull.rebase") {
+            return parse_pull_rebase_value(&raw, "pull.rebase");
+        }
+        if let Ok(val) = c.get_bool("pull.rebase") {
+            return Ok(val);
+        }
+    }
+    Ok(false)
+}
+
+fn resolve_rebase_autostash(
+    repo: &Repository,
+    config_overrides: &HashMap<String, String>,
+    cli_flag: Option<bool>,
+) -> bool {
+    if let Some(val) = cli_flag {
+        return val;
+    }
+    if let Some(val) = config_overrides
+        .get("rebase.autostash")
+        .and_then(|v| parse_git_bool(v))
+    {
+        return val;
+    }
+    if let Ok(cfg) = repo.config() {
+        if let Ok(val) = cfg.get_bool("rebase.autostash") {
+            return val;
+        }
+        if let Ok(raw) = cfg.get_string("rebase.autostash") {
+            if let Some(val) = parse_git_bool(&raw) {
+                return val;
+            }
+        }
+    }
+    false
+}
+
+fn has_dirty_tracked_changes(repo: &Repository) -> Result<bool, String> {
+    let mut opts = StatusOptions::new();
+    opts.include_untracked(false).include_ignored(false);
+    let statuses = repo
+        .statuses(Some(&mut opts))
+        .map_err(|e| format!("failed to check repository status: {}", e))?;
+    Ok(!statuses.is_empty())
+}
+
+fn collect_conflicted_paths(index: &git2::Index) -> Vec<String> {
+    let mut paths = BTreeSet::new();
+    if let Ok(conflicts) = index.conflicts() {
+        for conflict in conflicts.flatten() {
+            if let Some(entry) = conflict.our.or(conflict.their).or(conflict.ancestor) {
+                let p = String::from_utf8_lossy(&entry.path).to_string();
+                if !p.is_empty() {
+                    paths.insert(p);
+                }
+            }
+        }
+    }
+    paths.into_iter().collect()
+}
+
+fn rebase_head_ref_display(repo: &Repository) -> String {
+    if repo.head_detached().unwrap_or(false) {
+        return "HEAD".to_string();
+    }
+    repo.head()
+        .ok()
+        .and_then(|h| h.name().ok().map(ToOwned::to_owned))
+        .unwrap_or_else(|| "HEAD".to_string())
+}
+
+fn find_stash_index_by_oid(repo: &mut Repository, target: Oid) -> Option<usize> {
+    let mut found = None;
+    let _ = repo.stash_foreach(|index, _name, oid| {
+        if *oid == target {
+            found = Some(index);
+            false
+        } else {
+            true
+        }
+    });
+    found
+}
+
+fn format_stash_ref(repo: &mut Repository, target: Oid) -> String {
+    match find_stash_index_by_oid(repo, target) {
+        Some(idx) => format!("stash@{{{}}}", idx),
+        None => target.to_string(),
+    }
+}
+
+fn pop_autostash_by_oid(repo: &mut Repository, target: Oid) -> Result<(), String> {
+    let Some(idx) = find_stash_index_by_oid(repo, target) else {
+        return Err(format!(
+            "autostash commit {} was not found in refs/stash",
+            target
+        ));
+    };
+    if let Err(e) = repo.stash_apply(idx, None) {
+        return Err(format!(
+            "applying autostash failed ({}); your autostashed changes remain in stash@{{{}}}",
+            e, idx
+        ));
+    }
+    let has_conflicts = repo
+        .index()
+        .map(|index| index.has_conflicts())
+        .unwrap_or(false);
+    if has_conflicts {
+        return Err(format!(
+            "applying autostash caused merge conflicts; your autostashed changes remain in stash@{{{}}}",
+            idx
+        ));
+    }
+    repo.stash_drop(idx).map_err(|e| {
+        format!(
+            "applied autostash, but failed to drop stash@{{{}}} ({})",
+            idx, e
+        )
+    })
+}
+
+fn rebase_state_dir(repo: &Repository) -> PathBuf {
+    let merge_dir = repo.path().join("rebase-merge");
+    if merge_dir.is_dir() {
+        return merge_dir;
+    }
+    let apply_dir = repo.path().join("rebase-apply");
+    if apply_dir.is_dir() {
+        return apply_dir;
+    }
+    merge_dir
+}
+
+fn persist_rebase_autostash(repo: &Repository, oid: Oid) -> Result<(), String> {
+    let path = rebase_state_dir(repo).join("autostash");
+    std::fs::write(&path, format!("{}\n", oid))
+        .map_err(|e| format!("failed to persist rebase autostash '{}': {}", path.display(), e))
+}
+
+fn read_rebase_autostash(repo: &Repository) -> Option<Oid> {
+    for dir in ["rebase-merge", "rebase-apply"] {
+        let path = repo.path().join(dir).join("autostash");
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(oid) = Oid::from_str(raw.trim()) {
+                return Some(oid);
+            }
+        }
+    }
+    None
+}
+
+fn remove_workdir_paths_absent_from_tree(
+    repo: &Repository,
+    head_tree: &git2::Tree<'_>,
+    index: &git2::Index,
+) -> Result<(), String> {
+    let workdir = repo
+        .workdir()
+        .ok_or_else(|| "cannot skip rebase in bare repository".to_string())?;
+    let canon_workdir = canonicalize_longest_existing_prefix(workdir);
+
+    let mut index_paths = BTreeSet::new();
+    for entry in index.iter() {
+        let p = String::from_utf8_lossy(&entry.path).to_string();
+        if !p.is_empty() {
+            index_paths.insert(p);
+        }
+    }
+    for p in collect_conflicted_paths(index) {
+        index_paths.insert(p);
+    }
+
+    for rel in index_paths {
+        let rel_path = Path::new(&rel);
+        if head_tree.get_path(rel_path).is_ok() {
+            continue;
+        }
+        if rel_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        {
+            continue;
+        }
+        let abs = workdir.join(rel_path);
+        let canon_parent = abs
+            .parent()
+            .map(canonicalize_longest_existing_prefix)
+            .unwrap_or_else(|| canon_workdir.clone());
+        if !canon_parent.starts_with(&canon_workdir) {
+            continue;
+        }
+
+        match std::fs::symlink_metadata(&abs) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    std::fs::remove_file(&abs)
+                        .map_err(|e| format!("failed to remove file '{}': {}", rel, e))?;
+                } else {
+                    std::fs::remove_dir_all(&abs)
+                        .map_err(|e| format!("failed to remove directory '{}': {}", rel, e))?;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!("failed to inspect '{}': {}", rel, e));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+enum RebaseTarget {
+    Ref(String),
+    Commit(Oid),
+}
+
+impl RebaseTarget {
+    fn to_annotated<'repo>(
+        &self,
+        repo: &'repo Repository,
+    ) -> Result<AnnotatedCommit<'repo>, String> {
+        match self {
+            RebaseTarget::Ref(refname) => {
+                let reference = repo
+                    .find_reference(refname)
+                    .map_err(|e| format!("failed to find reference '{}': {}", refname, e))?;
+                repo.reference_to_annotated_commit(&reference)
+                    .map_err(|e| format!("failed to resolve reference '{}': {}", refname, e))
+            }
+            RebaseTarget::Commit(oid) => repo
+                .find_annotated_commit(*oid)
+                .map_err(|e| format!("failed to resolve commit {}: {}", oid, e)),
+        }
+    }
+}
+
+fn resolve_rebase_target(
+    repo: &Repository,
+    spec: &str,
+    local_branch_only_ref: bool,
+) -> Result<RebaseTarget, String> {
+    if local_branch_only_ref {
+        let branch_name = spec.strip_prefix("refs/heads/").unwrap_or(spec);
+        if let Ok(branch) = repo.find_branch(branch_name, BranchType::Local) {
+            if let Ok(name) = branch.get().name() {
+                return Ok(RebaseTarget::Ref(name.to_string()));
+            }
+        }
+    } else if let Ok(reference) = repo.resolve_reference_from_short_name(spec) {
+        if let Ok(name) = reference.name() {
+            if name.starts_with("refs/") {
+                if let Ok(commit) = reference.peel_to_commit() {
+                    if resolve_rev_single(repo, spec)
+                        .ok()
+                        .and_then(|o| o.peel_to_commit().ok())
+                        .map(|c| c.id())
+                        == Some(commit.id())
+                    {
+                        return Ok(RebaseTarget::Ref(name.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    let commit = resolve_rev_single(repo, spec)?
+        .peel_to_commit()
+        .map_err(|e| format!("fatal: '{}' is not a commit: {}", spec, e))?;
+    Ok(RebaseTarget::Commit(commit.id()))
+}
+
+fn continue_or_step_rebase(
+    repo: &Repository,
+    rebase: &mut Rebase<'_>,
+    committer: &Signature<'_>,
+) -> Result<(), String> {
+    while let Some(op_res) = rebase.next() {
+        let _op = op_res.map_err(|e| format!("rebase failed: {}", e))?;
+        let index = repo
+            .index()
+            .map_err(|e| format!("failed to open index during rebase: {}", e))?;
+        if index.has_conflicts() {
+            let conflicted = collect_conflicted_paths(&index);
+            let mut msg = String::from("CONFLICT (content): Merge conflict");
+            if !conflicted.is_empty() {
+                msg.push_str(" in: ");
+                msg.push_str(&conflicted.join(", "));
+            }
+            msg.push_str(
+                "\nerror: could not apply commit cleanly.\n\
+                 Resolve all conflicts manually, mark them as resolved with\n  \
+                 git add <pathspec>...\n\
+                 and run \"git rebase --continue\".\n\
+                 Alternatively, skip this commit with \"git rebase --skip\", or abort with \"git rebase --abort\".",
+            );
+            return Err(msg);
+        }
+
+        match rebase.commit(None, committer, None) {
+            Ok(_) => {}
+            Err(e) if e.code() == ErrorCode::Applied => {}
+            Err(e) => {
+                return Err(format!("failed to commit rebased patch: {}", e));
+            }
+        }
+    }
+
+    rebase
+        .finish(Some(committer))
+        .map_err(|e| format!("failed to finish rebase: {}", e))?;
+    Ok(())
+}
+
+enum RebaseOutcome {
+    UpToDate(String),
+    FastForward(String),
+    Rebased,
+}
+
+fn finish_rebase_with_autostash(
+    repo: &mut Repository,
+    step_res: Result<RebaseOutcome, String>,
+    autostash_oid: Option<Oid>,
+    quiet: bool,
+) -> Result<String, String> {
+    match step_res {
+        Err(err) => {
+            if let Some(oid) = autostash_oid {
+                if repo.state() == RepositoryState::Clean {
+                    if let Err(pop_err) = pop_autostash_by_oid(repo, oid) {
+                        return Err(format!(
+                            "{}\nAdditionally, restoring autostash failed: {}",
+                            err, pop_err
+                        ));
+                    }
+                    return Err(err);
+                }
+                let stash_ref = format_stash_ref(repo, oid);
+                return Err(format!(
+                    "{}\nnote: Your local changes were autostashed in {}.",
+                    err, stash_ref
+                ));
+            }
+            Err(err)
+        }
+        Ok(outcome) => {
+            let head_display = rebase_head_ref_display(repo);
+            if let Some(oid) = autostash_oid {
+                if let Err(pop_err) = pop_autostash_by_oid(repo, oid) {
+                    let prefix = match &outcome {
+                        RebaseOutcome::UpToDate(msg) if !msg.is_empty() => {
+                            msg.trim_end().to_string()
+                        }
+                        RebaseOutcome::UpToDate(_) => {
+                            format!("{} is up to date.", head_display)
+                        }
+                        RebaseOutcome::FastForward(msg) if !msg.is_empty() => {
+                            msg.trim_end().to_string()
+                        }
+                        RebaseOutcome::FastForward(_) => {
+                            format!("Fast-forwarded {}.", head_display)
+                        }
+                        RebaseOutcome::Rebased => {
+                            format!("Successfully rebased and updated {}.", head_display)
+                        }
+                    };
+                    return Err(format!(
+                        "{}\nerror: {} Resolve conflicts or run 'git stash pop'.",
+                        prefix, pop_err
+                    ));
+                }
+            }
+
+            Ok(match outcome {
+                RebaseOutcome::UpToDate(msg) | RebaseOutcome::FastForward(msg) => msg,
+                RebaseOutcome::Rebased => {
+                    if quiet {
+                        String::new()
+                    } else {
+                        format!("Successfully rebased and updated {}.\n", head_display)
+                    }
+                }
+            })
+        }
+    }
+}
+
+fn rebase_branch_onto(
+    repo: &mut Repository,
+    branch_target: Option<&RebaseTarget>,
+    upstream_target: &RebaseTarget,
+    onto_target: Option<&RebaseTarget>,
+    autostash: bool,
+    quiet: bool,
+    config_overrides: &HashMap<String, String>,
+) -> Result<String, String> {
+    if repo.state() != RepositoryState::Clean {
+        return Err(
+            "error: cannot rebase: repository is not in a clean state (another operation is in progress)."
+                .to_string(),
+        );
+    }
+
+    let committer = default_signature(repo, config_overrides)?;
+
+    let mut autostash_oid: Option<Oid> = None;
+    if has_dirty_tracked_changes(repo)? {
+        if !autostash {
+            return Err(
+                "error: cannot rebase: You have unstaged or uncommitted changes.\nPlease commit or stash them."
+                    .to_string(),
+            );
+        }
+        let oid = repo
+            .stash_save(&committer, "autostash", Some(StashFlags::DEFAULT))
+            .map_err(|e| format!("failed to autostash local changes: {}", e))?;
+        autostash_oid = Some(oid);
+    }
+
+    let step_res: Result<RebaseOutcome, String> = (|| {
+        let upstream_ac = upstream_target.to_annotated(repo)?;
+        let onto_ac = match onto_target {
+            Some(t) => Some(t.to_annotated(repo)?),
+            None => None,
+        };
+        let branch_ac = match branch_target {
+            Some(t) => Some(t.to_annotated(repo)?),
+            None => None,
+        };
+
+        if onto_ac.is_none() && branch_ac.is_none() {
+            let (analysis, _) = repo
+                .merge_analysis(&[&upstream_ac])
+                .map_err(|e| format!("rebase analysis failed: {}", e))?;
+            let (current_branch, _, is_detached) = ops::head_info(repo);
+
+            if analysis.is_up_to_date() {
+                let msg = if quiet {
+                    String::new()
+                } else if is_detached {
+                    "HEAD is up to date.\n".to_string()
+                } else {
+                    format!("Current branch {} is up to date.\n", current_branch)
+                };
+                return Ok(RebaseOutcome::UpToDate(msg));
+            }
+
+            if analysis.is_fast_forward() || analysis.is_unborn() {
+                let commit = repo
+                    .find_commit(upstream_ac.id())
+                    .map_err(|e| format!("failed to find upstream commit: {}", e))?;
+                repo.checkout_tree(
+                    commit.as_object(),
+                    Some(&mut CheckoutBuilder::default().safe()),
+                )
+                .map_err(|e| format!("failed to checkout fast-forward: {}", e))?;
+
+                if is_detached {
+                    repo.set_head_detached(commit.id())
+                        .map_err(|e| format!("failed to update HEAD: {}", e))?;
+                } else {
+                    let refname = format!("refs/heads/{}", current_branch);
+                    if let Ok(mut reference) = repo.find_reference(&refname) {
+                        reference
+                            .set_target(upstream_ac.id(), "rebase: fast-forward")
+                            .map_err(|e| format!("failed to update '{}': {}", refname, e))?;
+                    } else {
+                        repo.reference(&refname, upstream_ac.id(), true, "rebase: unborn")
+                            .map_err(|e| format!("failed to create '{}': {}", refname, e))?;
+                    }
+                    repo.set_head(&refname)
+                        .map_err(|e| format!("failed to set HEAD: {}", e))?;
+                }
+
+                let msg = if quiet {
+                    String::new()
+                } else {
+                    format!(
+                        "Fast-forwarded {} to {}.\n",
+                        current_branch,
+                        &upstream_ac.id().to_string()[..7]
+                    )
+                };
+                return Ok(RebaseOutcome::FastForward(msg));
+            }
+        }
+
+        let mut rebase_opts = RebaseOptions::new();
+        rebase_opts.quiet(quiet);
+        let mut rebase = repo
+            .rebase(
+                branch_ac.as_ref(),
+                Some(&upstream_ac),
+                onto_ac.as_ref(),
+                Some(&mut rebase_opts),
+            )
+            .map_err(|e| format!("rebase failed: {}", e))?;
+        if let Some(oid) = autostash_oid {
+            persist_rebase_autostash(repo, oid)?;
+        }
+        continue_or_step_rebase(repo, &mut rebase, &committer)?;
+        Ok(RebaseOutcome::Rebased)
+    })();
+
+    finish_rebase_with_autostash(repo, step_res, autostash_oid, quiet)
+}
+
+fn cmd_rebase(
+    cwd: &Path,
+    args: &[String],
+    config_overrides: &HashMap<String, String>,
+) -> Result<String, String> {
+    let mut do_continue = false;
+    let mut do_abort = false;
+    let mut do_skip = false;
+    let mut onto_spec: Option<String> = None;
+    let mut autostash_cli: Option<bool> = None;
+    let mut quiet = false;
+    let mut saw_dd = false;
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if saw_dd {
+            positional.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "--" => saw_dd = true,
+            "--continue" => do_continue = true,
+            "--abort" => do_abort = true,
+            "--skip" => do_skip = true,
+            "--autostash" => autostash_cli = Some(true),
+            "--no-autostash" => autostash_cli = Some(false),
+            "-q" | "--quiet" => quiet = true,
+            "-i" | "--interactive" => {
+                return Err(
+                    "error: interactive rebase ('-i') is not supported; use non-interactive 'git rebase <upstream>'"
+                        .to_string(),
+                );
+            }
+            "--onto" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "option `--onto' requires a value".to_string())?;
+                if val.is_empty() {
+                    return Err("option `--onto' requires a non-empty value".to_string());
+                }
+                onto_spec = Some(val.clone());
+            }
+            s if s.starts_with("--onto=") => {
+                let val = s.strip_prefix("--onto=").unwrap_or("");
+                if val.is_empty() {
+                    return Err("option `--onto' requires a non-empty value".to_string());
+                }
+                onto_spec = Some(val.to_string());
+            }
+            s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
+            p => positional.push(p.to_string()),
+        }
+        i += 1;
+    }
+
+    let action_count = usize::from(do_continue) + usize::from(do_abort) + usize::from(do_skip);
+    if action_count > 1 {
+        return Err("error: --continue, --abort, and --skip are mutually exclusive".to_string());
+    }
+    if action_count == 1 && (!positional.is_empty() || onto_spec.is_some()) {
+        return Err(
+            "error: --continue, --abort, and --skip cannot be combined with positional arguments or --onto"
+                .to_string(),
+        );
+    }
+
+    let mut repo = ops::open_repo(cwd)?;
+
+    if do_abort {
+        if !is_rebase_state(repo.state()) {
+            return Err("fatal: No rebase in progress?".to_string());
+        }
+        let autostash_oid = read_rebase_autostash(&repo);
+        {
+            let mut rebase = repo
+                .open_rebase(None)
+                .map_err(|e| format!("failed to open rebase: {}", e))?;
+            rebase
+                .abort()
+                .map_err(|e| format!("rebase --abort failed: {}", e))?;
+        }
+        if let Some(oid) = autostash_oid {
+            if let Err(pop_err) = pop_autostash_by_oid(&mut repo, oid) {
+                return Err(format!(
+                    "Rebase aborted, but {}. Resolve conflicts or run 'git stash pop'.",
+                    pop_err
+                ));
+            }
+        }
+        return Ok(String::new());
+    }
+
+    if do_continue {
+        if !is_rebase_state(repo.state()) {
+            return Err("fatal: No rebase in progress?".to_string());
+        }
+        if repo
+            .index()
+            .map_err(|e| format!("failed to open index: {}", e))?
+            .has_conflicts()
+        {
+            return Err(
+                "error: Fix all conflicts manually, mark them as resolved with 'git add', then run 'git rebase --continue'."
+                    .to_string(),
+            );
+        }
+        let autostash_oid = read_rebase_autostash(&repo);
+        let committer = default_signature(&repo, config_overrides)?;
+        let step_res: Result<RebaseOutcome, String> = (|| {
+            let mut rebase = repo
+                .open_rebase(None)
+                .map_err(|e| format!("failed to open rebase: {}", e))?;
+            if rebase.operation_current().is_some() {
+                match rebase.commit(None, &committer, None) {
+                    Ok(_) => {}
+                    Err(e) if e.code() == ErrorCode::Applied => {}
+                    Err(e) if e.code() == ErrorCode::Unmerged => {
+                        return Err(
+                            "error: Fix all conflicts manually, mark them as resolved with 'git add', then run 'git rebase --continue'."
+                                .to_string(),
+                        );
+                    }
+                    Err(e) => return Err(format!("failed to commit rebased patch: {}", e)),
+                }
+            }
+            continue_or_step_rebase(&repo, &mut rebase, &committer)?;
+            Ok(RebaseOutcome::Rebased)
+        })();
+        return finish_rebase_with_autostash(&mut repo, step_res, autostash_oid, quiet);
+    }
+
+    if do_skip {
+        if !is_rebase_state(repo.state()) {
+            return Err("fatal: No rebase in progress?".to_string());
+        }
+        let autostash_oid = read_rebase_autostash(&repo);
+        let committer = default_signature(&repo, config_overrides)?;
+        let step_res: Result<RebaseOutcome, String> = (|| {
+            let mut rebase = repo
+                .open_rebase(None)
+                .map_err(|e| format!("failed to open rebase: {}", e))?;
+            let head_tree = repo
+                .head()
+                .and_then(|h| h.peel_to_tree())
+                .map_err(|e| format!("failed to resolve HEAD tree: {}", e))?;
+            {
+                let mut index = repo
+                    .index()
+                    .map_err(|e| format!("failed to open index: {}", e))?;
+                remove_workdir_paths_absent_from_tree(&repo, &head_tree, &index)?;
+                index
+                    .read_tree(&head_tree)
+                    .map_err(|e| format!("failed to reset index to HEAD tree: {}", e))?;
+                index
+                    .write()
+                    .map_err(|e| format!("failed to write index: {}", e))?;
+            }
+            let mut cb = CheckoutBuilder::default();
+            cb.force();
+            repo.checkout_head(Some(&mut cb))
+                .map_err(|e| format!("failed to reset working tree for rebase --skip: {}", e))?;
+
+            continue_or_step_rebase(&repo, &mut rebase, &committer)?;
+            Ok(RebaseOutcome::Rebased)
+        })();
+        return finish_rebase_with_autostash(&mut repo, step_res, autostash_oid, quiet);
+    }
+
+    if positional.len() > 2 {
+        return Err(format!(
+            "error: unexpected positional argument '{}'",
+            positional[2]
+        ));
+    }
+
+    let upstream_target = match positional.first() {
+        Some(spec) => resolve_rebase_target(&repo, spec, false)?,
+        None => {
+            let cur = current_local_branch_name(&repo)?;
+            let (full_ref, _, _) = resolve_upstream_full_ref(&repo, &cur).ok_or_else(|| {
+                format!(
+                    "fatal: no upstream configured for branch '{}'; specify <upstream>",
+                    cur
+                )
+            })?;
+            RebaseTarget::Ref(full_ref)
+        }
+    };
+
+    let onto_target = match onto_spec.as_deref() {
+        Some(spec) => Some(resolve_rebase_target(&repo, spec, false)?),
+        None => None,
+    };
+
+    let branch_target = match positional.get(1).map(String::as_str) {
+        Some("HEAD") | Some("@") | None => None,
+        Some(spec) => Some(resolve_rebase_target(&repo, spec, true)?),
+    };
+
+    let autostash = resolve_rebase_autostash(&repo, config_overrides, autostash_cli);
+    rebase_branch_onto(
+        &mut repo,
+        branch_target.as_ref(),
+        &upstream_target,
+        onto_target.as_ref(),
+        autostash,
+        quiet,
+        config_overrides,
+    )
+}
+
 fn cmd_pull(
     cwd: &Path,
     args: &[String],
@@ -2726,6 +3507,8 @@ fn cmd_pull(
     config_overrides: &HashMap<String, String>,
 ) -> Result<String, String> {
     let mut ff_mode = MergeFastForwardMode::Default;
+    let mut rebase_cli: Option<bool> = None;
+    let mut autostash_cli: Option<bool> = None;
     let mut quiet = false;
     let mut positional: Vec<String> = Vec::new();
 
@@ -2734,18 +3517,14 @@ fn cmd_pull(
             "--ff-only" => ff_mode = MergeFastForwardMode::FastForwardOnly,
             "--no-ff" => ff_mode = MergeFastForwardMode::NoFastForward,
             "--ff" => ff_mode = MergeFastForwardMode::Default,
-            "--rebase" | "-r" => {
-                return Err(
-                    "error: 'git pull --rebase' is not supported; use merge or fast-forward pull instead"
-                        .to_string(),
-                );
-            }
+            "--rebase" | "-r" => rebase_cli = Some(true),
+            "--no-rebase" => rebase_cli = Some(false),
             s if s.starts_with("--rebase=") => {
-                return Err(
-                    "error: 'git pull --rebase' is not supported; use merge or fast-forward pull instead"
-                        .to_string(),
-                );
+                let val = s.strip_prefix("--rebase=").unwrap_or("");
+                rebase_cli = Some(parse_pull_rebase_value(val, "--rebase")?);
             }
+            "--autostash" => autostash_cli = Some(true),
+            "--no-autostash" => autostash_cli = Some(false),
             "--no-edit" => {}
             "-q" | "--quiet" => quiet = true,
             s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
@@ -2753,7 +3532,7 @@ fn cmd_pull(
         }
     }
 
-    let repo = ops::open_repo(cwd)?;
+    let mut repo = ops::open_repo(cwd)?;
     let (current_branch, _, is_detached) = ops::head_info(&repo);
     if is_detached {
         return Err("You are not currently on a branch.".to_string());
@@ -2765,6 +3544,19 @@ fn cmd_pull(
             positional[2]
         ));
     }
+
+    let use_rebase = resolve_pull_rebase(&repo, &current_branch, config_overrides, rebase_cli)?;
+    if use_rebase && ff_mode == MergeFastForwardMode::NoFastForward {
+        return Err("error: cannot combine '--rebase' and '--no-ff'".to_string());
+    }
+    if repo.state() != RepositoryState::Clean {
+        return Err(
+            "error: cannot pull: repository is not in a clean state (another operation is in progress)."
+                .to_string(),
+        );
+    }
+
+    let autostash = resolve_rebase_autostash(&repo, config_overrides, autostash_cli);
 
     let cfg = repo.config().ok();
     let remote_name = positional
@@ -2840,6 +3632,31 @@ fn cmd_pull(
             .map_err(|e| format!("fatal: FETCH_HEAD is empty and '{}' is not a commit: {}", branch_name, e))?
             .id(),
     };
+
+    if use_rebase {
+        if ff_mode == MergeFastForwardMode::FastForwardOnly {
+            let fetch_commit = repo
+                .find_annotated_commit(target_oid)
+                .map_err(|e| format!("failed to resolve FETCH_HEAD commit {}: {}", target_oid, e))?;
+            let (analysis, _) = repo
+                .merge_analysis(&[&fetch_commit])
+                .map_err(|e| format!("merge analysis failed: {}", e))?;
+            if !analysis.is_up_to_date() && !analysis.is_fast_forward() && !analysis.is_unborn() {
+                return Err("fatal: Not possible to fast-forward, aborting.".to_string());
+            }
+        }
+        let upstream_target = RebaseTarget::Commit(target_oid);
+        return rebase_branch_onto(
+            &mut repo,
+            None,
+            &upstream_target,
+            None,
+            autostash,
+            quiet,
+            config_overrides,
+        );
+    }
+
     let fetch_commit = repo
         .find_annotated_commit(target_oid)
         .map_err(|e| format!("failed to resolve FETCH_HEAD commit {}: {}", target_oid, e))?;

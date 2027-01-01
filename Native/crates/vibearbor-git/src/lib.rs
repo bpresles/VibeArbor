@@ -1651,6 +1651,22 @@ mod tests {
         let (_, origin_oid, _) = run_cli(&local_dir, &["rev-parse", "refs/remotes/origin/main"]);
         assert_eq!(head_oid.trim(), origin_oid.trim());
 
+        // `git pull --rebase` up-to-date case
+        let (code, out, err) = run_cli(&local_dir, &["pull", "--rebase", "origin", "main"]);
+        assert_eq!(code, 0, "pull --rebase up-to-date failed: {err}");
+        assert!(out.contains("up to date"), "got: {out}");
+
+        // Push v3 and test `git pull --rebase` fast-forward case
+        fs::write(seed_dir.join("f.txt"), "v3\n").unwrap();
+        assert_eq!(run_cli(&seed_dir, &["add", "f.txt"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["commit", "-m", "v3"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["push", "origin", "main"]).0, 0);
+
+        let (code, out, err) = run_cli(&local_dir, &["pull", "--rebase", "origin", "main"]);
+        assert_eq!(code, 0, "pull --rebase ff failed: {err}");
+        assert!(out.contains("Fast-forwarded"), "got: {out}");
+        assert_eq!(fs::read_to_string(local_dir.join("f.txt")).unwrap(), "v3\n");
+
         // Create divergence: local commit + remote commit
         fs::write(local_dir.join("local.txt"), "local\n").unwrap();
         assert_eq!(run_cli(&local_dir, &["add", "local.txt"]).0, 0);
@@ -1666,10 +1682,192 @@ mod tests {
         assert_ne!(code, 0);
         assert!(err.contains("Not possible to fast-forward"), "got: {err}");
 
-        // `--rebase` returns explicit error
+        // `--rebase=interactive` returns explicit unsupported error
+        let (code, _, err) = run_cli(
+            &local_dir,
+            &["pull", "--rebase=interactive", "origin", "main"],
+        );
+        assert_ne!(code, 0);
+        assert!(err.contains("--rebase=interactive"), "got: {err}");
+
+        // `--rebase=bogus` returns invalid value error
+        let (code, _, err) = run_cli(&local_dir, &["pull", "--rebase=bogus", "origin", "main"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("invalid value 'bogus'"), "got: {err}");
+
+        // `--rebase --no-ff` returns explicit error
+        let (code, _, err) = run_cli(
+            &local_dir,
+            &["pull", "--rebase", "--no-ff", "origin", "main"],
+        );
+        assert_ne!(code, 0);
+        assert!(err.contains("cannot combine '--rebase' and '--no-ff'"), "got: {err}");
+
+        // Dirty working tree rejection without `--autostash`
+        fs::write(local_dir.join("f.txt"), "v3-dirty\n").unwrap();
         let (code, _, err) = run_cli(&local_dir, &["pull", "--rebase", "origin", "main"]);
         assert_ne!(code, 0);
-        assert!(err.contains("--rebase"), "got: {err}");
+        assert!(err.contains("unstaged or uncommitted changes"), "got: {err}");
+
+        // `--rebase --autostash` rebases linearly and preserves dirty working tree edits
+        let (code, out, err) = run_cli(
+            &local_dir,
+            &["pull", "--rebase", "--autostash", "origin", "main"],
+        );
+        assert_eq!(code, 0, "pull --rebase --autostash failed: {err}");
+        assert!(out.contains("Successfully rebased"), "got: {out}");
+        assert_eq!(
+            fs::read_to_string(local_dir.join("f.txt")).unwrap(),
+            "v3-dirty\n"
+        );
+        assert_eq!(
+            fs::read_to_string(local_dir.join("remote.txt")).unwrap(),
+            "remote\n"
+        );
+        assert_eq!(
+            fs::read_to_string(local_dir.join("local.txt")).unwrap(),
+            "local\n"
+        );
+        let (_, merges_out, _) = run_cli(&local_dir, &["rev-list", "--merges", "HEAD"]);
+        assert!(merges_out.trim().is_empty(), "expected linear history");
+        // Restore clean f.txt for subsequent checks
+        fs::write(local_dir.join("f.txt"), "v3\n").unwrap();
+        assert_eq!(run_cli(&local_dir, &["push", "origin", "main"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["pull", "origin", "main"]).0, 0);
+
+        // `pull.rebase=true` config + `--no-rebase` override + `--ff-only` with `pull.rebase=true`
+        assert_eq!(
+            run_cli(&local_dir, &["config", "pull.rebase", "true"]).0,
+            0
+        );
+        fs::write(local_dir.join("local2.txt"), "l2\n").unwrap();
+        assert_eq!(run_cli(&local_dir, &["add", "local2.txt"]).0, 0);
+        assert_eq!(run_cli(&local_dir, &["commit", "-m", "local2"]).0, 0);
+
+        fs::write(seed_dir.join("remote2.txt"), "r2\n").unwrap();
+        assert_eq!(run_cli(&seed_dir, &["add", "remote2.txt"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["commit", "-m", "remote2"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["push", "origin", "main"]).0, 0);
+
+        // `--ff-only` with `pull.rebase=true` on diverged branch must abort cleanly
+        let (code, _, err) = run_cli(&local_dir, &["pull", "--ff-only", "origin", "main"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("Not possible to fast-forward"), "got: {err}");
+
+        // `--no-rebase` overrides `pull.rebase=true` and creates a merge commit
+        let (code, _, err) = run_cli(&local_dir, &["pull", "--no-rebase", "origin", "main"]);
+        assert_eq!(code, 0, "pull --no-rebase failed: {err}");
+        let (_, merges_out, _) = run_cli(&local_dir, &["rev-list", "--merges", "HEAD"]);
+        assert!(!merges_out.trim().is_empty(), "expected merge commit");
+
+        // `pull` using `pull.rebase=true` without flags + `rebase.autostash=true` & `--no-autostash`
+        assert_eq!(run_cli(&local_dir, &["push", "origin", "main"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["pull", "origin", "main"]).0, 0);
+        fs::write(local_dir.join("local3.txt"), "l3\n").unwrap();
+        assert_eq!(run_cli(&local_dir, &["add", "local3.txt"]).0, 0);
+        assert_eq!(run_cli(&local_dir, &["commit", "-m", "local3"]).0, 0);
+
+        fs::write(seed_dir.join("remote3.txt"), "r3\n").unwrap();
+        assert_eq!(run_cli(&seed_dir, &["add", "remote3.txt"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["commit", "-m", "remote3"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["push", "origin", "main"]).0, 0);
+        let (_, remote3_oid, _) = run_cli(&seed_dir, &["rev-parse", "HEAD"]);
+
+        assert_eq!(
+            run_cli(&local_dir, &["config", "rebase.autostash", "true"]).0,
+            0
+        );
+        fs::write(local_dir.join("f.txt"), "v3-cfg-autostash\n").unwrap();
+        // `--no-autostash` overrides `rebase.autostash=true`
+        let (code, _, err) = run_cli(&local_dir, &["pull", "--no-autostash", "origin", "main"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("unstaged or uncommitted changes"), "got: {err}");
+
+        // Without `--no-autostash`, `rebase.autostash=true` succeeds
+        let (code, out, err) = run_cli(&local_dir, &["pull", "origin", "main"]);
+        assert_eq!(code, 0, "pull with pull.rebase=true + rebase.autostash=true failed: {err}");
+        assert!(out.contains("Successfully rebased"), "got: {out}");
+        assert_eq!(
+            fs::read_to_string(local_dir.join("f.txt")).unwrap(),
+            "v3-cfg-autostash\n"
+        );
+        let (_, parent_oid, _) = run_cli(&local_dir, &["rev-parse", "HEAD~1"]);
+        assert_eq!(parent_oid.trim(), remote3_oid.trim());
+        fs::write(local_dir.join("f.txt"), "v3\n").unwrap();
+        assert_eq!(run_cli(&local_dir, &["push", "origin", "main"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["pull", "origin", "main"]).0, 0);
+
+        // `branch.main.rebase=false` overrides `pull.rebase=true`; CLI `--rebase=yes` / `--rebase=merges` override branch config
+        assert_eq!(
+            run_cli(&local_dir, &["config", "branch.main.rebase", "false"]).0,
+            0
+        );
+        fs::write(local_dir.join("local4.txt"), "l4\n").unwrap();
+        assert_eq!(run_cli(&local_dir, &["add", "local4.txt"]).0, 0);
+        assert_eq!(run_cli(&local_dir, &["commit", "-m", "local4"]).0, 0);
+        fs::write(seed_dir.join("remote4.txt"), "r4\n").unwrap();
+        assert_eq!(run_cli(&seed_dir, &["add", "remote4.txt"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["commit", "-m", "remote4"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["push", "origin", "main"]).0, 0);
+
+        // `branch.main.rebase=false` wins over `pull.rebase=true` -> merge commit
+        let (_, before_merge_oid, _) = run_cli(&local_dir, &["rev-parse", "HEAD"]);
+        let (code, out, err) = run_cli(&local_dir, &["pull", "origin", "main"]);
+        assert_eq!(code, 0, "pull with branch.main.rebase=false failed: {err}");
+        assert!(out.contains("Merge made"), "got: {out}");
+
+        // Reset back before merge and test `--rebase=merges` overriding `branch.main.rebase=false`
+        assert_eq!(
+            run_cli(&local_dir, &["reset", "--hard", before_merge_oid.trim()]).0,
+            0
+        );
+        let (_, remote4_oid, _) = run_cli(&seed_dir, &["rev-parse", "HEAD"]);
+        let (code, out, err) = run_cli(
+            &local_dir,
+            &["pull", "--rebase=merges", "origin", "main"],
+        );
+        assert_eq!(code, 0, "pull --rebase=merges failed: {err}");
+        assert!(out.contains("Successfully rebased"), "got: {out}");
+        let (_, parent_oid, _) = run_cli(&local_dir, &["rev-parse", "HEAD~1"]);
+        assert_eq!(parent_oid.trim(), remote4_oid.trim());
+
+        // `--rebase=yes` and `--rebase=false` parsing on up-to-date repo
+        let (code, out, err) = run_cli(&local_dir, &["pull", "--rebase=yes", "origin", "main"]);
+        assert_eq!(code, 0, "pull --rebase=yes failed: {err}");
+        assert!(out.contains("up to date"), "got: {out}");
+        let (code, out, err) = run_cli(&local_dir, &["pull", "--rebase=false", "origin", "main"]);
+        assert_eq!(code, 0, "pull --rebase=false failed: {err}");
+        assert!(out.contains("Already up to date"), "got: {out}");
+
+        // `pull` rejected when repo.state() != Clean without mutating FETCH_HEAD
+        assert_eq!(run_cli(&local_dir, &["push", "origin", "main"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["pull", "origin", "main"]).0, 0);
+        fs::write(seed_dir.join("remote5.txt"), "r5\n").unwrap();
+        assert_eq!(run_cli(&seed_dir, &["add", "remote5.txt"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["commit", "-m", "remote5"]).0, 0);
+        assert_eq!(run_cli(&seed_dir, &["push", "origin", "main"]).0, 0);
+        let (_, remote5_oid, _) = run_cli(&seed_dir, &["rev-parse", "HEAD"]);
+
+        let fetch_head_before = fs::read_to_string(local_dir.join(".git/FETCH_HEAD")).unwrap();
+        // Put local_dir into merge conflict state
+        assert_eq!(run_cli(&local_dir, &["checkout", "-b", "side"]).0, 0);
+        fs::write(local_dir.join("f.txt"), "side\n").unwrap();
+        assert_eq!(run_cli(&local_dir, &["add", "f.txt"]).0, 0);
+        assert_eq!(run_cli(&local_dir, &["commit", "-m", "side"]).0, 0);
+        assert_eq!(run_cli(&local_dir, &["checkout", "main"]).0, 0);
+        fs::write(local_dir.join("f.txt"), "main-edit\n").unwrap();
+        assert_eq!(run_cli(&local_dir, &["add", "f.txt"]).0, 0);
+        assert_eq!(run_cli(&local_dir, &["commit", "-m", "main-edit"]).0, 0);
+        let (code, _, _) = run_cli(&local_dir, &["merge", "side"]);
+        assert_ne!(code, 0);
+
+        let (code, _, err) = run_cli(&local_dir, &["pull", "--rebase", "origin", "main"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("not in a clean state"), "got: {err}");
+        let fetch_head_after = fs::read_to_string(local_dir.join(".git/FETCH_HEAD")).unwrap();
+        assert_eq!(fetch_head_before, fetch_head_after);
+        let (_, origin_ref_after, _) = run_cli(&local_dir, &["rev-parse", "refs/remotes/origin/main"]);
+        assert_ne!(origin_ref_after.trim(), remote5_oid.trim());
     }
 
     #[test]
@@ -2659,5 +2857,340 @@ mod tests {
         let (_, _, _, p_pager_cat_no_core) =
             run_cli_ex_with_policy(&repo, &["log", "-n", "1"], true, false, 80, 3);
         assert!(!p_pager_cat_no_core);
+    }
+
+    #[test]
+    fn test_rebase_linear_onto_applied_and_conflict_continue_skip_abort() {
+        let (_tmp, repo_dir) = init_repo_with_files("rebase_suite", &[("base.txt", "base\n")]);
+        let (_, base_oid, _) = run_cli(&repo_dir, &["rev-parse", "HEAD"]);
+        let base_oid = base_oid.trim().to_string();
+
+        // Interactive rebase returns explicit error
+        let (code, _, err) = run_cli(&repo_dir, &["rebase", "-i", "main"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("interactive rebase"), "got: {err}");
+
+        // State guards when clean: `--continue`, `--abort`, `--skip` must fail cleanly
+        for flag in ["--continue", "--abort", "--skip"] {
+            let (code, _, err) = run_cli(&repo_dir, &["rebase", flag]);
+            assert_ne!(code, 0);
+            assert!(err.contains("No rebase in progress"), "flag={flag} got: {err}");
+        }
+
+        // 1. Linear rebase of feature (2 commits with custom author) onto main
+        assert_eq!(run_cli(&repo_dir, &["checkout", "-b", "feature"]).0, 0);
+        fs::write(repo_dir.join("f1.txt"), "f1\n").unwrap();
+        assert_eq!(run_cli(&repo_dir, &["add", "f1.txt"]).0, 0);
+        assert_eq!(
+            run_cli(
+                &repo_dir,
+                &[
+                    "-c",
+                    "user.name=Custom Author",
+                    "-c",
+                    "user.email=custom@example.com",
+                    "commit",
+                    "-m",
+                    "feature commit 1",
+                ]
+            )
+            .0,
+            0
+        );
+        fs::write(repo_dir.join("f2.txt"), "f2\n").unwrap();
+        assert_eq!(run_cli(&repo_dir, &["add", "f2.txt"]).0, 0);
+        assert_eq!(run_cli(&repo_dir, &["commit", "-m", "feature commit 2"]).0, 0);
+
+        assert_eq!(run_cli(&repo_dir, &["checkout", "main"]).0, 0);
+        fs::write(repo_dir.join("m2.txt"), "m2\n").unwrap();
+        assert_eq!(run_cli(&repo_dir, &["add", "m2.txt"]).0, 0);
+        assert_eq!(run_cli(&repo_dir, &["commit", "-m", "main commit 2"]).0, 0);
+        let (_, m2_oid, _) = run_cli(&repo_dir, &["rev-parse", "HEAD"]);
+        let m2_oid = m2_oid.trim().to_string();
+
+        // Rebase `feature` from `main` using `git rebase <upstream> refs/heads/feature` (must NOT detach HEAD)
+        let (code, out, err) = run_cli(&repo_dir, &["rebase", "main", "refs/heads/feature"]);
+        assert_eq!(code, 0, "rebase main refs/heads/feature failed: {err}");
+        assert!(out.contains("refs/heads/feature"), "got: {out}");
+        let (_, cur_branch, _) = run_cli(&repo_dir, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        assert_eq!(cur_branch.trim(), "feature");
+        let (_, parent2, _) = run_cli(&repo_dir, &["rev-parse", "HEAD~2"]);
+        assert_eq!(parent2.trim(), m2_oid);
+        let (_, author_info, _) =
+            run_cli(&repo_dir, &["show", "--no-patch", "--format=%an <%ae> %s", "HEAD~1"]);
+        assert_eq!(
+            author_info.trim(),
+            "Custom Author <custom@example.com> feature commit 1"
+        );
+
+        // `git rebase <upstream> @` preserves symbolic branch ref
+        let (code, out, err) = run_cli(&repo_dir, &["rebase", "main", "@"]);
+        assert_eq!(code, 0, "rebase main @ failed: {err}");
+        assert!(out.contains("up to date") || out.contains("refs/heads/feature"), "got: {out}");
+        let (_, cur_branch_at, _) = run_cli(&repo_dir, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        assert_eq!(cur_branch_at.trim(), "feature");
+
+        // 2. Already-applied commit (`ErrorCode::Applied`) skipped cleanly
+        assert_eq!(run_cli(&repo_dir, &["checkout", "-b", "applied_topic", "main"]).0, 0);
+        fs::write(repo_dir.join("dup.txt"), "dup\n").unwrap();
+        assert_eq!(run_cli(&repo_dir, &["add", "dup.txt"]).0, 0);
+        assert_eq!(run_cli(&repo_dir, &["commit", "-m", "dup commit"]).0, 0);
+        fs::write(repo_dir.join("extra.txt"), "extra\n").unwrap();
+        assert_eq!(run_cli(&repo_dir, &["add", "extra.txt"]).0, 0);
+        assert_eq!(run_cli(&repo_dir, &["commit", "-m", "extra commit"]).0, 0);
+
+        assert_eq!(run_cli(&repo_dir, &["checkout", "main"]).0, 0);
+        fs::write(repo_dir.join("dup.txt"), "dup\n").unwrap();
+        assert_eq!(run_cli(&repo_dir, &["add", "dup.txt"]).0, 0);
+        assert_eq!(run_cli(&repo_dir, &["commit", "-m", "dup upstream"]).0, 0);
+
+        assert_eq!(run_cli(&repo_dir, &["checkout", "applied_topic"]).0, 0);
+        let (code, _, err) = run_cli(&repo_dir, &["rebase", "main"]);
+        assert_eq!(code, 0, "rebase with applied commit failed: {err}");
+        let (_, log_out, _) = run_cli(&repo_dir, &["log", "--oneline", "-n", "2"]);
+        assert!(log_out.contains("extra commit"));
+        assert!(log_out.contains("dup upstream"));
+
+        // 3. `git rebase --onto <newbase> <upstream>` and 3-arg `git rebase --onto <newbase> <upstream> <branch>`
+        assert_eq!(run_cli(&repo_dir, &["checkout", "-b", "oldbase", &base_oid]).0, 0);
+        fs::write(repo_dir.join("old.txt"), "old\n").unwrap();
+        assert_eq!(run_cli(&repo_dir, &["add", "old.txt"]).0, 0);
+        assert_eq!(run_cli(&repo_dir, &["commit", "-m", "oldbase commit"]).0, 0);
+        assert_eq!(run_cli(&repo_dir, &["checkout", "-b", "topic_onto"]).0, 0);
+        fs::write(repo_dir.join("topic_onto.txt"), "topic\n").unwrap();
+        assert_eq!(run_cli(&repo_dir, &["add", "topic_onto.txt"]).0, 0);
+        assert_eq!(run_cli(&repo_dir, &["commit", "-m", "topic onto commit"]).0, 0);
+
+        let (code, _, err) = run_cli(&repo_dir, &["rebase", "--onto", "main", "oldbase"]);
+        assert_eq!(code, 0, "rebase --onto failed: {err}");
+        assert!(!repo_dir.join("old.txt").exists());
+        assert!(repo_dir.join("topic_onto.txt").exists());
+        let (_, main_oid, _) = run_cli(&repo_dir, &["rev-parse", "main"]);
+        let (_, onto_parent, _) = run_cli(&repo_dir, &["rev-parse", "HEAD~1"]);
+        assert_eq!(onto_parent.trim(), main_oid.trim());
+
+        // 3-arg `--onto`: from `main`, rebase `topic_onto2` (branched off `oldbase`) onto `main`
+        assert_eq!(run_cli(&repo_dir, &["checkout", "-b", "topic_onto2", "oldbase"]).0, 0);
+        fs::write(repo_dir.join("topic_onto2.txt"), "t2\n").unwrap();
+        assert_eq!(run_cli(&repo_dir, &["add", "topic_onto2.txt"]).0, 0);
+        assert_eq!(run_cli(&repo_dir, &["commit", "-m", "topic onto2"]).0, 0);
+        assert_eq!(run_cli(&repo_dir, &["checkout", "main"]).0, 0);
+        let (code, out, err) = run_cli(
+            &repo_dir,
+            &["rebase", "--onto", "main", "oldbase", "topic_onto2"],
+        );
+        assert_eq!(code, 0, "3-arg rebase --onto failed: {err}");
+        assert!(out.contains("refs/heads/topic_onto2"), "got: {out}");
+        assert!(!repo_dir.join("old.txt").exists());
+        assert!(repo_dir.join("topic_onto2.txt").exists());
+        let (_, onto2_parent, _) = run_cli(&repo_dir, &["rev-parse", "HEAD~1"]);
+        assert_eq!(onto2_parent.trim(), main_oid.trim());
+
+        // 4. Default upstream `@{u}` rebase and 0-arg `git rebase --onto <newbase>`
+        assert_eq!(run_cli(&repo_dir, &["checkout", "-b", "tracked", &base_oid]).0, 0);
+        assert_eq!(run_cli(&repo_dir, &["config", "branch.tracked.remote", "."]).0, 0);
+        assert_eq!(
+            run_cli(&repo_dir, &["config", "branch.tracked.merge", "refs/heads/main"]).0,
+            0
+        );
+        fs::write(repo_dir.join("tracked.txt"), "tr\n").unwrap();
+        assert_eq!(run_cli(&repo_dir, &["add", "tracked.txt"]).0, 0);
+        assert_eq!(run_cli(&repo_dir, &["commit", "-m", "tracked commit"]).0, 0);
+        let (code, _, err) = run_cli(&repo_dir, &["rebase"]);
+        assert_eq!(code, 0, "default upstream rebase failed: {err}");
+        let (_, tracked_parent, _) = run_cli(&repo_dir, &["rev-parse", "HEAD~1"]);
+        assert_eq!(tracked_parent.trim(), main_oid.trim());
+
+        // 0-arg `git rebase --onto feature` using `tracked`'s configured `@{u}` (`main`) as <upstream>
+        fs::write(repo_dir.join("tracked2.txt"), "tr2\n").unwrap();
+        assert_eq!(run_cli(&repo_dir, &["add", "tracked2.txt"]).0, 0);
+        assert_eq!(run_cli(&repo_dir, &["commit", "-m", "tracked commit 2"]).0, 0);
+        let (_, feature_oid, _) = run_cli(&repo_dir, &["rev-parse", "feature"]);
+        let (code, _, err) = run_cli(&repo_dir, &["rebase", "--onto", "feature"]);
+        assert_eq!(code, 0, "0-arg rebase --onto failed: {err}");
+        let (_, onto_feat_parent, _) = run_cli(&repo_dir, &["rev-parse", "HEAD~2"]);
+        assert_eq!(onto_feat_parent.trim(), feature_oid.trim());
+
+        // 5. Conflict pause -> status -> guard against starting another rebase -> abort, continue, and skip (with leaked-file guard)
+        assert_eq!(run_cli(&repo_dir, &["checkout", "main"]).0, 0);
+        fs::write(repo_dir.join("conflict.txt"), "base line\n").unwrap();
+        assert_eq!(run_cli(&repo_dir, &["add", "conflict.txt"]).0, 0);
+        assert_eq!(run_cli(&repo_dir, &["commit", "-m", "conflict base"]).0, 0);
+
+        assert_eq!(run_cli(&repo_dir, &["checkout", "-b", "conflict_branch"]).0, 0);
+        fs::write(repo_dir.join("conflict.txt"), "branch edit\n").unwrap();
+        fs::write(repo_dir.join("leaked_if_skipped.txt"), "should not survive skip\n").unwrap();
+        assert_eq!(run_cli(&repo_dir, &["add", "-A"]).0, 0);
+        assert_eq!(run_cli(&repo_dir, &["commit", "-m", "branch conflict"]).0, 0);
+        fs::write(repo_dir.join("after_conflict.txt"), "after\n").unwrap();
+        assert_eq!(run_cli(&repo_dir, &["add", "after_conflict.txt"]).0, 0);
+        assert_eq!(run_cli(&repo_dir, &["commit", "-m", "after conflict"]).0, 0);
+        let (_, orig_conflict_head, _) = run_cli(&repo_dir, &["rev-parse", "HEAD"]);
+        let orig_conflict_head = orig_conflict_head.trim().to_string();
+
+        assert_eq!(run_cli(&repo_dir, &["checkout", "main"]).0, 0);
+        fs::write(repo_dir.join("conflict.txt"), "main edit\n").unwrap();
+        assert_eq!(run_cli(&repo_dir, &["add", "conflict.txt"]).0, 0);
+        assert_eq!(run_cli(&repo_dir, &["commit", "-m", "main conflict"]).0, 0);
+
+        // Start rebase -> pauses on conflict
+        assert_eq!(run_cli(&repo_dir, &["checkout", "conflict_branch"]).0, 0);
+        let (code, _, err) = run_cli(&repo_dir, &["rebase", "main"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("CONFLICT"), "got: {err}");
+        assert!(err.contains("conflict.txt"), "got: {err}");
+
+        let opened = git2::Repository::open(&repo_dir).unwrap();
+        assert_eq!(opened.state(), git2::RepositoryState::RebaseMerge);
+        drop(opened);
+
+        // Reject starting a new rebase while already in rebase
+        let (code, _, err) = run_cli(&repo_dir, &["rebase", "main"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("not in a clean state"), "got: {err}");
+
+        // `git status` shows "rebase in progress", while `--porcelain` is unchanged
+        let (code, status_long, _) = run_cli(&repo_dir, &["status"]);
+        assert_eq!(code, 0);
+        assert!(status_long.starts_with("rebase in progress\n"), "got: {status_long}");
+        let (code, status_porcelain, _) = run_cli(&repo_dir, &["status", "--porcelain"]);
+        assert_eq!(code, 0);
+        assert!(!status_porcelain.contains("rebase in progress"));
+        assert!(status_porcelain.contains("UU conflict.txt"));
+
+        // `git rebase --abort` restores exact original HEAD & worktree
+        let (code, _, err) = run_cli(&repo_dir, &["rebase", "--abort"]);
+        assert_eq!(code, 0, "rebase --abort failed: {err}");
+        let opened = git2::Repository::open(&repo_dir).unwrap();
+        assert_eq!(opened.state(), git2::RepositoryState::Clean);
+        drop(opened);
+        let (_, head_after_abort, _) = run_cli(&repo_dir, &["rev-parse", "HEAD"]);
+        assert_eq!(head_after_abort.trim(), orig_conflict_head);
+        assert_eq!(
+            fs::read_to_string(repo_dir.join("conflict.txt")).unwrap(),
+            "branch edit\n"
+        );
+
+        // Re-run and resolve via `git add` + `git rebase --continue`
+        let (code, _, _) = run_cli(&repo_dir, &["rebase", "main"]);
+        assert_ne!(code, 0);
+        // `--continue` before resolving must fail
+        let (code, _, err) = run_cli(&repo_dir, &["rebase", "--continue"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("git add"), "got: {err}");
+
+        fs::write(repo_dir.join("conflict.txt"), "resolved content\n").unwrap();
+        assert_eq!(run_cli(&repo_dir, &["add", "conflict.txt"]).0, 0);
+        let (code, out, err) = run_cli(&repo_dir, &["rebase", "--continue"]);
+        assert_eq!(code, 0, "rebase --continue failed: {err}");
+        assert!(out.contains("Successfully rebased"), "got: {out}");
+        let opened = git2::Repository::open(&repo_dir).unwrap();
+        assert_eq!(opened.state(), git2::RepositoryState::Clean);
+        drop(opened);
+        assert_eq!(
+            fs::read_to_string(repo_dir.join("conflict.txt")).unwrap(),
+            "resolved content\n"
+        );
+        assert!(repo_dir.join("after_conflict.txt").exists());
+
+        // Reset back and test `git rebase --skip` — ensure `leaked_if_skipped.txt` is removed from worktree & index and does NOT leak into next commit
+        assert_eq!(
+            run_cli(&repo_dir, &["reset", "--hard", &orig_conflict_head]).0,
+            0
+        );
+        let (code, _, _) = run_cli(&repo_dir, &["rebase", "main"]);
+        assert_ne!(code, 0);
+        assert!(repo_dir.join("leaked_if_skipped.txt").exists());
+        let (code, out, err) = run_cli(&repo_dir, &["rebase", "--skip"]);
+        assert_eq!(code, 0, "rebase --skip failed: {err}");
+        assert!(out.contains("Successfully rebased"), "got: {out}");
+        let opened = git2::Repository::open(&repo_dir).unwrap();
+        assert_eq!(opened.state(), git2::RepositoryState::Clean);
+        drop(opened);
+        assert_eq!(
+            fs::read_to_string(repo_dir.join("conflict.txt")).unwrap(),
+            "main edit\n"
+        );
+        assert!(!repo_dir.join("leaked_if_skipped.txt").exists());
+        let (_, head_files, _) = run_cli(&repo_dir, &["ls-tree", "--name-only", "-r", "HEAD"]);
+        assert!(!head_files.contains("leaked_if_skipped.txt"), "got: {head_files}");
+        assert!(repo_dir.join("after_conflict.txt").exists());
+
+        // 6. Autostash persisted across conflict pause: `--abort` & `--continue` restore it, and pop conflict preserves `stash@{0}`
+        assert_eq!(
+            run_cli(&repo_dir, &["reset", "--hard", &orig_conflict_head]).0,
+            0
+        );
+        fs::write(repo_dir.join("base.txt"), "autostash-dirty\n").unwrap();
+        let (code, _, err) = run_cli(&repo_dir, &["rebase", "--autostash", "main"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("stash@{0}"), "expected autostash note, got: {err}");
+        // On `--abort`, autostash is restored cleanly
+        let (code, _, err) = run_cli(&repo_dir, &["rebase", "--abort"]);
+        assert_eq!(code, 0, "rebase --abort with autostash failed: {err}");
+        assert_eq!(
+            fs::read_to_string(repo_dir.join("base.txt")).unwrap(),
+            "autostash-dirty\n"
+        );
+        let (_, stash_list, _) = run_cli(&repo_dir, &["stash", "list"]);
+        assert!(stash_list.trim().is_empty(), "stash should be popped: {stash_list}");
+
+        // On `--continue`, autostash is restored cleanly
+        let (code, _, err) = run_cli(&repo_dir, &["rebase", "--autostash", "main"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("stash@{0}"), "got: {err}");
+        fs::write(repo_dir.join("conflict.txt"), "resolved with autostash\n").unwrap();
+        assert_eq!(run_cli(&repo_dir, &["add", "conflict.txt"]).0, 0);
+        let (code, out, err) = run_cli(&repo_dir, &["rebase", "--continue"]);
+        assert_eq!(code, 0, "rebase --continue with autostash failed: {err}");
+        assert!(out.contains("Successfully rebased"), "got: {out}");
+        assert_eq!(
+            fs::read_to_string(repo_dir.join("base.txt")).unwrap(),
+            "autostash-dirty\n"
+        );
+        let (_, stash_list, _) = run_cli(&repo_dir, &["stash", "list"]);
+        assert!(stash_list.trim().is_empty(), "stash should be popped: {stash_list}");
+
+        // Pop conflict leaves `stash@{0}` intact with clear message
+        assert_eq!(
+            run_cli(&repo_dir, &["reset", "--hard", &orig_conflict_head]).0,
+            0
+        );
+        fs::write(repo_dir.join("conflict.txt"), "local dirty conflict\n").unwrap();
+        let (code, _, _) = run_cli(&repo_dir, &["rebase", "--autostash", "main"]);
+        assert_ne!(code, 0);
+        fs::write(repo_dir.join("conflict.txt"), "resolved content 2\n").unwrap();
+        assert_eq!(run_cli(&repo_dir, &["add", "conflict.txt"]).0, 0);
+        let (code, _, err) = run_cli(&repo_dir, &["rebase", "--continue"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("stash@{0}"), "got: {err}");
+        let (_, stash_list, _) = run_cli(&repo_dir, &["stash", "list"]);
+        assert!(stash_list.contains("stash@{0}"), "stash@{{0}} should remain: {stash_list}");
+        assert_eq!(run_cli(&repo_dir, &["stash", "drop"]).0, 0);
+        assert_eq!(
+            run_cli(&repo_dir, &["reset", "--hard", &orig_conflict_head]).0,
+            0
+        );
+
+        // 7. Detached-HEAD rebase (including conflict -> `--abort` and `--continue`)
+        assert_eq!(run_cli(&repo_dir, &["checkout", &orig_conflict_head]).0, 0);
+        let (code, _, err) = run_cli(&repo_dir, &["rebase", "main"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("CONFLICT"), "got: {err}");
+        let (code, _, err) = run_cli(&repo_dir, &["rebase", "--abort"]);
+        assert_eq!(code, 0, "detached rebase --abort failed: {err}");
+        let (_, detached_head, _) = run_cli(&repo_dir, &["rev-parse", "HEAD"]);
+        assert_eq!(detached_head.trim(), orig_conflict_head);
+
+        let (code, _, _) = run_cli(&repo_dir, &["rebase", "main"]);
+        assert_ne!(code, 0);
+        fs::write(repo_dir.join("conflict.txt"), "detached resolved\n").unwrap();
+        assert_eq!(run_cli(&repo_dir, &["add", "conflict.txt"]).0, 0);
+        let (code, out, err) = run_cli(&repo_dir, &["rebase", "--continue"]);
+        assert_eq!(code, 0, "detached rebase --continue failed: {err}");
+        assert!(out.contains("updated HEAD"), "got: {out}");
+        let opened = git2::Repository::open(&repo_dir).unwrap();
+        assert!(opened.head_detached().unwrap());
+        assert_eq!(opened.state(), git2::RepositoryState::Clean);
     }
 }

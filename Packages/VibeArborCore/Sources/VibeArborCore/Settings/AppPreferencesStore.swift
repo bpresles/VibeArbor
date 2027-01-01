@@ -663,7 +663,7 @@ public final class AppPreferencesStore {
     }
 }
 
-/// Injects `-c user.name=...` and `-c user.email=...` into Git commit/tag-creating CLI invocations
+/// Injects `-c user.name=...` and `-c user.email=...` into Git commit/rebase/pull/tag-creating CLI invocations
 /// when neither `argv` nor the repository's `.git/config` already defines them.
 public enum GitIdentityInjector {
     private static let identitySubcommands: Set<String> = [
@@ -671,6 +671,8 @@ public enum GitIdentityInjector {
         "merge",
         "cherry-pick",
         "revert",
+        "rebase",
+        "pull",
         "tag",
     ]
 
