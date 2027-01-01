@@ -1,10 +1,12 @@
 //! Pure-Rust implementations of `grep`, `rg`, and `find`.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
-use crate::gitignore::{self, GlobFilter};
+use crate::gitignore::{self, GlobFilter, WalkOptions};
 use crate::regex_engine::{glob_match, is_word_char, RegexPattern};
 use crate::sandbox::SandboxPolicy;
 
@@ -18,10 +20,12 @@ struct SearchDisplayOpts {
     line_numbers: bool,
     invert: bool,
     files_with_matches: bool,
+    files_without_match: bool,
     count_only: bool,
     only_matching: bool,
     quiet: bool,
     whole_word: bool,
+    whole_line: bool,
     fixed_strings: bool,
     before_context: usize,
     after_context: usize,
@@ -33,11 +37,18 @@ fn compile_patterns(
     ignore_case: bool,
     fixed_strings: bool,
     whole_word: bool,
+    whole_line: bool,
 ) -> Result<Vec<RegexPattern>, String> {
     let mut compiled = Vec::with_capacity(patterns.len());
     for pat in patterns {
-        let effective = if !fixed_strings && whole_word {
-            format!("\\b(?:{pat})\\b")
+        let effective = if !fixed_strings {
+            if whole_line {
+                format!("^(?:{pat})$")
+            } else if whole_word {
+                format!("\\b(?:{pat})\\b")
+            } else {
+                pat.clone()
+            }
         } else {
             pat.clone()
         };
@@ -55,10 +66,14 @@ fn matching_ranges(
     regexes: &[RegexPattern],
     fixed_strings: bool,
     whole_word: bool,
+    whole_line: bool,
 ) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     for re in regexes {
         for (s, e) in re.find_all_matches(line) {
+            if fixed_strings && whole_line && !(s == 0 && e == line.len()) {
+                continue;
+            }
             if fixed_strings && whole_word {
                 let left_ok = s == 0
                     || !line[..s]
@@ -102,9 +117,10 @@ fn line_is_match(
     regexes: &[RegexPattern],
     fixed_strings: bool,
     whole_word: bool,
+    whole_line: bool,
 ) -> bool {
-    if fixed_strings && whole_word {
-        !matching_ranges(line, regexes, true, true).is_empty()
+    if fixed_strings && (whole_word || whole_line) {
+        !matching_ranges(line, regexes, true, whole_word, whole_line).is_empty()
     } else {
         regexes.iter().any(|re| re.is_match(line))
     }
@@ -146,12 +162,21 @@ fn search_text_target(
         if opts.max_count.is_some_and(|m| match_count >= m) {
             break;
         }
-        let hit = line_is_match(line, regexes, opts.fixed_strings, opts.whole_word) ^ opts.invert;
+        let hit = line_is_match(
+            line,
+            regexes,
+            opts.fixed_strings,
+            opts.whole_word,
+            opts.whole_line,
+        ) ^ opts.invert;
         if hit {
             matched = true;
             match_count += 1;
             is_match[idx] = true;
             if opts.quiet {
+                return Ok(true);
+            }
+            if opts.files_without_match {
                 return Ok(true);
             }
             if opts.files_with_matches {
@@ -163,6 +188,11 @@ fn search_text_target(
     }
 
     if !matched {
+        if opts.files_without_match && !opts.quiet {
+            out.push_str(label.unwrap_or(stdin_l_label));
+            out.push('\n');
+            return Ok(false);
+        }
         if opts.count_only && !opts.quiet && !opts.files_with_matches {
             if let Some(lbl) = label {
                 out.push_str(&format!("{lbl}:0\n"));
@@ -171,6 +201,10 @@ fn search_text_target(
             }
         }
         return Ok(false);
+    }
+
+    if opts.files_without_match {
+        return Ok(true);
     }
 
     if opts.count_only {
@@ -190,7 +224,13 @@ fn search_text_target(
             if !is_match[idx] {
                 continue;
             }
-            let ranges = matching_ranges(line, regexes, opts.fixed_strings, opts.whole_word);
+            let ranges = matching_ranges(
+                line,
+                regexes,
+                opts.fixed_strings,
+                opts.whole_word,
+                opts.whole_line,
+            );
             for (s, e) in ranges {
                 let piece = &line[s..e];
                 if piece.is_empty() {
@@ -265,11 +305,14 @@ pub fn run_grep(
     let mut recursive = false;
     let mut invert = false;
     let mut files_with_matches = false;
+    let mut files_without_match = false;
     let mut fixed_strings = false;
     let mut count_only = false;
     let mut only_matching = false;
     let mut quiet = false;
+    let mut no_messages = false;
     let mut whole_word = false;
+    let mut whole_line = false;
     let mut filename_mode: Option<bool> = None;
     let mut before_context = 0usize;
     let mut after_context = 0usize;
@@ -527,6 +570,23 @@ pub fn run_grep(
                 }
                 "--files-with-matches" => {
                     files_with_matches = true;
+                    files_without_match = false;
+                    i += 1;
+                    continue;
+                }
+                "--files-without-match" => {
+                    files_without_match = true;
+                    files_with_matches = false;
+                    i += 1;
+                    continue;
+                }
+                "--line-regexp" => {
+                    whole_line = true;
+                    i += 1;
+                    continue;
+                }
+                "--no-messages" => {
+                    no_messages = true;
                     i += 1;
                     continue;
                 }
@@ -550,9 +610,19 @@ pub fn run_grep(
                         'n' => line_numbers = true,
                         'r' | 'R' => recursive = true,
                         'v' => invert = true,
-                        'l' => files_with_matches = true,
+                        'l' => {
+                            files_with_matches = true;
+                            files_without_match = false;
+                        }
+                        'L' => {
+                            files_without_match = true;
+                            files_with_matches = false;
+                        }
                         'F' => fixed_strings = true,
                         'E' => {}
+                        'I' => {}
+                        's' => no_messages = true,
+                        'x' => whole_line = true,
                         'c' => count_only = true,
                         'o' => only_matching = true,
                         'q' => quiet = true,
@@ -624,7 +694,13 @@ pub fn run_grep(
     if !has_pattern_spec {
         return (2, String::new(), "grep: missing pattern\n".to_string());
     }
-    let regexes = match compile_patterns(&patterns, ignore_case, fixed_strings, whole_word) {
+    let regexes = match compile_patterns(
+        &patterns,
+        ignore_case,
+        fixed_strings,
+        whole_word,
+        whole_line,
+    ) {
         Ok(r) => r,
         Err(err) => return (2, String::new(), format!("grep: invalid pattern: {err}\n")),
     };
@@ -633,10 +709,12 @@ pub fn run_grep(
         line_numbers,
         invert,
         files_with_matches,
+        files_without_match,
         count_only,
         only_matching,
         quiet,
         whole_word,
+        whole_line,
         fixed_strings,
         before_context,
         after_context,
@@ -645,6 +723,7 @@ pub fn run_grep(
 
     let mut out = String::new();
     let mut err_out = String::new();
+    let mut had_error = false;
     let mut matched_any = false;
     let mut printed_any_hunk = false;
 
@@ -664,7 +743,14 @@ pub fn run_grep(
             &mut printed_any_hunk,
             interrupt_flag,
         ) {
-            Ok(matched) => return (if matched { 0 } else { 1 }, out, err_out),
+            Ok(matched) => {
+                let selected = if files_without_match {
+                    !matched
+                } else {
+                    matched
+                };
+                return (if selected { 0 } else { 1 }, out, err_out);
+            }
             Err(()) => return (130, out, "Interrupted\n".to_string()),
         }
     }
@@ -678,13 +764,19 @@ pub fn run_grep(
         let resolved = match sandbox.resolve_path(cwd, raw) {
             Ok(p) => p,
             Err(err) => {
-                err_out.push_str(&format!("grep: {err}\n"));
+                had_error = true;
+                if !no_messages {
+                    err_out.push_str(&format!("grep: {err}\n"));
+                }
                 continue;
             }
         };
         if resolved.is_dir() {
             if !recursive {
-                err_out.push_str(&format!("grep: {raw}: Is a directory\n"));
+                had_error = true;
+                if !no_messages {
+                    err_out.push_str(&format!("grep: {raw}: Is a directory\n"));
+                }
                 continue;
             }
             collect_files_recursive(
@@ -715,7 +807,10 @@ pub fn run_grep(
                     String::from_utf8_lossy(&bytes).into_owned()
                 }
                 Err(err) => {
-                    err_out.push_str(&format!("grep: {label}: {err}\n"));
+                    had_error = true;
+                    if !no_messages {
+                        err_out.push_str(&format!("grep: {label}: {err}\n"));
+                    }
                     continue;
                 }
             }
@@ -733,7 +828,12 @@ pub fn run_grep(
             interrupt_flag,
         ) {
             Ok(matched) => {
-                if matched {
+                let selected = if files_without_match {
+                    !matched
+                } else {
+                    matched
+                };
+                if selected {
                     matched_any = true;
                     if quiet {
                         return (0, String::new(), String::new());
@@ -744,7 +844,7 @@ pub fn run_grep(
         }
     }
 
-    let code = if !err_out.is_empty() {
+    let code = if had_error {
         2
     } else if matched_any {
         0
@@ -804,6 +904,33 @@ fn collect_files_recursive(
     }
 }
 
+fn rg_type_globs(type_name: &str) -> Option<&'static [&'static str]> {
+    match type_name {
+        "ts" | "typescript" => Some(&["*.ts", "*.mts", "*.cts"]),
+        "js" | "javascript" => Some(&["*.js", "*.mjs", "*.cjs"]),
+        "tsx" => Some(&["*.tsx"]),
+        "jsx" => Some(&["*.jsx"]),
+        "swift" => Some(&["*.swift"]),
+        "rs" | "rust" => Some(&["*.rs"]),
+        "py" | "python" => Some(&["*.py", "*.pyi"]),
+        "json" => Some(&["*.json"]),
+        "md" | "markdown" => Some(&["*.md", "*.markdown"]),
+        "toml" => Some(&["*.toml"]),
+        "yaml" => Some(&["*.yaml", "*.yml"]),
+        "yml" => Some(&["*.yml"]),
+        "html" => Some(&["*.html", "*.htm"]),
+        "css" => Some(&["*.css"]),
+        "sh" | "shell" => Some(&["*.sh", "*.bash", "*.zsh"]),
+        "sql" => Some(&["*.sql"]),
+        "go" => Some(&["*.go"]),
+        "c" => Some(&["*.c"]),
+        "cpp" => Some(&["*.cpp", "*.cc", "*.cxx", "*.hpp", "*.hh"]),
+        "h" => Some(&["*.h", "*.hpp"]),
+        "txt" => Some(&["*.txt"]),
+        _ => None,
+    }
+}
+
 pub fn run_rg(
     args: &[String],
     stdin: &str,
@@ -823,7 +950,14 @@ pub fn run_rg(
     let mut whole_word = false;
     let mut before_context = 0usize;
     let mut after_context = 0usize;
+    let mut max_count: Option<usize> = None;
+    let mut include_hidden = false;
+    let mut no_ignore = false;
+    let mut unrestricted = 0usize;
     let mut globs: Vec<GlobFilter> = Vec::new();
+    let mut type_globs: Vec<GlobFilter> = Vec::new();
+    let mut patterns: Vec<String> = Vec::new();
+    let mut has_pattern_spec = false;
     let mut positional: Vec<String> = Vec::new();
     let mut end_of_opts = false;
 
@@ -840,6 +974,102 @@ pub fn run_rg(
                 list_files_only = true;
                 i += 1;
                 continue;
+            }
+            if arg == "--hidden" {
+                include_hidden = true;
+                i += 1;
+                continue;
+            }
+            if arg == "--no-ignore" {
+                no_ignore = true;
+                i += 1;
+                continue;
+            }
+            if arg == "-e" || arg == "--regexp" {
+                i += 1;
+                if i >= args.len() {
+                    return (
+                        2,
+                        String::new(),
+                        "rg: --regexp requires an argument\n".to_string(),
+                    );
+                }
+                patterns.push(args[i].clone());
+                has_pattern_spec = true;
+                i += 1;
+                continue;
+            }
+            if let Some(p) = arg.strip_prefix("--regexp=") {
+                patterns.push(p.to_string());
+                has_pattern_spec = true;
+                i += 1;
+                continue;
+            }
+            if arg == "-t" || arg == "--type" {
+                i += 1;
+                if i >= args.len() {
+                    return (
+                        2,
+                        String::new(),
+                        "rg: --type requires an argument\n".to_string(),
+                    );
+                }
+                let Some(exts) = rg_type_globs(&args[i]) else {
+                    return (
+                        2,
+                        String::new(),
+                        format!("rg: unrecognized file type: {}\n", args[i]),
+                    );
+                };
+                for pat in exts {
+                    type_globs.push(GlobFilter::parse(pat));
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(t) = arg.strip_prefix("--type=") {
+                let Some(exts) = rg_type_globs(t) else {
+                    return (2, String::new(), format!("rg: unrecognized file type: {t}\n"));
+                };
+                for pat in exts {
+                    type_globs.push(GlobFilter::parse(pat));
+                }
+                i += 1;
+                continue;
+            }
+            if arg == "-m" || arg == "--max-count" {
+                i += 1;
+                if i >= args.len() {
+                    return (
+                        2,
+                        String::new(),
+                        "rg: --max-count requires an argument\n".to_string(),
+                    );
+                }
+                match parse_usize_opt(&args[i], "rg", "-m") {
+                    Ok(n) => max_count = Some(n),
+                    Err(e) => return (2, String::new(), e),
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(v) = arg.strip_prefix("--max-count=") {
+                match parse_usize_opt(v, "rg", "--max-count") {
+                    Ok(n) => max_count = Some(n),
+                    Err(e) => return (2, String::new(), e),
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(v) = arg.strip_prefix("-m") {
+                if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) {
+                    match parse_usize_opt(v, "rg", "-m") {
+                        Ok(n) => max_count = Some(n),
+                        Err(e) => return (2, String::new(), e),
+                    }
+                    i += 1;
+                    continue;
+                }
             }
             if arg == "-g" || arg == "--glob" {
                 i += 1;
@@ -1014,7 +1244,8 @@ pub fn run_rg(
                 _ => {}
             }
             if arg.starts_with('-') && arg.len() > 1 {
-                for ch in arg[1..].chars() {
+                let mut chars = arg[1..].chars();
+                while let Some(ch) = chars.next() {
                     match ch {
                         'i' => ignore_case = true,
                         'n' => line_numbers = true,
@@ -1026,6 +1257,52 @@ pub fn run_rg(
                         'q' => quiet = true,
                         'c' => count_only = true,
                         'w' => whole_word = true,
+                        'u' => unrestricted += 1,
+                        'e' => {
+                            let rest = chars.as_str();
+                            if !rest.is_empty() {
+                                patterns.push(rest.to_string());
+                            } else {
+                                i += 1;
+                                if i >= args.len() {
+                                    return (
+                                        2,
+                                        String::new(),
+                                        "rg: --regexp requires an argument\n".to_string(),
+                                    );
+                                }
+                                patterns.push(args[i].clone());
+                            }
+                            has_pattern_spec = true;
+                            break;
+                        }
+                        't' => {
+                            let rest = chars.as_str();
+                            let t_name = if !rest.is_empty() {
+                                rest.to_string()
+                            } else {
+                                i += 1;
+                                if i >= args.len() {
+                                    return (
+                                        2,
+                                        String::new(),
+                                        "rg: --type requires an argument\n".to_string(),
+                                    );
+                                }
+                                args[i].clone()
+                            };
+                            let Some(exts) = rg_type_globs(&t_name) else {
+                                return (
+                                    2,
+                                    String::new(),
+                                    format!("rg: unrecognized file type: {t_name}\n"),
+                                );
+                            };
+                            for pat in exts {
+                                type_globs.push(GlobFilter::parse(pat));
+                            }
+                            break;
+                        }
                         _ => return (2, String::new(), format!("rg: unknown flag '-{ch}'\n")),
                     }
                 }
@@ -1036,6 +1313,27 @@ pub fn run_rg(
         positional.push(arg.clone());
         i += 1;
     }
+
+    let walk_opts = WalkOptions {
+        include_hidden: include_hidden || unrestricted >= 2,
+        no_ignore: no_ignore || unrestricted >= 1,
+    };
+
+    let filter_by_type = |files: Vec<(PathBuf, String)>| -> Vec<(PathBuf, String)> {
+        if type_globs.is_empty() {
+            return files;
+        }
+        files
+            .into_iter()
+            .filter(|(p, disp)| {
+                let fname = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                gitignore::should_include_with_globs(&type_globs, disp, &fname)
+            })
+            .collect()
+    };
 
     if list_files_only {
         let raw_roots: Vec<String> = if positional.is_empty() {
@@ -1051,11 +1349,17 @@ pub fn run_rg(
             }
         }
         let display_roots: Vec<PathBuf> = raw_roots.iter().map(PathBuf::from).collect();
-        let files =
-            match gitignore::walk_files(&roots, &display_roots, &globs, sandbox, interrupt_flag) {
-                Ok(f) => f,
-                Err(_) => return (130, String::new(), "Interrupted\n".to_string()),
-            };
+        let files = match gitignore::walk_files_with_options(
+            &roots,
+            &display_roots,
+            &globs,
+            walk_opts,
+            sandbox,
+            interrupt_flag,
+        ) {
+            Ok(f) => filter_by_type(f),
+            Err(_) => return (130, String::new(), "Interrupted\n".to_string()),
+        };
         let mut out = String::new();
         for (_, disp) in &files {
             out.push_str(disp);
@@ -1064,14 +1368,31 @@ pub fn run_rg(
         return (if files.is_empty() { 1 } else { 0 }, out, String::new());
     }
 
-    let Some(pat_str) = positional.first() else {
-        return (2, String::new(), "rg: missing search pattern\n".to_string());
-    };
+    let raw_roots: Vec<String>;
+    if has_pattern_spec {
+        raw_roots = if positional.is_empty() {
+            vec![".".to_string()]
+        } else {
+            positional.clone()
+        };
+    } else {
+        let Some(pat_str) = positional.first() else {
+            return (2, String::new(), "rg: missing search pattern\n".to_string());
+        };
+        patterns.push(pat_str.clone());
+        raw_roots = if positional.len() <= 1 {
+            vec![".".to_string()]
+        } else {
+            positional[1..].to_vec()
+        };
+    }
+
     let regexes = match compile_patterns(
-        std::slice::from_ref(pat_str),
+        &patterns,
         ignore_case,
         fixed_strings,
         whole_word,
+        false,
     ) {
         Ok(r) => r,
         Err(err) => return (2, String::new(), format!("rg: invalid regex: {err}\n")),
@@ -1081,18 +1402,25 @@ pub fn run_rg(
         line_numbers,
         invert,
         files_with_matches,
+        files_without_match: false,
         count_only,
         only_matching,
         quiet,
         whole_word,
+        whole_line: false,
         fixed_strings,
         before_context,
         after_context,
-        max_count: None,
+        max_count,
     };
 
+    let no_explicit_path = if has_pattern_spec {
+        positional.is_empty()
+    } else {
+        positional.len() == 1
+    };
     // If stdin was piped and no explicit path was passed, search stdin (like ripgrep).
-    if positional.len() == 1 && !stdin.is_empty() {
+    if no_explicit_path && !stdin.is_empty() {
         let mut out = String::new();
         let mut printed_any_hunk = false;
         match search_text_target(
@@ -1110,11 +1438,6 @@ pub fn run_rg(
         }
     }
 
-    let raw_roots: Vec<String> = if positional.len() <= 1 {
-        vec![".".to_string()]
-    } else {
-        positional[1..].to_vec()
-    };
     let mut roots = Vec::with_capacity(raw_roots.len());
     for r in &raw_roots {
         match sandbox.resolve_path(cwd, r) {
@@ -1124,9 +1447,15 @@ pub fn run_rg(
     }
     let display_roots: Vec<PathBuf> = raw_roots.iter().map(PathBuf::from).collect();
 
-    let files = match gitignore::walk_files(&roots, &display_roots, &globs, sandbox, interrupt_flag)
-    {
-        Ok(f) => f,
+    let files = match gitignore::walk_files_with_options(
+        &roots,
+        &display_roots,
+        &globs,
+        walk_opts,
+        sandbox,
+        interrupt_flag,
+    ) {
+        Ok(f) => filter_by_type(f),
         Err(_) => return (130, String::new(), "Interrupted\n".to_string()),
     };
 
@@ -1177,6 +1506,286 @@ pub fn run_rg(
     (if matched_any { 0 } else { 1 }, out, String::new())
 }
 
+#[derive(Clone, Copy)]
+enum CmpKind {
+    Lt,
+    Eq,
+    Gt,
+}
+
+#[derive(Clone, Copy)]
+struct SizeSpec {
+    cmp: CmpKind,
+    count: u64,
+    unit: u64,
+}
+
+#[derive(Clone, Copy)]
+struct MtimeSpec {
+    cmp: CmpKind,
+    days: u64,
+}
+
+enum FindExpr {
+    True,
+    Not(Box<FindExpr>),
+    And(Box<FindExpr>, Box<FindExpr>),
+    Or(Box<FindExpr>, Box<FindExpr>),
+    Name { pat: String, ci: bool },
+    Path { pat: String, ci: bool },
+    Type(char),
+    Empty,
+    Size(SizeSpec),
+    Mtime(MtimeSpec),
+    Prune,
+    Print { nul: bool },
+    Delete,
+}
+
+impl FindExpr {
+    fn has_explicit_output_or_delete(&self) -> bool {
+        match self {
+            FindExpr::Print { .. } | FindExpr::Delete => true,
+            FindExpr::Not(a) => a.has_explicit_output_or_delete(),
+            FindExpr::And(a, b) | FindExpr::Or(a, b) => {
+                a.has_explicit_output_or_delete() || b.has_explicit_output_or_delete()
+            }
+            _ => false,
+        }
+    }
+
+    fn has_delete(&self) -> bool {
+        match self {
+            FindExpr::Delete => true,
+            FindExpr::Not(a) => a.has_delete(),
+            FindExpr::And(a, b) | FindExpr::Or(a, b) => a.has_delete() || b.has_delete(),
+            _ => false,
+        }
+    }
+}
+
+fn parse_find_cmp_prefix(raw: &str) -> (CmpKind, &str) {
+    if let Some(rest) = raw.strip_prefix('+') {
+        (CmpKind::Gt, rest)
+    } else if let Some(rest) = raw.strip_prefix('-') {
+        (CmpKind::Lt, rest)
+    } else {
+        (CmpKind::Eq, raw)
+    }
+}
+
+fn parse_find_size(raw: &str) -> Result<SizeSpec, String> {
+    let (cmp, rest) = parse_find_cmp_prefix(raw);
+    if rest.is_empty() {
+        return Err(format!("find: invalid argument `{raw}' to `-size'\n"));
+    }
+    let (num_str, unit) = match rest.as_bytes().last().copied() {
+        Some(b'c') => (&rest[..rest.len() - 1], 1u64),
+        Some(b'w') => (&rest[..rest.len() - 1], 2u64),
+        Some(b'b') => (&rest[..rest.len() - 1], 512u64),
+        Some(b'k') => (&rest[..rest.len() - 1], 1024u64),
+        Some(b'M') => (&rest[..rest.len() - 1], 1024u64 * 1024),
+        Some(b'G') => (&rest[..rest.len() - 1], 1024u64 * 1024 * 1024),
+        Some(b) if b.is_ascii_digit() => (rest, 512u64),
+        _ => return Err(format!("find: invalid argument `{raw}' to `-size'\n")),
+    };
+    let count = num_str
+        .parse::<u64>()
+        .map_err(|_| format!("find: invalid argument `{raw}' to `-size'\n"))?;
+    Ok(SizeSpec { cmp, count, unit })
+}
+
+fn parse_find_mtime(raw: &str) -> Result<MtimeSpec, String> {
+    let (cmp, rest) = parse_find_cmp_prefix(raw);
+    let days = rest
+        .parse::<u64>()
+        .map_err(|_| format!("find: invalid argument `{raw}' to `-mtime'\n"))?;
+    Ok(MtimeSpec { cmp, days })
+}
+
+const MAX_FIND_PARSE_DEPTH: usize = 64;
+
+struct FindParser<'a> {
+    tokens: &'a [String],
+    pos: usize,
+    maxdepth: Option<usize>,
+    mindepth: Option<usize>,
+    depth_first: bool,
+}
+
+impl<'a> FindParser<'a> {
+    fn peek(&self) -> Option<&str> {
+        self.tokens.get(self.pos).map(String::as_str)
+    }
+
+    fn next_arg(&mut self, pred: &str) -> Result<String, String> {
+        if self.pos >= self.tokens.len() {
+            return Err(format!("find: missing argument to `{pred}'\n"));
+        }
+        let s = self.tokens[self.pos].clone();
+        self.pos += 1;
+        Ok(s)
+    }
+
+    fn parse_or(&mut self, depth: usize) -> Result<FindExpr, String> {
+        if depth > MAX_FIND_PARSE_DEPTH {
+            return Err(format!(
+                "find: expression nesting depth exceeds maximum ({MAX_FIND_PARSE_DEPTH})\n"
+            ));
+        }
+        let mut lhs = self.parse_and(depth)?;
+        while matches!(self.peek(), Some("-o" | "-or")) {
+            self.pos += 1;
+            let rhs = self.parse_and(depth)?;
+            lhs = FindExpr::Or(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self, depth: usize) -> Result<FindExpr, String> {
+        let mut lhs = self.parse_not(depth)?;
+        loop {
+            if matches!(self.peek(), Some("-a" | "-and")) {
+                self.pos += 1;
+                let rhs = self.parse_not(depth)?;
+                lhs = FindExpr::And(Box::new(lhs), Box::new(rhs));
+                continue;
+            }
+            match self.peek() {
+                None | Some("-o" | "-or" | ")") => break,
+                _ => {
+                    let rhs = self.parse_not(depth)?;
+                    lhs = FindExpr::And(Box::new(lhs), Box::new(rhs));
+                }
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_not(&mut self, depth: usize) -> Result<FindExpr, String> {
+        if depth > MAX_FIND_PARSE_DEPTH {
+            return Err(format!(
+                "find: expression nesting depth exceeds maximum ({MAX_FIND_PARSE_DEPTH})\n"
+            ));
+        }
+        if matches!(self.peek(), Some("!" | "-not")) {
+            self.pos += 1;
+            let inner = self.parse_not(depth + 1)?;
+            return Ok(FindExpr::Not(Box::new(inner)));
+        }
+        self.parse_primary(depth)
+    }
+
+    fn parse_primary(&mut self, depth: usize) -> Result<FindExpr, String> {
+        if depth > MAX_FIND_PARSE_DEPTH {
+            return Err(format!(
+                "find: expression nesting depth exceeds maximum ({MAX_FIND_PARSE_DEPTH})\n"
+            ));
+        }
+        let Some(tok) = self.peek().map(str::to_owned) else {
+            return Err("find: expected expression\n".to_string());
+        };
+        self.pos += 1;
+        match tok.as_str() {
+            "(" => {
+                if self.peek() == Some(")") {
+                    return Err("find: invalid empty parentheses\n".to_string());
+                }
+                let inner = self.parse_or(depth + 1)?;
+                if self.peek() != Some(")") {
+                    return Err("find: missing closing ')'\n".to_string());
+                }
+                self.pos += 1;
+                Ok(inner)
+            }
+            ")" => Err("find: unexpected ')'\n".to_string()),
+            "-o" | "-or" | "-a" | "-and" => {
+                Err(format!("find: invalid expression near `{tok}'\n"))
+            }
+            "-name" => Ok(FindExpr::Name {
+                pat: self.next_arg("-name")?,
+                ci: false,
+            }),
+            "-iname" => Ok(FindExpr::Name {
+                pat: self.next_arg("-iname")?,
+                ci: true,
+            }),
+            "-path" => Ok(FindExpr::Path {
+                pat: self.next_arg("-path")?,
+                ci: false,
+            }),
+            "-ipath" => Ok(FindExpr::Path {
+                pat: self.next_arg("-ipath")?,
+                ci: true,
+            }),
+            "-type" => {
+                let t = self.next_arg("-type")?;
+                let mut chars = t.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c @ ('f' | 'd' | 'l')), None) => Ok(FindExpr::Type(c)),
+                    _ => Err(format!("find: unknown argument to -type: {t}\n")),
+                }
+            }
+            "-empty" => Ok(FindExpr::Empty),
+            "-size" => {
+                let raw = self.next_arg("-size")?;
+                Ok(FindExpr::Size(parse_find_size(&raw)?))
+            }
+            "-mtime" => {
+                let raw = self.next_arg("-mtime")?;
+                Ok(FindExpr::Mtime(parse_find_mtime(&raw)?))
+            }
+            "-prune" => Ok(FindExpr::Prune),
+            "-print" => Ok(FindExpr::Print { nul: false }),
+            "-print0" => Ok(FindExpr::Print { nul: true }),
+            "-delete" => Ok(FindExpr::Delete),
+            "-depth" => {
+                self.depth_first = true;
+                Ok(FindExpr::True)
+            }
+            "-maxdepth" => {
+                let raw = self.next_arg("-maxdepth")?;
+                let d = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("find: invalid maxdepth '{raw}'\n"))?;
+                self.maxdepth = Some(d);
+                Ok(FindExpr::True)
+            }
+            "-mindepth" => {
+                let raw = self.next_arg("-mindepth")?;
+                let d = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("find: invalid mindepth '{raw}'\n"))?;
+                self.mindepth = Some(d);
+                Ok(FindExpr::True)
+            }
+            other => Err(format!("find: unknown predicate `{other}'\n")),
+        }
+    }
+}
+
+fn resolve_find_root(cwd: &Path, raw: &str, sandbox: &SandboxPolicy) -> Result<PathBuf, String> {
+    if raw != "." && raw != ".." && raw != "/" && !raw.ends_with('/') {
+        let p = Path::new(raw);
+        if let Some(name) = p.file_name() {
+            let parent_resolved = match p.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => {
+                    sandbox.resolve_path(cwd, &parent.to_string_lossy())?
+                }
+                _ => cwd.to_path_buf(),
+            };
+            let candidate = parent_resolved.join(name);
+            if candidate.starts_with(&sandbox.root)
+                && !sandbox.is_protected_db_path(&candidate)
+                && fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return Ok(candidate);
+            }
+        }
+    }
+    sandbox.resolve_path(cwd, raw)
+}
+
 pub fn run_find(
     args: &[String],
     cwd: &Path,
@@ -1184,98 +1793,55 @@ pub fn run_find(
     interrupt_flag: &AtomicBool,
 ) -> (i32, String, String) {
     let mut roots = Vec::new();
-    let mut name_glob: Option<(String, bool)> = None;
-    let mut type_filter: Option<char> = None;
-    let mut maxdepth: Option<usize> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-name" => {
-                i += 1;
-                if i >= args.len() {
-                    return (
-                        1,
-                        String::new(),
-                        "find: missing argument to `-name'\n".to_string(),
-                    );
-                }
-                name_glob = Some((args[i].clone(), false));
-            }
-            "-iname" => {
-                i += 1;
-                if i >= args.len() {
-                    return (
-                        1,
-                        String::new(),
-                        "find: missing argument to `-iname'\n".to_string(),
-                    );
-                }
-                name_glob = Some((args[i].clone(), true));
-            }
-            "-type" => {
-                i += 1;
-                if i >= args.len() {
-                    return (
-                        1,
-                        String::new(),
-                        "find: missing argument to `-type'\n".to_string(),
-                    );
-                }
-                let t = args[i].chars().next().unwrap_or('\0');
-                if t != 'f' && t != 'd' {
-                    return (
-                        1,
-                        String::new(),
-                        format!("find: unknown argument to -type: {}\n", args[i]),
-                    );
-                }
-                type_filter = Some(t);
-            }
-            "-maxdepth" => {
-                i += 1;
-                if i >= args.len() {
-                    return (
-                        1,
-                        String::new(),
-                        "find: missing argument to `-maxdepth'\n".to_string(),
-                    );
-                }
-                match args[i].parse::<usize>() {
-                    Ok(d) => maxdepth = Some(d),
-                    Err(_) => {
-                        return (
-                            1,
-                            String::new(),
-                            format!("find: invalid maxdepth '{}'\n", args[i]),
-                        )
-                    }
-                }
-            }
-            other if !other.starts_with('-') => {
-                roots.push(other.to_string());
-            }
-            other => {
-                return (
-                    1,
-                    String::new(),
-                    format!("find: unknown predicate `{other}'\n"),
-                );
-            }
+    let mut expr_start = 0usize;
+    while expr_start < args.len() {
+        let arg = args[expr_start].as_str();
+        if arg == "!" || arg == "(" || arg.starts_with('-') {
+            break;
         }
-        i += 1;
+        roots.push(arg.to_string());
+        expr_start += 1;
     }
 
     if roots.is_empty() {
         roots.push(".".to_string());
     }
 
+    let expr_tokens = &args[expr_start..];
+    let (expr, maxdepth, mindepth, depth_first) = if expr_tokens.is_empty() {
+        (FindExpr::True, None, None, false)
+    } else {
+        let mut parser = FindParser {
+            tokens: expr_tokens,
+            pos: 0,
+            maxdepth: None,
+            mindepth: None,
+            depth_first: false,
+        };
+        let parsed = match parser.parse_or(0) {
+            Ok(e) => e,
+            Err(err) => return (1, String::new(), err),
+        };
+        if parser.pos < parser.tokens.len() {
+            return (
+                1,
+                String::new(),
+                format!("find: unexpected token `{}'\n", parser.tokens[parser.pos]),
+            );
+        }
+        (parsed, parser.maxdepth, parser.mindepth, parser.depth_first)
+    };
+
+    let has_delete = expr.has_delete();
+    let post_order = depth_first || has_delete;
+    let implicit_print = !expr.has_explicit_output_or_delete();
+
     let mut out = String::new();
     let mut err_out = String::new();
     let mut exit_code = 0;
 
     for raw in roots {
-        let resolved = match sandbox.resolve_path(cwd, &raw) {
+        let resolved = match resolve_find_root(cwd, &raw, sandbox) {
             Ok(p) => p,
             Err(err) => {
                 err_out.push_str(&format!("find: {err}\n"));
@@ -1283,21 +1849,29 @@ pub fn run_find(
                 continue;
             }
         };
-        if !resolved.exists() {
+        if fs::symlink_metadata(&resolved).is_err() {
             err_out.push_str(&format!("find: '{raw}': No such file or directory\n"));
             exit_code = 1;
             continue;
         }
+        let ctx = FindWalkCfg {
+            maxdepth,
+            mindepth: mindepth.unwrap_or(0),
+            post_order,
+            has_delete,
+            implicit_print,
+            expr: &expr,
+            sandbox,
+            interrupt_flag,
+        };
         if let Err(()) = find_walk(
             &resolved,
             Path::new(&raw),
             0,
-            maxdepth,
-            &name_glob,
-            type_filter,
-            sandbox,
-            interrupt_flag,
+            &ctx,
             &mut out,
+            &mut err_out,
+            &mut exit_code,
         ) {
             return (130, out, "Interrupted\n".to_string());
         }
@@ -1306,36 +1880,93 @@ pub fn run_find(
     (exit_code, out, err_out)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn find_walk(
+struct FindWalkCfg<'a> {
+    maxdepth: Option<usize>,
+    mindepth: usize,
+    post_order: bool,
+    has_delete: bool,
+    implicit_print: bool,
+    expr: &'a FindExpr,
+    sandbox: &'a SandboxPolicy,
+    interrupt_flag: &'a AtomicBool,
+}
+
+fn is_git_path(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str() == OsStr::new(".git"))
+}
+
+fn eval_find_expr(
+    expr: &FindExpr,
     real_path: &Path,
     display_path: &Path,
-    depth: usize,
-    maxdepth: Option<usize>,
-    name_glob: &Option<(String, bool)>,
-    type_filter: Option<char>,
+    meta: &fs::Metadata,
     sandbox: &SandboxPolicy,
-    interrupt_flag: &AtomicBool,
+    pruned: &mut bool,
     out: &mut String,
-) -> Result<(), ()> {
-    if interrupt_flag.load(Ordering::SeqCst) {
-        return Err(());
-    }
-    if !real_path.starts_with(&sandbox.root) || sandbox.is_protected_db_path(real_path) {
-        return Ok(());
-    }
-
-    let is_dir = real_path.is_dir();
-    let is_file = real_path.is_file();
-
-    let type_ok = match type_filter {
-        Some('d') => is_dir,
-        Some('f') => is_file,
-        _ => true,
-    };
-
-    let name_ok = match name_glob {
-        Some((pat, ci)) => {
+    err_out: &mut String,
+    exit_code: &mut i32,
+) -> bool {
+    let ft = meta.file_type();
+    match expr {
+        FindExpr::True => true,
+        FindExpr::Not(inner) => !eval_find_expr(
+            inner,
+            real_path,
+            display_path,
+            meta,
+            sandbox,
+            pruned,
+            out,
+            err_out,
+            exit_code,
+        ),
+        FindExpr::And(a, b) => {
+            eval_find_expr(
+                a,
+                real_path,
+                display_path,
+                meta,
+                sandbox,
+                pruned,
+                out,
+                err_out,
+                exit_code,
+            ) && eval_find_expr(
+                b,
+                real_path,
+                display_path,
+                meta,
+                sandbox,
+                pruned,
+                out,
+                err_out,
+                exit_code,
+            )
+        }
+        FindExpr::Or(a, b) => {
+            eval_find_expr(
+                a,
+                real_path,
+                display_path,
+                meta,
+                sandbox,
+                pruned,
+                out,
+                err_out,
+                exit_code,
+            ) || eval_find_expr(
+                b,
+                real_path,
+                display_path,
+                meta,
+                sandbox,
+                pruned,
+                out,
+                err_out,
+                exit_code,
+            )
+        }
+        FindExpr::Name { pat, ci } => {
             let fname = display_path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -1346,28 +1977,172 @@ fn find_walk(
                 glob_match(pat, &fname)
             }
         }
-        None => true,
-    };
+        FindExpr::Path { pat, ci } => {
+            let p_str = display_path.to_string_lossy().replace('\\', "/");
+            if *ci {
+                glob_match(&pat.to_lowercase(), &p_str.to_lowercase())
+            } else {
+                glob_match(pat, &p_str)
+            }
+        }
+        FindExpr::Type(t) => match t {
+            'f' => ft.is_file(),
+            'd' => ft.is_dir(),
+            'l' => ft.is_symlink(),
+            _ => false,
+        },
+        FindExpr::Empty => {
+            if ft.is_dir() {
+                fs::read_dir(real_path)
+                    .map(|mut rd| rd.next().is_none())
+                    .unwrap_or(false)
+            } else if ft.is_file() {
+                meta.len() == 0
+            } else {
+                false
+            }
+        }
+        FindExpr::Size(spec) => {
+            let actual_units = if spec.unit == 1 {
+                meta.len()
+            } else {
+                meta.len().div_ceil(spec.unit)
+            };
+            match spec.cmp {
+                CmpKind::Lt => actual_units < spec.count,
+                CmpKind::Eq => actual_units == spec.count,
+                CmpKind::Gt => actual_units > spec.count,
+            }
+        }
+        FindExpr::Mtime(spec) => {
+            let Ok(mtime) = meta.modified() else {
+                return false;
+            };
+            let age_days = SystemTime::now()
+                .duration_since(mtime)
+                .unwrap_or(Duration::ZERO)
+                .as_secs()
+                / 86_400;
+            match spec.cmp {
+                CmpKind::Lt => age_days < spec.days,
+                CmpKind::Eq => age_days == spec.days,
+                CmpKind::Gt => age_days > spec.days,
+            }
+        }
+        FindExpr::Prune => {
+            *pruned = true;
+            true
+        }
+        FindExpr::Print { nul } => {
+            out.push_str(&display_path.to_string_lossy());
+            out.push(if *nul { '\0' } else { '\n' });
+            true
+        }
+        FindExpr::Delete => {
+            if real_path == sandbox.root {
+                err_out.push_str("find: refusing to delete sandbox root directory\n");
+                *exit_code = 1;
+                return false;
+            }
+            if !real_path.starts_with(&sandbox.root) || sandbox.is_protected_db_path(real_path) {
+                err_out.push_str(&format!(
+                    "find: refusing to delete protected path '{}'\n",
+                    display_path.display()
+                ));
+                *exit_code = 1;
+                return false;
+            }
+            if is_git_path(real_path.strip_prefix(&sandbox.root).unwrap_or(real_path))
+                || is_git_path(display_path)
+            {
+                err_out.push_str(&format!(
+                    "find: refusing to delete .git path '{}'\n",
+                    display_path.display()
+                ));
+                *exit_code = 1;
+                return false;
+            }
+            let res = if ft.is_symlink() || ft.is_file() {
+                fs::remove_file(real_path)
+            } else if ft.is_dir() {
+                fs::remove_dir(real_path)
+            } else {
+                fs::remove_file(real_path)
+            };
+            match res {
+                Ok(()) => true,
+                Err(e) => {
+                    err_out.push_str(&format!(
+                        "find: cannot delete '{}': {e}\n",
+                        display_path.display()
+                    ));
+                    *exit_code = 1;
+                    false
+                }
+            }
+        }
+    }
+}
 
-    if type_ok && name_ok {
-        out.push_str(&display_path.to_string_lossy());
-        out.push('\n');
+fn find_walk(
+    real_path: &Path,
+    display_path: &Path,
+    depth: usize,
+    cfg: &FindWalkCfg<'_>,
+    out: &mut String,
+    err_out: &mut String,
+    exit_code: &mut i32,
+) -> Result<(), ()> {
+    if cfg.interrupt_flag.load(Ordering::SeqCst) {
+        return Err(());
+    }
+    if !real_path.starts_with(&cfg.sandbox.root) || cfg.sandbox.is_protected_db_path(real_path) {
+        return Ok(());
     }
 
-    if is_dir && maxdepth.is_none_or(|m| depth < m) {
+    let Ok(meta) = fs::symlink_metadata(real_path) else {
+        return Ok(());
+    };
+    let ft = meta.file_type();
+    // Never descend into symlinks; only descend into real directories.
+    let can_descend = !ft.is_symlink()
+        && ft.is_dir()
+        && cfg.maxdepth.is_none_or(|m| depth < m)
+        && !(cfg.has_delete
+            && (is_git_path(
+                real_path
+                    .strip_prefix(&cfg.sandbox.root)
+                    .unwrap_or(real_path),
+            ) || is_git_path(display_path)));
+
+    let mut pruned = false;
+
+    if !cfg.post_order && depth >= cfg.mindepth {
+        let matched = eval_find_expr(
+            cfg.expr,
+            real_path,
+            display_path,
+            &meta,
+            cfg.sandbox,
+            &mut pruned,
+            out,
+            err_out,
+            exit_code,
+        );
+        if matched && cfg.implicit_print {
+            out.push_str(&display_path.to_string_lossy());
+            out.push('\n');
+        }
+    }
+
+    if can_descend && !pruned {
         if let Ok(entries) = fs::read_dir(real_path) {
             let mut sorted: Vec<_> = entries.filter_map(Result::ok).collect();
             sorted.sort_by_key(|e| e.file_name());
             for entry in sorted {
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_symlink() {
-                    continue;
-                }
                 let child_real = entry.path();
-                if !child_real.starts_with(&sandbox.root)
-                    || sandbox.is_protected_db_path(&child_real)
+                if !child_real.starts_with(&cfg.sandbox.root)
+                    || cfg.sandbox.is_protected_db_path(&child_real)
                 {
                     continue;
                 }
@@ -1376,14 +2151,30 @@ fn find_walk(
                     &child_real,
                     &child_disp,
                     depth + 1,
-                    maxdepth,
-                    name_glob,
-                    type_filter,
-                    sandbox,
-                    interrupt_flag,
+                    cfg,
                     out,
+                    err_out,
+                    exit_code,
                 )?;
             }
+        }
+    }
+
+    if cfg.post_order && depth >= cfg.mindepth {
+        let matched = eval_find_expr(
+            cfg.expr,
+            real_path,
+            display_path,
+            &meta,
+            cfg.sandbox,
+            &mut pruned,
+            out,
+            err_out,
+            exit_code,
+        );
+        if matched && cfg.implicit_print {
+            out.push_str(&display_path.to_string_lossy());
+            out.push('\n');
         }
     }
 

@@ -41,6 +41,12 @@ pub enum FlowControl {
     Continue(usize),
 }
 
+#[derive(Debug, Clone)]
+pub struct StdinCursor {
+    pub data: Arc<str>,
+    pub pos: usize,
+}
+
 #[derive(Clone)]
 pub struct ShellSession {
     pub cwd: PathBuf,
@@ -61,6 +67,29 @@ pub struct ShellSession {
     pub ext_pager_requested: Arc<AtomicBool>,
     pub subst_depth: usize,
     pub loop_depth: usize,
+    pub stdin_cursor: Option<Arc<Mutex<StdinCursor>>>,
+}
+
+fn with_stdin_cursor<R, F>(
+    session: &mut ShellSession,
+    new_cursor: Option<Arc<Mutex<StdinCursor>>>,
+    f: F,
+) -> R
+where
+    F: FnOnce(&mut ShellSession) -> R,
+{
+    struct CursorGuard<'a> {
+        session: &'a mut ShellSession,
+        prev: Option<Arc<Mutex<StdinCursor>>>,
+    }
+    impl Drop for CursorGuard<'_> {
+        fn drop(&mut self) {
+            self.session.stdin_cursor = self.prev.take();
+        }
+    }
+    let prev = std::mem::replace(&mut session.stdin_cursor, new_cursor);
+    let guard = CursorGuard { session, prev };
+    f(guard.session)
 }
 
 #[derive(Debug, Clone)]
@@ -261,15 +290,29 @@ fn eval_pipeline(
 
         let cmd_stdout_captured = outer_stdout_captured || (idx + 1 < pipeline.commands.len());
         let cmd_from_pipeline = if idx == 0 { outer_from_pipeline } else { true };
-        let res = eval_command(
-            session,
-            cmd,
-            &pipe_stdin,
-            cmd_from_pipeline,
-            cmd_stdout_captured,
-            outer_stderr_captured,
-            interrupt_flag,
-        );
+        let res = if idx >= 1 {
+            with_stdin_cursor(session, None, |sess| {
+                eval_command(
+                    sess,
+                    cmd,
+                    &pipe_stdin,
+                    cmd_from_pipeline,
+                    cmd_stdout_captured,
+                    outer_stderr_captured,
+                    interrupt_flag,
+                )
+            })
+        } else {
+            eval_command(
+                session,
+                cmd,
+                &pipe_stdin,
+                cmd_from_pipeline,
+                cmd_stdout_captured,
+                outer_stderr_captured,
+                interrupt_flag,
+            )
+        };
         pipe_stdin = res.stdout;
         total_err.push_str(&res.stderr);
         last_code = res.exit_code;
@@ -441,14 +484,27 @@ where
 
     let prev_tty = session.is_tty;
     session.is_tty = prev_tty && !sub_stdout_captured;
-    let out = f(
-        session,
-        effective_stdin,
-        sub_from_pipeline,
-        sub_stdout_captured,
-        sub_stderr_captured,
-        interrupt_flag,
-    );
+    let out = if input_override.is_some() {
+        with_stdin_cursor(session, None, |sess| {
+            f(
+                sess,
+                effective_stdin,
+                sub_from_pipeline,
+                sub_stdout_captured,
+                sub_stderr_captured,
+                interrupt_flag,
+            )
+        })
+    } else {
+        f(
+            session,
+            effective_stdin,
+            sub_from_pipeline,
+            sub_stdout_captured,
+            sub_stderr_captured,
+            interrupt_flag,
+        )
+    };
     session.is_tty = prev_tty;
 
     apply_stream_destinations(out, stdout_dest, stderr_dest)
@@ -478,6 +534,9 @@ fn eval_subshell(
     let effective_stdin = input_override.as_deref().unwrap_or(stdin);
     let sub_from_pipeline = input_override.is_some() || from_pipeline;
     let mut sub_session = session.clone();
+    if input_override.is_some() {
+        sub_session.stdin_cursor = None;
+    }
     sub_session.pending_pager = None;
     sub_session.is_tty = session.is_tty && !sub_stdout_captured;
     sub_session.loop_depth = 0;
@@ -717,17 +776,37 @@ fn eval_while(
     interrupt_flag: &AtomicBool,
 ) -> EvalOutput {
     session.loop_depth += 1;
-    let out = eval_while_loop_body(
-        session,
-        until,
-        cond,
-        body,
-        initial_stdin,
-        from_pipeline,
-        stdout_captured,
-        stderr_captured,
-        interrupt_flag,
-    );
+    let out = if !initial_stdin.is_empty() {
+        let cursor = Arc::new(Mutex::new(StdinCursor {
+            data: Arc::from(initial_stdin),
+            pos: 0,
+        }));
+        with_stdin_cursor(session, Some(cursor), |sess| {
+            eval_while_loop_body(
+                sess,
+                until,
+                cond,
+                body,
+                initial_stdin,
+                from_pipeline,
+                stdout_captured,
+                stderr_captured,
+                interrupt_flag,
+            )
+        })
+    } else {
+        eval_while_loop_body(
+            session,
+            until,
+            cond,
+            body,
+            initial_stdin,
+            from_pipeline,
+            stdout_captured,
+            stderr_captured,
+            interrupt_flag,
+        )
+    };
     session.loop_depth = session.loop_depth.saturating_sub(1);
     out
 }
@@ -937,16 +1016,31 @@ fn eval_simple_command(
     let allow_live_streaming = !stdout_redirected && !stderr_redirected;
     let has_stdin_input = input_override.is_some() || from_pipeline;
 
-    let raw_out = run_command_argv(
-        session,
-        scoped_env.as_mut(),
-        &expanded_args,
-        effective_stdin,
-        has_stdin_input,
-        stdout_is_tty,
-        allow_live_streaming,
-        interrupt_flag,
-    );
+    let raw_out = if input_override.is_some() {
+        with_stdin_cursor(session, None, |sess| {
+            run_command_argv(
+                sess,
+                scoped_env.as_mut(),
+                &expanded_args,
+                effective_stdin,
+                has_stdin_input,
+                stdout_is_tty,
+                allow_live_streaming,
+                interrupt_flag,
+            )
+        })
+    } else {
+        run_command_argv(
+            session,
+            scoped_env.as_mut(),
+            &expanded_args,
+            effective_stdin,
+            has_stdin_input,
+            stdout_is_tty,
+            allow_live_streaming,
+            interrupt_flag,
+        )
+    };
 
     apply_stream_destinations(raw_out, stdout_dest, stderr_dest)
 }
@@ -970,6 +1064,18 @@ fn run_command_argv(
 
     if cmd_name == "break" || cmd_name == "continue" {
         return eval_loop_control(cmd_name, cmd_args, session.loop_depth);
+    }
+
+    if cmd_name == "read" {
+        let cursor = session.stdin_cursor.clone();
+        let (code, out, err) = crate::builtins::cmd_read_with_cursor(
+            cmd_args,
+            scoped_env.as_deref(),
+            &mut session.env,
+            stdin,
+            cursor.as_ref(),
+        );
+        return EvalOutput::simple(code, out, err);
     }
 
     if cmd_name == "command" {
@@ -1914,33 +2020,38 @@ fn read_and_free_c_string(ptr: *mut c_char) -> String {
     }
 }
 
+fn resolve_stream_dest(
+    target: &RedirTarget,
+    append: bool,
+    session: &mut ShellSession,
+    interrupt_flag: &AtomicBool,
+) -> Result<StreamDest, String> {
+    match target {
+        RedirTarget::DevNull => Ok(StreamDest::DevNull),
+        RedirTarget::File(word) => {
+            let raw = expand_word_single(word, session, interrupt_flag)?;
+            let resolved = session
+                .sandbox
+                .resolve_path(&session.cwd, &raw)
+                .map_err(|e| format!("vibearbor-shell: {e}\n"))?;
+            Ok(StreamDest::File {
+                path: resolved,
+                append,
+            })
+        }
+        RedirTarget::Fd(1) => Ok(StreamDest::CaptureOut),
+        RedirTarget::Fd(_) => Ok(StreamDest::CaptureErr),
+    }
+}
+
 fn resolve_redirections(
     redirections: &[Redirection],
-    session: &ShellSession,
+    session: &mut ShellSession,
     interrupt_flag: &AtomicBool,
 ) -> Result<(Option<String>, StreamDest, StreamDest), String> {
     let mut input_override: Option<String> = None;
     let mut stdout_dest = StreamDest::CaptureOut;
     let mut stderr_dest = StreamDest::CaptureErr;
-
-    let to_dest = |target: &RedirTarget, append: bool| -> Result<StreamDest, String> {
-        match target {
-            RedirTarget::DevNull => Ok(StreamDest::DevNull),
-            RedirTarget::File(word) => {
-                let raw = expand_word_single(word, session, interrupt_flag)?;
-                let resolved = session
-                    .sandbox
-                    .resolve_path(&session.cwd, &raw)
-                    .map_err(|e| format!("vibearbor-shell: {e}\n"))?;
-                Ok(StreamDest::File {
-                    path: resolved,
-                    append,
-                })
-            }
-            RedirTarget::Fd(1) => Ok(StreamDest::CaptureOut),
-            RedirTarget::Fd(_) => Ok(StreamDest::CaptureErr),
-        }
-    };
 
     for redir in redirections {
         match redir.kind {
@@ -1959,29 +2070,29 @@ fn resolve_redirections(
                 RedirTarget::Fd(_) => {}
             },
             RedirKind::OutputTrunc => {
-                let dest = to_dest(&redir.target, false)?;
+                let dest = resolve_stream_dest(&redir.target, false, session, interrupt_flag)?;
                 truncate_if_file(&dest)?;
                 stdout_dest = dest;
             }
             RedirKind::OutputAppend => {
-                stdout_dest = to_dest(&redir.target, true)?;
+                stdout_dest = resolve_stream_dest(&redir.target, true, session, interrupt_flag)?;
             }
             RedirKind::ErrTrunc => {
-                let dest = to_dest(&redir.target, false)?;
+                let dest = resolve_stream_dest(&redir.target, false, session, interrupt_flag)?;
                 truncate_if_file(&dest)?;
                 stderr_dest = dest;
             }
             RedirKind::ErrAppend => {
-                stderr_dest = to_dest(&redir.target, true)?;
+                stderr_dest = resolve_stream_dest(&redir.target, true, session, interrupt_flag)?;
             }
             RedirKind::BothTrunc => {
-                let dest = to_dest(&redir.target, false)?;
+                let dest = resolve_stream_dest(&redir.target, false, session, interrupt_flag)?;
                 truncate_if_file(&dest)?;
                 stdout_dest = dest.clone();
                 stderr_dest = dest;
             }
             RedirKind::BothAppend => {
-                let dest = to_dest(&redir.target, true)?;
+                let dest = resolve_stream_dest(&redir.target, true, session, interrupt_flag)?;
                 stdout_dest = dest.clone();
                 stderr_dest = dest;
             }
@@ -1991,6 +2102,7 @@ fn resolve_redirections(
             RedirKind::DupOutToErr => {
                 stdout_dest = stderr_dest.clone();
             }
+            RedirKind::DupIdentity => {}
         }
     }
 
@@ -2117,6 +2229,7 @@ fn eval_command_subst(
     sub_session.is_tty = false;
     sub_session.subst_depth = session.subst_depth + 1;
     sub_session.loop_depth = 0;
+    sub_session.stdin_cursor = None;
 
     let out = eval_lists(&mut sub_session, &lists, "", false, true, false, interrupt_flag);
     if interrupt_flag.load(Ordering::SeqCst) {
@@ -2125,9 +2238,112 @@ fn eval_command_subst(
     Ok((out.stdout.trim_end_matches('\n').to_string(), out.exit_code))
 }
 
+fn expand_arith_expr(
+    expr: &str,
+    session: &mut ShellSession,
+    interrupt_flag: &AtomicBool,
+) -> Result<String, String> {
+    if !expr.contains('$') && !expr.contains('`') && !expr.contains('\\') {
+        return Ok(expr.to_string());
+    }
+    let bytes = expr.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(expr.len());
+    let mut i = 0;
+
+    while i < len {
+        match bytes[i] {
+            b'\\' => {
+                if i + 1 < len {
+                    let next = bytes[i + 1];
+                    if matches!(next, b'$' | b'`' | b'\\') {
+                        out.push(next as char);
+                        i += 2;
+                        continue;
+                    }
+                    if next == b'\n' {
+                        i += 2;
+                        continue;
+                    }
+                }
+                out.push('\\');
+                i += 1;
+            }
+            b'`' => {
+                let (script, next_i) = crate::parser::scan_backtick(expr, i, false)
+                    .map_err(|e| format!("vibearbor-shell: {e}\n"))?;
+                let (val, _) = eval_command_subst(&script, session, interrupt_flag)?;
+                out.push_str(&val);
+                i = next_i;
+            }
+            b'$' if i + 2 < len && bytes[i + 1] == b'(' && bytes[i + 2] == b'(' => {
+                let (inner, next_i) = crate::parser::scan_arith(expr, i + 1, 0)
+                    .map_err(|e| format!("vibearbor-shell: {e}\n"))?;
+                let expanded_inner = expand_arith_expr(&inner, session, interrupt_flag)?;
+                let val = crate::arith::eval_arith(&expanded_inner, &mut session.env)
+                    .map_err(|e| format!("vibearbor-shell: {e}\n"))?;
+                out.push_str(&val.to_string());
+                i = next_i;
+            }
+            b'$' if i + 1 < len && bytes[i + 1] == b'(' => {
+                let (script, next_i) = crate::parser::scan_command_subst(expr, i + 1, 0)
+                    .map_err(|e| format!("vibearbor-shell: {e}\n"))?;
+                let (val, _) = eval_command_subst(&script, session, interrupt_flag)?;
+                out.push_str(&val);
+                i = next_i;
+            }
+            b'$' if i + 1 < len && bytes[i + 1] == b'{' => {
+                let mut j = i + 2;
+                let mut depth = 1usize;
+                while j < len && depth > 0 {
+                    match bytes[j] {
+                        b'\\' => j = (j + 2).min(len),
+                        b'{' => {
+                            depth += 1;
+                            j += 1;
+                        }
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                            j += 1;
+                        }
+                        _ => j += 1,
+                    }
+                }
+                if depth != 0 || j >= len {
+                    return Err("vibearbor-shell: unterminated ${...} in arithmetic\n".to_string());
+                }
+                let braced = &expr[i + 2..j];
+                out.push_str(&eval_braced_var(braced, &session.env, session.last_exit_code));
+                i = j + 1;
+            }
+            b'$' if i + 1 < len
+                && (matches!(bytes[i + 1], b'?' | b'$' | b'#' | b'@' | b'*' | b'-')
+                    || bytes[i + 1].is_ascii_digit()) =>
+            {
+                let name = (bytes[i + 1] as char).to_string();
+                out.push_str(&lookup_var(&name, &session.env, session.last_exit_code));
+                i += 2;
+            }
+            _ => {
+                let ch = expr[i..]
+                    .chars()
+                    .next()
+                    .ok_or_else(|| "vibearbor-shell: invalid UTF-8 in arithmetic\n".to_string())?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+
+    Ok(out)
+}
+
 fn expand_word_single(
     word: &Word,
-    session: &ShellSession,
+    session: &mut ShellSession,
     interrupt_flag: &AtomicBool,
 ) -> Result<String, String> {
     let (val, _) = expand_word_single_with_status(word, session, interrupt_flag)?;
@@ -2136,7 +2352,7 @@ fn expand_word_single(
 
 fn expand_word_single_with_status(
     word: &Word,
-    session: &ShellSession,
+    session: &mut ShellSession,
     interrupt_flag: &AtomicBool,
 ) -> Result<(String, Option<i32>), String> {
     let mut out = String::new();
@@ -2154,6 +2370,12 @@ fn expand_word_single_with_status(
                 let (s, code) = eval_command_subst(script, session, interrupt_flag)?;
                 out.push_str(&s);
                 last_subst_code = Some(code);
+            }
+            WordPart::Arith { expr, .. } => {
+                let expanded_expr = expand_arith_expr(expr, session, interrupt_flag)?;
+                let val = crate::arith::eval_arith(&expanded_expr, &mut session.env)
+                    .map_err(|e| format!("vibearbor-shell: {e}\n"))?;
+                out.push_str(&val.to_string());
             }
         }
     }
@@ -2175,7 +2397,7 @@ fn expand_word_single_with_status(
 
 pub fn expand_word_to_args(
     word: &Word,
-    session: &ShellSession,
+    session: &mut ShellSession,
     interrupt_flag: &AtomicBool,
 ) -> Result<Vec<String>, String> {
     let mut stream: Vec<(char, bool, bool)> = Vec::new();
@@ -2203,6 +2425,16 @@ pub fn expand_word_to_args(
             }
             WordPart::CommandSubst { script, quoted } => {
                 let (val, _) = eval_command_subst(script, session, interrupt_flag)?;
+                let active = !*quoted;
+                for ch in val.chars() {
+                    stream.push((ch, active, active));
+                }
+            }
+            WordPart::Arith { expr, quoted } => {
+                let expanded_expr = expand_arith_expr(expr, session, interrupt_flag)?;
+                let val = crate::arith::eval_arith(&expanded_expr, &mut session.env)
+                    .map_err(|e| format!("vibearbor-shell: {e}\n"))?
+                    .to_string();
                 let active = !*quoted;
                 for ch in val.chars() {
                     stream.push((ch, active, active));

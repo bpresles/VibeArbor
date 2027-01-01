@@ -149,12 +149,18 @@ fn is_ignored(rules: &[IgnoreRule], path: &Path, is_dir: bool) -> bool {
     ignored
 }
 
-/// Walks `roots`, honoring `.gitignore` rules, skipping `.git` and hidden entries,
-/// and applying optional `-g` glob filters.
-pub fn walk_files(
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WalkOptions {
+    pub include_hidden: bool,
+    pub no_ignore: bool,
+}
+
+/// Walks `roots` with explicit traversal options while strictly enforcing sandbox, `.git`, and symlink exclusions.
+pub fn walk_files_with_options(
     roots: &[PathBuf],
     display_prefixes: &[PathBuf],
     globs: &[GlobFilter],
+    opts: WalkOptions,
     sandbox: &SandboxPolicy,
     interrupt_flag: &AtomicBool,
 ) -> Result<Vec<(PathBuf, String)>, &'static str> {
@@ -165,6 +171,12 @@ pub fn walk_files(
             return Err("Interrupted");
         }
         if !root.starts_with(&sandbox.root) || sandbox.is_protected_db_path(root) {
+            continue;
+        }
+        if root.components().any(|c| c.as_os_str() == ".git") {
+            continue;
+        }
+        if fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink()) {
             continue;
         }
         if root.is_file() {
@@ -180,15 +192,17 @@ pub fn walk_files(
         }
         if root.is_dir() {
             let mut rules = Vec::new();
-            // Load ancestor .gitignore files up to `sandbox.root` (in outer-to-inner order).
-            let mut ancestors: Vec<&Path> = root
-                .ancestors()
-                .take_while(|anc| anc.starts_with(&sandbox.root))
-                .collect();
-            ancestors.reverse();
-            for anc in ancestors {
-                if anc != root && anc.join(".gitignore").is_file() {
-                    rules.extend(load_gitignore_rules(anc));
+            if !opts.no_ignore {
+                // Load ancestor .gitignore files up to `sandbox.root` (in outer-to-inner order).
+                let mut ancestors: Vec<&Path> = root
+                    .ancestors()
+                    .take_while(|anc| anc.starts_with(&sandbox.root))
+                    .collect();
+                ancestors.reverse();
+                for anc in ancestors {
+                    if anc != root && anc.join(".gitignore").is_file() {
+                        rules.extend(load_gitignore_rules(anc));
+                    }
                 }
             }
             walk_dir_recursive(
@@ -197,6 +211,7 @@ pub fn walk_files(
                 display_root,
                 &mut rules,
                 globs,
+                opts,
                 sandbox,
                 interrupt_flag,
                 &mut results,
@@ -214,6 +229,7 @@ fn walk_dir_recursive(
     display_root: &Path,
     rules: &mut Vec<IgnoreRule>,
     globs: &[GlobFilter],
+    opts: WalkOptions,
     sandbox: &SandboxPolicy,
     interrupt_flag: &AtomicBool,
     out: &mut Vec<(PathBuf, String)>,
@@ -226,7 +242,9 @@ fn walk_dir_recursive(
     }
 
     let prev_len = rules.len();
-    rules.extend(load_gitignore_rules(dir));
+    if !opts.no_ignore {
+        rules.extend(load_gitignore_rules(dir));
+    }
 
     let Ok(entries) = fs::read_dir(dir) else {
         rules.truncate(prev_len);
@@ -245,8 +263,11 @@ fn walk_dir_recursive(
         let file_name = entry.file_name();
         let name_str = file_name.to_string_lossy();
 
-        // Skip hidden files/dirs (including .git, .gitignore) by default like ripgrep.
-        if name_str.starts_with('.') {
+        // Security invariant: ALWAYS skip `.git` even with `--hidden` / `-u`.
+        if name_str == ".git" {
+            continue;
+        }
+        if !opts.include_hidden && name_str.starts_with('.') {
             continue;
         }
 
@@ -262,7 +283,7 @@ fn walk_dir_recursive(
         }
         let is_dir = ft.is_dir();
 
-        if is_ignored(rules, &path, is_dir) {
+        if !opts.no_ignore && is_ignored(rules, &path, is_dir) {
             continue;
         }
 
@@ -273,6 +294,7 @@ fn walk_dir_recursive(
                 display_root,
                 rules,
                 globs,
+                opts,
                 sandbox,
                 interrupt_flag,
                 out,

@@ -8,6 +8,7 @@ pub enum WordPart {
     Var { name: String, quoted: bool },
     BracedVar { expr: String, quoted: bool },
     CommandSubst { script: String, quoted: bool },
+    Arith { expr: String, quoted: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +36,7 @@ pub enum RedirKind {
     BothAppend,
     DupOutToErr,
     DupErrToOut,
+    DupIdentity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -361,11 +363,22 @@ fn push_literal_str(parts: &mut Vec<WordPart>, text: &str, quoted: bool) {
     });
 }
 
-fn scan_command_subst(input: &str, open_paren_idx: usize) -> Result<(String, usize), ParseError> {
+const MAX_SCAN_DEPTH: usize = 64;
+
+pub(crate) fn scan_command_subst(
+    input: &str,
+    open_paren_idx: usize,
+    depth: usize,
+) -> Result<(String, usize), ParseError> {
+    if depth > MAX_SCAN_DEPTH {
+        return Err(ParseError::new(format!(
+            "maximum command substitution nesting depth ({MAX_SCAN_DEPTH}) exceeded"
+        )));
+    }
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = open_paren_idx + 1;
-    let mut depth = 1usize;
+    let mut paren_depth = 1usize;
 
     while i < len {
         let b = bytes[i];
@@ -378,6 +391,18 @@ fn scan_command_subst(input: &str, open_paren_idx: usize) -> Result<(String, usi
                     ParseError::new("invalid UTF-8 inside $(...) command substitution")
                 })?;
                 i += 1 + ch.len_utf8();
+            }
+            b'$' if i + 1 < len && bytes[i + 1] == b'\'' => {
+                let mut dummy = Vec::new();
+                i = parse_ansi_c_quote(input, i, &mut dummy)?;
+            }
+            b'$' if i + 2 < len && bytes[i + 1] == b'(' && bytes[i + 2] == b'(' => {
+                let (_, next_i) = scan_arith(input, i + 1, depth + 1)?;
+                i = next_i;
+            }
+            b'$' if i + 1 < len && bytes[i + 1] == b'(' => {
+                let (_, next_i) = scan_command_subst(input, i + 1, depth + 1)?;
+                i = next_i;
             }
             b'\'' => {
                 i += 1;
@@ -407,7 +432,7 @@ fn scan_command_subst(input: &str, open_paren_idx: usize) -> Result<(String, usi
                             i += 1 + ch.len_utf8();
                         }
                         b'$' if i + 1 < len && bytes[i + 1] == b'(' => {
-                            let (_, next_i) = scan_command_subst(input, i + 1)?;
+                            let (_, next_i) = scan_command_subst(input, i + 1, depth + 1)?;
                             i = next_i;
                         }
                         b'`' => {
@@ -441,12 +466,12 @@ fn scan_command_subst(input: &str, open_paren_idx: usize) -> Result<(String, usi
                 }
             }
             b'(' => {
-                depth += 1;
+                paren_depth += 1;
                 i += 1;
             }
             b')' => {
-                depth -= 1;
-                if depth == 0 {
+                paren_depth -= 1;
+                if paren_depth == 0 {
                     return Ok((input[open_paren_idx + 1..i].to_string(), i + 1));
                 }
                 i += 1;
@@ -463,7 +488,7 @@ fn scan_command_subst(input: &str, open_paren_idx: usize) -> Result<(String, usi
     Err(ParseError::new("unterminated $(...) command substitution"))
 }
 
-fn scan_backtick(
+pub(crate) fn scan_backtick(
     input: &str,
     tick_idx: usize,
     in_double_quotes: bool,
@@ -506,6 +531,296 @@ fn scan_backtick(
     Err(ParseError::new("unterminated backtick command substitution"))
 }
 
+pub(crate) fn scan_arith(
+    input: &str,
+    open_paren_idx: usize,
+    depth: usize,
+) -> Result<(String, usize), ParseError> {
+    if depth > MAX_SCAN_DEPTH {
+        return Err(ParseError::new(format!(
+            "maximum arithmetic nesting depth ({MAX_SCAN_DEPTH}) exceeded"
+        )));
+    }
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    // `open_paren_idx` points at the first `(` of `((`.
+    let mut i = open_paren_idx + 2;
+    let mut paren_depth = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        match b {
+            b'\\' => {
+                if i + 1 >= len {
+                    return Err(ParseError::new("unterminated $((...)) arithmetic expansion"));
+                }
+                let ch = input[i + 1..].chars().next().ok_or_else(|| {
+                    ParseError::new("invalid UTF-8 inside $((...)) arithmetic expansion")
+                })?;
+                i += 1 + ch.len_utf8();
+            }
+            b'$' if i + 1 < len && bytes[i + 1] == b'\'' => {
+                let mut dummy = Vec::new();
+                i = parse_ansi_c_quote(input, i, &mut dummy)?;
+            }
+            b'$' if i + 2 < len && bytes[i + 1] == b'(' && bytes[i + 2] == b'(' => {
+                let (_, next_i) = scan_arith(input, i + 1, depth + 1)?;
+                i = next_i;
+            }
+            b'$' if i + 1 < len && bytes[i + 1] == b'(' => {
+                let (_, next_i) = scan_command_subst(input, i + 1, depth + 1)?;
+                i = next_i;
+            }
+            b'\'' => {
+                i += 1;
+                while i < len && bytes[i] != b'\'' {
+                    let ch = input[i..].chars().next().ok_or_else(|| {
+                        ParseError::new("invalid UTF-8 inside $((...)) single quote")
+                    })?;
+                    i += ch.len_utf8();
+                }
+                if i >= len {
+                    return Err(ParseError::new(
+                        "unterminated single-quoted string inside $((...))",
+                    ));
+                }
+                i += 1;
+            }
+            b'"' => {
+                i += 1;
+                while i < len && bytes[i] != b'"' {
+                    match bytes[i] {
+                        b'\\' => {
+                            if i + 1 >= len {
+                                return Err(ParseError::new(
+                                    "unterminated double-quoted string inside $((...))",
+                                ));
+                            }
+                            let ch = input[i + 1..].chars().next().ok_or_else(|| {
+                                ParseError::new("invalid UTF-8 inside $((...)) double quote")
+                            })?;
+                            i += 1 + ch.len_utf8();
+                        }
+                        b'$' if i + 2 < len && bytes[i + 1] == b'(' && bytes[i + 2] == b'(' => {
+                            let (_, next_i) = scan_arith(input, i + 1, depth + 1)?;
+                            i = next_i;
+                        }
+                        b'$' if i + 1 < len && bytes[i + 1] == b'(' => {
+                            let (_, next_i) = scan_command_subst(input, i + 1, depth + 1)?;
+                            i = next_i;
+                        }
+                        b'`' => {
+                            let (_, next_i) = scan_backtick(input, i, true)?;
+                            i = next_i;
+                        }
+                        _ => {
+                            let ch = input[i..].chars().next().ok_or_else(|| {
+                                ParseError::new("invalid UTF-8 inside $((...)) double quote")
+                            })?;
+                            i += ch.len_utf8();
+                        }
+                    }
+                }
+                if i >= len {
+                    return Err(ParseError::new(
+                        "unterminated double-quoted string inside $((...))",
+                    ));
+                }
+                i += 1;
+            }
+            b'$' if i + 2 < len && bytes[i + 1] == b'(' && bytes[i + 2] == b'(' => {
+                let (_, next_i) = scan_arith(input, i + 1, depth + 1)?;
+                i = next_i;
+            }
+            b'$' if i + 1 < len && bytes[i + 1] == b'(' => {
+                let (_, next_i) = scan_command_subst(input, i + 1, depth + 1)?;
+                i = next_i;
+            }
+            b'`' => {
+                let (_, next_i) = scan_backtick(input, i, false)?;
+                i = next_i;
+            }
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                    i += 1;
+                } else if i + 1 < len && bytes[i + 1] == b')' {
+                    return Ok((input[open_paren_idx + 2..i].to_string(), i + 2));
+                } else {
+                    return Err(ParseError::new("unterminated $((...)) arithmetic expansion"));
+                }
+            }
+            _ => {
+                let ch = input[i..].chars().next().ok_or_else(|| {
+                    ParseError::new("invalid UTF-8 inside $((...)) arithmetic expansion")
+                })?;
+                i += ch.len_utf8();
+            }
+        }
+    }
+
+    Err(ParseError::new("unterminated $((...)) arithmetic expansion"))
+}
+
+fn parse_ansi_c_quote(
+    input: &str,
+    start: usize,
+    parts: &mut Vec<WordPart>,
+) -> Result<usize, ParseError> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    // `start` points at `$`, `start + 1` points at `'`.
+    let mut i = start + 2;
+    let mut text = String::new();
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'\'' {
+            push_literal_str(parts, &text, true);
+            return Ok(i + 1);
+        }
+        if b == b'\\' {
+            i += 1;
+            if i >= len {
+                return Err(ParseError::new("unterminated $'...' ANSI-C string"));
+            }
+            let esc = bytes[i];
+            match esc {
+                b'a' => {
+                    text.push('\x07');
+                    i += 1;
+                }
+                b'b' => {
+                    text.push('\x08');
+                    i += 1;
+                }
+                b'e' | b'E' => {
+                    text.push('\x1b');
+                    i += 1;
+                }
+                b'f' => {
+                    text.push('\x0c');
+                    i += 1;
+                }
+                b'n' => {
+                    text.push('\n');
+                    i += 1;
+                }
+                b'r' => {
+                    text.push('\r');
+                    i += 1;
+                }
+                b't' => {
+                    text.push('\t');
+                    i += 1;
+                }
+                b'v' => {
+                    text.push('\x0b');
+                    i += 1;
+                }
+                b'\\' => {
+                    text.push('\\');
+                    i += 1;
+                }
+                b'\'' => {
+                    text.push('\'');
+                    i += 1;
+                }
+                b'"' => {
+                    text.push('"');
+                    i += 1;
+                }
+                b'?' => {
+                    text.push('?');
+                    i += 1;
+                }
+                b'x' => {
+                    i += 1;
+                    let mut val = 0u32;
+                    let mut count = 0;
+                    while count < 2 && i < len && bytes[i].is_ascii_hexdigit() {
+                        let d = (bytes[i] as char).to_digit(16).unwrap_or(0);
+                        val = (val << 4) | d;
+                        i += 1;
+                        count += 1;
+                    }
+                    if count == 0 {
+                        text.push('\\');
+                        text.push('x');
+                    } else {
+                        text.push(char::from((val & 0xFF) as u8));
+                    }
+                }
+                b'u' | b'U' => {
+                    let max_digits = if esc == b'u' { 4 } else { 8 };
+                    i += 1;
+                    let mut val = 0u32;
+                    let mut count = 0;
+                    while count < max_digits && i < len && bytes[i].is_ascii_hexdigit() {
+                        let d = (bytes[i] as char).to_digit(16).unwrap_or(0);
+                        val = (val << 4) | d;
+                        i += 1;
+                        count += 1;
+                    }
+                    if count == 0 {
+                        text.push('\\');
+                        text.push(esc as char);
+                    } else if let Some(c) = char::from_u32(val) {
+                        text.push(c);
+                    } else {
+                        return Err(ParseError::new("invalid Unicode escape in $'...' string"));
+                    }
+                }
+                b'0'..=b'7' => {
+                    let mut val = 0u32;
+                    let mut count = 0;
+                    while count < 3 && i < len && (b'0'..=b'7').contains(&bytes[i]) {
+                        val = (val << 3) | u32::from(bytes[i] - b'0');
+                        i += 1;
+                        count += 1;
+                    }
+                    text.push(char::from((val & 0xFF) as u8));
+                }
+                b'c' => {
+                    i += 1;
+                    if i >= len {
+                        return Err(ParseError::new("unterminated $'...' ANSI-C string"));
+                    }
+                    let ctrl = bytes[i];
+                    i += 1;
+                    let ch = if ctrl == b'?' {
+                        '\x7f'
+                    } else {
+                        char::from(ctrl.to_ascii_uppercase() & 0x1F)
+                    };
+                    text.push(ch);
+                }
+                _ => {
+                    let ch = input[i..].chars().next().ok_or_else(|| {
+                        ParseError::new("invalid UTF-8 inside $'...' ANSI-C string")
+                    })?;
+                    text.push('\\');
+                    text.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            continue;
+        }
+        let ch = input[i..]
+            .chars()
+            .next()
+            .ok_or_else(|| ParseError::new("invalid UTF-8 inside $'...' ANSI-C string"))?;
+        text.push(ch);
+        i += ch.len_utf8();
+    }
+
+    Err(ParseError::new("unterminated $'...' ANSI-C string"))
+}
+
 fn parse_dollar(
     input: &str,
     start: usize,
@@ -521,8 +836,16 @@ fn parse_dollar(
     }
 
     let next = bytes[start + 1];
+    if !quoted && next == b'\'' {
+        return parse_ansi_c_quote(input, start, parts);
+    }
     if next == b'(' {
-        let (script, next_i) = scan_command_subst(input, start + 1)?;
+        if start + 2 < len && bytes[start + 2] == b'(' {
+            let (expr, next_i) = scan_arith(input, start + 1, 0)?;
+            parts.push(WordPart::Arith { expr, quoted });
+            return Ok(next_i);
+        }
+        let (script, next_i) = scan_command_subst(input, start + 1, 0)?;
         parts.push(WordPart::CommandSubst { script, quoted });
         return Ok(next_i);
     }
@@ -742,6 +1065,9 @@ fn parse_word(input: &str, start: usize) -> Result<(Word, usize), ParseError> {
                 i += 1 + ch.len_utf8();
             }
             b'$' => {
+                if i + 1 < len && bytes[i + 1] == b'\'' {
+                    quoted = true;
+                }
                 i = parse_dollar(input, i, &mut parts, false)?;
             }
             b'`' => {
@@ -1144,6 +1470,14 @@ impl Parser {
                 }),
                 (1, 2) => Ok(Redirection {
                     kind: RedirKind::DupOutToErr,
+                    target: RedirTarget::Fd(2),
+                }),
+                (1, 1) => Ok(Redirection {
+                    kind: RedirKind::DupIdentity,
+                    target: RedirTarget::Fd(1),
+                }),
+                (2, 2) => Ok(Redirection {
+                    kind: RedirKind::DupIdentity,
                     target: RedirTarget::Fd(2),
                 }),
                 _ => Err(ParseError::new(format!(

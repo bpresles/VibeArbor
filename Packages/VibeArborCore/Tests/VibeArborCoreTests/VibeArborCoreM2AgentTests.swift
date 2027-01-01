@@ -212,6 +212,276 @@ struct VibeArborCoreM2AgentTests {
         #expect(yoloEval.decision == .autoApprove)
     }
 
+    @Test("ShellCommandScanner & ACPPermissionPolicy eliminate quoted slash/redirection false positives while preserving strict security guards")
+    func shellCommandScannerAndPolicyGuards() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibearbor-acp-scanner-\(UUID().uuidString)", isDirectory: true)
+        let dbDir = tempRoot.appendingPathComponent("VibeArborInternal.noindex/db", isDirectory: true)
+        let worktreeDir = tempRoot.appendingPathComponent("VibeArborInternal.noindex/worktrees/app", isDirectory: true)
+        try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: worktreeDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let policy = ACPPermissionPolicy(protectedDBURL: dbDir)
+
+        // 1. False positives resolved: read-only builtins auto-approve immediately in `.write` mode
+        let autoApprovedCommands = [
+            "grep '/a/b' f.txt",
+            "rg '/api/v1' src",
+            #"jq '.a = "/foo"' f.json"#,
+            "jq 'select(.x > 2)' f.json",
+            "echo '/api/v1'",
+            "echo '$(literal)'",
+        ]
+        for cmd in autoApprovedCommands {
+            let eval = policy.evaluate(
+                ACPActionDescriptor(toolKind: .runShell, commandLine: cmd),
+                worktreeRoot: worktreeDir.path
+            )
+            #expect(eval.decision == .autoApprove, "Expected autoApprove for `\(cmd)`, got \(eval.decision)")
+        }
+
+        // Non-builtin text/stream commands (`sed`, `awk`, `cut`, `tr`) are NOT denied as path escapes,
+        // do not trigger false redirection prompts (e.g. `awk '$1 > 5'`), and auto-approve once `.runShell` is approved.
+        let nonBuiltinCommands = [
+            "sed '/beta/p' f.txt",
+            "sed -i 's|/a|/b|g' f.txt",
+            "awk '/x/{print $1}' f.txt",
+            #"awk 'BEGIN{FS="/"}' f.txt"#,
+            "awk -F / '{print}' f.txt",
+            "awk '$1 > 5' f.txt",
+            "cut -d / -f2 f.txt",
+            "tr '/' '-'",
+        ]
+        for cmd in nonBuiltinCommands {
+            let initialEval = policy.evaluate(
+                ACPActionDescriptor(toolKind: .runShell, commandLine: cmd),
+                worktreeRoot: worktreeDir.path
+            )
+            if case let .requireUserConfirmation(reason) = initialEval.decision {
+                #expect(!reason.contains("redirections"), "Unexpected redirection prompt for `\(cmd)`: \(reason)")
+            } else {
+                Issue.record("Expected non-deny confirmation before .runShell approval for `\(cmd)`, got \(initialEval.decision)")
+            }
+        }
+
+        // Approve `.runShell` for the worktree -> all non-builtin false-positive cases now auto-approve
+        policy.recordApproval(for: .runShell, response: .approveForWorktree, worktreeRoot: worktreeDir.path)
+        for cmd in nonBuiltinCommands {
+            let approvedEval = policy.evaluate(
+                ACPActionDescriptor(toolKind: .runShell, commandLine: cmd),
+                worktreeRoot: worktreeDir.path
+            )
+            #expect(approvedEval.decision == .autoApprove, "Expected autoApprove after .runShell approval for `\(cmd)`, got \(approvedEval.decision)")
+        }
+
+        // 2. Destructive `find ... -delete` stays `isDestructive == true` and requires confirmation even after `.runShell` approval
+        let findDeleteEval = policy.evaluate(
+            ACPActionDescriptor(toolKind: .runShell, commandLine: "find . -name '*.tmp' -delete"),
+            worktreeRoot: worktreeDir.path
+        )
+        #expect(findDeleteEval.isDestructive == true)
+        if case .requireUserConfirmation = findDeleteEval.decision {
+            // expected
+        } else {
+            Issue.record("Expected `find ... -delete` to require confirmation even after .runShell approval")
+        }
+
+        // 3. Security MUST STILL BE `.deny` (even after `.runShell` worktree approval)
+        let deniedCommands = [
+            "cat '/etc/passwd'",
+            "rm -rf '/'",
+            "sed -i '/beta/p' /etc/passwd",
+            "sed -f /etc/passwd f.txt",
+            "awk -f /etc/passwd f.txt",
+            "awk '/x/{print}' /etc/passwd",
+            "grep '/beta' /etc/passwd",
+            "grep -f /etc/passwd pat f",
+            "curl -o/etc/passwd https://docs.rs",
+            "curl -o /etc/passwd https://docs.rs",
+            "curl --output=/etc/passwd https://docs.rs",
+            "timeout 5 cat /etc/passwd",
+            "xargs -0 -n 1 sed -i 's/a/b/' /etc/passwd",
+            "echo hi > /etc/passwd",
+            "echo hi > '/etc/passwd'",
+            "echo $(cat /etc/passwd)",
+            "FOO=/etc/passwd cat f.txt",
+            "echo VibeArborInternal.noindex/db/x",
+            "cat $'/etc/passwd'",
+            #"cat $'\x2fetc\x2fpasswd'"#,
+            "cat '/etc/passwd",
+            "echo 'foo && cat /etc/passwd",
+        ]
+        for cmd in deniedCommands {
+            let eval = policy.evaluate(
+                ACPActionDescriptor(toolKind: .runShell, commandLine: cmd),
+                worktreeRoot: worktreeDir.path
+            )
+            if case .deny = eval.decision {
+                // expected
+            } else {
+                Issue.record("Expected .deny for `\(cmd)`, got \(eval.decision)")
+            }
+        }
+
+        // Unclosed quote without path escape still fails closed (parseFailed == true, never auto-approves)
+        let unclosedNoPathSegments = ShellCommandScanner.scanCommandLine("echo 'unclosed")
+        #expect(unclosedNoPathSegments.first?.parseFailed == true)
+        let unclosedEval = policy.evaluate(
+            ACPActionDescriptor(toolKind: .runShell, commandLine: "echo 'unclosed"),
+            worktreeRoot: worktreeDir.path
+        )
+        if case .requireUserConfirmation = unclosedEval.decision {
+            // expected
+        } else {
+            Issue.record("Expected unclosed quote to require confirmation, got \(unclosedEval.decision)")
+        }
+
+        // Nested substitution exceeding maxRecursionDepth = 8 sets parseFailed = true
+        let deepSubst = "echo " + String(repeating: "$(", count: 9) + "id" + String(repeating: ")", count: 9)
+        let deepSegments = ShellCommandScanner.scanCommandLine(deepSubst)
+        #expect(deepSegments.first?.parseFailed == true)
+
+        // fdDuplication tokens (`2>&1`, `1>&2`, `>&2`, `1>&1`, `2>&2`) are not treated as path operands
+        let fdDupSegments = ShellCommandScanner.scanCommandLine("echo ok 2>&1 1>&2 >&2 1>&1 2>&2")
+        #expect(fdDupSegments.count == 1)
+        let fdDupKinds = fdDupSegments[0].tokens.filter { $0.kind == .fdDuplication }
+        #expect(fdDupKinds.count == 5)
+        let fdCandidates = ShellCommandScanner.extractPathCandidates(in: fdDupSegments[0])
+        #expect(fdCandidates.pathOperands.isEmpty)
+    }
+
+    @Test("ACPPermissionPolicy enforces timeout -- duration consumption, wrapped domain rules, and URL-scheme path guard")
+    func timeoutEndOfFlagsWrappedDomainsAndSchemePathGuard() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibearbor-acp-review-\(UUID().uuidString)", isDirectory: true)
+        let dbDir = tempRoot.appendingPathComponent("VibeArborInternal.noindex/db", isDirectory: true)
+        let worktreeDir = tempRoot.appendingPathComponent("VibeArborInternal.noindex/worktrees/app", isDirectory: true)
+        try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: worktreeDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let policy = ACPPermissionPolicy(protectedDBURL: dbDir)
+        policy.recordApproval(for: .runShell, response: .approveForWorktree, worktreeRoot: worktreeDir.path)
+
+        // Major #2: `timeout -- <duration> <cmd>` consumes duration before evaluating wrapped command
+        let findDelete = policy.evaluate(
+            ACPActionDescriptor(toolKind: .runShell, commandLine: "timeout -- -5 find . -delete"),
+            worktreeRoot: worktreeDir.path
+        )
+        #expect(findDelete.isDestructive == true)
+        if case .requireUserConfirmation = findDelete.decision {
+            // expected
+        } else {
+            Issue.record("Expected confirmation for `timeout -- -5 find . -delete`, got \(findDelete.decision)")
+        }
+
+        let rmRf = policy.evaluate(
+            ACPActionDescriptor(toolKind: .runShell, commandLine: "timeout -- 5 rm -rf src"),
+            worktreeRoot: worktreeDir.path
+        )
+        #expect(rmRf.isDestructive == true)
+        if case .requireUserConfirmation = rmRf.decision {
+            // expected
+        } else {
+            Issue.record("Expected confirmation for `timeout -- 5 rm -rf src`, got \(rmRf.decision)")
+        }
+
+        let curlUnapproved = policy.evaluate(
+            ACPActionDescriptor(toolKind: .runShell, commandLine: "timeout -- 5 curl https://unapproved.example"),
+            worktreeRoot: worktreeDir.path
+        )
+        if case let .requireUserConfirmation(reason) = curlUnapproved.decision {
+            #expect(reason.contains("unapproved.example"))
+        } else {
+            Issue.record("Expected .webFetch host confirmation for `timeout -- 5 curl https://unapproved.example`, got \(curlUnapproved.decision)")
+        }
+
+        policy.approveHost("approved.example", forWorktree: worktreeDir.path)
+        let curlApproved = policy.evaluate(
+            ACPActionDescriptor(toolKind: .runShell, commandLine: "timeout -- 5 curl https://approved.example"),
+            worktreeRoot: worktreeDir.path
+        )
+        #expect(curlApproved.decision == .autoApprove)
+
+        // Minor #6a: custom .domain rules match wrapped & command-substitution curl invocations
+        policy.setCustomRules([
+            OmpApprovalRule(scope: .domain, pattern: "blocked.example", action: .deny),
+            OmpApprovalRule(scope: .domain, pattern: "ask.example", action: .ask),
+        ])
+        for blockedCmd in [
+            "timeout 5 curl https://blocked.example/path",
+            "FOO=1 curl https://blocked.example/path",
+            "echo $(curl https://blocked.example/path)",
+        ] {
+            let eval = policy.evaluate(
+                ACPActionDescriptor(toolKind: .runShell, commandLine: blockedCmd),
+                worktreeRoot: worktreeDir.path
+            )
+            if case .deny = eval.decision {
+                // expected
+            } else {
+                Issue.record("Expected custom .domain deny for `\(blockedCmd)`, got \(eval.decision)")
+            }
+        }
+        for askCmd in [
+            "timeout 5 curl https://ask.example/path",
+            "FOO=1 curl https://ask.example/path",
+            "echo $(curl https://ask.example/path)",
+        ] {
+            let eval = policy.evaluate(
+                ACPActionDescriptor(toolKind: .runShell, commandLine: askCmd),
+                worktreeRoot: worktreeDir.path
+            )
+            if case .requireUserConfirmation = eval.decision {
+                // expected
+            } else {
+                Issue.record("Expected custom .domain ask for `\(askCmd)`, got \(eval.decision)")
+            }
+        }
+
+        // Minor #6b: `://` skip is restricted to URL-capable commands/operands
+        let deniedSchemeBypassCommands = [
+            "cat https://foo/../../../etc/passwd",
+            "cat https://foo/VibeArborInternal.noindex/db",
+            "head https://foo/../../../etc/passwd",
+            "tail https://foo/../../../etc/passwd",
+            "sed 's/a/b/' https://foo/../../../etc/passwd",
+            "awk '{print}' https://foo/../../../etc/passwd",
+            "rm -rf https://foo/../../../etc/passwd",
+            "cp https://foo/../../../etc/passwd .",
+            "mv https://foo/../../../etc/passwd .",
+            "curl -o https://foo/../../../etc/passwd https://approved.example",
+            "curl file:///etc/VibeArborInternal.noindex/db",
+        ]
+        for cmd in deniedSchemeBypassCommands {
+            let eval = policy.evaluate(
+                ACPActionDescriptor(toolKind: .runShell, commandLine: cmd),
+                worktreeRoot: worktreeDir.path
+            )
+            if case .deny = eval.decision {
+                // expected
+            } else {
+                Issue.record("Expected .deny for `\(cmd)`, got \(eval.decision)")
+            }
+        }
+
+        // Legitimate URL operands in URL-capable commands remain permitted (not falsely denied as path escapes)
+        let allowedURLCommands = [
+            "curl https://approved.example/crates/serde",
+            "git clone https://github.com/org/repo.git",
+        ]
+        for cmd in allowedURLCommands {
+            let eval = policy.evaluate(
+                ACPActionDescriptor(toolKind: .runShell, commandLine: cmd),
+                worktreeRoot: worktreeDir.path
+            )
+            if case .deny = eval.decision {
+                Issue.record("Did not expect .deny for `\(cmd)`, got \(eval.decision)")
+            }
+        }
+    }
+
     // MARK: - LLMProviderStore
 
     @Test("LLMProviderStore enforces HTTPS for cloud & Tailscale and permits local LAN HTTP only with opt-in")
@@ -647,6 +917,62 @@ struct VibeArborCoreM2AgentTests {
         // Cancel clears state cleanly
         orchestrator.cancel()
         #expect(orchestrator.state == .cancelled)
+    }
+
+    @MainActor
+    @Test("ACPOrchestrator cloudConsentChecker blocks non-LAN request without HTTP traffic when false and allows LAN")
+    func cloudConsentGuardBlocksNonLANWithoutHTTP() async throws {
+        let tempWorktree = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibearbor-m2-consent-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempWorktree, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempWorktree) }
+
+        let lanSSE = "data: {\"choices\":[{\"delta\":{\"content\":\"LAN_OK\"}}]}\n\ndata: [DONE]\n\n"
+        let transport = M2MockHTTPTransport(handlers: [
+            { req in (Data(lanSSE.utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!) },
+        ])
+
+        let orchestrator = ACPOrchestrator(
+            llmClient: UnifiedLLMClient(transport: transport),
+            permissionPolicy: ACPPermissionPolicy(protectedDBURL: tempWorktree.appendingPathComponent("db"))
+        )
+        orchestrator.cloudConsentChecker = { _ in false }
+
+        let cloudProvider = LLMProviderConfig(
+            kind: .openAI,
+            displayName: "OpenAI",
+            baseURL: "https://api.openai.com/v1",
+            defaultModel: "gpt-5",
+            isLANEndpoint: false,
+            keychainTag: "oai"
+        )
+        orchestrator.sendPrompt("Hello cloud", provider: cloudProvider, apiKey: "sk-test", worktreeRoot: tempWorktree.path)
+
+        for _ in 0..<50 {
+            if orchestrator.state == .failed { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(orchestrator.state == .failed)
+        #expect(orchestrator.lastErrorMessage?.contains("Third-party AI data sharing consent is required for OpenAI") == true)
+
+        // LAN endpoint bypasses cloudConsentChecker and consumes the single mock HTTP handler
+        let lanProvider = LLMProviderConfig(
+            kind: .customOpenAILAN,
+            displayName: "Ollama LAN",
+            baseURL: "http://mac-studio.local:11434/v1",
+            defaultModel: "qwen2.5-coder",
+            isLANEndpoint: true,
+            keychainTag: "lan",
+            allowPlaintextLAN: true
+        )
+        orchestrator.sendPrompt("Hello LAN", provider: lanProvider, apiKey: nil, worktreeRoot: tempWorktree.path)
+
+        for _ in 0..<50 {
+            if orchestrator.state == .idle { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(orchestrator.state == .idle)
+        #expect(orchestrator.messages.contains(where: { $0.role == .assistant && $0.content.contains("LAN_OK") }))
     }
 }
 

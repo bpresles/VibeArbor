@@ -403,24 +403,36 @@ public final class WebFetchService: @unchecked Sendable {
             }
         }
 
+        enum CurlOutputSink {
+            case stdout
+            case devNull
+            case file(String)
+        }
+
         let activeSandbox = sandbox ?? SandboxPolicy(sandboxRoot: cwd)
-        var resolvedOutputPath: String?
+        let sink: CurlOutputSink
         if let rawOutputPath = parsed.outputPath {
-            switch activeSandbox.resolvePath(rawOutputPath, relativeTo: cwd) {
-            case let .success(path):
-                resolvedOutputPath = path
-            case let .failure(sandboxError):
-                auditLog?.record(
-                    tool: "curl",
-                    method: parsed.resolvedMethod,
-                    url: targetURL.absoluteString,
-                    host: host,
-                    decision: .denied,
-                    durationMs: elapsedMs(since: start),
-                    errorSummary: sandboxError.localizedDescription
-                )
-                return (23, "", "curl: (23) \(sandboxError.localizedDescription)\n")
+            if rawOutputPath == "/dev/null" {
+                sink = .devNull
+            } else {
+                switch activeSandbox.resolvePath(rawOutputPath, relativeTo: cwd) {
+                case let .success(path):
+                    sink = .file(path)
+                case let .failure(sandboxError):
+                    auditLog?.record(
+                        tool: "curl",
+                        method: parsed.resolvedMethod,
+                        url: targetURL.absoluteString,
+                        host: host,
+                        decision: .denied,
+                        durationMs: elapsedMs(since: start),
+                        errorSummary: sandboxError.localizedDescription
+                    )
+                    return (23, "", "curl: (23) \(sandboxError.localizedDescription)\n")
+                }
             }
+        } else {
+            sink = .stdout
         }
 
         let timeout = min(max(parsed.maxTimeSeconds ?? defaultTimeoutSeconds, 0.05), Self.maxTimeoutSeconds)
@@ -475,7 +487,7 @@ public final class WebFetchService: @unchecked Sendable {
                 return (22, writeOut, stderrMsg)
             }
 
-            if let outputFile = resolvedOutputPath {
+            if case let .file(outputFile) = sink {
                 let outputURL = URL(fileURLWithPath: outputFile)
                 let parentURL = outputURL.deletingLastPathComponent()
                 try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
@@ -497,7 +509,7 @@ public final class WebFetchService: @unchecked Sendable {
             if parsed.includeHeaders || parsed.headOnly {
                 stdout += Self.formatResponseHeaders(statusCode: status, response: transfer.httpResponse)
             }
-            if !parsed.headOnly && resolvedOutputPath == nil {
+            if !parsed.headOnly, case .stdout = sink {
                 if let text = String(data: transfer.data, encoding: .utf8) {
                     stdout += text
                 } else {

@@ -683,6 +683,83 @@ struct M92NetworkTests {
         #expect(loopbackAllowed.stdout == "local-dev-ok")
     }
 
+    @Test("WebFetchService.executeCurl supports /dev/null sink across -o forms, preserves -i/-w & auditLog, and rejects /etc/passwd with exit 23")
+    func executeCurlDevNullSink() async throws {
+        let host = uniqueHost("curl-devnull")
+        defer { MockURLRegistry.shared.unregister(host: host) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibearbor-curl-devnull-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        MockURLRegistry.shared.register(host: host) { _ in
+            .success(
+                statusCode: 200,
+                headers: ["Content-Type": "text/plain", "X-Mock": "ok"],
+                body: Data("secret-body-omitted".utf8)
+            )
+        }
+
+        let service = WebFetchService(urlSession: makeMockURLSession())
+        let sandbox = SandboxPolicy(sandboxRoot: tempDir.path)
+        let auditLog = NetworkAuditLog()
+
+        // `-o /dev/null`, `-o/dev/null`, `--output=/dev/null`
+        for outputArgv in [
+            ["-o", "/dev/null", "-w", "%{http_code}", "https://\(host)/page"],
+            ["-o/dev/null", "-w", "%{http_code}", "https://\(host)/page"],
+            ["--output=/dev/null", "-w", "%{http_code}", "https://\(host)/page"],
+        ] {
+            let res = await service.executeCurl(
+                argv: outputArgv,
+                cwd: tempDir.path,
+                sandbox: sandbox,
+                auditLog: auditLog
+            )
+            #expect(res.exitCode == 0)
+            #expect(res.stdout == "200")
+            #expect(res.stderr.isEmpty)
+        }
+
+        // `-i -o /dev/null -w '%{http_code}'` preserves headers & writeOut while omitting body
+        let withHeaders = await service.executeCurl(
+            argv: ["-i", "-o", "/dev/null", "-w", "|%{http_code}", "https://\(host)/page"],
+            cwd: tempDir.path,
+            sandbox: sandbox,
+            auditLog: auditLog
+        )
+        #expect(withHeaders.exitCode == 0)
+        #expect(withHeaders.stdout.contains("HTTP/1.1 200"))
+        #expect(withHeaders.stdout.contains("X-Mock: ok"))
+        #expect(!withHeaders.stdout.contains("secret-body-omitted"))
+        #expect(withHeaders.stdout.hasSuffix("|200"))
+
+        // Verify no file was written inside tempDir
+        let contents = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
+        #expect(contents.isEmpty)
+
+        // Audit log recorded all 4 approved transfers
+        let entries = auditLog.entries()
+        #expect(entries.count == 4)
+        #expect(entries.allSatisfy { $0.decision == .approved && $0.httpStatus == 200 })
+
+        // `-o /etc/passwd` and `-o/etc/passwd` still reject with exit 23
+        for deniedArgv in [
+            ["-o", "/etc/passwd", "https://\(host)/page"],
+            ["-o/etc/passwd", "https://\(host)/page"],
+        ] {
+            let denied = await service.executeCurl(
+                argv: deniedArgv,
+                cwd: tempDir.path,
+                sandbox: sandbox,
+                auditLog: auditLog
+            )
+            #expect(denied.exitCode == 23)
+            #expect(denied.stderr.contains("(23)"))
+        }
+    }
+
     // MARK: - ACPPermissionPolicy Domain Scoping
 
     @Test("ACPPermissionPolicy scopes web_fetch and bash curl approvals/denials per domain per worktree")

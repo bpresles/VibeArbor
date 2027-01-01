@@ -1,9 +1,12 @@
 //! Embedded zero-fork POSIX shell C ABI implementation matching `vibearbor_shell_ffi.h`.
 
+mod arith;
 mod awk;
 mod builtins;
+mod crypto_utils;
 mod diff;
 mod eval;
+mod fs_utils;
 mod gitignore;
 mod jq;
 mod pager;
@@ -13,6 +16,7 @@ mod rtk;
 mod sandbox;
 mod search;
 mod sed;
+mod text_utils;
 
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -208,6 +212,7 @@ pub unsafe extern "C" fn vibearbor_shell_create(
                 ext_pager_requested,
                 subst_depth: 0,
                 loop_depth: 0,
+                stdin_cursor: None,
             }),
         };
 
@@ -2766,6 +2771,901 @@ mod tests {
         let r_brace_utf8 = eval_c(h, "echo ${unset_var:-\\é}");
         assert_eq!(r_brace_utf8.exit_code, 0);
         assert_eq!(r_brace_utf8.stdout, "\\é\n");
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn track_b_printf_posix_and_oom_bounds() {
+        let tmp = TempDir::new("printf-p0");
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // Flags, width, precision, * width/prec, hex/oct/char literals
+        let r1 = eval_c(h, r#"printf "|%-6s|%05d|%+d|% d|%#x|%#X|%#o|%.3s|" "hi" 42 7 7 255 255 8 "hello""#);
+        assert_eq!(r1.exit_code, 0);
+        assert_eq!(r1.stdout, "|hi    |00042|+7| 7|0xff|0XFF|010|hel|");
+
+        let r_star = eval_c(h, r#"printf "|%*.*s|%*d|" 6 2 "hello" -4 9"#);
+        assert_eq!(r_star.exit_code, 0);
+        assert_eq!(r_star.stdout, "|    he|9   |");
+
+        let r_int_forms = eval_c(h, r#"printf "%d %u %d %d" 0x1f 077 "'A" -5"#);
+        assert_eq!(r_int_forms.exit_code, 0);
+        assert_eq!(r_int_forms.stdout, "31 63 65 -5");
+
+        let r_float = eval_c(h, r#"printf "%.2f|%.2e|%g|%g|%%|%c" 3.14159 123.4 0.000012 1.500 "Z""#);
+        assert_eq!(r_float.exit_code, 0);
+        assert_eq!(r_float.stdout, "3.14|1.23e+02|1.2e-05|1.5|%|Z");
+
+        let r_esc = eval_c(h, r#"printf "\x41\u0042\0103\a\b\f\v""#);
+        assert_eq!(r_esc.exit_code, 0);
+        assert_eq!(r_esc.stdout, "ABC\x07\x08\x0c\x0b");
+
+        let r_b = eval_c(h, r#"printf "%b" 'a\tb\n\0101\cignored'"#);
+        assert_eq!(r_b.exit_code, 0);
+        assert_eq!(r_b.stdout, "a\tb\nA");
+
+        // OOM width & precision caps
+        let r_oom_w = eval_c(h, "printf '%999999999s' x");
+        assert_ne!(r_oom_w.exit_code, 0);
+        assert!(r_oom_w.stderr.contains("exceeds maximum"));
+
+        let r_oom_p = eval_c(h, "printf '%.999999999s' x");
+        assert_ne!(r_oom_p.exit_code, 0);
+        assert!(r_oom_p.stderr.contains("exceeds maximum"));
+
+        let r_oom_star = eval_c(h, "printf '%*s' 100000 x");
+        assert_ne!(r_oom_star.exit_code, 0);
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn track_b_arith_expansion_and_ansi_c_quoting() {
+        let tmp = TempDir::new("arith-ansic");
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // Precedence, ternary, bitwise, logical, hex/octal, assignments, pre/post inc/dec
+        let r_ops = eval_c(
+            h,
+            "echo $((1 + 2 * 3)) $(((1 + 2) * 3)) $((0xff & 0x0f)) $((010 + 2)) $((2 < 3 ? 10 : 20))",
+        );
+        assert_eq!(r_ops.exit_code, 0);
+        assert_eq!(r_ops.stdout, "7 9 15 10 10\n");
+
+        let r_assign = eval_c(
+            h,
+            "X=5; echo $((X += 3)) $((X++)) $((++X)) $((--X)) $((X *= 2)) $X",
+        );
+        assert_eq!(r_assign.exit_code, 0);
+        assert_eq!(r_assign.stdout, "8 8 10 9 18 18\n");
+
+        let r_dollar_var = eval_c(h, "Y=4; echo $(($Y + $UNSET_V + 1)) $(( $(echo 5) * 2 ))");
+        assert_eq!(r_dollar_var.exit_code, 0);
+        assert_eq!(r_dollar_var.stdout, "5 10\n");
+
+        // Short-circuit prevents div-by-zero in untaken branches
+        let r_sc = eval_c(h, "echo $((1 || (1 / 0))) $((0 && (1 / 0))) $((1 ? 42 : (1 / 0)))");
+        assert_eq!(r_sc.exit_code, 0);
+        assert_eq!(r_sc.stdout, "1 0 42\n");
+
+        // Div/mod by zero, overflow/shift safety, depth cap
+        assert_ne!(eval_c(h, "echo $((1 / 0))").exit_code, 0);
+        assert_ne!(eval_c(h, "echo $((1 % 0))").exit_code, 0);
+        assert_ne!(eval_c(h, "echo $((1 << 64))").exit_code, 0);
+
+        let mut arith_env = BTreeMap::new();
+        assert_eq!(arith::eval_arith("-9223372036854775808 / -1", &mut arith_env), Ok(i64::MIN));
+        assert_eq!(arith::eval_arith("-9223372036854775808 % -1", &mut arith_env), Ok(0));
+        assert_eq!(arith::eval_arith("-(-9223372036854775808)", &mut arith_env), Ok(i64::MIN));
+        assert!(arith::eval_arith("1 / 0", &mut arith_env).is_err());
+
+        let deep = format!("{}1{}", "(".repeat(70), ")".repeat(70));
+        assert!(arith::eval_arith(&deep, &mut arith_env).is_err());
+        let r_deep = eval_c(h, &format!("echo $(({deep}))"));
+        assert_ne!(r_deep.exit_code, 0);
+
+        // Recursive self-referencing variable hits MAX_ARITH_DEPTH cleanly
+        assert_ne!(eval_c(h, "REC=REC; echo $((REC))").exit_code, 0);
+
+        // ANSI-C quoting $'...'
+        let r_ansic = eval_c(
+            h,
+            r#"printf '[%s]' $'a\nb\tc' $'\x41\u00e9\U0001F600\101' $'\a\b\e\f\v\\\'\"' $'\cA\c?' $'*.txt' $''"#,
+        );
+        assert_eq!(r_ansic.exit_code, 0);
+        assert_eq!(
+            r_ansic.stdout,
+            "[a\nb\tc][Aé😀A][\x07\x08\x1b\x0c\x0b\\\'\"][\x01\x7f][*.txt][]"
+        );
+
+        // Inside double quotes, $'...' is literal
+        let r_dq_ansic = eval_c(h, r#"printf '%s' "$'\n'""#);
+        assert_eq!(r_dq_ansic.exit_code, 0);
+        assert_eq!(r_dq_ansic.stdout, "$'\\n'");
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn track_b_read_builtin_and_stdin_cursor() {
+        fn assert_send<T: Send>() {}
+        assert_send::<ShellSession>();
+
+        let tmp = TempDir::new("read-cursor");
+        fs::write(
+            tmp.path.join("kv.txt"),
+            "alpha:1:extra\nbeta:2\ngamma\\:x:3\n",
+        )
+        .unwrap();
+        fs::write(tmp.path.join("inner.txt"), "one\ntwo\n").unwrap();
+        fs::write(tmp.path.join("notrail.txt"), "first\nlast_no_nl").unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // while IFS=: read -r k v; do ...; done < file
+        let r_kv = eval_c(
+            h,
+            r#"while IFS=: read -r k v; do echo "$k=$v"; done < kv.txt; echo "IFS=[$IFS]""#,
+        );
+        assert_eq!(r_kv.exit_code, 0);
+        assert_eq!(r_kv.stdout, "alpha=1:extra\nbeta=2\ngamma\\=x:3\nIFS=[]\n");
+
+        // Without -r, backslash escapes IFS delimiter
+        let r_no_r = eval_c(h, r#"printf 'gamma\:x:3\n' | { IFS=: read k v; echo "$k=$v"; }"#);
+        assert_eq!(r_no_r.exit_code, 0);
+        assert_eq!(r_no_r.stdout, "gamma:x=3\n");
+
+        // Pipeline into while read + break / continue cursor restoration
+        let r_nested = eval_c(
+            h,
+            r#"
+            printf "A\nB\nC\n" | while read -r outer; do
+                echo "O:$outer"
+                if [ "$outer" = "A" ]; then
+                    while read -r inner; do
+                        echo "I:$inner"
+                        break
+                    done < inner.txt
+                fi
+                if [ "$outer" = "B" ]; then
+                    echo "X" | while read -r p; do echo "P:$p"; done
+                    continue
+                fi
+                echo "AFTER:$outer"
+            done
+            "#,
+        );
+        assert_eq!(r_nested.exit_code, 0);
+        assert_eq!(
+            r_nested.stdout,
+            "O:A\nI:one\nAFTER:A\nO:B\nP:X\nO:C\nAFTER:C\n"
+        );
+
+        // Isolation across $(...), idx >= 1 pipeline, and < file inside loop
+        let r_iso = eval_c(
+            h,
+            r#"
+            while read -r line; do
+                SUB=$(printf "sub\n" | { read -r s; echo "$s"; })
+                read -r direct < inner.txt
+                echo "$line|$SUB|$direct"
+            done < inner.txt
+            "#,
+        );
+        assert_eq!(r_iso.exit_code, 0);
+        assert_eq!(r_iso.stdout, "one|sub|one\ntwo|sub|one\n");
+
+        // -d, -n, -p, default REPLY, and last line without trailing \n
+        let r_flags = eval_c(
+            h,
+            r#"printf "abc:def" | while read -r -p "prompt:" -d : a; do read -r -n 2 b; echo "$a|$b"; break; done"#,
+        );
+        assert_eq!(r_flags.exit_code, 0);
+        assert_eq!(r_flags.stdout, "abc|de\n");
+
+        let r_reply = eval_c(h, r#"printf "  keep spaces  \n" | { read -r; echo "[$REPLY]"; }"#);
+        assert_eq!(r_reply.exit_code, 0);
+        assert_eq!(r_reply.stdout, "[  keep spaces  ]\n");
+
+        let r_notrail = eval_c(
+            h,
+            r#"while read -r line || [ -n "$line" ]; do echo "[$line]"; done < notrail.txt"#,
+        );
+        assert_eq!(r_notrail.exit_code, 0);
+        assert_eq!(r_notrail.stdout, "[first]\n[last_no_nl]\n");
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn track_b_coreutils_upgrades_and_new_builtins() {
+        let tmp = TempDir::new("coreutils-p1");
+        fs::write(tmp.path.join("data.txt"), "b:10\na:2\nA:20\nb:3\n").unwrap();
+        let mut bin_bytes = Vec::new();
+        bin_bytes.extend_from_slice(b"HEAD\x00\xffMID");
+        bin_bytes.extend_from_slice(&vec![b'X'; 4096]);
+        bin_bytes.extend_from_slice(b"\xfeTAIL");
+        fs::write(tmp.path.join("bin.dat"), &bin_bytes).unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // sort -t, -k, -f
+        let r_sort = eval_c(h, "sort -t : -k 1,1f -k 2,2nr data.txt");
+        assert_eq!(r_sort.exit_code, 0);
+        assert_eq!(r_sort.stdout, "A:20\na:2\nb:10\nb:3\n");
+
+        // uniq combinable flags -dc, -uc, -ic
+        let r_uniq = eval_c(
+            h,
+            "printf 'Foo\nfoo\nbar\nbaz\nBAZ\n' | uniq -ic; echo ---; printf 'a\na\nb\n' | uniq -dc; echo ---; printf 'a\na\nb\n' | uniq -uc",
+        );
+        assert_eq!(r_uniq.exit_code, 0);
+        assert_eq!(
+            r_uniq.stdout,
+            "   2 Foo\n   1 bar\n   2 baz\n---\n   2 a\n---\n   1 b\n"
+        );
+
+        // tr classes, -c complement, escapes, unknown class error
+        let r_tr = eval_c(
+            h,
+            r#"printf 'abc 123!@#\t\n' | tr -cd '[:alnum:][:blank:]'; echo; printf 'a1b2!' | tr -c '[:digit:]' 'X'; echo; printf 'a\x07' | tr '\a' 'Z'"#,
+        );
+        assert_eq!(r_tr.exit_code, 0);
+        assert_eq!(r_tr.stdout, "abc 123\t\nX1X2X\naZ");
+
+        let r_tr_err = eval_c(h, "echo hi | tr '[:bogus:]' x");
+        assert_ne!(r_tr_err.exit_code, 0);
+        assert!(r_tr_err.stderr.contains("invalid character class"));
+
+        // head -c / tail -c bounded streaming + binary safety + suffix
+        let r_hc = eval_c(h, "head -c 4 bin.dat; echo; tail -c 4 bin.dat; echo; printf 'abcdef' | head -c 3; echo; printf 'abcdef' | tail -c 2");
+        assert_eq!(r_hc.exit_code, 0);
+        assert_eq!(r_hc.stdout, "HEAD\nTAIL\nabc\nef");
+
+        let r_hc_big = eval_c(h, "head -c 1k bin.dat | wc -c; head -c 999999999 bin.dat | wc -c");
+        assert_eq!(r_hc_big.exit_code, 0);
+        // 1k = 1024 raw bytes (with 1 non-UTF8 \xff -> +2 UTF-8 bytes = 1026); full file has \xff and \xfe (+4 UTF-8 bytes)
+        assert_eq!(
+            r_hc_big.stdout,
+            format!("1026\n{}\n", bin_bytes.len() + 4)
+        );
+
+        // basename, dirname, realpath, stat, seq
+        let r_paths = eval_c(
+            h,
+            "basename -s .rs src/lib.rs src/eval.rs; basename a/b.txt .txt; dirname a/b/c file /",
+        );
+        assert_eq!(r_paths.exit_code, 0);
+        assert_eq!(r_paths.stdout, "lib\neval\nb\na/b\n.\n/\n");
+
+        let r_rp = eval_c(h, "realpath data.txt");
+        assert_eq!(r_rp.exit_code, 0);
+        assert!(r_rp.stdout.trim().ends_with("data.txt"));
+        assert_ne!(eval_c(h, "realpath ../../outside").exit_code, 0);
+
+        let r_stat = eval_c(h, "stat -c '%n|%s|%F' data.txt && stat -f '%s' data.txt");
+        assert_eq!(r_stat.exit_code, 0);
+        assert_eq!(r_stat.stdout, "data.txt|18|regular file\n18\n");
+        assert_ne!(eval_c(h, "stat ../../outside").exit_code, 0);
+
+        let r_seq = eval_c(h, "seq -s , 3; seq -s ' ' 5 -2 1; seq -s , 0 0.5 1.0");
+        assert_eq!(r_seq.exit_code, 0);
+        assert_eq!(r_seq.stdout, "1,2,3\n5 3 1\n0.0,0.5,1.0\n");
+
+        let r_seq_oom = eval_c(h, "seq 1 200000");
+        assert_ne!(r_seq_oom.exit_code, 0);
+        assert!(r_seq_oom.stderr.contains("exceeds maximum"));
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn track_b_grep_rg_and_find_delete_safety() {
+        let tmp = TempDir::new("search-find-p1");
+        fs::create_dir_all(tmp.path.join("src")).unwrap();
+        fs::create_dir_all(tmp.path.join("empty_dir")).unwrap();
+        fs::create_dir_all(tmp.path.join(".git")).unwrap();
+        fs::create_dir_all(tmp.path.join("VibeArborInternal.noindex/db")).unwrap();
+        fs::write(tmp.path.join(".gitignore"), "*.ign\n").unwrap();
+        fs::write(tmp.path.join(".hidden.rs"), "secret_hidden_match\n").unwrap();
+        fs::write(tmp.path.join(".git/config"), "secret_git_match\n").unwrap();
+        fs::write(
+            tmp.path.join("VibeArborInternal.noindex/db/store.sqlite"),
+            "secret_db_match\n",
+        )
+        .unwrap();
+        fs::write(tmp.path.join("ignored.ign"), "secret_ign_match\n").unwrap();
+        fs::write(tmp.path.join("src/a.rs"), "line1\nmatch_me\nmatch_me\n").unwrap();
+        fs::write(tmp.path.join("src/b.ts"), "match_me\nother\n").unwrap();
+        fs::write(tmp.path.join("src/empty.txt"), "").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                tmp.path.join("src/a.rs"),
+                tmp.path.join("src/link_to_a.rs"),
+            )
+            .unwrap();
+        }
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // grep -x, -L, -s, -I
+        let r_grep = eval_c(
+            h,
+            "grep -x match_me src/a.rs; echo ---; grep -L other src/a.rs src/b.ts; grep -s -I pat missing_file; echo code:$?",
+        );
+        assert_eq!(r_grep.exit_code, 0);
+        assert_eq!(r_grep.stdout, "match_me\nmatch_me\n---\nsrc/a.rs\ncode:2\n");
+        assert!(r_grep.stderr.is_empty());
+
+        // rg -e, -m, -t, --hidden, --no-ignore, -u/-uu + security invariants (.git, symlinks, protected DB)
+        let r_rg_flags = eval_c(
+            h,
+            "rg -N -t rs -m 1 -e match_me -e other src",
+        );
+        assert_eq!(r_rg_flags.exit_code, 0);
+        assert_eq!(r_rg_flags.stdout, "src/a.rs:match_me\n");
+
+        let r_rg_uu = eval_c(h, "rg -uu secret_ .");
+        assert_eq!(r_rg_uu.exit_code, 0);
+        assert!(r_rg_uu.stdout.contains(".hidden.rs"));
+        assert!(r_rg_uu.stdout.contains("ignored.ign"));
+        assert!(!r_rg_uu.stdout.contains(".git"));
+        assert!(!r_rg_uu.stdout.contains("store.sqlite"));
+        assert!(!r_rg_uu.stdout.contains("link_to_a.rs"));
+
+        // find AST: -not, -o, -a, parentheses, -empty, -size, -prune, -print0, -type l
+        let r_find_ast = eval_c(
+            h,
+            "find src \\( -name '*.rs' -o -name '*.txt' \\) -not -empty -type f",
+        );
+        assert_eq!(r_find_ast.exit_code, 0);
+        assert_eq!(r_find_ast.stdout, "src/a.rs\n");
+
+        let r_find_empty = eval_c(h, "find . -mindepth 1 -maxdepth 2 -empty");
+        assert_eq!(r_find_empty.exit_code, 0);
+        assert!(r_find_empty.stdout.contains("./empty_dir\n"));
+        assert!(r_find_empty.stdout.contains("src/empty.txt\n"));
+
+        let r_find_prune = eval_c(h, "find . -name .git -prune -o -name 'a.rs' -print");
+        assert_eq!(r_find_prune.exit_code, 0);
+        assert_eq!(r_find_prune.stdout, "./src/a.rs\n");
+
+        // find -delete safety:
+        // 1. Refuses sandbox root
+        let r_del_root = eval_c(h, "find . -maxdepth 0 -delete");
+        assert_ne!(r_del_root.exit_code, 0);
+        assert!(r_del_root.stderr.contains("sandbox root"));
+        assert!(tmp.path.exists());
+
+        // 2. Refuses .git root directory
+        let r_del_git = eval_c(h, "find . -name .git -delete");
+        assert_ne!(r_del_git.exit_code, 0);
+        assert!(r_del_git.stderr.contains(".git"));
+        assert!(tmp.path.join(".git/config").exists());
+
+        // 3. Refuses protected DB
+        let r_del_db = eval_c(h, "find VibeArborInternal.noindex/db -delete");
+        assert_ne!(r_del_db.exit_code, 0);
+        assert!(tmp.path.join("VibeArborInternal.noindex/db/store.sqlite").exists());
+
+        // 4. Removes symlink itself without deleting target
+        #[cfg(unix)]
+        {
+            let r_del_link = eval_c(h, "find src -type l -delete");
+            assert_eq!(r_del_link.exit_code, 0);
+            assert!(!tmp.path.join("src/link_to_a.rs").exists());
+            assert!(tmp.path.join("src/a.rs").exists());
+        }
+
+        // 5. Post-order deletion removes non-empty subdirectory cleanly
+        fs::create_dir_all(tmp.path.join("to_del/nested")).unwrap();
+        fs::write(tmp.path.join("to_del/nested/file.txt"), "bye").unwrap();
+        let r_del_tree = eval_c(h, "find to_del -delete");
+        assert_eq!(r_del_tree.exit_code, 0);
+        assert!(!tmp.path.join("to_del").exists());
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn track_b_jq_ast_flags_builtins_and_caps() {
+        let tmp = TempDir::new("jq_p1b");
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // --arg, --argjson, -n, object shorthand & constructors
+        let r_arg = eval_c(
+            h,
+            r#"jq -nc --arg name "ada" --argjson cfg '{"n":2}' '{name: $name, cfg: $cfg, n: ($cfg.n + 1)}'"#,
+        );
+        assert_eq!(r_arg.exit_code, 0, "stderr: {}", r_arg.stderr);
+        assert_eq!(r_arg.stdout, "{\"cfg\":{\"n\":2},\"n\":3,\"name\":\"ada\"}\n");
+
+        // -s (slurp) + map + select + sort_by + reverse
+        let r_slurp = eval_c(
+            h,
+            r#"printf '{"k":"b","v":2}\n{"k":"a","v":10}\n{"k":"c","v":5}\n' | jq -sc 'map(select(.v >= 2)) | sort_by(.v) | reverse | map(.k)'"#,
+        );
+        assert_eq!(r_slurp.exit_code, 0, "stderr: {}", r_slurp.stderr);
+        assert_eq!(r_slurp.stdout, "[\"a\",\"c\",\"b\"]\n");
+
+        // to_entries / from_entries / with_entries
+        let r_entries = eval_c(
+            h,
+            r#"echo '{"a":1,"b":2}' | jq -c 'with_entries(.value += 10)'"#,
+        );
+        assert_eq!(r_entries.exit_code, 0, "stderr: {}", r_entries.stderr);
+        assert_eq!(r_entries.stdout, "{\"a\":11,\"b\":12}\n");
+
+        let r_to_from = eval_c(
+            h,
+            r#"echo '{"x":7}' | jq -c 'to_entries | from_entries'"#,
+        );
+        assert_eq!(r_to_from.exit_code, 0);
+        assert_eq!(r_to_from.stdout, "{\"x\":7}\n");
+
+        // group_by, unique, unique_by
+        let r_grp = eval_c(
+            h,
+            r#"echo '[{"t":"a","v":1},{"t":"b","v":2},{"t":"a","v":3}]' | jq -c 'group_by(.t) | map(length)'"#,
+        );
+        assert_eq!(r_grp.exit_code, 0, "stderr: {}", r_grp.stderr);
+        assert_eq!(r_grp.stdout, "[2,1]\n");
+
+        let r_uniq = eval_c(
+            h,
+            r#"echo '[3,1,2,1,3]' | jq -c 'unique'; echo '[{"id":2,"n":"b"},{"id":1,"n":"a"},{"id":2,"n":"x"}]' | jq -c 'unique_by(.id) | map(.n)'"#,
+        );
+        assert_eq!(r_uniq.exit_code, 0);
+        assert_eq!(r_uniq.stdout, "[1,2,3]\n[\"a\",\"b\"]\n");
+
+        // del: object keys, nested paths, array indices, items[]
+        let r_del = eval_c(
+            h,
+            r#"echo '{"a":1,"b":{"c":2,"d":3}}' | jq -c 'del(.a, .b.c)'; echo '[10,20,30,40]' | jq -c 'del(.[0], .[2])'; echo '{"items":[{"id":1,"secret":"x"},{"id":2,"secret":"y"}]}' | jq -c 'del(.items[].secret)'"#,
+        );
+        assert_eq!(r_del.exit_code, 0, "stderr: {}", r_del.stderr);
+        assert_eq!(
+            r_del.stdout,
+            "{\"b\":{\"d\":3}}\n[20,40]\n{\"items\":[{\"id\":1},{\"id\":2}]}\n"
+        );
+
+        // join, add, empty, flatten, flatten(depth), reduce, if/elif/else/end
+        let r_misc = eval_c(
+            h,
+            r#"echo '["x",1,null,true]' | jq -r 'join(",")'; echo '[1,2,3,4]' | jq 'add'; echo '1' | jq 'empty'; echo '[[1,[2]],[3]]' | jq -c 'flatten, flatten(1)'; echo '[1,2,3,4]' | jq 'reduce .[] as $x (0; . + $x)'"#,
+        );
+        assert_eq!(r_misc.exit_code, 0, "stderr: {}", r_misc.stderr);
+        assert_eq!(r_misc.stdout, "x,1,,true\n10\n[1,2,3]\n[1,[2],3]\n10\n");
+
+        let r_if = eval_c(
+            h,
+            r#"echo '[0, 5, 15]' | jq -c 'map(if . == 0 then "zero" elif . < 10 then "small" else "big" end)'"#,
+        );
+        assert_eq!(r_if.exit_code, 0, "stderr: {}", r_if.stderr);
+        assert_eq!(r_if.stdout, "[\"zero\",\"small\",\"big\"]\n");
+
+        // operators: //, and, or, not, ?, slice, arithmetic, comparisons, string builtins
+        let r_ops = eval_c(
+            h,
+            r#"echo '{"a":null,"b":"Hi,There"}' | jq -c '[.a // "fallback", (true and false), (false or true), (false | not), ("bad" | tonumber)?, [10,20,30,40][1:3], (7 % 3), (10 / 2), ("AbC" | ascii_downcase), ("AbC" | ascii_upcase), (.b | split(",")), (.b | startswith("Hi")), (.b | endswith("There")), ({"a":1,"b":2} | contains({"a":1})), ([3,1,2] | min), ([3,1,2] | max)]'"#,
+        );
+        assert_eq!(r_ops.exit_code, 0, "stderr: {}", r_ops.stderr);
+        assert_eq!(
+            r_ops.stdout,
+            "[\"fallback\",false,true,true,[20,30],1,5,\"abc\",\"ABC\",[\"Hi\",\"There\"],true,true,true,1,3]\n"
+        );
+
+        // keys_unsorted, values, -e exit status
+        let r_e_fail = eval_c(h, r#"echo 'false' | jq -e '.'"#);
+        assert_eq!(r_e_fail.exit_code, 1);
+        let r_e_ok = eval_c(h, r#"echo '{"b":1}' | jq -ec 'keys_unsorted, values'"#);
+        assert_eq!(r_e_ok.exit_code, 0);
+        assert_eq!(r_e_ok.stdout, "[\"b\"]\n{\"b\":1}\n");
+
+        // Error cases (zero panics): bad syntax, invalid JSON, division by zero, bad --argjson
+        assert_eq!(eval_c(h, r#"echo '{}' | jq 'if . then'"#).exit_code, 3);
+        assert_eq!(eval_c(h, r#"echo '{bad' | jq '.'"#).exit_code, 4);
+        assert_eq!(eval_c(h, r#"echo '1' | jq '. / 0'"#).exit_code, 5);
+        assert_eq!(eval_c(h, r#"jq -n --argjson x 'nope' '$x'"#).exit_code, 2);
+
+        // Depth cap (`MAX_DEPTH = 64`), item cap (`MAX_OUTPUT_ITEMS = 100_000`), byte cap (`MAX_OUTPUT_BYTES = 64 MiB`), interrupt
+        let deep_parens = format!("{}1{}", "(".repeat(80), ")".repeat(80));
+        let sandbox = SandboxPolicy::from_session_init(&tmp.path, &BTreeMap::new());
+        let flag = AtomicBool::new(false);
+        let (code_depth, _, err_depth) =
+            jq::run_jq(&[deep_parens], "null", &tmp.path, &sandbox, &flag);
+        assert_eq!(code_depth, 3);
+        assert!(err_depth.contains("depth"));
+
+        // Direct item cap via `.[] | .[] | .[]` on nested arrays (50 * 50 * 50 = 125_000 > 100_000)
+        let inner_50 = format!("[{}]", vec!["1"; 50].join(","));
+        let mid_2500 = format!("[{}]", vec![inner_50.as_str(); 50].join(","));
+        let outer_125k = format!("[{}]", vec![mid_2500.as_str(); 50].join(","));
+        let (code_items2, _, err_items2) = jq::run_jq(
+            &[".[] | .[] | .[]".to_string()],
+            &outer_125k,
+            &tmp.path,
+            &sandbox,
+            &flag,
+        );
+        assert_eq!(code_items2, 5);
+        assert!(err_items2.contains("output item limit exceeded"), "got: {err_items2}");
+
+        // Byte cap: `"a" * 70000000` > 64 MiB
+        let (code_bytes, _, err_bytes) = jq::run_jq(
+            &["-n".to_string(), r#""a" * 70000000"#.to_string()],
+            "",
+            &tmp.path,
+            &sandbox,
+            &flag,
+        );
+        assert_eq!(code_bytes, 5);
+        assert!(err_bytes.contains("output byte limit exceeded"), "got: {err_bytes}");
+
+        // Interrupt flag check
+        flag.store(true, Ordering::SeqCst);
+        let (code_int, _, err_int) =
+            jq::run_jq(&[".".to_string()], "1", &tmp.path, &sandbox, &flag);
+        assert_eq!(code_int, 130);
+        assert!(err_int.contains("Interrupted"));
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn track_b_p2_crypto_sha256_and_base64() {
+        let tmp = TempDir::new("p2_crypto");
+        fs::create_dir_all(tmp.path.join("VibeArborInternal.noindex/db")).unwrap();
+        fs::write(tmp.path.join("VibeArborInternal.noindex/db/s.sqlite"), "secret").unwrap();
+        fs::write(tmp.path.join("empty.txt"), b"").unwrap();
+        fs::write(tmp.path.join("abc.txt"), b"abc").unwrap();
+        // > 64 KiB file to verify multi-chunk streaming SHA-256
+        let large = vec![b'x'; 150_000];
+        fs::write(tmp.path.join("large.bin"), &large).unwrap();
+        let expected_large = crypto_utils::sha256_hex(&large);
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // NIST test vectors
+        let r_empty = eval_c(h, "sha256sum empty.txt");
+        assert_eq!(r_empty.exit_code, 0);
+        assert_eq!(
+            r_empty.stdout,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  empty.txt\n"
+        );
+
+        let r_abc = eval_c(h, "printf 'abc' | sha256sum");
+        assert_eq!(r_abc.exit_code, 0);
+        assert_eq!(
+            r_abc.stdout,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  -\n"
+        );
+
+        let r_shasum = eval_c(h, "shasum -a 256 abc.txt large.bin");
+        assert_eq!(r_shasum.exit_code, 0);
+        assert_eq!(
+            r_shasum.stdout,
+            format!(
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  abc.txt\n{expected_large}  large.bin\n"
+            )
+        );
+        assert_eq!(eval_c(h, "shasum -a 512 abc.txt").exit_code, 2);
+
+        // -c check pass and fail
+        fs::write(
+            tmp.path.join("sums.txt"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  abc.txt\n",
+        )
+        .unwrap();
+        let r_chk_ok = eval_c(h, "sha256sum -c sums.txt");
+        assert_eq!(r_chk_ok.exit_code, 0);
+        assert_eq!(r_chk_ok.stdout, "abc.txt: OK\n");
+
+        fs::write(
+            tmp.path.join("bad_sums.txt"),
+            "0000000000000000000000000000000000000000000000000000000000000000  abc.txt\n",
+        )
+        .unwrap();
+        let r_chk_bad = eval_c(h, "sha256sum -c bad_sums.txt");
+        assert_eq!(r_chk_bad.exit_code, 1);
+        assert!(r_chk_bad.stdout.contains("abc.txt: FAILED"));
+
+        // Sandbox escape & protected DB refusal
+        let r_esc = eval_c(h, "sha256sum /etc/passwd");
+        assert_ne!(r_esc.exit_code, 0);
+        assert!(r_esc.stderr.contains("Access denied"));
+        let r_db = eval_c(h, "sha256sum VibeArborInternal.noindex/db/s.sqlite");
+        assert_ne!(r_db.exit_code, 0);
+        assert!(r_db.stderr.contains("Access denied"));
+
+        // base64: binary roundtrip + UTF-8 + wrap flags + invalid input error
+        let raw_bin: Vec<u8> = (0..=255).collect();
+        let enc_76 = crypto_utils::base64_encode(&raw_bin, 76);
+        assert!(enc_76.lines().all(|l| l.len() <= 76));
+        let dec_bin = crypto_utils::base64_decode(&enc_76, false).unwrap();
+        assert_eq!(dec_bin, raw_bin);
+
+        let r_b64_w4 = eval_c(h, "printf 'hello world!' | base64 -w 4");
+        assert_eq!(r_b64_w4.exit_code, 0);
+        assert_eq!(r_b64_w4.stdout, "aGVs\nbG8g\nd29y\nbGQh\n");
+
+        let r_b64_rt = eval_c(h, "printf 'héllo 🌍' | base64 -w 0 | base64 -d");
+        assert_eq!(r_b64_rt.exit_code, 0);
+        assert_eq!(r_b64_rt.stdout, "héllo 🌍");
+
+        let r_b64_bad = eval_c(h, "printf 'not!valid' | base64 -d");
+        assert_eq!(r_b64_bad.exit_code, 1);
+        assert!(r_b64_bad.stderr.contains("invalid input"));
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn track_b_p2_text_utils_nl_tac_rev_paste_comm() {
+        let tmp = TempDir::new("p2_text");
+        fs::write(tmp.path.join("a.txt"), "alpha\nbeta\ngamma\n").unwrap();
+        fs::write(tmp.path.join("b.txt"), "beta\ndelta\ngamma\n").unwrap();
+        fs::write(tmp.path.join("s1.txt"), "a\nb\nc\n").unwrap();
+        fs::write(tmp.path.join("s2.txt"), "b\nc\nd\n").unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // nl: -b a / -b t, -s, -w, -n rz / ln
+        let r_nl = eval_c(h, "printf 'one\\n\\ntwo\\n' | nl -b t -w 3 -n rz -s ': '");
+        assert_eq!(r_nl.exit_code, 0);
+        assert_eq!(r_nl.stdout, "001: one\n   : \n002: two\n");
+
+        let r_nl_all = eval_c(h, "printf 'one\\n\\ntwo\\n' | nl -b a -w 2 -n ln -s '|'");
+        assert_eq!(r_nl_all.exit_code, 0);
+        assert_eq!(r_nl_all.stdout, "1 |one\n2 |\n3 |two\n");
+
+        assert_eq!(eval_c(h, "echo x | nl -w 999").exit_code, 2);
+
+        // tac
+        let r_tac = eval_c(h, "tac a.txt");
+        assert_eq!(r_tac.exit_code, 0);
+        assert_eq!(r_tac.stdout, "gamma\nbeta\nalpha\n");
+
+        // rev (UTF-8 safe)
+        let r_rev = eval_c(h, "printf 'ab\\nhéllo 🌍\\n' | rev");
+        assert_eq!(r_rev.exit_code, 0);
+        assert_eq!(r_rev.stdout, "ba\n🌍 olléh\n");
+
+        // paste: parallel, -d, -s, and `paste - -`
+        let r_paste = eval_c(h, "paste -d ',' s1.txt s2.txt");
+        assert_eq!(r_paste.exit_code, 0);
+        assert_eq!(r_paste.stdout, "a,b\nb,c\nc,d\n");
+
+        let r_paste_serial = eval_c(h, "paste -s -d ':' s1.txt");
+        assert_eq!(r_paste_serial.exit_code, 0);
+        assert_eq!(r_paste_serial.stdout, "a:b:c\n");
+
+        let r_paste_pair = eval_c(h, "printf '1\\n2\\n3\\n4\\n' | paste - -");
+        assert_eq!(r_paste_pair.exit_code, 0);
+        assert_eq!(r_paste_pair.stdout, "1\t2\n3\t4\n");
+
+        // comm: full and -12 / -3
+        let r_comm = eval_c(h, "comm s1.txt s2.txt");
+        assert_eq!(r_comm.exit_code, 0);
+        assert_eq!(r_comm.stdout, "a\n\t\tb\n\t\tc\n\td\n");
+
+        let r_comm_only_both = eval_c(h, "comm -12 s1.txt s2.txt");
+        assert_eq!(r_comm_only_both.exit_code, 0);
+        assert_eq!(r_comm_only_both.stdout, "b\nc\n");
+
+        let r_comm_diff = eval_c(h, "comm -3 s1.txt s2.txt");
+        assert_eq!(r_comm_diff.exit_code, 0);
+        assert_eq!(r_comm_diff.stdout, "a\n\td\n");
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn track_b_p2_fs_du_tree_file_and_identity_dups() {
+        let tmp = TempDir::new("p2_fs");
+        fs::create_dir_all(tmp.path.join("sub")).unwrap();
+        fs::create_dir_all(tmp.path.join(".git")).unwrap();
+        fs::create_dir_all(tmp.path.join("VibeArborInternal.noindex/db")).unwrap();
+
+        fs::write(tmp.path.join("sub/data.txt"), vec![b'a'; 2048]).unwrap();
+        fs::write(tmp.path.join("hello.txt"), b"hello world\n").unwrap();
+        fs::write(tmp.path.join(".hidden"), b"hidden\n").unwrap();
+        fs::write(tmp.path.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(
+            tmp.path.join("VibeArborInternal.noindex/db/store.sqlite"),
+            b"SQLite format 3\0internal",
+        )
+        .unwrap();
+
+        // Binary magic samples for `file`
+        fs::write(tmp.path.join("img.png"), b"\x89PNG\r\n\x1a\nrest").unwrap();
+        fs::write(tmp.path.join("doc.pdf"), b"%PDF-1.7\n").unwrap();
+        fs::write(tmp.path.join("mod.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        fs::write(tmp.path.join("utf8.txt"), "café ☕\n".as_bytes()).unwrap();
+        fs::write(tmp.path.join("data.json"), br#"{"ok":true}"#).unwrap();
+        fs::write(tmp.path.join("bin.dat"), b"\x01\x02\x00\xff").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(tmp.path.join("sub/data.txt"), tmp.path.join("sub/link.txt"))
+                .unwrap();
+        }
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // du: skip symlinks and protected DB; verify -s, -b, -d
+        let r_du_sub = eval_c(h, "du -sb sub");
+        assert_eq!(r_du_sub.exit_code, 0, "stderr: {}", r_du_sub.stderr);
+        assert_eq!(r_du_sub.stdout, "2048\tsub\n");
+
+        let r_du_all = eval_c(h, "du -d 1 .");
+        assert_eq!(r_du_all.exit_code, 0);
+        assert!(!r_du_all.stdout.contains("VibeArborInternal.noindex/db"));
+        assert_ne!(eval_c(h, "du VibeArborInternal.noindex/db").exit_code, 0);
+        assert_ne!(eval_c(h, "du /etc").exit_code, 0);
+
+        // tree: skip .git, symlinks, protected DB; verify -L, -a, -d
+        let r_tree = eval_c(h, "tree");
+        assert_eq!(r_tree.exit_code, 0, "stderr: {}", r_tree.stderr);
+        assert!(r_tree.stdout.contains("sub\n"));
+        assert!(r_tree.stdout.contains("data.txt\n"));
+        assert!(!r_tree.stdout.contains(".git"));
+        assert!(!r_tree.stdout.contains(".hidden"));
+        assert!(!r_tree.stdout.contains("link.txt"));
+        assert!(!r_tree.stdout.contains("store.sqlite"));
+
+        let r_tree_a = eval_c(h, "tree -a -L 1");
+        assert_eq!(r_tree_a.exit_code, 0);
+        assert!(r_tree_a.stdout.contains(".hidden"));
+        assert!(!r_tree_a.stdout.contains(".git"));
+        assert!(!r_tree_a.stdout.contains("data.txt"));
+
+        let r_tree_d = eval_c(h, "tree -d");
+        assert_eq!(r_tree_d.exit_code, 0);
+        assert!(r_tree_d.stdout.contains("sub"));
+        assert!(!r_tree_d.stdout.contains("hello.txt"));
+
+        // file: magic bytes & text heuristics
+        let r_file = eval_c(
+            h,
+            "file img.png doc.pdf mod.wasm hello.txt utf8.txt data.json bin.dat sub",
+        );
+        assert_eq!(r_file.exit_code, 0, "stderr: {}", r_file.stderr);
+        assert!(r_file.stdout.contains("img.png: PNG image data\n"));
+        assert!(r_file.stdout.contains("doc.pdf: PDF document\n"));
+        assert!(r_file.stdout.contains("mod.wasm: WebAssembly (wasm) binary module\n"));
+        assert!(r_file.stdout.contains("hello.txt: ASCII text\n"));
+        assert!(r_file.stdout.contains("utf8.txt: UTF-8 Unicode text\n"));
+        assert!(r_file.stdout.contains("data.json: JSON text data\n"));
+        assert!(r_file.stdout.contains("bin.dat: data\n"));
+        assert!(r_file.stdout.contains("sub: directory\n"));
+
+        assert_ne!(eval_c(h, "file /etc/passwd").exit_code, 0);
+
+        // Identity FD duplications: `1>&1`, `>&1`, `2>&2`
+        let r_id1 = eval_c(h, "echo hello 1>&1");
+        assert_eq!(r_id1.exit_code, 0, "stderr: {}", r_id1.stderr);
+        assert_eq!(r_id1.stdout, "hello\n");
+        assert_eq!(r_id1.stderr, "");
+
+        let r_id1_file = eval_c(h, "echo saved > id_out.txt 1>&1 && cat id_out.txt");
+        assert_eq!(r_id1_file.exit_code, 0);
+        assert_eq!(r_id1_file.stdout, "saved\n");
+
+        let r_id2 = eval_c(h, "ls missing_identity_test 2>&2");
+        assert_ne!(r_id2.exit_code, 0);
+        assert!(r_id2.stdout.is_empty());
+        assert!(!r_id2.stderr.is_empty());
+
+        let r_id2_file = eval_c(h, "ls missing_identity_test 2> id_err.txt 2>&2; cat id_err.txt");
+        assert_eq!(r_id2_file.exit_code, 0);
+        assert!(!r_id2_file.stdout.is_empty());
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn track_b_security_review_fixes_regression() {
+        let tmp = TempDir::new("sec_fixes");
+        fs::create_dir_all(tmp.path.join(".git/objects/pack")).unwrap();
+        fs::write(tmp.path.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(tmp.path.join(".git/objects/pack/dummy"), b"pack").unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // Blocking #1: unbounded array-index assignment in jq fails cleanly without OOM
+        let r_jq_oom = eval_c(h, "echo '[]' | jq '.[1000000000] = 1'");
+        assert_ne!(r_jq_oom.exit_code, 0);
+        assert!(
+            r_jq_oom.stderr.contains("exceeds maximum"),
+            "unexpected stderr: {}",
+            r_jq_oom.stderr
+        );
+
+        let r_jq_ok = eval_c(h, "echo '[1]' | jq '.[3] = 4'");
+        assert_eq!(r_jq_ok.exit_code, 0, "stderr: {}", r_jq_ok.stderr);
+        assert_eq!(r_jq_ok.stdout, "[\n  1,\n  null,\n  null,\n  4\n]\n");
+
+        // Minor #3: seq i128::MIN / i128::MAX subtraction does not overflow/panic
+        let r_seq_min_max = eval_c(
+            h,
+            &format!("seq {} 1 {}", i128::MIN, i128::MAX),
+        );
+        assert_ne!(r_seq_min_max.exit_code, 0);
+        assert!(r_seq_min_max.stderr.contains("exceeds maximum"));
+
+        let r_seq_max_min = eval_c(
+            h,
+            &format!("seq {} -1 {}", i128::MAX, i128::MIN),
+        );
+        assert_ne!(r_seq_max_min.exit_code, 0);
+        assert!(r_seq_max_min.stderr.contains("exceeds maximum"));
+
+        // Minor #4: find .git/HEAD -delete and find .git/objects -delete are refused
+        let r_find_git_head = eval_c(h, "find .git/HEAD -delete");
+        assert_ne!(r_find_git_head.exit_code, 0);
+        assert!(r_find_git_head.stderr.contains(".git"));
+        assert!(tmp.path.join(".git/HEAD").exists());
+
+        let r_find_git_obj = eval_c(h, "find .git/objects -delete");
+        assert_ne!(r_find_git_obj.exit_code, 0);
+        assert!(r_find_git_obj.stderr.contains(".git"));
+        assert!(tmp.path.join(".git/objects/pack/dummy").exists());
+
+        // Minor #5: sha256sum -c rejects oversized manifest (> 64 MiB)
+        let big_manifest = tmp.path.join("huge.sha256");
+        let f = fs::File::create(&big_manifest).unwrap();
+        f.set_len(64 * 1024 * 1024 + 1).unwrap();
+        let r_sha_big = eval_c(h, "sha256sum -c huge.sha256");
+        assert_ne!(r_sha_big.exit_code, 0);
+        assert!(
+            r_sha_big.stderr.contains("exceeds maximum size"),
+            "unexpected stderr: {}",
+            r_sha_big.stderr
+        );
+
+        // Minor #7: deep nesting in find ((( and parser $(( / $( returns clean error without stack overflow
+        let deep_find = format!(
+            "find . {} -name foo {}",
+            vec!["'('"; 70].join(" "),
+            vec!["')'"; 70].join(" ")
+        );
+        let r_find_deep = eval_c(h, &deep_find);
+        assert_ne!(r_find_deep.exit_code, 0);
+        assert!(
+            r_find_deep.stderr.contains("nesting depth"),
+            "unexpected find stderr: {}",
+            r_find_deep.stderr
+        );
+
+        let deep_arith = format!(
+            "echo {}{}",
+            "$((".repeat(70),
+            "1".to_string() + &"))".repeat(70)
+        );
+        let r_arith_deep = eval_c(h, &deep_arith);
+        assert_ne!(r_arith_deep.exit_code, 0);
+        assert!(
+            r_arith_deep.stderr.contains("nesting depth"),
+            "unexpected arith stderr: {}",
+            r_arith_deep.stderr
+        );
+
+        let deep_subst = format!(
+            "echo {}{}",
+            "$(".repeat(70),
+            "echo ok".to_string() + &")".repeat(70)
+        );
+        let r_subst_deep = eval_c(h, &deep_subst);
+        assert_ne!(r_subst_deep.exit_code, 0);
+        assert!(
+            r_subst_deep.stderr.contains("nesting depth"),
+            "unexpected subst stderr: {}",
+            r_subst_deep.stderr
+        );
 
         unsafe { vibearbor_shell_destroy(h) };
     }

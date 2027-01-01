@@ -58,6 +58,10 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
     private static let cachedFileToolKinds: Set<ACPToolKind> = [.readFile, .searchFiles, .writeFile, .editFileHashline]
     private static let cachedReadToolKinds: [ACPToolKind] = [.readFile, .searchFiles]
     private static let cachedWriteAndReadToolKinds: [ACPToolKind] = [.writeFile, .editFileHashline, .readFile, .searchFiles]
+    private static let safeReadOnlyBuiltins: Set<String> = [
+        "rg", "jq", "ls", "pwd", "cat", "echo", "mkdir", "touch",
+        "head", "tail", "less", "more", "grep", "wc", "varbor",
+    ]
 
     public init(appGroupContainer: AppGroupContainer = AppGroupContainer()) {
         let rawDB = appGroupContainer.layoutURLs().db
@@ -185,22 +189,16 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
         }
 
         if let cmd = action.commandLine, !cmd.isEmpty {
-            let tokens = tokenizeShellTokensWithRedirections(cmd)
-            if let deniedReason = checkCommandLinePathViolations(tokens: tokens, worktree: canonicalWorktree) {
+            let cmdSecurity = evaluateCommandLineSecurity(commandLine: cmd, worktree: canonicalWorktree, depth: 0)
+            if let deniedReason = cmdSecurity.deniedReason {
                 return ACPPolicyEvaluation(
                     decision: .deny(reason: deniedReason),
                     isDestructive: false,
                     resolvedTargetPath: resolvedTarget?.path
                 )
             }
-            if sensitiveFileReason == nil,
-               let sensitiveName = tokens.compactMap({ token -> String? in
-                   guard !token.contains("://") else { return nil }
-                   let name = URL(fileURLWithPath: token).lastPathComponent
-                   return isSensitiveFilename(name) ? name : nil
-               }).first
-            {
-                sensitiveFileReason = "Command references sensitive file '\(sensitiveName)'."
+            if sensitiveFileReason == nil {
+                sensitiveFileReason = cmdSecurity.sensitiveFileReason
             }
         }
 
@@ -617,7 +615,7 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
 
         let trimmed = commandLine.trimmingCharacters(in: .whitespacesAndNewlines)
         let tokens = tokenizeCommand(trimmed)
-        let subcommand = firstNonFlagGitToken(in: tokens)
+        let subcommand = Self.firstNonFlagGitToken(in: tokens)
 
         if subcommand == "push" {
             let isForce = tokens.contains { token in
@@ -734,26 +732,21 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
         }
 
         // Enforce denied worktree hosts even inside subshells (`$(curl ...)`) or quoted tokens.
-        for rawToken in tokenizeShellTokensWithRedirections(trimmed) where rawToken.contains("://") {
-            let cleaned = rawToken.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`()"))
-            if let host = URL(string: cleaned)?.host,
-               let normalized = Self.normalizeHost(host),
-               isHostDenied(normalized, forWorktree: worktree.path)
-            {
-                return ACPPolicyEvaluation(
-                    decision: .deny(reason: "Outbound web fetch to '\(normalized)' is denied for this worktree."),
-                    isDestructive: false,
-                    resolvedTargetPath: resolvedTarget?.path
-                )
-            }
+        if let deniedHost = findDeniedHostInCommandLine(trimmed, worktreePath: worktree.path, depth: 0) {
+            return ACPPolicyEvaluation(
+                decision: .deny(reason: "Outbound web fetch to '\(deniedHost)' is denied for this worktree."),
+                isDestructive: false,
+                resolvedTargetPath: resolvedTarget?.path
+            )
         }
 
-        let segments = splitShellSegments(trimmed)
+        let scannedSegments = ShellCommandScanner.scanCommandLineWithRawSegments(trimmed)
         var strictestConfirmation: ACPPolicyEvaluation?
 
-        for segment in segments {
+        for entry in scannedSegments {
             let eval = evaluateSingleShellSegment(
-                segment,
+                entry.raw,
+                scannedSegment: entry.segment,
                 worktree: worktree,
                 resolvedTarget: resolvedTarget,
                 rules: rules,
@@ -771,25 +764,29 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             }
         }
 
-        // Command substitutions / subshells require confirmation in non-yolo modes,
+        // Command substitutions / subshells (and fail-closed parse failures) require confirmation in non-yolo modes,
         // because nested commands bypass segment checks. In `.yolo` mode (after segment denials above), auto-approve.
-        if trimmed.contains("$(") || trimmed.contains("`") {
+        if scannedSegments.contains(where: { $0.segment.hasUnquotedCommandSubst || $0.segment.parseFailed }) {
             if mode == .yolo {
                 return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
             }
             if let existing = strictestConfirmation, existing.isDestructive {
                 return existing
             }
+            let hasSubst = scannedSegments.contains { $0.segment.hasUnquotedCommandSubst }
+            let reason = hasSubst
+                ? "Shell command using subshells or command substitution requires confirmation."
+                : "Shell command could not be safely parsed and requires confirmation."
             return ACPPolicyEvaluation(
-                decision: .requireUserConfirmation(reason: "Shell command using subshells or command substitution requires confirmation."),
+                decision: .requireUserConfirmation(reason: reason),
                 isDestructive: false,
                 resolvedTargetPath: resolvedTarget?.path
             )
         }
 
-        // Simple I/O redirections require confirmation in non-yolo modes until `.runShell` is approved
-        // for the worktree or allowed via a custom `.runShell` Allow rule (destructive segment checks still win).
-        if trimmed.contains(">>") || trimmed.contains(">") || trimmed.contains("<") {
+        // Simple I/O redirections (and fail-closed parse failures) require confirmation in non-yolo modes until `.runShell`
+        // is approved for the worktree or allowed via a custom `.runShell` Allow rule (destructive segment checks still win).
+        if scannedSegments.contains(where: { $0.segment.hasUnquotedRedirection || $0.segment.parseFailed }) {
             if mode == .yolo {
                 return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
             }
@@ -816,27 +813,36 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
 
     private func evaluateSingleShellSegment(
         _ segment: String,
+        scannedSegment: ScannedShellSegment,
         worktree: URL,
         resolvedTarget: URL?,
         rules: [OmpApprovalRule],
         mode: OmpApprovalMode
     ) -> ACPPolicyEvaluation {
         let trimmedSegment = segment.trimmingCharacters(in: .whitespacesAndNewlines)
-        let tokens = tokenizeShellTokensWithRedirections(trimmedSegment)
-        guard let cmd = tokens.first?.lowercased(), !cmd.isEmpty else {
+        let tokens = ShellCommandScanner.unwrappedCommandWords(in: scannedSegment)
+        guard let rawCmd = tokens.first, !rawCmd.isEmpty else {
             return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
         }
+        let cmd = rawCmd.lowercased()
+        let baseCmd = URL(fileURLWithPath: cmd).lastPathComponent.lowercased()
 
-        if cmd == "git" {
+        if baseCmd == "git" {
             return evaluateGitCommand(trimmedSegment, worktree: worktree, resolvedTarget: resolvedTarget, rules: rules, mode: mode)
         }
-        if cmd == "bun" || cmd == "bunx" {
+        if baseCmd == "bun" || baseCmd == "bunx" {
             return evaluateBunCommand(trimmedSegment, worktree: worktree, resolvedTarget: resolvedTarget, rules: rules, mode: mode)
         }
         if CurlCommandParser.isCurlBinary(cmd) {
-            return evaluateCurlSegment(trimmedSegment, worktree: worktree, resolvedTarget: resolvedTarget, rules: rules, mode: mode)
+            return evaluateCurlSegment(
+                Self.shellJoinForCurlParser(tokens),
+                worktree: worktree,
+                resolvedTarget: resolvedTarget,
+                rules: rules,
+                mode: mode
+            )
         }
-        if cmd == "rm", tokens.contains(where: { $0.hasPrefix("-") && $0.contains("r") && $0.contains("f") }) {
+        if baseCmd == "rm", tokens.contains(where: { $0.hasPrefix("-") && $0.contains("r") && $0.contains("f") }) {
             if mode == .yolo {
                 return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
             }
@@ -846,8 +852,17 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
                 resolvedTargetPath: resolvedTarget?.path
             )
         }
+        if baseCmd == "find", tokens.dropFirst().contains("-delete") {
+            if mode == .yolo {
+                return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
+            }
+            return ACPPolicyEvaluation(
+                decision: .requireUserConfirmation(reason: "Deleting files via `find -delete` requires confirmation."),
+                isDestructive: true,
+                resolvedTargetPath: resolvedTarget?.path
+            )
+        }
 
-        let baseCmd = URL(fileURLWithPath: cmd).lastPathComponent.lowercased()
         if InternalCLIRouter.handlesCommand(baseCmd),
            tokens.count >= 3,
            tokens[1].lowercased() == "workspaces",
@@ -870,8 +885,7 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
         }
 
-        let safeBuiltins: Set<String> = ["rg", "jq", "ls", "pwd", "cat", "echo", "mkdir", "touch", "head", "tail", "less", "more", "grep", "wc", "varbor"]
-        if (mode == .write && safeBuiltins.contains(cmd))
+        if (mode == .write && Self.safeReadOnlyBuiltins.contains(cmd))
             || isToolApproved(.runShell, forWorktree: worktree.path)
             || matchesCustomCommandAllow(segment: trimmedSegment, toolKind: .runShell, rules: rules)
         {
@@ -987,22 +1001,138 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
         return false
     }
 
-    private func checkCommandLinePathViolations(tokens: [String], worktree: URL) -> String? {
-        for rawToken in tokens {
-            let redirParts = rawToken.split(whereSeparator: { $0 == ">" || $0 == "<" }).map(String.init)
-            var candidates: [String] = []
-            for part in redirParts where !part.isEmpty {
-                if let eqIdx = part.firstIndex(of: "=") {
-                    candidates.append(String(part[part.index(after: eqIdx)...]))
-                } else {
-                    candidates.append(part)
+    private func evaluateCommandLineSecurity(
+        commandLine: String,
+        worktree: URL,
+        depth: Int
+    ) -> (deniedReason: String?, sensitiveFileReason: String?) {
+        if depth > ShellCommandScanner.maxRecursionDepth {
+            let fallbackTokens = ShellCommandScanner.rawFallbackSplit(commandLine)
+            if let deniedReason = checkCommandLinePathViolations(candidates: fallbackTokens, worktree: worktree) {
+                return (deniedReason, nil)
+            }
+            return (nil, firstSensitiveFilename(in: fallbackTokens).map { "Command references sensitive file '\($0)'." })
+        }
+
+        let scanned = ShellCommandScanner.scanCommandLineWithRawSegments(commandLine, depth: depth)
+        var sensitiveReason: String?
+
+        for entry in scanned {
+            let segment = entry.segment
+            let (pathOperands, allRawTokens) = ShellCommandScanner.extractPathCandidates(in: segment)
+            let fallbackTokens = segment.parseFailed
+                ? (allRawTokens + ShellCommandScanner.rawFallbackSplit(entry.raw))
+                : []
+
+            let allowedURLs = Self.allowedURLOperands(for: segment)
+
+            // Protected internal DB check ALWAYS runs across ALL raw tokens regardless of command role.
+            let dbTokens = segment.parseFailed ? fallbackTokens : allRawTokens
+            for rawToken in dbTokens {
+                if !allowedURLs.contains(rawToken) && rawToken.contains("VibeArborInternal.noindex/db") {
+                    return ("Command references protected database directory ('\(rawToken)').", nil)
                 }
             }
 
-            for rawCandidate in candidates {
+            // Path violation check: check pathOperands (or fail-closed across ALL raw tokens when parseFailed).
+            let pathCandidates = segment.parseFailed ? fallbackTokens : pathOperands
+            if let deniedReason = checkCommandLinePathViolations(
+                candidates: pathCandidates,
+                worktree: worktree,
+                allowedURLTokens: allowedURLs
+            ) {
+                return (deniedReason, nil)
+            }
+
+            if sensitiveReason == nil,
+               let sensitiveName = firstSensitiveFilename(
+                   in: segment.parseFailed ? fallbackTokens : pathOperands,
+                   allowedURLTokens: allowedURLs
+               )
+            {
+                sensitiveReason = "Command references sensitive file '\(sensitiveName)'."
+            }
+
+            for sub in segment.commandSubstitutions {
+                let subResult = evaluateCommandLineSecurity(commandLine: sub, worktree: worktree, depth: depth + 1)
+                if let subDenied = subResult.deniedReason {
+                    return (subDenied, nil)
+                }
+                if sensitiveReason == nil {
+                    sensitiveReason = subResult.sensitiveFileReason
+                }
+            }
+        }
+
+        return (nil, sensitiveReason)
+    }
+
+    private func firstSensitiveFilename(in tokens: [String], allowedURLTokens: Set<String> = []) -> String? {
+        for token in tokens {
+            guard !allowedURLTokens.contains(token) else { continue }
+            let name = URL(fileURLWithPath: token).lastPathComponent
+            if isSensitiveFilename(name) {
+                return name
+            }
+        }
+        return nil
+    }
+
+    private func findDeniedHostInCommandLine(_ commandLine: String, worktreePath: String, depth: Int) -> String? {
+        if depth > ShellCommandScanner.maxRecursionDepth {
+            return findDeniedHost(inTokens: ShellCommandScanner.rawFallbackSplit(commandLine), worktreePath: worktreePath)
+        }
+        let segments = ShellCommandScanner.scanCommandLine(commandLine, depth: depth)
+        for segment in segments {
+            let tokens = segment.tokens.map(\.text)
+            if let host = findDeniedHost(inTokens: tokens, worktreePath: worktreePath) {
+                return host
+            }
+            for sub in segment.commandSubstitutions {
+                if let host = findDeniedHostInCommandLine(sub, worktreePath: worktreePath, depth: depth + 1) {
+                    return host
+                }
+            }
+        }
+        return nil
+    }
+
+    private func findDeniedHost(inTokens tokens: [String], worktreePath: String) -> String? {
+        for rawToken in tokens where rawToken.contains("://") {
+            let cleaned = rawToken.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`()"))
+            if let host = URL(string: cleaned)?.host,
+               let normalized = Self.normalizeHost(host),
+               isHostDenied(normalized, forWorktree: worktreePath)
+            {
+                return normalized
+            }
+        }
+        return nil
+    }
+
+    private func checkCommandLinePathViolations(
+        candidates: [String],
+        worktree: URL,
+        allowedURLTokens: Set<String> = []
+    ) -> String? {
+        for rawToken in candidates {
+            var expanded: [String] = [rawToken]
+            if let eqIdx = rawToken.firstIndex(of: "=") {
+                let rhs = String(rawToken[rawToken.index(after: eqIdx)...])
+                if !rhs.isEmpty {
+                    expanded.append(rhs)
+                }
+            }
+            if rawToken.hasPrefix("-"), !rawToken.hasPrefix("--"), !rawToken.contains("://"),
+               let slashIdx = rawToken.firstIndex(of: "/")
+            {
+                expanded.append(String(rawToken[slashIdx...]))
+            }
+
+            for rawCandidate in expanded {
                 let token = rawCandidate.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`()"))
                 guard !token.isEmpty else { continue }
-                if token.contains("://") || token == "/dev/null" { continue }
+                if token == "/dev/null" || allowedURLTokens.contains(token) { continue }
                 if token.contains("VibeArborInternal.noindex/db") {
                     return "Command references protected database directory ('\(token)')."
                 }
@@ -1225,10 +1355,8 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             hosts.append(normalized)
         }
         if action.toolKind == .webFetch || action.toolKind == .runShell {
-            for target in CurlCommandParser.extractAllCurlTargets(fromCommandLine: action.commandLine) {
-                if let host = target.host {
-                    hosts.append(host)
-                }
+            if let commandLine = action.commandLine {
+                extractHostsFromCommandLine(commandLine, depth: 0, into: &hosts)
             }
             if action.toolKind == .webFetch,
                hosts.isEmpty,
@@ -1238,6 +1366,89 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             }
         }
         return hosts
+    }
+
+    private func extractHostsFromCommandLine(_ commandLine: String, depth: Int, into hosts: inout [String]) {
+        if depth > ShellCommandScanner.maxRecursionDepth {
+            for rawToken in ShellCommandScanner.rawFallbackSplit(commandLine) where rawToken.contains("://") {
+                let cleaned = rawToken.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`()"))
+                if let host = URL(string: cleaned)?.host, let normalized = Self.normalizeHost(host) {
+                    hosts.append(normalized)
+                }
+            }
+            return
+        }
+
+        let scanned = ShellCommandScanner.scanCommandLineWithRawSegments(commandLine, depth: depth)
+        for entry in scanned {
+            let segment = entry.segment
+            let unwrapped = ShellCommandScanner.unwrappedCommandWords(in: segment)
+            if let cmd = unwrapped.first, CurlCommandParser.isCurlBinary(cmd) {
+                for target in CurlCommandParser.extractURLsAndHosts(fromSegment: Self.shellJoinForCurlParser(unwrapped)) {
+                    if let host = target.host {
+                        hosts.append(host)
+                    }
+                }
+            } else if segment.parseFailed {
+                let fallbackTokens = segment.tokens.map(\.text) + ShellCommandScanner.rawFallbackSplit(entry.raw)
+                for rawToken in fallbackTokens where rawToken.contains("://") {
+                    let cleaned = rawToken.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`()"))
+                    if let host = URL(string: cleaned)?.host, let normalized = Self.normalizeHost(host) {
+                        hosts.append(normalized)
+                    }
+                }
+            }
+
+            for sub in segment.commandSubstitutions {
+                extractHostsFromCommandLine(sub, depth: depth + 1, into: &hosts)
+            }
+        }
+    }
+
+    private static func shellJoinForCurlParser(_ tokens: [String]) -> String {
+        tokens.map { token in
+            var escaped = "\""
+            escaped.reserveCapacity(token.count + 2)
+            for ch in token {
+                if ch == "\"" || ch == "\\" || ch == "$" {
+                    escaped.append("\\")
+                }
+                escaped.append(ch)
+            }
+            escaped.append("\"")
+            return escaped
+        }.joined(separator: " ")
+    }
+
+    private static func allowedURLOperands(for segment: ScannedShellSegment) -> Set<String> {
+        guard !segment.parseFailed else { return [] }
+        let unwrapped = ShellCommandScanner.unwrappedCommandWords(in: segment)
+        guard let rawCmd = unwrapped.first, !rawCmd.isEmpty else { return [] }
+        let baseCmd = URL(fileURLWithPath: rawCmd).lastPathComponent.lowercased()
+
+        if CurlCommandParser.isCurlBinary(baseCmd) {
+            let targets = CurlCommandParser.extractURLsAndHosts(fromSegment: shellJoinForCurlParser(unwrapped))
+            return Set(targets.map(\.url).filter { url in
+                let lower = url.lowercased()
+                return lower.contains("://") && !lower.hasPrefix("file://")
+            })
+        }
+
+        if baseCmd == "git" {
+            let gitURLSubcommands: Set<String> = ["clone", "fetch", "pull", "push", "remote", "ls-remote", "submodule"]
+            if let sub = firstNonFlagGitToken(in: unwrapped), gitURLSubcommands.contains(sub) {
+                var allowed: Set<String> = []
+                for tok in unwrapped.dropFirst() {
+                    let lower = tok.lowercased()
+                    if lower.contains("://"), !lower.hasPrefix("file://") {
+                        allowed.insert(tok)
+                    }
+                }
+                return allowed
+            }
+        }
+
+        return []
     }
 
     private static func matchesToolPattern(_ rawPattern: String, toolKind: ACPToolKind) -> Bool {
@@ -1351,9 +1562,8 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
         guard let raw = commandLine?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
-        let segments = CurlCommandParser.splitShellSegments(raw)
+        let segments = ShellCommandScanner.splitTopLevelSegments(raw)
         var foundHost: String?
-        let safeBuiltins: Set<String> = ["rg", "jq", "ls", "pwd", "cat", "echo", "mkdir", "touch", "head", "tail", "less", "more", "grep", "wc", "varbor"]
         for segment in segments {
             let tokens = CurlCommandParser.shellSplitTokens(segment)
             guard let cmd = tokens.first?.lowercased(), !cmd.isEmpty else { continue }
@@ -1367,7 +1577,7 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
                     }
                     foundHost = host
                 }
-            } else if !safeBuiltins.contains(cmd) {
+            } else if !Self.safeReadOnlyBuiltins.contains(cmd) {
                 return nil
             }
         }
@@ -1375,44 +1585,14 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
     }
 
     private func splitShellSegments(_ commandLine: String) -> [String] {
-        CurlCommandParser.splitShellSegments(commandLine)
+        ShellCommandScanner.splitTopLevelSegments(commandLine)
     }
 
     private func tokenizeCommand(_ commandLine: String) -> [String] {
         CurlCommandParser.shellSplitTokens(commandLine)
     }
 
-    private func tokenizeShellTokensWithRedirections(_ commandLine: String) -> [String] {
-        let segments = CurlCommandParser.splitShellSegments(commandLine)
-        var result: [String] = []
-        for segment in segments {
-            for rawToken in CurlCommandParser.shellSplitTokens(segment) {
-                if rawToken.contains("://") {
-                    result.append(rawToken)
-                    continue
-                }
-                let redirParts = rawToken.split(whereSeparator: { $0 == "<" || $0 == ">" }).map(String.init)
-                for part in redirParts where !part.isEmpty {
-                    var cleaned = part
-                    if cleaned.hasPrefix("$(") {
-                        cleaned = String(cleaned.dropFirst(2))
-                    }
-                    cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: "()`"))
-                    guard !cleaned.isEmpty else { continue }
-                    result.append(cleaned)
-                    if let eqIdx = cleaned.firstIndex(of: "=") {
-                        let rhs = String(cleaned[cleaned.index(after: eqIdx)...])
-                        if !rhs.isEmpty {
-                            result.append(rhs)
-                        }
-                    }
-                }
-            }
-        }
-        return result
-    }
-
-    private func firstNonFlagGitToken(in tokens: [String]) -> String? {
+    private static func firstNonFlagGitToken(in tokens: [String]) -> String? {
         var index = 0
         if tokens.first?.lowercased() == "git" {
             index = 1
