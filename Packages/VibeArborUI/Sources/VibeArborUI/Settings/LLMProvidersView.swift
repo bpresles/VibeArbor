@@ -131,6 +131,14 @@ public struct LLMProvidersView: View {
         ),
     ]
 
+    private enum ConsentFollowUp {
+        case saveEditor
+        case testEditor
+        case testSaved(LLMProviderConfig)
+        case refreshSaved(LLMProviderConfig)
+    }
+
+    private let preferencesStore: AppPreferencesStore
     private let providerStore: LLMProviderStore
     private let llmClient: UnifiedLLMClient
     private let modelCatalogService: ProviderModelCatalogService
@@ -159,13 +167,18 @@ public struct LLMProvidersView: View {
     @State private var statusMessage: String?
     @State private var errorMessage: String?
     @State private var isTestingConnection: Bool = false
+    @State private var pendingConsentRequest: CloudAIConsentRequest?
+    @State private var pendingConsentAction: ConsentFollowUp?
 
+    @MainActor
     public init(
+        preferencesStore: AppPreferencesStore = AppPreferencesStore(),
         providerStore: LLMProviderStore = LLMProviderStore(),
         llmClient: UnifiedLLMClient = UnifiedLLMClient(),
         modelCatalogService: ProviderModelCatalogService = ProviderModelCatalogService(),
         onProvidersChanged: @escaping @Sendable () -> Void = {}
     ) {
+        self.preferencesStore = preferencesStore
         self.providerStore = providerStore
         self.llmClient = llmClient
         self.modelCatalogService = modelCatalogService
@@ -204,6 +217,36 @@ public struct LLMProvidersView: View {
                 providerName: item.provider.displayName,
                 models: item.models
             )
+        }
+        .sheet(item: $pendingConsentRequest, onDismiss: {
+            pendingConsentAction = nil
+        }) { request in
+            CloudAIDataConsentSheet(
+                request: request,
+                onAllow: {
+                    preferencesStore.grantCloudAIConsent(forHost: request.host)
+                    let action = pendingConsentAction
+                    pendingConsentRequest = nil
+                    pendingConsentAction = nil
+                    switch action {
+                    case .saveEditor:
+                        performSaveProvider()
+                    case .testEditor:
+                        Task { await performTestEditorConnection() }
+                    case let .testSaved(provider):
+                        Task { await performTestSavedProvider(provider) }
+                    case let .refreshSaved(provider):
+                        Task { await performRefreshCatalog(for: provider) }
+                    case nil:
+                        break
+                    }
+                },
+                onCancel: {
+                    pendingConsentRequest = nil
+                    pendingConsentAction = nil
+                }
+            )
+            .presentationSizing(.form)
         }
     }
 
@@ -660,6 +703,14 @@ public struct LLMProvidersView: View {
     private func saveProvider() {
         errorMessage = nil
         statusMessage = nil
+        let config = buildEditorConfig()
+        if requestCloudConsentIfNeeded(for: config, followUp: .saveEditor) {
+            return
+        }
+        performSaveProvider()
+    }
+
+    private func performSaveProvider() {
         do {
             let wasEditing = editingProviderID != nil
             let shouldClearStoredKey = clearStoredKey
@@ -764,6 +815,15 @@ public struct LLMProvidersView: View {
     }
 
     private func refreshCatalog(for provider: LLMProviderConfig) async {
+        errorMessage = nil
+        statusMessage = nil
+        if requestCloudConsentIfNeeded(for: provider, followUp: .refreshSaved(provider)) {
+            return
+        }
+        await performRefreshCatalog(for: provider)
+    }
+
+    private func performRefreshCatalog(for provider: LLMProviderConfig) async {
         refreshingCatalogProviderID = provider.id
         defer { refreshingCatalogProviderID = nil }
         errorMessage = nil
@@ -783,6 +843,15 @@ public struct LLMProvidersView: View {
     }
 
     private func testSavedProvider(_ provider: LLMProviderConfig) async {
+        errorMessage = nil
+        statusMessage = nil
+        if requestCloudConsentIfNeeded(for: provider, followUp: .testSaved(provider)) {
+            return
+        }
+        await performTestSavedProvider(provider)
+    }
+
+    private func performTestSavedProvider(_ provider: LLMProviderConfig) async {
         let key: String? = providerStore.hasStoredAPIKey(for: provider)
             ? (try? providerStore.loadAPIKey(for: provider))
             : nil
@@ -790,6 +859,16 @@ public struct LLMProvidersView: View {
     }
 
     private func testEditorConnection() async {
+        errorMessage = nil
+        statusMessage = nil
+        let config = buildEditorConfig()
+        if requestCloudConsentIfNeeded(for: config, followUp: .testEditor) {
+            return
+        }
+        await performTestEditorConnection()
+    }
+
+    private func performTestEditorConnection() async {
         let config = buildEditorConfig()
         let trimmedInput = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let key: String?
@@ -801,6 +880,41 @@ public struct LLMProvidersView: View {
             key = apiKeyInput
         }
         await runConnectionTest(config: config, apiKey: key, persistCatalog: editingProviderID != nil)
+    }
+
+    private func requestCloudConsentIfNeeded(
+        for config: LLMProviderConfig,
+        followUp: ConsentFollowUp
+    ) -> Bool {
+        guard !config.isLANEndpoint else {
+            return false
+        }
+        do {
+            _ = try LLMProviderStore.validateEndpointURL(
+                config.baseURL,
+                isLANEndpoint: config.isLANEndpoint,
+                allowPlaintextLAN: config.allowPlaintextLAN
+            )
+        } catch {
+            errorMessage = error.localizedDescription
+            return true
+        }
+        guard let host = AppPreferencesStore.normalizedConsentHost(from: config.baseURL),
+              !preferencesStore.hasCloudAIConsent(forHost: host)
+        else {
+            return false
+        }
+        let providerLabel = config.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? host
+            : config.displayName
+        pendingConsentAction = followUp
+        pendingConsentRequest = CloudAIConsentRequest(
+            providerName: providerLabel,
+            host: host,
+            featureDescription: "Third-Party Cloud AI Provider",
+            dataSummary: "Your prompts, code snippets, and relevant workspace file context will be sent directly to \(providerLabel) when you use AI features."
+        )
+        return true
     }
 
     private func runConnectionTest(

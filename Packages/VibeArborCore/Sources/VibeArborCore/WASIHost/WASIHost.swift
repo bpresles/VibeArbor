@@ -130,6 +130,29 @@ public final class WASIHost: NSObject, WKScriptMessageHandler, WKNavigationDeleg
 
     // MARK: - WKNavigationDelegate
 
+    public func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.cancel)
+            return
+        }
+        let scheme = url.scheme?.lowercased()
+        let isAboutBlank = scheme == "about" && url.absoluteString.lowercased() == "about:blank"
+        let isLocalRuntime = scheme == "https"
+            && url.host?.lowercased() == "vibearbor.local"
+            && url.port == nil
+            && url.user == nil
+            && url.password == nil
+        if isAboutBlank || isLocalRuntime {
+            decisionHandler(.allow)
+        } else {
+            decisionHandler(.cancel)
+        }
+    }
+
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         isRuntimeLoaded = true
         loadErrorMessage = nil

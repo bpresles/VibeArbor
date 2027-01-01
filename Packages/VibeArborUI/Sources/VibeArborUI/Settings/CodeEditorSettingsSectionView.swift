@@ -3,43 +3,42 @@ import SwiftUI
 import VibeArborContracts
 import VibeArborCore
 
-#if os(iOS)
-import UIKit
-#elseif os(macOS)
-import AppKit
-#endif
-
-/// Code editor typography, formatting, and AI inline autocomplete preferences section.
+/// Code editor typography, formatting, and BYOK/LAN AI inline autocomplete preferences section.
 public struct CodeEditorSettingsSectionView: View {
-    @Environment(\.openURL) private var openURL
+    private enum ConsentFollowUp {
+        case enableInlineSuggestions
+        case testConnection
+    }
 
     @Bindable private var preferencesStore: AppPreferencesStore
-    private let copilotAuthStore: GitHubCopilotAuthStore
-    private let copilotClient: GitHubCopilotClient
+    private let llmProviderStore: LLMProviderStore
+    private let inlineCompletionClient: BYOKInlineCompletionClient
+    private let llmClient: UnifiedLLMClient
+    private let modelCatalogService: ProviderModelCatalogService
+    private let onCredentialsChanged: @Sendable () -> Void
 
+    @State private var providers: [LLMProviderConfig] = []
     @State private var statusBanner: String?
     @State private var errorBanner: String?
-    @State private var copilotAccount: GitHubCopilotAccountMetadata?
-    @State private var activeDeviceCode: GitHubDeviceCodeResponse?
-    @State private var isStartingDeviceFlow: Bool = false
-    @State private var isPollingDeviceFlow: Bool = false
-    @State private var isVerifyingConnection: Bool = false
-    @State private var devicePollingTask: Task<Void, Never>?
-
-    @State private var githubHost: String = GitHubCopilotAuthStore.defaultHostURL
-    @State private var oauthClientIDOverride: String = ""
-    @State private var selectedModelPreset: CopilotModelPreset = .auto
-    @State private var customModelEngine: String = ""
+    @State private var isTestingConnection: Bool = false
     @State private var isAdvancedExpanded: Bool = false
+    @State private var pendingConsentRequest: CloudAIConsentRequest?
+    @State private var pendingConsentAction: ConsentFollowUp?
 
     public init(
         preferencesStore: AppPreferencesStore,
-        copilotAuthStore: GitHubCopilotAuthStore = GitHubCopilotAuthStore(),
-        copilotClient: GitHubCopilotClient = GitHubCopilotClient()
+        llmProviderStore: LLMProviderStore = LLMProviderStore(),
+        inlineCompletionClient: BYOKInlineCompletionClient = BYOKInlineCompletionClient(),
+        llmClient: UnifiedLLMClient = UnifiedLLMClient(),
+        modelCatalogService: ProviderModelCatalogService = ProviderModelCatalogService(),
+        onCredentialsChanged: @escaping @Sendable () -> Void = {}
     ) {
         self.preferencesStore = preferencesStore
-        self.copilotAuthStore = copilotAuthStore
-        self.copilotClient = copilotClient
+        self.llmProviderStore = llmProviderStore
+        self.inlineCompletionClient = inlineCompletionClient
+        self.llmClient = llmClient
+        self.modelCatalogService = modelCatalogService
+        self.onCredentialsChanged = onCredentialsChanged
     }
 
     public var body: some View {
@@ -63,19 +62,43 @@ public struct CodeEditorSettingsSectionView: View {
             typographySection
             livePreviewSection
             codeFormattingSection
-            copilotSection
+            inlineAISection
             resetSection
         }
         .navigationTitle("Code Editor")
         .onAppear {
-            loadCopilotState()
-            syncModelSelectionFromPreferences()
+            loadProviders()
         }
-        .onDisappear {
-            cancelDeviceFlowPolling()
-        }
-        .onChange(of: preferencesStore.editorCopilotModel) { _, _ in
-            syncModelSelectionFromPreferences()
+        .sheet(item: $pendingConsentRequest, onDismiss: {
+            pendingConsentAction = nil
+        }) { request in
+            CloudAIDataConsentSheet(
+                request: request,
+                onAllow: {
+                    preferencesStore.grantCloudAIConsent(forHost: request.host)
+                    let action = pendingConsentAction
+                    pendingConsentRequest = nil
+                    pendingConsentAction = nil
+                    switch action {
+                    case .enableInlineSuggestions:
+                        preferencesStore.editorCopilotEnabled = true
+                    case .testConnection:
+                        Task {
+                            await runConnectionTest()
+                        }
+                    case nil:
+                        break
+                    }
+                },
+                onCancel: {
+                    if pendingConsentAction == .enableInlineSuggestions {
+                        preferencesStore.editorCopilotEnabled = false
+                    }
+                    pendingConsentRequest = nil
+                    pendingConsentAction = nil
+                }
+            )
+            .presentationSizing(.form)
         }
     }
 
@@ -166,42 +189,51 @@ public struct CodeEditorSettingsSectionView: View {
         }
     }
 
-    private var copilotSection: some View {
+    private var inlineAISection: some View {
         Section {
-            Toggle("Enable Inline Suggestions", isOn: $preferencesStore.editorCopilotEnabled)
+            Toggle("Enable Inline Suggestions", isOn: inlineSuggestionsToggleBinding)
                 .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.enabledToggle)
 
-            if let account = copilotAccount {
-                HStack(spacing: 10) {
-                    Image(systemName: "person.crop.circle.badge.checkmark")
-                        .foregroundStyle(.green)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("@\(account.username)")
-                            .font(.body.weight(.medium))
-                            .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.statusBadge)
-                        Text(account.hostURL)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+            if providers.isEmpty {
+                Text("No AI provider configured yet. Add a Cloud BYOK or local LAN provider to enable inline suggestions.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                NavigationLink {
+                    LLMProvidersView(
+                        preferencesStore: preferencesStore,
+                        providerStore: llmProviderStore,
+                        llmClient: llmClient,
+                        modelCatalogService: modelCatalogService,
+                        onProvidersChanged: {
+                            onCredentialsChanged()
+                            Task { @MainActor in
+                                loadProviders()
+                            }
+                        }
+                    )
+                } label: {
+                    Label("Configure AI Providers", systemImage: "cpu")
+                }
+                .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.signInButton)
+            } else {
+                Picker("AI Provider", selection: $preferencesStore.editorInlineAIProviderID) {
+                    Text("Primary Provider (#1)").tag("")
+                    ForEach(providers) { provider in
+                        Text(provider.displayName).tag(provider.id.uuidString)
                     }
-                    Spacer()
-                    if let planBadge = formattedPlanBadge(plan: account.plan, sku: account.sku) {
-                        Text(planBadge)
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.accentColor.opacity(0.15), in: Capsule())
-                            .foregroundStyle(Color.accentColor)
-                            .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.planBadge)
-                    }
+                }
+                .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.modelPicker)
+
+                if let provider = resolvedProvider {
+                    providerSummaryRow(for: provider)
                 }
 
                 Button {
-                    Task {
-                        await testCopilotConnection()
-                    }
+                    handleTestConnectionTapped()
                 } label: {
                     HStack(spacing: 8) {
-                        if isVerifyingConnection {
+                        if isTestingConnection {
                             ProgressView()
                                 .controlSize(.small)
                         } else {
@@ -210,128 +242,18 @@ public struct CodeEditorSettingsSectionView: View {
                         Text("Test Connection")
                     }
                 }
-                .disabled(isVerifyingConnection)
+                .disabled(isTestingConnection)
                 .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.testConnectionButton)
-
-                Button(role: .destructive) {
-                    Task {
-                        await signOutCopilot()
-                    }
-                } label: {
-                    Label("Sign Out", systemImage: "rectangle.portrait.and.arrow.right")
-                }
-                .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.signOutButton)
-            } else if let device = activeDeviceCode {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Enter this 8-character code on GitHub:")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
-                    HStack {
-                        Text(device.userCode)
-                            .font(.title2.monospaced().bold())
-                            .textSelection(.enabled)
-                            .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.userCodeLabel)
-                        Spacer()
-                        Button("Copy Code") {
-                            copyToClipboard(device.userCode)
-                            statusBanner = "Copied device code."
-                        }
-                        .buttonStyle(.bordered)
-                        .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.copyCodeButton)
-                    }
-
-                    HStack(spacing: 10) {
-                        Button {
-                            if let url = URL(string: device.verificationURI) {
-                                openURL(url)
-                            }
-                        } label: {
-                            Label("Open GitHub in Safari", systemImage: "safari")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.openGitHubButton)
-
-                        Button("Cancel", role: .cancel) {
-                            cancelDeviceFlowPolling()
-                        }
-                        .buttonStyle(.bordered)
-                        .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.cancelSignInButton)
-                    }
-
-                    if isPollingDeviceFlow {
-                        HStack(spacing: 6) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("Waiting for GitHub authorization…")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                .padding(.vertical, 4)
-            } else {
-                Button {
-                    startCopilotDeviceFlow()
-                } label: {
-                    if isStartingDeviceFlow {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("Starting GitHub sign-in…")
-                        }
-                    } else {
-                        Label("Sign in with GitHub Copilot", systemImage: "sparkles")
-                    }
-                }
-                .disabled(isStartingDeviceFlow)
-                .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.signInButton)
             }
 
             DisclosureGroup("Advanced", isExpanded: $isAdvancedExpanded) {
-                TextField("OAuth Client ID Override", text: $oauthClientIDOverride)
+                TextField("Model Override (optional)", text: $preferencesStore.editorCopilotModel)
                     .autocorrectionDisabled()
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
                     #endif
                     .font(.subheadline.monospaced())
-                    .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.oauthClientIDField)
-
-                TextField("GitHub Host", text: $githubHost)
-                    .autocorrectionDisabled()
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    .keyboardType(.URL)
-                    #endif
-                    .font(.subheadline.monospaced())
-                    .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.githubHostField)
-
-                Picker("Model", selection: $selectedModelPreset) {
-                    ForEach(CopilotModelPreset.allCases) { preset in
-                        Text(preset.displayName).tag(preset)
-                    }
-                }
-                .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.modelPicker)
-                .onChange(of: selectedModelPreset) { _, newPreset in
-                    applySelectedModelPreset(newPreset)
-                }
-
-                if selectedModelPreset == .custom {
-                    TextField("Custom Model Engine", text: $customModelEngine)
-                        .autocorrectionDisabled()
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        #endif
-                        .font(.subheadline.monospaced())
-                        .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.customModelField)
-                        .onChange(of: customModelEngine) { _, newValue in
-                            guard selectedModelPreset == .custom else { return }
-                            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !trimmed.isEmpty {
-                                preferencesStore.editorCopilotModel = trimmed
-                            }
-                        }
-                }
+                    .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.customModelField)
 
                 Stepper(
                     value: $preferencesStore.editorCopilotDebounceMs,
@@ -353,9 +275,9 @@ public struct CodeEditorSettingsSectionView: View {
             }
             .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.advancedDisclosure)
         } header: {
-            Text("GitHub Copilot (AI Inline Autocomplete)")
+            Text("AI Inline Autocomplete (BYOK / LAN)")
         } footer: {
-            Text("Local editor autocomplete stays active whether Copilot is on or off. Sensitive files such as .env files, private keys, and credentials are excluded automatically when protection is enabled.")
+            Text("Uses your configured BYOK or LAN AI provider for inline ghost-text suggestions while local autocomplete remains active. Sensitive files (.env, private keys, credentials) are excluded automatically when protection is enabled.")
         }
     }
 
@@ -368,173 +290,171 @@ public struct CodeEditorSettingsSectionView: View {
             }
             .accessibilityIdentifier(VibeArborAccessibilityID.Settings.resetCodeEditorButton)
         } footer: {
-            Text("Restores editor font, formatting, and inline suggestion preferences to defaults without signing out of any connected Copilot account.")
+            Text("Restores editor font, formatting, and inline suggestion preferences to defaults without revoking cloud permissions or deleting AI providers.")
         }
     }
 
     // MARK: - Helpers
 
-    private func loadCopilotState() {
-        copilotAccount = try? copilotAuthStore.loadAccount()
-        if let account = copilotAccount {
-            githubHost = account.hostURL
-            if account.oauthClientID != GitHubCopilotAuthStore.defaultOAuthClientID {
-                oauthClientIDOverride = account.oauthClientID
-            }
-        }
-    }
-
-    private func syncModelSelectionFromPreferences() {
-        let model = preferencesStore.editorCopilotModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        if selectedModelPreset == .custom,
-           customModelEngine.trimmingCharacters(in: .whitespacesAndNewlines) == model
-        {
-            return
-        }
-        let lower = model.lowercased()
-        if lower.isEmpty || lower == CopilotModelPreset.auto.rawValue {
-            selectedModelPreset = .auto
-        } else if lower == CopilotModelPreset.gpt41Copilot.rawValue {
-            selectedModelPreset = .gpt41Copilot
-        } else if lower == CopilotModelPreset.gpt4oCopilot.rawValue {
-            selectedModelPreset = .gpt4oCopilot
-        } else {
-            selectedModelPreset = .custom
-            if customModelEngine != model {
-                customModelEngine = model
-            }
-        }
-    }
-
-    private func applySelectedModelPreset(_ preset: CopilotModelPreset) {
-        switch preset {
-        case .auto:
-            preferencesStore.editorCopilotModel = CopilotModelPreset.auto.rawValue
-        case .gpt41Copilot:
-            preferencesStore.editorCopilotModel = CopilotModelPreset.gpt41Copilot.rawValue
-        case .gpt4oCopilot:
-            preferencesStore.editorCopilotModel = CopilotModelPreset.gpt4oCopilot.rawValue
-        case .custom:
-            let trimmed = customModelEngine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                preferencesStore.editorCopilotModel = trimmed
-            }
-        }
-    }
-
-    private func startCopilotDeviceFlow() {
-        errorBanner = nil
-        statusBanner = nil
-        cancelDeviceFlowPolling()
-
-        let resolvedHost = githubHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? GitHubCopilotAuthStore.defaultHostURL
-            : githubHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedClientID = oauthClientIDOverride.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? GitHubCopilotAuthStore.defaultOAuthClientID
-            : oauthClientIDOverride.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        isStartingDeviceFlow = true
-        devicePollingTask = Task {
-            do {
-                let device = try await copilotClient.startDeviceFlow(
-                    hostURL: resolvedHost,
-                    clientID: resolvedClientID
-                )
-                isStartingDeviceFlow = false
-                guard !Task.isCancelled else { return }
-                activeDeviceCode = device
-                isPollingDeviceFlow = true
-
-                let metadata = try await copilotClient.completeDeviceFlow(
-                    hostURL: resolvedHost,
-                    clientID: resolvedClientID,
-                    deviceCode: device.deviceCode,
-                    intervalSeconds: device.interval
-                )
-                guard !Task.isCancelled else { return }
-                activeDeviceCode = nil
-                isPollingDeviceFlow = false
-                copilotAccount = metadata
-                statusBanner = "Connected GitHub Copilot as @\(metadata.username)."
-            } catch is CancellationError {
-                isStartingDeviceFlow = false
-                isPollingDeviceFlow = false
-                activeDeviceCode = nil
-            } catch {
-                isStartingDeviceFlow = false
-                isPollingDeviceFlow = false
-                activeDeviceCode = nil
-                if !Task.isCancelled {
-                    errorBanner = error.localizedDescription
+    private var inlineSuggestionsToggleBinding: Binding<Bool> {
+        Binding(
+            get: { preferencesStore.editorCopilotEnabled },
+            set: { newValue in
+                guard newValue else {
+                    preferencesStore.editorCopilotEnabled = false
+                    return
+                }
+                if let provider = resolvedProvider,
+                   !provider.isLANEndpoint,
+                   !preferencesStore.hasCloudAIConsent(forProvider: provider)
+                {
+                    pendingConsentAction = .enableInlineSuggestions
+                    pendingConsentRequest = makeConsentRequest(
+                        for: provider,
+                        featureDescription: "AI Inline Autocomplete"
+                    )
+                } else {
+                    preferencesStore.editorCopilotEnabled = true
                 }
             }
+        )
+    }
+
+    private var preferredProviderUUID: UUID? {
+        UUID(uuidString: preferencesStore.editorInlineAIProviderID)
+    }
+
+    private var resolvedProvider: LLMProviderConfig? {
+        if let preferredProviderUUID,
+           let match = providers.first(where: { $0.id == preferredProviderUUID })
+        {
+            return match
+        }
+        return providers.first
+    }
+
+    @ViewBuilder
+    private func providerSummaryRow(for provider: LLMProviderConfig) -> some View {
+        let host = AppPreferencesStore.normalizedConsentHost(from: provider.baseURL) ?? provider.baseURL
+        let endpointBadge = provider.isLANEndpoint ? "Local LAN" : "Cloud — \(host)"
+        let hasConsent = preferencesStore.hasCloudAIConsent(forProvider: provider)
+        let activeModel = resolvedModelLabel(for: provider)
+
+        HStack(spacing: 10) {
+            Image(systemName: provider.isLANEndpoint ? "network" : "cloud")
+                .foregroundStyle(provider.isLANEndpoint ? .green : Color.accentColor)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(endpointBadge)
+                    .font(.subheadline.weight(.medium))
+                    .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.statusBadge)
+
+                if let activeModel {
+                    Text("Model: \(activeModel)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("No default model set")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            Spacer()
+
+            if !provider.isLANEndpoint {
+                Text(hasConsent ? "Consented" : "Consent Required")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        (hasConsent ? Color.green : Color.orange).opacity(0.15),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(hasConsent ? .green : .orange)
+                    .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.planBadge)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func resolvedModelLabel(for provider: LLMProviderConfig) -> String? {
+        let override = preferencesStore.editorCopilotModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !override.isEmpty {
+            return override
+        }
+        let fallback = provider.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        return fallback.isEmpty ? nil : fallback
+    }
+
+    private func loadProviders() {
+        providers = (try? llmProviderStore.listProviders()) ?? []
+        if !preferencesStore.editorInlineAIProviderID.isEmpty,
+           preferredProviderUUID.flatMap({ id in providers.first(where: { $0.id == id }) }) == nil
+        {
+            preferencesStore.editorInlineAIProviderID = ""
         }
     }
 
-    private func cancelDeviceFlowPolling() {
-        devicePollingTask?.cancel()
-        devicePollingTask = nil
-        isStartingDeviceFlow = false
-        isPollingDeviceFlow = false
-        activeDeviceCode = nil
-    }
-
-    private func testCopilotConnection() async {
+    private func handleTestConnectionTapped() {
         errorBanner = nil
         statusBanner = nil
-        isVerifyingConnection = true
-        defer { isVerifyingConnection = false }
-
-        do {
-            let updated = try await copilotClient.verifyConnection()
-            copilotAccount = updated
-            statusBanner = "Copilot connection verified for @\(updated.username)."
-        } catch {
-            errorBanner = error.localizedDescription
-            loadCopilotState()
+        if let provider = resolvedProvider,
+           !provider.isLANEndpoint,
+           !preferencesStore.hasCloudAIConsent(forProvider: provider)
+        {
+            pendingConsentAction = .testConnection
+            pendingConsentRequest = makeConsentRequest(
+                for: provider,
+                featureDescription: "AI Inline Autocomplete"
+            )
+            return
+        }
+        Task {
+            await runConnectionTest()
         }
     }
 
-    private func signOutCopilot() async {
+    private func runConnectionTest() async {
         errorBanner = nil
         statusBanner = nil
-        cancelDeviceFlowPolling()
+        isTestingConnection = true
+        defer { isTestingConnection = false }
+
         do {
-            try await copilotClient.signOut()
-            copilotAccount = nil
-            statusBanner = "Signed out of GitHub Copilot."
+            let summary = try await inlineCompletionClient.testConnection(
+                preferredProviderID: preferredProviderUUID,
+                modelOverride: preferencesStore.editorCopilotModel
+            )
+            statusBanner = summary
+        } catch let error as InlineAICompletionError {
+            if case let .cloudConsentRequired(providerName, host) = error {
+                pendingConsentAction = .testConnection
+                pendingConsentRequest = CloudAIConsentRequest(
+                    providerName: providerName,
+                    host: host,
+                    featureDescription: "AI Inline Autocomplete",
+                    dataSummary: "Code around your cursor (prefix and suffix context, file path, and language) will be sent to generate inline suggestions."
+                )
+            } else {
+                errorBanner = error.localizedDescription
+            }
         } catch {
             errorBanner = error.localizedDescription
         }
     }
 
-    private func formattedPlanBadge(plan: String?, sku: String?) -> String? {
-        let raw = (plan?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-            ?? (sku?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-        guard let raw else { return nil }
-        switch raw.lowercased() {
-        case "pro", "individual", "copilot_for_individuals":
-            return "Pro"
-        case "business", "copilot_for_business":
-            return "Business"
-        case "enterprise", "copilot_for_enterprise":
-            return "Enterprise"
-        case "free", "copilot_free":
-            return "Free"
-        default:
-            let sanitized = raw.replacingOccurrences(of: "_", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-            return sanitized.isEmpty ? nil : sanitized
-        }
-    }
-
-    private func copyToClipboard(_ value: String) {
-        #if os(iOS)
-        UIPasteboard.general.string = value
-        #elseif os(macOS)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
-        #endif
+    private func makeConsentRequest(
+        for provider: LLMProviderConfig,
+        featureDescription: String
+    ) -> CloudAIConsentRequest {
+        let host = AppPreferencesStore.normalizedConsentHost(from: provider.baseURL) ?? provider.baseURL
+        return CloudAIConsentRequest(
+            providerName: provider.displayName,
+            host: host,
+            featureDescription: featureDescription,
+            dataSummary: "Code around your cursor (prefix and suffix context, file path, and language) will be sent to generate inline suggestions."
+        )
     }
 
     private func resetCodeEditorSettings() {
@@ -547,6 +467,7 @@ public struct CodeEditorSettingsSectionView: View {
         preferencesStore.editorCopilotModel = defaults.editorCopilotModel
         preferencesStore.editorCopilotDebounceMs = defaults.editorCopilotDebounceMs
         preferencesStore.editorCopilotBlockSensitiveFiles = defaults.editorCopilotBlockSensitiveFiles
+        preferencesStore.editorInlineAIProviderID = defaults.editorInlineAIProviderID
         errorBanner = nil
         statusBanner = "Code editor preferences restored to defaults."
     }

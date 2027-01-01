@@ -30,7 +30,7 @@ Dans **Certificates, Identifiers & Profiles → Identifiers** :
 > Apple restreint les entitlements noyau `com.apple.developer.kernel.increased-memory-limit` et `com.apple.developer.kernel.extended-virtual-addressing` à la cible **application principale** (`VibeArborApp` / `app.vibearbor.ios`, sous **Additional Capabilities**). Ils sont présents uniquement dans [App.entitlements](../Config/App.entitlements) et exclus des `.entitlements` des 5 extensions.
 
 - [ ] Ne **pas** activer inutilement *Push Notifications*, *Network Extensions / VPN* (Tailscale passe par l’app VPN externe iPadOS), ni *Background Modes*.
-- [ ] Authentifier ton compte Apple (2FA) dans Xcode (`DEVELOPMENT_TEAM = 5VQE5755TC` dans [Local.xcconfig](../Config/Local.xcconfig), version `1.0 (1)` dans [Base.xcconfig](../Config/Base.xcconfig)) pour générer les **6 profils de provisioning Distribution**.
+- [ ] Authentifier ton compte Apple (2FA) dans Xcode (`DEVELOPMENT_TEAM = 5VQE5755TC` dans [Local.xcconfig](../Config/Local.xcconfig), `MARKETING_VERSION = 1.0` et `CURRENT_PROJECT_VERSION` dynamique dans [Base.xcconfig](../Config/Base.xcconfig), actuellement `14` — incrémenter pour Build 15+ avant archivage) pour générer les **6 profils de provisioning Distribution**.
 
 ---
 
@@ -38,26 +38,26 @@ Dans **Certificates, Identifiers & Profiles → Identifiers** :
 
 - [ ] Signer le **Paid Applications Agreement** et compléter tes **coordonnées bancaires et fiscales** dans *App Store Connect → Business* *(indispensable pour que StoreKit 2 renvoie les produits en Sandbox/Production)*.
 - [ ] Déclarer ton **statut Trader UE (Digital Services Act — DSA)** *(obligatoire pour distribuer sur l’App Store en France / UE)*.
-- [ ] Créer le groupe d’abonnements **`VibeArbor Pro`** et configurer les abonnements (identifiants identiques à [VibeArbor.storekit](../Config/VibeArbor.storekit)) :
+- [ ] Créer le groupe d’abonnements **`VibeArbor Pro`** et configurer les abonnements (identifiants identiques à [VibeArbor.storekit](../Config/VibeArbor.storekit), tarification StoreKit 2 dynamique sans prix fallback `€` codé en dur, liens footer HTTPS cliquables vers *Terms of Use*, *Privacy Policy* et *Apple Standard EULA*) :
   - `app.vibearbor.pro.monthly` — **9,99 €/mois** (prix de référence EUR, conversion automatique multi-devises Apple selon le storefront) + **essai gratuit 14 jours (`P2W`)**.
-  - `app.vibearbor.pro.yearly` — **99,99 €/an** (prix de référence EUR, conversion automatique multi-devises Apple ; le paywall affiche dynamiquement **-17 %** par rapport à 12 mois mensuels) + **essai gratuit 14 jours (`P2W`)**.
+  - `app.vibearbor.pro.yearly` — **99,99 €/an** (prix de référence EUR, conversion automatique multi-devises Apple ; le paywall affiche dynamiquement le badge d'économie par rapport à 12 mois mensuels) + **essai gratuit 14 jours (`P2W`)**.
 - [ ] Créer séparément dans *Monétisation → Achats intégrés → `+` → Non-consommable* (et **non** dans *Abonnements*) :
-  - `app.vibearbor.pro.lifetime` — **non-consommable réservé aux Promo Codes** (**absent du paywall public**, prix de référence ex. `99,99 €`, déblocable via *Redeem Offer / Promo Code*).
-- [ ] **Rattacher les produits IAP/Abonnements à la soumission v1.0** dans la fiche de version, avec description et capture d’écran de review.
-- [ ] **Débloquer VibeArbor Pro à vie sur ton propre iPad** : une fois l’IAP approuvé, aller dans *Services → Codes promotionnels* (*Promo Codes*), générer **1 code officiel** pour `app.vibearbor.pro.lifetime`, puis l’activer dans l’app via **« Redeem Offer / Promo Code »** (`.offerCodeRedemption`).
+  - `app.vibearbor.pro.lifetime` — **299,99 € achat unique non-consommable** (affiché publiquement sur le paywall aux côtés de Mensuel et Annuel ; également compatible *Redeem Offer / Promo Code* via `.offerCodeRedemption`).
+- [ ] **Rattacher les 3 produits IAP/Abonnements à la soumission v1.0** dans la fiche de version, avec description et capture d’écran de review.
+- [ ] **Débloquer VibeArbor Pro à vie sur ton propre iPad** : une fois l’IAP approuvé, tu peux soit l’acheter directement sur le paywall, soit aller dans *Services → Codes promotionnels* (*Promo Codes*), générer **1 code officiel** pour `app.vibearbor.pro.lifetime`, puis l’activer dans l’app via **« Redeem Offer / Promo Code »** (`.offerCodeRedemption`).
 
-> [!WARNING]
-> **Point d’attention App Review sur un produit Lifetime caché** : Apple exige qu’un IAP non-consommable soit approuvé pour générer des Promo Codes, et un reviewer peut refuser (Guideline 2.1 / 3.1.1) un IAP rattaché à la soumission qui n’apparaît pas comme achetable dans l’interface. Si App Review bloque `app.vibearbor.pro.lifetime` pour cette raison, l’alternative immédiate sans friction consiste à utiliser des **Subscription Offer Codes** gratuits (1 an renouvelable) rattachés à `app.vibearbor.pro.yearly` — ou à exposer temporairement/officiellement un bouton d’achat Lifetime sur le paywall.
+> [!NOTE]
+> Les 3 plans (`app.vibearbor.pro.monthly`, `app.vibearbor.pro.yearly` et `app.vibearbor.pro.lifetime`) sont tous exposés publiquement sur le paywall StoreKit 2 avec des prix localisés dynamiquement par StoreKit 2 (zéro fallback `€` codé en dur) et des liens HTTPS cliquables (*Terms of Use*, *Privacy Policy*, *Apple EULA*).
 
 ---
 
 ## 3. Export Compliance — Chiffrement (US & France / ANSSI)
 
-> [!WARNING]
+> [!NOTE]
 > L’application embarque statiquement `libssh2` + OpenSSL `no-dso` pour Git SSH (en plus de HTTPS/TLS Apple).
 
-- [ ] Répondre au questionnaire **Export Compliance** d’App Store Connect lors de l’upload du build (chiffrement de transport standard open-source uniquement, aucun algorithme propriétaire).
-- [ ] Vérifier auprès d’App Store Connect (et de la réglementation **ANSSI** si distribuée en France) si une déclaration/dispense cryptographie France doit être jointe pour `libssh2` / OpenSSL embarqués.
+- [x] Déclaration préalable ANSSI acceptée le **31/12/2026** (**dossier n° `36408545`**, attestation archivée dans [Attestation-Declaration-ANSSI-36408545-VibeArbor.pdf](./anssi/Attestation-Declaration-ANSSI-36408545-VibeArbor.pdf)) et téléversée dans App Store Connect.
+- [ ] Renseigner `ITSAppUsesNonExemptEncryption = false` dans `Info.plist` (déjà configuré dans [Info.plist](../Apps/VibeArborApp/Info.plist)) et ajouter `ITSEncryptionExportComplianceCode` dès réception du code délivré par Apple suite au traitement du dossier ANSSI `36408545`.
 
 ---
 
@@ -67,8 +67,8 @@ Dans **Certificates, Identifiers & Profiles → Identifiers** :
   - *Privacy Policy URL* → [privacy-policy.html](./legal/privacy-policy.html)
   - *Terms of Use / EULA* (dans la description ou Custom EULA — requis par Guideline 3.1.2c) → [terms-of-service.html](./legal/terms-of-service.html)
   - *Support URL* → [support.html](./legal/support.html)
-- [ ] Remplir les **App Privacy Nutrition Labels** : déclarer **« Data Not Collected »** (conforme aux **6/6 `PrivacyInfo.xcprivacy`**).
-- [ ] Compléter le questionnaire **Age Rating** — vigilance sur la question **« Unrestricted Web Access »** (le navigateur intégré `BrowserPane` + appels LLM BYOK peuvent conduire à un classement **17+** si coché « Oui »).
+- [ ] Remplir les **App Privacy Nutrition Labels** : déclarer **« Data Not Collected »** (conforme aux **6/6 `PrivacyInfo.xcprivacy`**) tout en vérifiant la conformité **Guideline 5.1.2(i)** : `CloudAIDataConsentSheet` s'affiche avant toute première transmission cloud pour **Oh My Pi**, **AI Inline Suggestions** (autocomplétion inline BYOK / LAN via `UnifiedLLMClient`) et **BYOK Web Search**, avec révocation possible à tout moment dans *Settings → Oh My Pi → Third-Party AI Data Sharing* (les endpoints LAN locaux ne quittent jamais le réseau local).
+- [ ] **P1-5 — Compléter le questionnaire Age Rating** dans App Store Connect — vigilance sur la question **« Unrestricted Web Access »** (le navigateur intégré `BrowserPane` + appels LLM BYOK peuvent conduire à un classement **17+** si coché « Oui »).
 - [ ] Valider que le nom, les textes et les visuels de la fiche n’utilisent aucune marque tierce non autorisée.
 
 ---
@@ -84,14 +84,15 @@ Dans **Certificates, Identifiers & Profiles → Identifiers** :
 
 ## 6. Archive Xcode, Tests sur iPad physique, TestFlight & Soumission
 
-- [ ] Archiver dans Xcode (*Product → Archive*, signature Distribution `5VQE5755TC`), lancer `./scripts/audit-release-1.0.sh <chemin_VibeArborApp.app>` si besoin sur l'archive exportée, puis envoyer vers App Store Connect.
+- [ ] Archiver dans Xcode (*Product → Archive*, signature Distribution `5VQE5755TC`, après incrément `CURRENT_PROJECT_VERSION` dans [Base.xcconfig](../Config/Base.xcconfig), ex. Build 15), lancer `./scripts/audit-release-1.0.sh <chemin_VibeArborApp.app>` sur l'archive exportée pour vérifier `ToolingRuntime/` (4 fichiers JS non exécutables), `OmpRuntime/`, `BunRuntime/`, `VibeArborBiome.xcframework`, `VibeArborRuntimeFull`/`Lite` et rafraîchir les tailles Release exactes, puis envoyer vers App Store Connect.
 - [ ] Valider sur **un vrai iPad M-series** via **TestFlight Interne** :
   - [ ] Prompt **Réseau local** + serveur dev `0.0.0.0` + accès Ollama/LM Studio LAN (`http://192.168.x.y`).
+  - [ ] **Autocomplétion inline IA BYOK / LAN** (`UnifiedLLMClient`) et prompt de consentement **Guideline 5.1.2(i)** (`CloudAIDataConsentSheet` + révocation dans *Settings → Oh My Pi → Third-Party AI Data Sharing*).
   - [ ] Connexion **Tailscale HTTPS** (`https://<machine>.<tailnet>.ts.net` via `tailscale serve`).
   - [ ] Clé SSH protégée par **Face ID** + `git clone` / `push` SSH + `known_hosts` TOFU.
   - [ ] Extension **Fichiers** (`VibeArborFileProvider`) dans l’app Fichiers d’iPadOS.
   - [ ] **Live Activity** + notifications locales pendant un run agent.
-  - [ ] Parcours **StoreKit 2 Sandbox** complet (essai 14j, annulation anticipée, expiration → *Read & Export Only*, *Restore Purchases*, Lifetime).
+  - [ ] Parcours **StoreKit 2 Sandbox** complet (3 plans publics : Mensuel 9,99 € essai 14j, Annuel 99,99 € essai 14j, Lifetime 299,99 €, liens footer HTTPS, annulation anticipée, expiration → *Read & Export Only*, *Restore Purchases*, *Redeem Offer / Promo Code*).
   - [ ] Test de charge **Jetsam** sur iPad **8 Go** (`footprint`, 2 workers lourds max).
 - [ ] Soumettre d’abord à **TestFlight Externe** (déclenche la Beta App Review humaine en amont).
 - [ ] Téléverser et valider les **8 captures d'écran** prêtes dans [docs/app-store-screenshots/](./app-store-screenshots/) :

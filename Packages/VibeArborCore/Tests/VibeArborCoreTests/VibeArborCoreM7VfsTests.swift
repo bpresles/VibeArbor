@@ -703,12 +703,25 @@ struct VibeArborCoreM7VfsTests {
         #expect(writeOversized["code"] as? String == "EFBIG")
     }
 
-    @Test("OmpStaticAssetResolver allows omp-ios-m7.bundle.js during M7 transition while enforcing strict static allowlist")
-    func staticAssetResolverAllowsM7Bundle() {
-        let m7URL = URL(string: "vibearbor-omp://local/omp-ios-m7.bundle.js")!
-        let resolved = OmpStaticAssetResolver.resolveFilename(for: m7URL)
-        #expect(resolved?.filename == "omp-ios-m7.bundle.js")
-        #expect(resolved?.mimeType == "application/javascript; charset=utf-8")
+    @Test("OmpStaticAssetResolver rejects legacy omp-ios-m7.bundle.js while allowing static OmpRuntime assets")
+    func staticAssetResolverRejectsLegacyM7BundleAndAllowsStaticAssets() {
+        let legacyM7URL = URL(string: "vibearbor-omp://local/omp-ios-m7.bundle.js")!
+        #expect(OmpStaticAssetResolver.resolveFilename(for: legacyM7URL) == nil)
+
+        let indexURL = URL(string: "vibearbor-omp://local/index.html")!
+        let resolvedIndex = OmpStaticAssetResolver.resolveFilename(for: indexURL)
+        #expect(resolvedIndex?.filename == "index.html")
+        #expect(resolvedIndex?.mimeType == "text/html; charset=utf-8")
+
+        let bundleURL = URL(string: "vibearbor-omp://local/omp-ios.bundle.js")!
+        let resolvedBundle = OmpStaticAssetResolver.resolveFilename(for: bundleURL)
+        #expect(resolvedBundle?.filename == "omp-ios.bundle.js")
+        #expect(resolvedBundle?.mimeType == "text/javascript; charset=utf-8")
+
+        let wasmURL = URL(string: "vibearbor-omp://local/pi_natives.wasm32-wasip1.wasm")!
+        let resolvedWasm = OmpStaticAssetResolver.resolveFilename(for: wasmURL)
+        #expect(resolvedWasm?.filename == "pi_natives.wasm32-wasip1.wasm")
+        #expect(resolvedWasm?.mimeType == "application/wasm")
 
         let unknownURL = URL(string: "vibearbor-omp://local/omp-ios-m8.bundle.js")!
         #expect(OmpStaticAssetResolver.resolveFilename(for: unknownURL) == nil)

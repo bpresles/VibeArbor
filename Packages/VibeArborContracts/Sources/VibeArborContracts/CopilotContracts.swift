@@ -1,107 +1,6 @@
 import Foundation
 
-/// Built-in GitHub Copilot inline completion model presets.
-public enum CopilotModelPreset: String, Codable, Sendable, CaseIterable, Identifiable {
-    case auto = "auto"
-    case gpt41Copilot = "gpt-41-copilot"
-    case gpt4oCopilot = "gpt-4o-copilot"
-    case custom = "custom"
-
-    public var id: String { rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .auto:
-            return "Auto (GPT-4.1 Copilot)"
-        case .gpt41Copilot:
-            return "GPT-4.1 Copilot"
-        case .gpt4oCopilot:
-            return "GPT-4o Copilot"
-        case .custom:
-            return "Custom"
-        }
-    }
-
-    public var engineID: String? {
-        switch self {
-        case .auto:
-            return "gpt-41-copilot"
-        case .gpt41Copilot:
-            return "gpt-41-copilot"
-        case .gpt4oCopilot:
-            return "gpt-4o-copilot"
-        case .custom:
-            return nil
-        }
-    }
-}
-
-/// Non-secret account metadata for a connected GitHub Copilot account.
-/// The underlying GitHub OAuth token lives strictly in `KeychainStoring`.
-public struct GitHubCopilotAccountMetadata: Codable, Sendable, Equatable {
-    public let username: String
-    public let hostURL: String
-    public let oauthClientID: String
-    public let plan: String?
-    public let sku: String?
-    public let connectedAt: Date
-
-    public init(
-        username: String,
-        hostURL: String,
-        oauthClientID: String,
-        plan: String? = nil,
-        sku: String? = nil,
-        connectedAt: Date = Date()
-    ) {
-        self.username = username
-        self.hostURL = hostURL
-        self.oauthClientID = oauthClientID
-        self.plan = plan
-        self.sku = sku
-        self.connectedAt = connectedAt
-    }
-}
-
-/// Short-lived Copilot session token obtained from `/copilot_internal/v2/token`.
-/// Kept strictly in memory inside `GitHubCopilotClient` and never persisted to disk.
-public struct CopilotSessionToken: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
-    public let token: String
-    public let expiresAt: Date
-    public let refreshInSeconds: Int
-    public let proxyEndpoint: URL
-    public let apiEndpoint: URL?
-    public let plan: String?
-    public let sku: String?
-
-    public init(
-        token: String,
-        expiresAt: Date,
-        refreshInSeconds: Int,
-        proxyEndpoint: URL,
-        apiEndpoint: URL? = nil,
-        plan: String? = nil,
-        sku: String? = nil
-    ) {
-        self.token = token
-        self.expiresAt = expiresAt
-        self.refreshInSeconds = refreshInSeconds
-        self.proxyEndpoint = proxyEndpoint
-        self.apiEndpoint = apiEndpoint
-        self.plan = plan
-        self.sku = sku
-    }
-
-    public var description: String {
-        "CopilotSessionToken(token: <redacted>, expiresAt: \(expiresAt), proxyEndpoint: \(proxyEndpoint.host ?? "<none>"), plan: \(plan ?? "<none>"))"
-    }
-
-    public var debugDescription: String {
-        description
-    }
-}
-
-/// Request parameters for a Copilot Fill-In-the-Middle (FIM) inline completion.
+/// Request parameters for a Fill-In-the-Middle (FIM) inline completion.
 public struct CopilotCompletionRequest: Sendable, Equatable {
     public let filePath: String
     public let prefix: String
@@ -116,8 +15,8 @@ public struct CopilotCompletionRequest: Sendable, Equatable {
         prefix: String,
         suffix: String,
         languageID: String,
-        modelEngine: String,
-        maxTokens: Int = 256,
+        modelEngine: String = "",
+        maxTokens: Int = 128,
         temperature: Double = 0.0
     ) {
         self.filePath = filePath
@@ -130,7 +29,7 @@ public struct CopilotCompletionRequest: Sendable, Equatable {
     }
 }
 
-/// Sanitized completion result returned by `GitHubCopilotClient`.
+/// Sanitized completion result returned by `BYOKInlineCompletionClient`.
 public struct CopilotCompletionResult: Sendable, Equatable {
     public let text: String
     public let engineUsed: String
@@ -173,52 +72,46 @@ public struct CopilotGhostSuggestion: Sendable, Equatable, Identifiable {
     }
 }
 
-/// Runtime status of GitHub Copilot inline autocomplete in the editor.
+/// Runtime status of BYOK/LAN AI inline autocomplete in the editor.
 public enum CopilotStatusState: Sendable, Equatable {
     case disabled
-    case signedOut
+    case notConfigured
+    case consentRequired(providerName: String, host: String)
     case idle
     case fetching
     case blockedSensitiveFile
-    case authExpired(String)
     case error(String)
 }
 
-/// Errors thrown by GitHub Copilot authentication, entitlement verification, and completion requests.
-public enum CopilotAuthError: Error, LocalizedError, Sendable, Equatable {
-    case invalidHostURL(String)
-    case insecureEndpoint(String)
-    case notAuthenticated
-    case tokenRevoked
-    case noCopilotSubscription(statusCode: Int, message: String)
+/// Errors thrown by BYOK/LAN inline completion resolution and requests.
+public enum InlineAICompletionError: Error, LocalizedError, Sendable, Equatable {
+    case noProviderConfigured
+    case missingModel(providerName: String)
+    case cloudConsentRequired(providerName: String, host: String)
+    case biometricUnlockRequired(providerName: String)
     case httpError(statusCode: Int, message: String)
-    case decodingError(String)
-    case invalidResponse
+    case invalidResponse(String)
 
     public var errorDescription: String? {
         switch self {
-        case let .invalidHostURL(value):
-            return "Invalid GitHub host URL: '\(value)'. An https:// URL is required."
-        case let .insecureEndpoint(message):
-            return message
-        case .notAuthenticated:
-            return "No GitHub Copilot account is signed in."
-        case .tokenRevoked:
-            return "GitHub Copilot authorization was revoked or expired. Please sign in again."
-        case let .noCopilotSubscription(statusCode, message):
-            if message.isEmpty {
-                return "No active GitHub Copilot subscription found (HTTP \(statusCode))."
-            }
-            return "No active GitHub Copilot subscription found (HTTP \(statusCode)): \(message)"
+        case .noProviderConfigured:
+            return "No AI provider is configured. Add a provider in Settings to use inline suggestions."
+        case let .missingModel(providerName):
+            return "No model is configured for \(providerName). Set a default model or enter a model override."
+        case let .cloudConsentRequired(providerName, host):
+            return "Permission is required before sending code context to \(providerName) (\(host))."
+        case let .biometricUnlockRequired(providerName):
+            return "Face ID / Touch ID unlock is required to access the API key for \(providerName)."
         case let .httpError(statusCode, message):
             if message.isEmpty {
-                return "Copilot request failed with HTTP \(statusCode)."
+                return "AI completion request failed with HTTP \(statusCode)."
             }
-            return "Copilot request failed (HTTP \(statusCode)): \(message)"
-        case let .decodingError(detail):
-            return "Failed to decode Copilot response: \(detail)"
-        case .invalidResponse:
-            return "Copilot server returned an invalid HTTP response."
+            return "AI completion request failed (HTTP \(statusCode)): \(message)"
+        case let .invalidResponse(detail):
+            if detail.isEmpty {
+                return "The AI provider returned an invalid response."
+            }
+            return "The AI provider returned an invalid response: \(detail)"
         }
     }
 }

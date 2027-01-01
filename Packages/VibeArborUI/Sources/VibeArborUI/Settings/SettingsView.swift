@@ -95,7 +95,7 @@ public enum SettingsCategory: String, CaseIterable, Identifiable, Hashable, Send
             return [
                 "editor", "code", "typography", "font", "size", "sf mono", "hack", "menlo",
                 "format", "formatter", "biome", "prettier", "format on save",
-                "copilot", "github copilot", "ai", "autocomplete", "inline", "ghost",
+                "ai", "byok", "lan", "autocomplete", "inline", "ghost",
                 "completion", "sensitive", "env", "debounce", "model",
             ]
         case .gitAndForges:
@@ -173,8 +173,7 @@ public struct SettingsView: View {
     private let ompConfigStore: OmpConfigurationStore
     private let githubClient: GitHubForgeClient
     private let gitlabClient: GitLabForgeClient
-    private let copilotAuthStore: GitHubCopilotAuthStore
-    private let copilotClient: GitHubCopilotClient
+    private let inlineCompletionClient: BYOKInlineCompletionClient
     private let llmClient: UnifiedLLMClient
     private let modelCatalogService: ProviderModelCatalogService
     private let rtkFilter: any RTKOutputFiltering
@@ -217,8 +216,7 @@ public struct SettingsView: View {
         ompConfigStore: OmpConfigurationStore = OmpConfigurationStore(),
         githubClient: GitHubForgeClient = GitHubForgeClient(),
         gitlabClient: GitLabForgeClient = GitLabForgeClient(),
-        copilotAuthStore: GitHubCopilotAuthStore = GitHubCopilotAuthStore(),
-        copilotClient: GitHubCopilotClient = GitHubCopilotClient(),
+        inlineCompletionClient: BYOKInlineCompletionClient = BYOKInlineCompletionClient(),
         llmClient: UnifiedLLMClient = UnifiedLLMClient(),
         modelCatalogService: ProviderModelCatalogService = ProviderModelCatalogService(),
         rtkFilter: any RTKOutputFiltering = FallbackRTKOutputFilter(),
@@ -253,8 +251,7 @@ public struct SettingsView: View {
         self.ompConfigStore = ompConfigStore
         self.githubClient = githubClient
         self.gitlabClient = gitlabClient
-        self.copilotAuthStore = copilotAuthStore
-        self.copilotClient = copilotClient
+        self.inlineCompletionClient = inlineCompletionClient
         self.llmClient = llmClient
         self.modelCatalogService = modelCatalogService
         self.rtkFilter = rtkFilter
@@ -452,8 +449,16 @@ public struct SettingsView: View {
                 case .codeEditor:
                     CodeEditorSettingsSectionView(
                         preferencesStore: activePreferencesStore,
-                        copilotAuthStore: copilotAuthStore,
-                        copilotClient: copilotClient
+                        llmProviderStore: llmProviderStore,
+                        inlineCompletionClient: inlineCompletionClient,
+                        llmClient: llmClient,
+                        modelCatalogService: modelCatalogService,
+                        onCredentialsChanged: {
+                            onCredentialsChanged()
+                            Task { @MainActor in
+                                refreshSidebarCounts()
+                            }
+                        }
                     )
                 case .gitAndForges:
                     GitForgesSettingsSectionView(

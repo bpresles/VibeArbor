@@ -193,33 +193,35 @@ final class CodeEditorUITests: VibeArborUITestCase {
         )
     }
 
-    func testGitHubCopilotDeviceFlowGhostTextAndSensitiveFileGuard() {
+    func testBYOKInlineAIGhostTextAndSensitiveFileGuard() {
         launchApp(extraArgs: ["--ui-testing-mock-copilot"])
         let sidebar = SidebarRobot(testCase: self)
         let settings = SettingsRobot(testCase: self)
         let splitPane = SplitPaneRobot(testCase: self)
         let editor = EditorRobot(testCase: self)
 
-        // 1. Sign in via mocked GitHub Copilot Device Flow and enable inline suggestions
+        // 1. Verify seeded BYOK provider, test connection, and enable inline suggestions
         sidebar.openSettings()
         XCTAssertTrue(settings.doneButton.waitForExistence(timeout: 10))
         settings.selectCategory("codeEditor")
-        XCTAssertTrue(settings.copilotEnabledToggle.waitForExistence(timeout: 8), "Expected Copilot enabled toggle")
+        XCTAssertTrue(settings.copilotEnabledToggle.waitForExistence(timeout: 8), "Expected Inline AI enabled toggle")
 
-        settings.scrollTo(settings.copilotSignInButton)
-        XCTAssertTrue(settings.copilotSignInButton.waitForExistence(timeout: 6), "Expected Sign in with GitHub Copilot button")
-        tapWhenReady(settings.copilotSignInButton)
+        settings.scrollTo(settings.copilotStatusBadge)
+        XCTAssertTrue(settings.copilotStatusBadge.waitForExistence(timeout: 10), "Expected inline AI endpoint status badge")
+        XCTAssertTrue(
+            settings.copilotStatusBadge.label.contains("api.openai.com"),
+            "Expected api.openai.com status badge, got: \(settings.copilotStatusBadge.label)"
+        )
+        XCTAssertTrue(settings.copilotPlanBadge.waitForExistence(timeout: 6), "Expected consent status badge")
+        XCTAssertTrue(
+            settings.copilotPlanBadge.label.localizedCaseInsensitiveContains("consented"),
+            "Expected Consented badge, got: \(settings.copilotPlanBadge.label)"
+        )
 
-        XCTAssertTrue(settings.copilotStatusBadge.waitForExistence(timeout: 10), "Expected connected Copilot status badge")
-        XCTAssertTrue(
-            settings.copilotStatusBadge.label.contains("@mock-copilot-dev"),
-            "Expected @mock-copilot-dev status badge, got: \(settings.copilotStatusBadge.label)"
-        )
-        XCTAssertTrue(settings.copilotPlanBadge.waitForExistence(timeout: 6), "Expected Copilot plan badge")
-        XCTAssertTrue(
-            settings.copilotPlanBadge.label.localizedCaseInsensitiveContains("pro"),
-            "Expected Pro plan badge, got: \(settings.copilotPlanBadge.label)"
-        )
+        settings.scrollTo(settings.copilotTestConnectionButton)
+        XCTAssertTrue(settings.copilotTestConnectionButton.waitForExistence(timeout: 6), "Expected Test Connection button")
+        tapWhenReady(settings.copilotTestConnectionButton)
+        XCTAssertTrue(settings.copilotStatusBanner.waitForExistence(timeout: 10), "Expected connection test status banner")
 
         settings.scrollTo(settings.copilotEnabledToggle)
         if (settings.copilotEnabledToggle.value as? String) != "1" {
@@ -227,7 +229,7 @@ final class CodeEditorUITests: VibeArborUITestCase {
         }
         XCTAssertTrue(waitUntil(timeout: 5) {
             (settings.copilotEnabledToggle.value as? String) == "1"
-        }, "Expected Copilot enabled toggle to switch ON")
+        }, "Expected Inline AI enabled toggle to switch ON")
 
         settings.closeSettings()
 
@@ -238,9 +240,9 @@ final class CodeEditorUITests: VibeArborUITestCase {
         appendText("\n", into: editor.textView)
         XCTAssertTrue(
             editor.copilotAcceptButton.waitForExistence(timeout: 10),
-            "Expected Copilot Accept pill after typing in App.tsx"
+            "Expected Inline AI Accept pill after typing in App.tsx"
         )
-        XCTAssertTrue(editor.copilotAcceptWordButton.exists, "Expected Copilot Word accept pill button")
+        XCTAssertTrue(editor.copilotAcceptWordButton.exists, "Expected Inline AI Word accept pill button")
 
         tapWhenReady(editor.copilotAcceptWordButton)
         XCTAssertTrue(waitUntil(timeout: 6) {
@@ -249,30 +251,30 @@ final class CodeEditorUITests: VibeArborUITestCase {
         }, "Expected partial word 'console' to be inserted, got: \((editor.textView.value as? String) ?? "")")
         XCTAssertTrue(
             editor.copilotAcceptButton.exists,
-            "Expected Copilot Accept pill to remain visible for the remaining suggestion tail"
+            "Expected Inline AI Accept pill to remain visible for the remaining suggestion tail"
         )
 
         tapWhenReady(editor.copilotAcceptButton)
         XCTAssertTrue(waitUntil(timeout: 6) {
             let text = (editor.textView.value as? String) ?? ""
-            return text.contains("console.log('copilot ready');")
-        }, "Expected full Copilot suggestion to be inserted, got: \((editor.textView.value as? String) ?? "")")
-        XCTAssertTrue(editor.saveButton.isEnabled, "Expected Save button to be enabled after accepting Copilot suggestion")
+            return text.contains("console.log('inline ai ready');")
+        }, "Expected full Inline AI suggestion to be inserted, got: \((editor.textView.value as? String) ?? "")")
+        XCTAssertTrue(editor.saveButton.isEnabled, "Expected Save button to be enabled after accepting Inline AI suggestion")
 
-        // 3. Open .env and verify sensitive file guard blocks Copilot
+        // 3. Open .env and verify sensitive file guard blocks Inline AI
         editor.openFile(".env")
-        XCTAssertTrue(editor.copilotStatusButton.waitForExistence(timeout: 8), "Expected Copilot status button in editor toolbar")
+        XCTAssertTrue(editor.copilotStatusButton.waitForExistence(timeout: 8), "Expected Inline AI status button in editor toolbar")
         XCTAssertTrue(waitUntil(timeout: 6) {
             let label = editor.copilotStatusButton.label
             return label.localizedCaseInsensitiveContains("sensitive")
                 || label.localizedCaseInsensitiveContains("blocked")
-        }, "Expected Copilot status button to report blocked sensitive file, got: '\(editor.copilotStatusButton.label)'")
+        }, "Expected Inline AI status button to report blocked sensitive file, got: '\(editor.copilotStatusButton.label)'")
 
         appendText("\n# sensitive", into: editor.textView)
         RunLoop.current.run(until: Date().addingTimeInterval(0.8))
         XCTAssertFalse(
             editor.copilotAcceptButton.exists,
-            "Copilot must NOT display ghost suggestions for sensitive .env files"
+            "Inline AI must NOT display ghost suggestions for sensitive .env files"
         )
     }
 }

@@ -600,6 +600,7 @@ async function main() {
 			throw new Error(`Missing ${WASM_SRC}. Run: (cd Native/vendor/oh-my-pi && bun --cwd=packages/natives run build:wasm --no-opt)`);
 		}
 		await fs.copyFile(WASM_SRC, path.join(OUT_DIR, "pi_natives.wasm32-wasip1.wasm"));
+		await fs.chmod(path.join(OUT_DIR, "pi_natives.wasm32-wasip1.wasm"), 0o644);
 	}
 
 const RUNTIME_BANNER = `(() => {

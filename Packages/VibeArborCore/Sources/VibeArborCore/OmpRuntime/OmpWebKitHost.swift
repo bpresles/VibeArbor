@@ -38,6 +38,7 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
     @ObservationIgnored public var onModelChanged: (@MainActor (_ providerID: String, _ modelID: String) -> Void)?
     @ObservationIgnored public var onPermissionResolved: (@MainActor (_ permissionID: String, _ decision: String) -> Void)?
     @ObservationIgnored public var providerResolver: (@MainActor (_ providerID: String) -> (LLMProviderConfig, String?)?)?
+    @ObservationIgnored public var cloudConsentChecker: (@MainActor (_ provider: LLMProviderConfig) async -> Bool)?
     @ObservationIgnored public var toolExecutor: (@Sendable (_ toolName: String, _ argumentsJSON: String, _ toolCallID: String, _ worktreeRoot: String?) async -> (ok: Bool, title: String, outputSummary: String, diffPatch: String?, isError: Bool))?
     @ObservationIgnored public var workspaceFileListProvider: (@Sendable (_ worktreeRoot: String) async -> [String])?
     @ObservationIgnored public var currentWorktreeRootProvider: (@MainActor () -> String)? {
@@ -296,7 +297,7 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
                 }
                 let detail = dict["error"] as? String ?? "Unknown JS error"
                 lastError = detail
-                Self.logger.error("startTUI JS error: \(detail, privacy: .public)")
+                Self.logger.error("startTUI JS error: \(detail, privacy: .private)")
                 return false
             }
             lastError = "Unexpected startTUI return payload"
@@ -304,7 +305,7 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
             return false
         } catch {
             lastError = error.localizedDescription
-            Self.logger.error("startTUI failed: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("startTUI failed: \(error.localizedDescription, privacy: .private)")
             return false
         }
     }
@@ -899,6 +900,7 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
             ? provider.defaultModel
             : modelID
         let client = llmClient
+        let consentChecker = cloudConsentChecker
 
         let streamToken = UUID()
         lifecycleBox.cancelStreamTask(for: streamId)
@@ -907,6 +909,28 @@ public final class OmpWebKitHost: NSObject, WKScriptMessageHandler, WKNavigation
             guard let self else { return }
             defer {
                 self.lifecycleBox.removeStreamTaskIfCurrent(for: streamId, token: streamToken)
+            }
+
+            if !provider.isLANEndpoint, let consentChecker {
+                let consented = await consentChecker(provider)
+                if Task.isCancelled {
+                    await self.sendToJS([
+                        "type": "llm.streamError",
+                        "streamId": streamId,
+                        "aborted": true,
+                        "message": "Aborted",
+                    ])
+                    return
+                }
+                guard consented else {
+                    await self.sendToJS([
+                        "type": "llm.streamError",
+                        "streamId": streamId,
+                        "aborted": false,
+                        "message": "Third-party AI data sharing consent is required for \(provider.displayName) before sending prompts or code.",
+                    ])
+                    return
+                }
             }
 
             let clock = ContinuousClock()

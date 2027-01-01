@@ -1,3 +1,4 @@
+#if DEBUG
 import Foundation
 import OSLog
 import SwiftUI
@@ -743,3 +744,4 @@ private struct ActionButton: View {
         .disabled(isDisabled)
     }
 }
+#endif

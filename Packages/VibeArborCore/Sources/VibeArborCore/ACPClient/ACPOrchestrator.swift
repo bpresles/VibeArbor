@@ -51,6 +51,7 @@ public final class ACPOrchestrator {
 
     @ObservationIgnored public var onModelChanged: (@MainActor (_ providerID: String, _ modelID: String) -> Void)?
     @ObservationIgnored public var onExternalPermissionResponded: (@MainActor (_ permissionID: String, _ decision: String) -> Void)?
+    @ObservationIgnored public var cloudConsentChecker: (@MainActor (_ provider: LLMProviderConfig) async -> Bool)?
 
     public let permissionPolicy: ACPPermissionPolicy
     private let llmClient: UnifiedLLMClient
@@ -801,6 +802,25 @@ public final class ACPOrchestrator {
         for _ in 0..<maxToolRounds {
             guard generation == turnGeneration, !Task.isCancelled else {
                 return false
+            }
+
+            if !provider.isLANEndpoint, let cloudConsentChecker {
+                let consented = await cloudConsentChecker(provider)
+                guard generation == turnGeneration, !Task.isCancelled else {
+                    return false
+                }
+                guard consented else {
+                    let message = "Third-party AI data sharing consent is required for \(provider.displayName) before sending prompts or code."
+                    lastErrorMessage = message
+                    messages.append(
+                        ACPChatMessage(
+                            role: .system,
+                            content: "Agent error: \(message)"
+                        )
+                    )
+                    state = .failed
+                    return false
+                }
             }
 
             let assistantMessageID = UUID()

@@ -519,7 +519,7 @@ public actor AgentOrchestrationCoordinator {
             try await database.upsertAgentSession(record)
         } catch {
             Self.logger.error(
-                "Failed to persist agent session \(summary.id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                "Failed to persist agent session \(summary.id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .private)"
             )
         }
     }

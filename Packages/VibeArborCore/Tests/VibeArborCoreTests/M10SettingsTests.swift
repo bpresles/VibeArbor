@@ -152,15 +152,18 @@ struct M10SettingsTests {
         #expect(AppPreferencesStore(defaults: defaults).terminalOptionAsMetaKey == false)
     }
 
-    @Test("Editor font and Copilot settings validate defaults, clamping, trimming, legacy JSON, persistence, and reset")
+    @Test("Editor font, inline AI, and cloud consent settings validate defaults, normalization, clamping, legacy JSON, persistence, and reset")
     @MainActor
     func editorFontAndCopilotSettingsLifecycle() throws {
         let defaultsSnap = AppSettingsSnapshot()
         #expect(defaultsSnap.editorFont == .sfMono)
         #expect(defaultsSnap.editorCopilotEnabled == false)
-        #expect(defaultsSnap.editorCopilotModel == "auto")
+        #expect(defaultsSnap.editorCopilotModel == "")
         #expect(defaultsSnap.editorCopilotDebounceMs == 350)
         #expect(defaultsSnap.editorCopilotBlockSensitiveFiles == true)
+        #expect(defaultsSnap.editorInlineAIProviderID == "")
+        #expect(defaultsSnap.cloudAIDataConsentGranted == false)
+        #expect(defaultsSnap.consentedCloudAIHosts == [])
 
         // EditorFontChoice metadata & CaseIterable order (.sfMono first)
         #expect(EditorFontChoice.allCases == [.sfMono, .hackNerdFont, .menlo])
@@ -171,28 +174,41 @@ struct M10SettingsTests {
         #expect(EditorFontChoice.menlo.displayName == "Menlo")
         #expect(EditorFontChoice.menlo.postScriptName == "Menlo-Regular")
 
+        // Legacy Copilot model IDs normalize to empty string ("")
+        #expect(AppSettingsSnapshot.sanitizeCopilotModel("auto") == "")
+        #expect(AppSettingsSnapshot.sanitizeCopilotModel("AUTO") == "")
+        #expect(AppSettingsSnapshot.sanitizeCopilotModel("gpt-41-copilot") == "")
+        #expect(AppSettingsSnapshot.sanitizeCopilotModel("GPT-4O-COPILOT") == "")
+
         // Clamping & model sanitization in AppSettingsSnapshot
+        let providerUUID = UUID().uuidString
         let clampedSnapshot = AppSettingsSnapshot(
             editorFont: .hackNerdFont,
             editorCopilotEnabled: true,
-            editorCopilotModel: "  gpt-4o-copilot \n",
+            editorCopilotModel: "  gpt-4o-mini \n",
             editorCopilotDebounceMs: 50,
-            editorCopilotBlockSensitiveFiles: false
+            editorCopilotBlockSensitiveFiles: false,
+            editorInlineAIProviderID: "  \(providerUUID)\n ",
+            cloudAIDataConsentGranted: true,
+            consentedCloudAIHosts: ["  API.OpenAI.COM ", "api.openai.com", "api.anthropic.com"]
         )
         #expect(clampedSnapshot.editorFont == .hackNerdFont)
         #expect(clampedSnapshot.editorCopilotEnabled == true)
-        #expect(clampedSnapshot.editorCopilotModel == "gpt-4o-copilot")
+        #expect(clampedSnapshot.editorCopilotModel == "gpt-4o-mini")
         #expect(clampedSnapshot.editorCopilotDebounceMs == 150)
         #expect(clampedSnapshot.editorCopilotBlockSensitiveFiles == false)
+        #expect(clampedSnapshot.editorInlineAIProviderID == providerUUID)
+        #expect(clampedSnapshot.cloudAIDataConsentGranted == true)
+        #expect(clampedSnapshot.consentedCloudAIHosts == ["api.anthropic.com", "api.openai.com"])
 
         let upperClamped = AppSettingsSnapshot(
             editorCopilotModel: "  \t\n ",
             editorCopilotDebounceMs: 5000
         )
-        #expect(upperClamped.editorCopilotModel == "auto")
+        #expect(upperClamped.editorCopilotModel == "")
         #expect(upperClamped.editorCopilotDebounceMs == 1500)
 
-        // Legacy JSON missing all 5 new keys decodes cleanly with backward-compatible defaults
+        // Legacy JSON missing new keys or having legacy "auto" decodes cleanly with migrated defaults
         let legacyJSON = Data("""
         {
           "appearanceMode": "dark",
@@ -209,46 +225,102 @@ struct M10SettingsTests {
           "gitUserEmail": "ada@example.com",
           "editorFormatter": "biome",
           "editorFormatOnSave": true,
-          "terminalOptionAsMetaKey": true
+          "terminalOptionAsMetaKey": true,
+          "editorCopilotModel": "gpt-41-copilot"
         }
         """.utf8)
         let decodedLegacy = try JSONDecoder().decode(AppSettingsSnapshot.self, from: legacyJSON)
         #expect(decodedLegacy.appearanceMode == .dark)
         #expect(decodedLegacy.editorFont == .sfMono)
         #expect(decodedLegacy.editorCopilotEnabled == false)
-        #expect(decodedLegacy.editorCopilotModel == "auto")
+        #expect(decodedLegacy.editorCopilotModel == "")
         #expect(decodedLegacy.editorCopilotDebounceMs == 350)
         #expect(decodedLegacy.editorCopilotBlockSensitiveFiles == true)
+        #expect(decodedLegacy.editorInlineAIProviderID == "")
+        #expect(decodedLegacy.cloudAIDataConsentGranted == false)
+        #expect(decodedLegacy.consentedCloudAIHosts == [])
 
         // Full Codable round-trip
         let encoded = try JSONEncoder().encode(clampedSnapshot)
         let roundtripped = try JSONDecoder().decode(AppSettingsSnapshot.self, from: encoded)
         #expect(roundtripped == clampedSnapshot)
 
-        // AppPreferencesStore persistence, clamping, trimming, and reset
+        // AppPreferencesStore persistence, clamping, trimming, consent helpers, and reset
         let (defaults, suiteName) = makeIsolatedUserDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let store = AppPreferencesStore(defaults: defaults)
         #expect(store.editorFont == .sfMono)
         #expect(store.editorCopilotEnabled == false)
-        #expect(store.editorCopilotModel == "auto")
+        #expect(store.editorCopilotModel == "")
         #expect(store.editorCopilotDebounceMs == 350)
         #expect(store.editorCopilotBlockSensitiveFiles == true)
+        #expect(store.editorInlineAIProviderID == "")
+        #expect(store.cloudAIDataConsentGranted == false)
+        #expect(store.consentedCloudAIHosts == [])
 
+        // Host normalization & cloud vs LAN consent checks
+        #expect(AppPreferencesStore.normalizedConsentHost(from: "https://Api.OpenAI.com/v1") == "api.openai.com")
+        #expect(AppPreferencesStore.normalizedConsentHost(from: "openrouter.ai") == "openrouter.ai")
+        #expect(AppPreferencesStore.normalizedConsentHost(from: "  ") == nil)
+
+        let cloudOpenAI = LLMProviderConfig(
+            kind: .openAI,
+            displayName: "OpenAI",
+            baseURL: "https://api.openai.com/v1",
+            defaultModel: "gpt-4o-mini",
+            isLANEndpoint: false,
+            keychainTag: "app.vibearbor.llm.oai"
+        )
+        let cloudAnthropic = LLMProviderConfig(
+            kind: .anthropic,
+            displayName: "Anthropic",
+            baseURL: "https://api.anthropic.com/v1",
+            defaultModel: "claude-sonnet-4-5",
+            isLANEndpoint: false,
+            keychainTag: "app.vibearbor.llm.ant"
+        )
+        let lanOllama = LLMProviderConfig(
+            kind: .customOpenAILAN,
+            displayName: "Ollama",
+            baseURL: "http://192.168.1.50:11434/v1",
+            defaultModel: "qwen2.5-coder:7b",
+            isLANEndpoint: true,
+            keychainTag: "app.vibearbor.llm.ollama",
+            allowPlaintextLAN: true
+        )
+
+        #expect(!store.hasCloudAIConsent(forProvider: cloudOpenAI))
+        #expect(store.hasCloudAIConsent(forProvider: lanOllama))
+
+        store.grantCloudAIConsent(forHost: "https://Api.OpenAI.com/v1")
+        #expect(store.cloudAIDataConsentGranted == true)
+        #expect(store.consentedCloudAIHosts == ["api.openai.com"])
+        #expect(store.hasCloudAIConsent(forHost: "api.openai.com"))
+        #expect(store.hasCloudAIConsent(forProvider: cloudOpenAI))
+        #expect(!store.hasCloudAIConsent(forProvider: cloudAnthropic))
+
+        store.revokeAllCloudAIConsent()
+        #expect(store.cloudAIDataConsentGranted == false)
+        #expect(store.consentedCloudAIHosts == [])
+        #expect(!store.hasCloudAIConsent(forProvider: cloudOpenAI))
+
+        store.grantCloudAIConsent(forHost: "api.openai.com")
         store.editorFont = .menlo
         store.editorCopilotEnabled = true
         store.editorCopilotModel = "  claude-3.5-sonnet  "
         store.editorCopilotDebounceMs = 42
         store.editorCopilotBlockSensitiveFiles = false
+        store.editorInlineAIProviderID = "  \(providerUUID)  "
         #expect(store.editorCopilotModel == "claude-3.5-sonnet")
         #expect(store.editorCopilotDebounceMs == 150)
+        #expect(store.editorInlineAIProviderID == providerUUID)
 
         store.editorCopilotDebounceMs = 2400
         #expect(store.editorCopilotDebounceMs == 1500)
 
-        store.editorCopilotModel = "\n  "
-        #expect(store.editorCopilotModel == "auto")
+        store.editorCopilotModel = "gpt-4o-copilot"
+        #expect(store.editorCopilotModel == "")
 
         store.editorCopilotModel = "gpt-4o"
         store.editorCopilotDebounceMs = 600
@@ -259,13 +331,19 @@ struct M10SettingsTests {
         #expect(reloaded.editorCopilotModel == "gpt-4o")
         #expect(reloaded.editorCopilotDebounceMs == 600)
         #expect(reloaded.editorCopilotBlockSensitiveFiles == false)
+        #expect(reloaded.editorInlineAIProviderID == providerUUID)
+        #expect(reloaded.cloudAIDataConsentGranted == true)
+        #expect(reloaded.consentedCloudAIHosts == ["api.openai.com"])
 
         reloaded.resetToDefaults()
         #expect(reloaded.editorFont == .sfMono)
         #expect(reloaded.editorCopilotEnabled == false)
-        #expect(reloaded.editorCopilotModel == "auto")
+        #expect(reloaded.editorCopilotModel == "")
         #expect(reloaded.editorCopilotDebounceMs == 350)
         #expect(reloaded.editorCopilotBlockSensitiveFiles == true)
+        #expect(reloaded.editorInlineAIProviderID == "")
+        #expect(reloaded.cloudAIDataConsentGranted == false)
+        #expect(reloaded.consentedCloudAIHosts == [])
 
         let afterReset = AppPreferencesStore(defaults: defaults)
         #expect(afterReset.snapshot() == AppSettingsSnapshot())

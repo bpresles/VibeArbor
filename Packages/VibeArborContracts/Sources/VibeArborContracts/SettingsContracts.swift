@@ -131,6 +131,9 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
     public var editorCopilotModel: String
     public var editorCopilotDebounceMs: Int
     public var editorCopilotBlockSensitiveFiles: Bool
+    public var editorInlineAIProviderID: String
+    public var cloudAIDataConsentGranted: Bool
+    public var consentedCloudAIHosts: [String]
 
     public init(
         appearanceMode: AppAppearanceMode = .system,
@@ -150,9 +153,12 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
         editorFormatOnSave: Bool = false,
         terminalOptionAsMetaKey: Bool = false,
         editorCopilotEnabled: Bool = false,
-        editorCopilotModel: String = "auto",
+        editorCopilotModel: String = "",
         editorCopilotDebounceMs: Int = 350,
-        editorCopilotBlockSensitiveFiles: Bool = true
+        editorCopilotBlockSensitiveFiles: Bool = true,
+        editorInlineAIProviderID: String = "",
+        cloudAIDataConsentGranted: Bool = false,
+        consentedCloudAIHosts: [String] = []
     ) {
         self.appearanceMode = appearanceMode
         self.keepAwakeDuringAgentRuns = keepAwakeDuringAgentRuns
@@ -177,6 +183,9 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
         self.editorCopilotModel = Self.sanitizeCopilotModel(editorCopilotModel)
         self.editorCopilotDebounceMs = Self.clampCopilotDebounceMs(editorCopilotDebounceMs)
         self.editorCopilotBlockSensitiveFiles = editorCopilotBlockSensitiveFiles
+        self.editorInlineAIProviderID = Self.sanitizeGitIdentityValue(editorInlineAIProviderID)
+        self.cloudAIDataConsentGranted = cloudAIDataConsentGranted
+        self.consentedCloudAIHosts = Self.sanitizeConsentedCloudAIHosts(consentedCloudAIHosts)
     }
 
     public init(from decoder: Decoder) throws {
@@ -198,9 +207,12 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
         let editorFormatOnSave = try container.decodeIfPresent(Bool.self, forKey: .editorFormatOnSave) ?? false
         let terminalOptionAsMetaKey = try container.decodeIfPresent(Bool.self, forKey: .terminalOptionAsMetaKey) ?? false
         let editorCopilotEnabled = try container.decodeIfPresent(Bool.self, forKey: .editorCopilotEnabled) ?? false
-        let editorCopilotModel = try container.decodeIfPresent(String.self, forKey: .editorCopilotModel) ?? "auto"
+        let editorCopilotModel = try container.decodeIfPresent(String.self, forKey: .editorCopilotModel) ?? ""
         let editorCopilotDebounceMs = try container.decodeIfPresent(Int.self, forKey: .editorCopilotDebounceMs) ?? 350
         let editorCopilotBlockSensitiveFiles = try container.decodeIfPresent(Bool.self, forKey: .editorCopilotBlockSensitiveFiles) ?? true
+        let editorInlineAIProviderID = try container.decodeIfPresent(String.self, forKey: .editorInlineAIProviderID) ?? ""
+        let cloudAIDataConsentGranted = try container.decodeIfPresent(Bool.self, forKey: .cloudAIDataConsentGranted) ?? false
+        let consentedCloudAIHosts = try container.decodeIfPresent([String].self, forKey: .consentedCloudAIHosts) ?? []
 
         self.init(
             appearanceMode: appearanceMode,
@@ -222,7 +234,10 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
             editorCopilotEnabled: editorCopilotEnabled,
             editorCopilotModel: editorCopilotModel,
             editorCopilotDebounceMs: editorCopilotDebounceMs,
-            editorCopilotBlockSensitiveFiles: editorCopilotBlockSensitiveFiles
+            editorCopilotBlockSensitiveFiles: editorCopilotBlockSensitiveFiles,
+            editorInlineAIProviderID: editorInlineAIProviderID,
+            cloudAIDataConsentGranted: cloudAIDataConsentGranted,
+            consentedCloudAIHosts: consentedCloudAIHosts
         )
     }
 
@@ -239,11 +254,26 @@ public struct AppSettingsSnapshot: Codable, Sendable, Equatable {
         return min(max(value, copilotDebounceRange.lowerBound), copilotDebounceRange.upperBound)
     }
 
-    public static func sanitizeCopilotModel(_ raw: String, fallback: String = "auto") -> String {
+    public static func sanitizeCopilotModel(_ raw: String, fallback: String = "") -> String {
         let strippedScalars = raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
         let trimmed = String(String.UnicodeScalarView(strippedScalars))
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? fallback : trimmed
+        let lower = trimmed.lowercased()
+        if lower.isEmpty || lower == "auto" || lower == "gpt-41-copilot" || lower == "gpt-4o-copilot" {
+            return fallback
+        }
+        return trimmed
+    }
+
+    public static func sanitizeConsentedCloudAIHosts(_ hosts: [String]) -> [String] {
+        var unique = Set<String>()
+        for host in hosts {
+            let cleaned = sanitizeGitIdentityValue(host).lowercased()
+            if !cleaned.isEmpty {
+                unique.insert(cleaned)
+            }
+        }
+        return unique.sorted()
     }
 
     /// Strips control characters (`\0`, `\r`, `\n`, etc.) and trims surrounding whitespace.

@@ -13,26 +13,17 @@ import VibeArborCore
 
 /// StoreKit 2 onboarding and upgrade paywall compliant with App Store Guideline 3.1.2c.
 public struct OnboardingPaywallView: View {
-    private enum LegalSheet: String, Identifiable {
-        case termsOfService
-        case privacyPolicy
-
-        var id: String { rawValue }
-    }
-
     private struct PlanDescriptor {
         let productID: VibeArborProductID
         let title: String
         let subtitle: String
         let badge: String?
-        let fallbackPrice: String
-        let fallbackBasePrice: String
         let periodSuffix: String
         let periodWord: String
+        let isOneTimePurchase: Bool
     }
 
     @State private var selectedProductID: VibeArborProductID = .yearly
-    @State private var activeLegalSheet: LegalSheet?
     @State private var statusMessage: String?
     @State private var isShowingOfferCodeRedemption = false
 
@@ -49,28 +40,33 @@ public struct OnboardingPaywallView: View {
         ("sparkles", "Optional AI Vibecoding (Oh My Pi, BYOK)", "Open anytime with your own API keys or LAN servers, approval modes, custom agents, web skills & /stats."),
     ]
 
-    private static let fallbackAnnualSavingsPercent = 17
-
     private static let planDescriptors: [PlanDescriptor] = [
         PlanDescriptor(
             productID: .yearly,
             title: "VibeArbor Pro Yearly",
             subtitle: "14-day free trial",
             badge: nil,
-            fallbackPrice: "99.99 €/yr",
-            fallbackBasePrice: "99.99 €",
             periodSuffix: "/yr",
-            periodWord: "year"
+            periodWord: "year",
+            isOneTimePurchase: false
         ),
         PlanDescriptor(
             productID: .monthly,
             title: "VibeArbor Pro Monthly",
             subtitle: "14-day free trial",
             badge: nil,
-            fallbackPrice: "9.99 €/mo",
-            fallbackBasePrice: "9.99 €",
             periodSuffix: "/mo",
-            periodWord: "month"
+            periodWord: "month",
+            isOneTimePurchase: false
+        ),
+        PlanDescriptor(
+            productID: .lifetime,
+            title: "VibeArbor Pro Lifetime",
+            subtitle: "One-time purchase · No subscription",
+            badge: "One-Time",
+            periodSuffix: "",
+            periodWord: "",
+            isOneTimePurchase: true
         ),
     ]
 
@@ -109,9 +105,6 @@ public struct OnboardingPaywallView: View {
                 if entitlementGate.products.isEmpty {
                     await entitlementGate.refreshAll()
                 }
-            }
-            .sheet(item: $activeLegalSheet) { sheet in
-                legalSheetView(for: sheet)
             }
             .applyOfferCodeRedemption(isPresented: $isShowingOfferCodeRedemption) { result in
                 handleOfferCodeRedemptionResult(result)
@@ -250,19 +243,8 @@ public struct OnboardingPaywallView: View {
 
     private var planSelectionSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Choose Your Plan")
-                    .font(.headline)
-                Spacer()
-                if entitlementGate.products.isEmpty {
-                    Text("Offline fallback pricing")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.secondary.opacity(0.12), in: Capsule())
-                }
-            }
+            Text("Choose Your Plan")
+                .font(.headline)
 
             VStack(spacing: 10) {
                 ForEach(Self.planDescriptors, id: \.productID) { descriptor in
@@ -272,20 +254,16 @@ public struct OnboardingPaywallView: View {
         }
     }
 
-    private func resolvedAnnualSavingsPercent() -> Int? {
-        if let liveSavings = entitlementGate.annualSavingsPercent {
-            return liveSavings
-        }
-        return entitlementGate.products.isEmpty ? Self.fallbackAnnualSavingsPercent : nil
-    }
-
     private func planCard(for descriptor: PlanDescriptor) -> some View {
         let storeProduct = entitlementGate.products.first { $0.id == descriptor.productID.rawValue }
         let isSelected = selectedProductID == descriptor.productID
-        let savingsPercent = descriptor.productID == .yearly ? resolvedAnnualSavingsPercent() : nil
+        let savingsPercent = descriptor.productID == .yearly ? entitlementGate.annualSavingsPercent : nil
 
         let title = storeProduct?.displayName ?? descriptor.title
         let badge: String? = {
+            if descriptor.isOneTimePurchase {
+                return "One-Time"
+            }
             if descriptor.productID == .yearly {
                 if let savingsPercent {
                     return "Save \(savingsPercent)%"
@@ -295,17 +273,22 @@ public struct OnboardingPaywallView: View {
             return descriptor.badge
         }()
         let subtitle: String = {
+            if descriptor.isOneTimePurchase {
+                return "One-time purchase · No subscription"
+            }
             let trialText = storeProduct?.introTrialLabel ?? descriptor.subtitle
             if descriptor.productID == .yearly, let savingsPercent {
                 return "\(trialText) · Save \(savingsPercent)% vs. monthly"
             }
             return trialText
         }()
-        let priceText: String = {
+        let priceLabel: String = {
             if let storeProduct {
-                return storeProduct.displayPrice + descriptor.periodSuffix
+                return descriptor.isOneTimePurchase
+                    ? storeProduct.displayPrice
+                    : (storeProduct.displayPrice + descriptor.periodSuffix)
             }
-            return "\(descriptor.fallbackPrice) (est.)"
+            return entitlementGate.isLoading ? "Loading…" : "Price unavailable"
         }()
 
         return Button {
@@ -347,15 +330,26 @@ public struct OnboardingPaywallView: View {
 
                 Spacer()
 
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text(priceText)
-                        .font(.headline.monospacedDigit())
-                        .foregroundStyle(.primary)
-                    if storeProduct == nil {
-                        Text("Offline est.")
-                            .font(.caption2)
+                if let storeProduct {
+                    Text(
+                        descriptor.isOneTimePurchase
+                            ? storeProduct.displayPrice
+                            : (storeProduct.displayPrice + descriptor.periodSuffix)
+                    )
+                    .font(.headline.monospacedDigit())
+                    .foregroundStyle(.primary)
+                } else if entitlementGate.isLoading {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Loading…")
+                            .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
+                } else {
+                    Text("Price unavailable")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                 }
             }
             .padding(14)
@@ -374,7 +368,7 @@ public struct OnboardingPaywallView: View {
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(planAccessibilityLabel(title: title, priceText: priceText, subtitle: subtitle, badge: badge, isSelected: isSelected))
+        .accessibilityLabel(planAccessibilityLabel(title: title, priceText: priceLabel, subtitle: subtitle, badge: badge, isSelected: isSelected))
         .accessibilityHint("Double-tap to select \(title)")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
@@ -512,20 +506,23 @@ public struct OnboardingPaywallView: View {
     }
 
     private var legalFooterSection: some View {
-        HStack(spacing: 16) {
-            Button("Terms of Service") {
-                activeLegalSheet = .termsOfService
-            }
-            .font(.caption)
+        HStack(spacing: 12) {
+            Link("Terms of Use", destination: URL(string: "https://vibearbor-legal.vercel.app/terms-of-service.html")!)
+                .font(.caption)
 
             Text("•")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            Button("Privacy Policy") {
-                activeLegalSheet = .privacyPolicy
-            }
-            .font(.caption)
+            Link("Privacy Policy", destination: URL(string: "https://vibearbor-legal.vercel.app/privacy-policy.html")!)
+                .font(.caption)
+
+            Text("•")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Link("Apple EULA", destination: URL(string: "https://www.apple.com/legal/internet-services/itunes/dev/stdeula/")!)
+                .font(.caption)
         }
         .frame(maxWidth: .infinity, alignment: .center)
         .foregroundStyle(.secondary)
@@ -541,17 +538,25 @@ public struct OnboardingPaywallView: View {
         entitlementGate.products.first { $0.id == selectedProductID.rawValue }
     }
 
-    private var selectedPrice: String {
-        selectedProduct?.displayPrice ?? selectedDescriptor.fallbackBasePrice
-    }
-
     private var disclosureText: String {
+        if selectedDescriptor.isOneTimePurchase {
+            if let price = selectedProduct?.displayPrice {
+                return "One-time purchase of \(price) billed once to your Apple Account. Permanently unlocks all VibeArbor Pro features with no recurring subscription fees."
+            }
+            return "One-time non-consumable purchase billed once to your Apple Account at your local App Store price. Permanently unlocks all VibeArbor Pro features with no recurring subscription fees."
+        }
         let periodWord = selectedDescriptor.periodWord
-        return "Free for 14 days, then renews automatically at \(selectedPrice)/\(periodWord) unless cancelled at least 24 hours before the end of the trial. Prices shown in your local App Store currency. Cancel anytime during your trial and keep full access until day 14. After expiration, VibeArbor switches to Read & Export Only mode so you always keep access to your files."
+        if let price = selectedProduct?.displayPrice {
+            return "Free for 14 days, then renews automatically at \(price)/\(periodWord) unless cancelled at least 24 hours before the end of the trial. Cancel anytime in your Apple Account settings and keep full access until day 14. After expiration, VibeArbor switches to Read & Export Only mode so you always keep access to your files."
+        }
+        return "Includes a 14-day free introductory trial for eligible accounts, then renews automatically each \(periodWord) at your local App Store price unless cancelled at least 24 hours before the end of the trial. After expiration, VibeArbor switches to Read & Export Only mode so you always keep access to your files."
     }
 
     private var primaryCTATitle: String {
-        "Start 14-Day Free Trial"
+        if selectedDescriptor.isOneTimePurchase {
+            return selectedProduct.map { "Unlock Lifetime (\($0.displayPrice))" } ?? "Unlock Lifetime"
+        }
+        return "Start 14-Day Free Trial"
     }
 
     private func purchaseSelectedPlan() async {
@@ -628,52 +633,6 @@ public struct OnboardingPaywallView: View {
             parts.append("Selected")
         }
         return parts.joined(separator: ", ")
-    }
-
-    private func legalSheetView(for sheet: LegalSheet) -> some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    Text(legalTitle(for: sheet))
-                        .font(.title2.bold())
-                    Text(legalBody(for: sheet))
-                        .font(.body)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(24)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .navigationTitle(legalTitle(for: sheet))
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") {
-                        activeLegalSheet = nil
-                    }
-                }
-            }
-        }
-    }
-
-    private func legalTitle(for sheet: LegalSheet) -> String {
-        switch sheet {
-        case .termsOfService:
-            return "Terms of Service"
-        case .privacyPolicy:
-            return "Privacy Policy"
-        }
-    }
-
-    private func legalBody(for sheet: LegalSheet) -> String {
-        switch sheet {
-        case .termsOfService:
-            return "VibeArbor Pro is available via Monthly or Yearly auto-renewing subscriptions (each including a 14-day free introductory trial for eligible accounts), with pricing adapted automatically to your App Store storefront currency. Lifetime access is available exclusively via App Store offer or promo codes. Subscriptions renew automatically unless cancelled at least 24 hours before the end of the current period in your Apple Account settings. You must supply your own API keys (BYOK) for third-party LLM providers and comply with their terms. Upon trial or subscription expiration without renewal, VibeArbor transitions gracefully to Read & Export Only mode: you retain full access to browse, read, search, and export your local repositories, files, and transcripts, while code mutation and runtime execution remain disabled until an active entitlement is restored."
-        case .privacyPolicy:
-            return "VibeArbor is a local-first, Bring-Your-Own-Key (BYOK) developer environment for iPadOS. We collect zero telemetry, analytics, crash tracking, or usage profiling. All source code, Git repositories, worktrees, terminals, and local web previews remain strictly on your device. Your LLM API keys, Git/forge credentials, and SSH private keys are stored exclusively in the Apple Keychain on this device (ThisDeviceOnly) and are never transmitted to VibeArbor servers. Network requests are initiated only by you directly to the Git forges, LLM endpoints, or local network hosts you explicitly configure."
-        }
     }
 }
 

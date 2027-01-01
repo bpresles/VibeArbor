@@ -108,6 +108,7 @@ device_family_count="$(plist_array_count "${INFO_PLIST}" "UIDeviceFamily")"
 device_family_0="$(plist_print "${INFO_PLIST}" "UIDeviceFamily:0")" || fail "Missing UIDeviceFamily[0]"
 [[ "${device_family_count}" -eq 1 && "${device_family_0}" == "2" ]] || fail "UIDeviceFamily must contain strictly [2] (iPad only); count=${device_family_count}, [0]='${device_family_0}'"
 
+# ANSSI dossier 36408545 accepted 2026-12-31; awaiting Apple ITSEncryptionExportComplianceCode.
 non_exempt="$(plist_print "${INFO_PLIST}" "ITSAppUsesNonExemptEncryption")" || fail "Missing ITSAppUsesNonExemptEncryption"
 [[ "${non_exempt}" == "false" ]] || fail "ITSAppUsesNonExemptEncryption expected 'false', got '${non_exempt}'"
 
@@ -137,6 +138,19 @@ app_icon_name="$(plist_print "${INFO_PLIST}" "CFBundleIcons~ipad:CFBundlePrimary
 [[ "${app_icon_name}" == "AppIcon" ]] || fail "CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconName expected 'AppIcon', got '${app_icon_name}'"
 
 pass "Info.plist valid (v${short_version} (${bundle_version}), iPad-only UIDeviceFamily=[2], ITSAppUsesNonExemptEncryption=false, ATS local-only, HackNerdFontMono-Regular.ttf, Assets.car=${assets_car_bytes} bytes, AppIcon)"
+
+for ext_name in BunRuntimeWorker GitCommandWorker AgentRuntimeWorker VibeArborFileProvider VibeArborWidgets; do
+    ext_dir="$(resolve_appex_dir "${ext_name}")" || fail "Missing ${ext_name}.appex in ${APP_PATH}/Extensions or ${APP_PATH}/PlugIns"
+    ext_plist="${ext_dir}/Info.plist"
+    [[ -f "${ext_plist}" ]] || fail "Missing Info.plist for ${ext_name}.appex at ${ext_plist}"
+    plutil -lint "${ext_plist}" >/dev/null || fail "plutil -lint failed on ${ext_plist}"
+
+    ext_short_version="$(plist_print "${ext_plist}" "CFBundleShortVersionString")" || fail "${ext_name}.appex: missing CFBundleShortVersionString"
+    ext_bundle_version="$(plist_print "${ext_plist}" "CFBundleVersion")" || fail "${ext_name}.appex: missing CFBundleVersion"
+    [[ "${ext_short_version}" == "${short_version}" ]] || fail "${ext_name}.appex: CFBundleShortVersionString '${ext_short_version}' != app '${short_version}'"
+    [[ "${ext_bundle_version}" == "${bundle_version}" ]] || fail "${ext_name}.appex: CFBundleVersion '${ext_bundle_version}' != app '${bundle_version}'"
+done
+pass "5/5 extension Info.plist versions match VibeArborApp (${short_version} (${bundle_version}))"
 
 # ------------------------------------------------------------------------
 # 2. AppIcon source check
@@ -219,6 +233,13 @@ verify_privacy_manifest() {
     collected_count="$(plist_array_count "${privacy_file}" "NSPrivacyCollectedDataTypes")"
     [[ "${collected_count}" -eq 0 ]] || fail "${label}: NSPrivacyCollectedDataTypes count expected 0, got ${collected_count}"
 
+    if [[ "${label}" == "VibeArborApp" ]]; then
+        plist_has_key "${privacy_file}" "NSPrivacyAccessedAPITypes" || fail "${label}: missing NSPrivacyAccessedAPITypes"
+        local api_types_count
+        api_types_count="$(plist_array_count "${privacy_file}" "NSPrivacyAccessedAPITypes")"
+        [[ "${api_types_count}" -gt 0 ]] || fail "${label}: NSPrivacyAccessedAPITypes count expected > 0, got ${api_types_count}"
+    fi
+
     pass "PrivacyInfo.xcprivacy OK for ${label} (tracking=${tracking}, collected=${collected_count})"
 }
 
@@ -258,15 +279,33 @@ check_strict_dir_files() {
     pass "${label}: ${expected_count}/${expected_count} files verified (${total_bytes} bytes total)"
 }
 
+verify_non_exec_non_symlink_dir() {
+    local label="$1"
+    local dir_path="$2"
+    [[ ! -L "${dir_path}" ]] || fail "${label} must be a real directory, not a symlink (${dir_path})"
+    while IFS= read -r -d '' fpath; do
+        if [[ -L "${fpath}" ]]; then
+            fail "${label} contains unexpected symlink: ${fpath}"
+        fi
+        if [[ -f "${fpath}" && -x "${fpath}" ]]; then
+            fail "${label} contains unexpected executable file: ${fpath}"
+        fi
+    done < <(find "${dir_path}" -mindepth 1 -print0)
+    pass "${label}: non-executable, non-symlink assets verified"
+}
+
 check_strict_dir_files "VibeArborApp.app/OmpRuntime" "${APP_PATH}/OmpRuntime" \
     "index.html" "omp-ios.bundle.js" "pi_natives.wasm32-wasip1.wasm"
+verify_non_exec_non_symlink_dir "VibeArborApp.app/OmpRuntime" "${APP_PATH}/OmpRuntime"
 
 check_strict_dir_files "VibeArborApp.app/BunRuntime" "${APP_PATH}/BunRuntime" \
     "tailwind-v3-compiler.js" "tailwind-v4-compiler.js" "vite-client.js"
+verify_non_exec_non_symlink_dir "VibeArborApp.app/BunRuntime" "${APP_PATH}/BunRuntime"
 
 BUN_WORKER_APPEX="$(resolve_appex_dir "BunRuntimeWorker")" || fail "Missing BunRuntimeWorker.appex"
 check_strict_dir_files "BunRuntimeWorker.appex/BunRuntime" "${BUN_WORKER_APPEX}/BunRuntime" \
     "tailwind-v3-compiler.js" "tailwind-v4-compiler.js" "vite-client.js"
+verify_non_exec_non_symlink_dir "BunRuntimeWorker.appex/BunRuntime" "${BUN_WORKER_APPEX}/BunRuntime"
 
 if [[ -e "${BUN_WORKER_APPEX}/ToolingRuntime" || -L "${BUN_WORKER_APPEX}/ToolingRuntime" ]]; then
     fail "Forbidden ToolingRuntime present inside BunRuntimeWorker.appex (${BUN_WORKER_APPEX}/ToolingRuntime)"
@@ -276,16 +315,7 @@ pass "BunRuntimeWorker.appex/ToolingRuntime cleanly absent (extension isolation 
 TOOLING_RUNTIME_DIR="${APP_PATH}/ToolingRuntime"
 check_strict_dir_files "VibeArborApp.app/ToolingRuntime" "${TOOLING_RUNTIME_DIR}" \
     "eslint-standalone.js" "node26-polyfills.js" "prettier-standalone.js" "test-runtime.js"
-[[ ! -L "${TOOLING_RUNTIME_DIR}" ]] || fail "VibeArborApp.app/ToolingRuntime must be a real directory, not a symlink"
-while IFS= read -r -d '' fpath; do
-    if [[ -L "${fpath}" ]]; then
-        fail "VibeArborApp.app/ToolingRuntime contains unexpected symlink: ${fpath}"
-    fi
-    if [[ -x "${fpath}" ]]; then
-        fail "VibeArborApp.app/ToolingRuntime contains unexpected executable file: ${fpath}"
-    fi
-done < <(find "${TOOLING_RUNTIME_DIR}" -mindepth 1 -print0)
-pass "VibeArborApp.app/ToolingRuntime: 4/4 non-executable JS assets verified"
+verify_non_exec_non_symlink_dir "VibeArborApp.app/ToolingRuntime" "${TOOLING_RUNTIME_DIR}"
 
 CORE_BUNDLE="${APP_PATH}/VibeArborCore_VibeArborCore.bundle"
 if [[ -e "${CORE_BUNDLE}/Resources" ]]; then
@@ -297,6 +327,7 @@ if [[ ! -d "${OMP_STATS_RES_DIR}" ]]; then
 fi
 check_strict_dir_files "OmpStats StatsWeb (${OMP_STATS_RES_DIR})" "${OMP_STATS_RES_DIR}" \
     "favicon.ico" "index.css" "index.html" "index.js"
+verify_non_exec_non_symlink_dir "OmpStats StatsWeb" "${OMP_STATS_RES_DIR}"
 
 FONT_FILE="${APP_PATH}/HackNerdFontMono-Regular.ttf"
 FONT_LICENSE="${APP_PATH}/LICENSE-HackNerdFont.txt"
@@ -312,7 +343,7 @@ pass "Font resources verified (HackNerdFontMono-Regular.ttf=${font_bytes} bytes,
 echo ""
 echo "[6/7] Auditing 6/6 Mach-O binary sizes & nm -u -m (Guideline 2.5.2)..."
 
-FORBIDDEN_SYMBOL_REGEX='(^|[^a-zA-Z0-9_])(_fork|_vfork|_execv|_execve|_execvp|_execvP|_execl|_execlp|_execle|_fexecve|_posix_spawn|_posix_spawnp|_popen|_system|_ptrace|MAP_JIT)([^a-zA-Z0-9_]|$)'
+FORBIDDEN_SYMBOL_REGEX='(^|[^a-zA-Z0-9_])(_fork|_vfork|_execv|_execve|_execvp|_execvP|_execl|_execlp|_execle|_fexecve|_posix_spawn|_posix_spawnp|_popen|_system|_ptrace|_mprotect|MAP_JIT)([^a-zA-Z0-9_]|$)'
 TRANSPARENT_SYMBOL_REGEX='(^|[^a-zA-Z0-9_])(_dlopen|_dlsym|_sqlite3_exec)([^a-zA-Z0-9_]|$)'
 
 DEBUG_LEAK_STRINGS=(
@@ -335,6 +366,15 @@ DEBUG_LEAK_STRINGS=(
     "debug-screenshot-mode"
     "sk-secret-smoke"
     "m9-smoke-probe"
+    "Iv1.b507a08c87ecfe98"
+    "copilot_internal/v2/token"
+    "proxy.individual.githubcopilot.com"
+    "api.githubcopilot.com"
+    "vscode/1.100.0"
+    "GithubCopilot/1.300.0"
+    "copilot/1.300.0"
+    "Lifetime access is available exclusively"
+    "Offline fallback pricing"
 )
 for m in $(seq 1 12); do
     DEBUG_LEAK_STRINGS+=("auto-m${m}-smoke")
@@ -371,6 +411,13 @@ for idx in "${!BINARY_LABELS[@]}"; do
         echo "    [transparent system symbols in ${label}] (none)"
     fi
     pass "nm -u -m CLEAN for ${label}"
+
+    otool_out="$(otool -L "${bin_path}")"
+    if private_fw_hits="$(grep -F "/System/Library/PrivateFrameworks/" <<<"${otool_out}" || true)"; [[ -n "${private_fw_hits}" ]]; then
+        echo "${private_fw_hits}" >&2
+        fail "${label}: forbidden PrivateFrameworks linkage detected in otool -L"
+    fi
+    pass "otool -L CLEAN for ${label} (no /System/Library/PrivateFrameworks/)"
 done
 
 app_total_kb="$(du -sk "${APP_PATH}" | awk '{print $1}')"

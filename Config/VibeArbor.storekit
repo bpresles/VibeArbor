@@ -15,7 +15,7 @@
       "policies" : [
         {
           "locale" : "en_US",
-          "policyText" : "VibeArbor Terms of Service: VibeArbor Pro is available via Monthly or Yearly auto-renewing subscriptions (each including a 14-day free introductory trial for eligible accounts), with pricing adapted automatically to your App Store storefront currency. Lifetime access is available exclusively via App Store offer or promo codes. Subscriptions renew automatically unless cancelled at least 24 hours before the end of the current period in your Apple Account settings. You must supply your own API keys (BYOK) for third-party LLM providers and comply with their terms. Upon trial or subscription expiration without renewal, VibeArbor transitions gracefully to Read & Export Only mode: you retain full access to browse, read, search, and export your local repositories, files, and transcripts, while code mutation and runtime execution remain disabled until an active entitlement is restored."
+          "policyText" : "VibeArbor Terms of Service: VibeArbor Pro is available via Monthly or Yearly auto-renewing subscriptions (each including a 14-day free introductory trial for eligible accounts) or as a Lifetime one-time non-consumable purchase, with pricing adapted automatically to your App Store storefront currency. Subscriptions renew automatically unless cancelled at least 24 hours before the end of the current period in your Apple Account settings. You must supply your own API keys (BYOK) for third-party LLM providers and comply with their terms. Upon trial or subscription expiration without renewal, VibeArbor transitions gracefully to Read & Export Only mode: you retain full access to browse, read, search, and export your local repositories, files, and transcripts, while code mutation and runtime execution remain disabled until an active entitlement is restored."
         }
       ],
       "type" : "TermsOfService"
@@ -27,18 +27,18 @@
   ],
   "products" : [
     {
-      "displayPrice" : "99.99",
+      "displayPrice" : "299.99",
       "familyShareable" : false,
       "internalID" : "A1B2C3D4",
       "localizations" : [
         {
-          "description" : "Promo-code-only perpetual unlock for VibeArbor Pro.",
+          "description" : "One-time purchase for perpetual access to VibeArbor Pro.",
           "displayName" : "VibeArbor Pro Lifetime",
           "locale" : "en_US"
         }
       ],
       "productID" : "app.vibearbor.pro.lifetime",
-      "referenceName" : "Pro Lifetime (Promo Code)",
+      "referenceName" : "Pro Lifetime",
       "type" : "NonConsumable"
     }
   ],

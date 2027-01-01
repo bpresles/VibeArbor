@@ -56,8 +56,7 @@ struct RootIDEView: View {
     private let llmClient: UnifiedLLMClient
     private let webFetchService = WebFetchService()
     private let networkAuditLog: NetworkAuditLog
-    private let copilotAuthStore: GitHubCopilotAuthStore
-    private let copilotClient: GitHubCopilotClient
+    private let inlineCompletionClient: BYOKInlineCompletionClient
     @State private var permissionPolicy: ACPPermissionPolicy
     private let liveOrchestratorBox: LiveOrchestratorBox
     private let githubClient = GitHubForgeClient()
@@ -163,6 +162,8 @@ struct RootIDEView: View {
     @State private var isShowingCommandPalette: Bool = false
     @State private var isShowingSettingsSheet: Bool = false
     @State private var copilotAuthRevision: Int = 0
+    @State private var pendingAIConsentRequest: CloudAIConsentRequest?
+    @State private var aiConsentWaiter = CloudAIConsentWaiter()
     @State private var isShowingOrchestrationSheet: Bool = false
     @State private var cloneRequestTrigger: Int = 0
     @State private var newWorktreeRequestTrigger: Int = 0
@@ -193,7 +194,7 @@ struct RootIDEView: View {
         keychainStore: any KeychainStoring = SecurityKeychainStore(),
         preferencesStore: AppPreferencesStore? = nil,
         llmHTTPTransport: (any HTTPTransport)? = nil,
-        copilotHTTPTransport: (any HTTPTransport)? = nil
+        inlineAIHTTPTransport: (any HTTPTransport)? = nil
     ) {
         let container = appGroupContainer
         let layoutURLs = container.layoutURLs()
@@ -202,21 +203,24 @@ struct RootIDEView: View {
         let policy = ACPPermissionPolicy(appGroupContainer: container)
         let providerStore = LLMProviderStore(keychain: keychain, appGroupContainer: container)
         let searchStore = WebSearchConfigStore(keychain: keychain, appGroupContainer: container)
-        let resolvedCopilotAuthStore = GitHubCopilotAuthStore(keychain: keychain, appGroupContainer: container)
-        let resolvedCopilotClient = GitHubCopilotClient(
-            transport: copilotHTTPTransport ?? URLSessionHTTPTransport(),
-            authStore: resolvedCopilotAuthStore,
-            auditLog: auditLog
-        )
+        let initialPreferencesStore = preferencesStore ?? AppPreferencesStore()
+        let prefsBacking = initialPreferencesStore.backing
         let ompConfigRoot = layoutURLs.internalRoot
             .appendingPathComponent("omp", isDirectory: true)
         let resolvedLLMClient = llmHTTPTransport.map { UnifiedLLMClient(transport: $0) } ?? UnifiedLLMClient()
+        let resolvedInlineLLMClient = (inlineAIHTTPTransport ?? llmHTTPTransport).map { UnifiedLLMClient(transport: $0) } ?? resolvedLLMClient
+        let resolvedInlineCompletionClient = BYOKInlineCompletionClient(
+            llmClient: resolvedInlineLLMClient,
+            providerStore: providerStore,
+            consentChecker: { provider in
+                prefsBacking.hasCloudAIConsent(forProvider: provider)
+            }
+        )
 
         self.appGroupContainer = container
         self.keychainStore = keychain
         self.networkAuditLog = auditLog
-        self.copilotAuthStore = resolvedCopilotAuthStore
-        self.copilotClient = resolvedCopilotClient
+        self.inlineCompletionClient = resolvedInlineCompletionClient
         self.sshKeyManager = SSHKeyManager(keychain: keychain, appGroupContainer: container)
         self.knownHostsStore = KnownHostsStore(appGroupContainer: container)
         self.forgeAccountStore = ForgeAccountStore(keychain: keychain, appGroupContainer: container)
@@ -248,7 +252,14 @@ struct RootIDEView: View {
         }
         self.runtimeMaintenanceService = RuntimeMaintenanceService(appGroupContainer: container)
         self._webSearchStore = State(initialValue: searchStore)
-        self._webSearchService = State(initialValue: WebSearchService(configStore: searchStore))
+        self._webSearchService = State(
+            initialValue: WebSearchService(
+                configStore: searchStore,
+                consentChecker: { host in
+                    prefsBacking.hasCloudAIConsent(forHost: host)
+                }
+            )
+        )
         self._permissionPolicy = State(initialValue: policy)
         self.telemetryStore = telemetryStore
 
@@ -288,7 +299,6 @@ struct RootIDEView: View {
             initialValue: MultiSceneSyncCoordinator(sceneID: "ide-main-\(UUID().uuidString.prefix(8))")
         )
 
-        let initialPreferencesStore = preferencesStore ?? AppPreferencesStore()
         self._preferencesStore = State(initialValue: initialPreferencesStore)
         self._leftSidebarWidth = State(initialValue: CGFloat(initialPreferencesStore.leftSidebarWidth))
 
@@ -577,6 +587,15 @@ struct RootIDEView: View {
                             introTrialLabel: "14-day free trial",
                             isLifetime: false
                         ),
+                        EntitlementProductSummary(
+                            id: VibeArborProductID.lifetime.rawValue,
+                            displayName: "VibeArbor Pro Lifetime",
+                            description: "One-time purchase for perpetual access to VibeArbor Pro.",
+                            displayPrice: "299.99 €",
+                            price: Decimal(string: "299.99")!,
+                            introTrialLabel: nil,
+                            isLifetime: true
+                        ),
                     ])
                 }
                 isShowingPaywallSheet = true
@@ -671,6 +690,7 @@ struct RootIDEView: View {
         }
         #endif
         .onDisappear {
+            aiConsentWaiter.resolve(allowed: false)
             entitlementExpiryTask?.cancel()
             entitlementExpiryTask = nil
             diffSummaryRefreshTask?.cancel()
@@ -716,6 +736,7 @@ struct RootIDEView: View {
                     isShowingPaywallSheet = false
                 }
             )
+            .presentationSizing(.page)
         }
         .sheet(isPresented: $isShowingCommandPalette) {
             CommandPaletteView(
@@ -741,8 +762,7 @@ struct RootIDEView: View {
                 ompConfigStore: ompConfigStore,
                 githubClient: githubClient,
                 gitlabClient: gitlabClient,
-                copilotAuthStore: copilotAuthStore,
-                copilotClient: copilotClient,
+                inlineCompletionClient: inlineCompletionClient,
                 llmClient: llmClient,
                 modelCatalogService: providerModelCatalogService,
                 rtkFilter: rtkFilter,
@@ -783,6 +803,7 @@ struct RootIDEView: View {
                 onCredentialsChanged: {
                     Task { @MainActor in
                         reloadLLMProviders()
+                        copilotAuthRevision &+= 1
                     }
                 },
                 onMCPServersChanged: {
@@ -815,6 +836,24 @@ struct RootIDEView: View {
             if wasShowing && !isShowing {
                 copilotAuthRevision &+= 1
             }
+        }
+        .sheet(item: $pendingAIConsentRequest, onDismiss: {
+            aiConsentWaiter.resolve(allowed: false)
+        }) { request in
+            CloudAIDataConsentSheet(
+                request: request,
+                onAllow: {
+                    preferencesStore.grantCloudAIConsent(forHost: request.host)
+                    pendingAIConsentRequest = nil
+                    copilotAuthRevision &+= 1
+                    aiConsentWaiter.resolve(allowed: true, forRequestID: request.id)
+                },
+                onCancel: {
+                    pendingAIConsentRequest = nil
+                    aiConsentWaiter.resolve(allowed: false, forRequestID: request.id)
+                }
+            )
+            .presentationSizing(.form)
         }
         .sheet(isPresented: $isShowingOrchestrationSheet) {
             NavigationStack {
@@ -1846,9 +1885,24 @@ struct RootIDEView: View {
             copilotModel: preferencesStore.editorCopilotModel,
             copilotDebounceMs: preferencesStore.editorCopilotDebounceMs,
             copilotBlockSensitiveFiles: preferencesStore.editorCopilotBlockSensitiveFiles,
-            copilotAuthStore: copilotAuthStore,
-            copilotClient: copilotClient,
+            inlineAIProviderID: preferencesStore.editorInlineAIProviderID,
+            llmProviderStore: llmProviderStore,
+            inlineCompletionClient: inlineCompletionClient,
             copilotAuthRevision: copilotAuthRevision,
+            cloudConsentChecker: { [backing = preferencesStore.backing] provider in
+                backing.hasCloudAIConsent(forProvider: provider)
+            },
+            onRequestCloudConsent: { providerName, host in
+                guard pendingAIConsentRequest == nil, !aiConsentWaiter.isActive else {
+                    return
+                }
+                pendingAIConsentRequest = CloudAIConsentRequest(
+                    providerName: providerName,
+                    host: host,
+                    featureDescription: "AI Inline Autocomplete",
+                    dataSummary: "Code around your cursor (prefix and suffix context, file path, and language) will be sent to generate inline suggestions."
+                )
+            },
             onOpenCodeEditorSettings: {
                 settingsInitialCategory = .codeEditor
                 isShowingSettingsSheet = true
@@ -2683,6 +2737,30 @@ struct RootIDEView: View {
         preferencesStore.lastSelectedModelID = activeModelID
     }
 
+    @MainActor
+    private func requestCloudAIConsent(for provider: LLMProviderConfig) async -> Bool {
+        if preferencesStore.hasCloudAIConsent(forProvider: provider) {
+            return true
+        }
+        if pendingAIConsentRequest != nil || aiConsentWaiter.isActive {
+            return false
+        }
+        let host = AppPreferencesStore.normalizedConsentHost(from: provider.baseURL) ?? provider.baseURL
+        let request = CloudAIConsentRequest(
+            providerName: provider.displayName,
+            host: host,
+            featureDescription: "Third-Party Cloud AI Provider",
+            dataSummary: "Your prompts, code snippets, and relevant workspace file context will be sent directly to \(provider.displayName) when you use AI features."
+        )
+        return await withCheckedContinuation { continuation in
+            guard aiConsentWaiter.begin(requestID: request.id, continuation: continuation) else {
+                continuation.resume(returning: false)
+                return
+            }
+            pendingAIConsentRequest = request
+        }
+    }
+
     #if os(iOS)
     private func syncOmpProviders() async {
         let descriptors: [[String: Any]] = llmProviders.map { provider in
@@ -2832,6 +2910,9 @@ struct RootIDEView: View {
         for provider in providersSnapshot {
             let hasKey = providerStore.hasStoredAPIKey(for: provider)
             guard hasKey || provider.isLANEndpoint else { continue }
+            guard provider.isLANEndpoint || preferencesStore.hasCloudAIConsent(forProvider: provider) else {
+                continue
+            }
             if let cached = catalogService.cachedCatalog(for: provider.id),
                (nowMs - cached.fetchedAtMs) < staleThresholdMs
             {
@@ -3216,6 +3297,7 @@ struct RootIDEView: View {
         }
 
         let policy = permissionPolicy
+        let consentPrefsBacking = preferencesStore.backing
         #if os(iOS)
         let hostForRouter = ompHost
         let rootRouter = RootExternalCommandRouter(
@@ -3229,6 +3311,9 @@ struct RootIDEView: View {
                 return (provider, apiKey)
             },
             activeModelResolver: { activeModelID },
+            hasCloudAIConsent: { provider in
+                consentPrefsBacking.hasCloudAIConsent(forProvider: provider)
+            },
             canExecute: canExecute,
             configuredApprovalMode: { policy.approvalMode() },
             effectiveApprovalMode: { policy.effectiveApprovalMode() },
@@ -3249,6 +3334,9 @@ struct RootIDEView: View {
                 return (provider, apiKey)
             },
             activeModelResolver: { activeModelID },
+            hasCloudAIConsent: { provider in
+                consentPrefsBacking.hasCloudAIConsent(forProvider: provider)
+            },
             canExecute: canExecute,
             configuredApprovalMode: { policy.approvalMode() },
             effectiveApprovalMode: { policy.effectiveApprovalMode() },
@@ -3302,6 +3390,9 @@ struct RootIDEView: View {
 
         #if os(iOS)
         ompHost.llmClient = llmClient
+        ompHost.cloudConsentChecker = { provider in
+            await self.requestCloudAIConsent(for: provider)
+        }
         ompHost.providerResolver = { providerID in
             #if DEBUG
             if providerID == "m9-smoke-probe" {
@@ -3327,7 +3418,9 @@ struct RootIDEView: View {
                 _ = await pendingUnlock.value
             }
             let (apiKey, hasStoredOpenRouterKey): (String?, Bool) = await MainActor.run {
-                let openRouterProviders = self.llmProviders.filter { $0.kind == .openRouter }
+                let openRouterProviders = self.llmProviders.filter {
+                    $0.kind == .openRouter && self.preferencesStore.hasCloudAIConsent(forProvider: $0)
+                }
                 let hasAnyStored = openRouterProviders.contains { llmProviderStore.hasStoredAPIKey(for: $0) }
                 if let selectedID = self.selectedProviderID,
                    let selected = openRouterProviders.first(where: { $0.id == selectedID }),
@@ -3910,6 +4003,9 @@ struct RootIDEView: View {
             Task { @MainActor in
                 await ompHost.resolvePermission(permissionID: permissionID, decision: decision)
             }
+        }
+        acpOrchestrator.cloudConsentChecker = { provider in
+            await self.requestCloudAIConsent(for: provider)
         }
         acpOrchestrator.attachOmpHost(ompHost)
         let orchestratorAgentEventHandler = ompHost.onAgentEvent
@@ -11105,6 +11201,35 @@ private enum ReadOnlyMutationError: LocalizedError {
 }
 
 @MainActor
+private final class CloudAIConsentWaiter {
+    private var continuation: CheckedContinuation<Bool, Never>?
+    private var activeRequestID: UUID?
+
+    var isActive: Bool {
+        continuation != nil || activeRequestID != nil
+    }
+
+    func begin(requestID: UUID, continuation: CheckedContinuation<Bool, Never>) -> Bool {
+        guard self.continuation == nil else {
+            return false
+        }
+        self.activeRequestID = requestID
+        self.continuation = continuation
+        return true
+    }
+
+    func resolve(allowed: Bool, forRequestID requestID: UUID? = nil) {
+        if let requestID, let activeRequestID, requestID != activeRequestID {
+            return
+        }
+        let cont = continuation
+        continuation = nil
+        activeRequestID = nil
+        cont?.resume(returning: allowed)
+    }
+}
+
+@MainActor
 private final class LiveOrchestratorBox {
     var current: ACPOrchestrator
 
@@ -11360,6 +11485,7 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
     #endif
     let providerResolver: @MainActor @Sendable () -> (LLMProviderConfig?, String?)
     let activeModelResolver: @MainActor @Sendable () -> String?
+    let hasCloudAIConsent: @Sendable (LLMProviderConfig) -> Bool
     let canExecute: @Sendable () async -> Bool
     let configuredApprovalMode: @Sendable () -> OmpApprovalMode
     let effectiveApprovalMode: @Sendable () -> OmpApprovalMode
@@ -11473,6 +11599,14 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
                 let (provider, _) = await providerResolver()
                 guard let provider else {
                     return ExternalCommandExecutionResult(exitCode: 1, stdout: "", stderr: "No LLM provider configured. Add one in Settings → LLM Providers.\n", wantsPager: false)
+                }
+                guard provider.isLANEndpoint || hasCloudAIConsent(provider) else {
+                    return ExternalCommandExecutionResult(
+                        exitCode: 1,
+                        stdout: "",
+                        stderr: "Third-party AI data sharing consent is required for \(provider.displayName) before sending prompts or code. Authorize it in Settings → Oh My Pi → AI Providers.\n",
+                        wantsPager: false
+                    )
                 }
                 #if os(iOS)
                 let resolvedActiveModelID = await activeModelResolver()

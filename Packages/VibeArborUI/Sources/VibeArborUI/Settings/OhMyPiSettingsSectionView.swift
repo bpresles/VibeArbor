@@ -55,6 +55,8 @@ public struct OhMyPiSettingsSectionView: View {
 
     @State private var statusBanner: String?
     @State private var errorBanner: String?
+    @State private var pendingWebSearchConsentRequest: CloudAIConsentRequest?
+    @State private var pendingWebSearchConsentKind: WebSearchProviderKind?
 
     public init(
         preferencesStore: AppPreferencesStore,
@@ -113,6 +115,7 @@ public struct OhMyPiSettingsSectionView: View {
             aiProvidersSection
             customizationSection
             webSearchSection
+            thirdPartyAIDataSharingSection
             rtkSection
             tuiAndStatuslineSection
             mcpServersSection
@@ -130,6 +133,25 @@ public struct OhMyPiSettingsSectionView: View {
         } message: {
             Text("Clears all tool and outbound host approvals across every worktree. Future sensitive actions will prompt again.")
         }
+        .sheet(item: $pendingWebSearchConsentRequest, onDismiss: {
+            pendingWebSearchConsentKind = nil
+        }) { request in
+            CloudAIDataConsentSheet(
+                request: request,
+                onAllow: {
+                    preferencesStore.grantCloudAIConsent(forHost: request.host)
+                    let kind = pendingWebSearchConsentKind ?? selectedWebSearchProvider
+                    pendingWebSearchConsentRequest = nil
+                    pendingWebSearchConsentKind = nil
+                    performSaveWebSearchKey(for: kind)
+                },
+                onCancel: {
+                    pendingWebSearchConsentRequest = nil
+                    pendingWebSearchConsentKind = nil
+                }
+            )
+            .presentationSizing(.form)
+        }
     }
 
     // MARK: - AI Providers
@@ -138,6 +160,7 @@ public struct OhMyPiSettingsSectionView: View {
         Section {
             NavigationLink {
                 LLMProvidersView(
+                    preferencesStore: preferencesStore,
                     providerStore: llmProviderStore,
                     llmClient: llmClient,
                     modelCatalogService: modelCatalogService,
@@ -247,6 +270,35 @@ public struct OhMyPiSettingsSectionView: View {
             .padding(.vertical, 4)
         } header: {
             Text("Web Search (BYOK)")
+        }
+    }
+
+    // MARK: - Third-Party AI Data Sharing
+
+    private var thirdPartyAIDataSharingSection: some View {
+        Section {
+            if preferencesStore.consentedCloudAIHosts.isEmpty {
+                Text("No cloud AI services authorized")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(preferencesStore.consentedCloudAIHosts, id: \.self) { host in
+                    Label(host, systemImage: "checkmark.shield")
+                        .font(.subheadline.monospaced())
+                }
+            }
+
+            Button(role: .destructive) {
+                preferencesStore.revokeAllCloudAIConsent()
+                statusBanner = "Revoked all cloud AI data sharing permissions."
+            } label: {
+                Label("Revoke All Cloud AI Consent", systemImage: "hand.raised.slash")
+            }
+            .disabled(preferencesStore.consentedCloudAIHosts.isEmpty)
+        } header: {
+            Text("Third-Party AI Data Sharing")
+        } footer: {
+            Text("Prompts, code snippets, file context, and search queries are transmitted directly from your iPad to the third-party services you authorize using your own API keys. VibeArbor operates no servers and collects zero telemetry. Local LAN endpoints never send data to cloud services.")
         }
     }
 
@@ -987,10 +1039,35 @@ public struct OhMyPiSettingsSectionView: View {
 
     private func saveWebSearchKey() {
         errorBanner = nil
+        statusBanner = nil
+        let trimmed = webSearchAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return
+        }
+        let kind = selectedWebSearchProvider
+        let rawEndpoint = kind.endpointURL.absoluteString
+        let host = AppPreferencesStore.normalizedConsentHost(from: rawEndpoint)
+            ?? kind.endpointURL.host?.lowercased()
+            ?? kind.rawValue
+        if !preferencesStore.hasCloudAIConsent(forHost: host) {
+            pendingWebSearchConsentKind = kind
+            pendingWebSearchConsentRequest = CloudAIConsentRequest(
+                providerName: kind.displayName,
+                host: host,
+                featureDescription: "Third-Party Web Search",
+                dataSummary: "Your search queries will be sent directly from your iPad to \(kind.displayName) when the AI agent performs web searches."
+            )
+            return
+        }
+        performSaveWebSearchKey(for: kind)
+    }
+
+    private func performSaveWebSearchKey(for kind: WebSearchProviderKind) {
+        errorBanner = nil
         do {
-            _ = try webSearchStore.saveAPIKey(webSearchAPIKey, for: selectedWebSearchProvider)
+            _ = try webSearchStore.saveAPIKey(webSearchAPIKey, for: kind)
             webSearchAPIKey = ""
-            statusBanner = "Saved \(selectedWebSearchProvider.displayName) API key in device-only Keychain."
+            statusBanner = "Saved \(kind.displayName) API key in device-only Keychain."
             reloadData()
             onCredentialsChanged()
         } catch {

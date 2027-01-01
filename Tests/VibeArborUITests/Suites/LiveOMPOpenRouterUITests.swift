@@ -97,6 +97,9 @@ final class LiveOMPOpenRouterUITests: VibeArborUITestCase {
         // Save Provider
         settings.scrollTo(settings.providerSaveButton)
         tapWhenReady(settings.providerSaveButton)
+        if settings.aiConsentSheet.waitForExistence(timeout: 4) {
+            tapWhenReady(settings.aiConsentAllowButton)
+        }
         let testSavedBtn = settings.providerTestButton("OpenRouter")
         settings.scrollTo(testSavedBtn)
         XCTAssertTrue(testSavedBtn.waitForExistence(timeout: 10), "Saved OpenRouter provider row did not appear")

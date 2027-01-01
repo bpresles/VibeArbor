@@ -31,9 +31,9 @@ struct VibeArborCoreM3EntitlementTests {
             EntitlementProductSummary(
                 id: VibeArborProductID.lifetime.rawValue,
                 displayName: "VibeArbor Pro Lifetime",
-                description: "Promo-code-only perpetual unlock.",
-                displayPrice: "99,99 €",
-                price: Decimal(string: "99.99")!,
+                description: "One-time purchase for perpetual access to VibeArbor Pro.",
+                displayPrice: "299,99 €",
+                price: Decimal(string: "299.99")!,
                 introTrialLabel: nil,
                 isLifetime: true
             ),

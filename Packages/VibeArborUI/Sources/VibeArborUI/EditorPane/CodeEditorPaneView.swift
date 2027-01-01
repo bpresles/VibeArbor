@@ -200,9 +200,12 @@ public struct CodeEditorPaneView: View {
     private let copilotModel: String
     private let copilotDebounceMs: Int
     private let copilotBlockSensitiveFiles: Bool
-    private let copilotAuthStore: GitHubCopilotAuthStore
-    private let copilotClient: GitHubCopilotClient?
+    private let inlineAIProviderID: String
+    private let llmProviderStore: LLMProviderStore
+    private let inlineCompletionClient: BYOKInlineCompletionClient?
     private let copilotAuthRevision: Int
+    private let cloudConsentChecker: (@Sendable (_ provider: LLMProviderConfig) -> Bool)?
+    private let onRequestCloudConsent: (@MainActor (_ providerName: String, _ host: String) -> Void)?
     private let onOpenCodeEditorSettings: (@MainActor () -> Void)?
     private let gitStatusProvider: (@Sendable () -> [String: WorktreeGitBadge])?
     private let onWorkspaceFilesMutated: (@MainActor (_ paths: [String]) async -> Void)?
@@ -266,7 +269,7 @@ public struct CodeEditorPaneView: View {
     @State private var showCopilotPopover: Bool = false
     @State private var copilotTask: Task<Void, Never>?
     @State private var copilotRequestVersion: Int = 0
-    @State private var copilotAuthConnected: Bool = false
+    @State private var resolvedInlineProvider: LLMProviderConfig?
     @State private var hasSelectionOrMarkedText: Bool = false
     @State private var viewportTracker = EditorViewportTracker()
 
@@ -286,12 +289,15 @@ public struct CodeEditorPaneView: View {
         formatterPreference: EditorFormatterPreference = .auto,
         formatOnSave: Bool = false,
         copilotEnabled: Bool = false,
-        copilotModel: String = "auto",
+        copilotModel: String = "",
         copilotDebounceMs: Int = 350,
         copilotBlockSensitiveFiles: Bool = true,
-        copilotAuthStore: GitHubCopilotAuthStore = GitHubCopilotAuthStore(),
-        copilotClient: GitHubCopilotClient? = nil,
+        inlineAIProviderID: String = "",
+        llmProviderStore: LLMProviderStore = LLMProviderStore(),
+        inlineCompletionClient: BYOKInlineCompletionClient? = nil,
         copilotAuthRevision: Int = 0,
+        cloudConsentChecker: (@Sendable (_ provider: LLMProviderConfig) -> Bool)? = nil,
+        onRequestCloudConsent: (@MainActor (_ providerName: String, _ host: String) -> Void)? = nil,
         onOpenCodeEditorSettings: (@MainActor () -> Void)? = nil,
         gitStatusProvider: (@Sendable () -> [String: WorktreeGitBadge])? = nil,
         onWorkspaceFilesMutated: (@MainActor (_ paths: [String]) async -> Void)? = nil,
@@ -323,9 +329,12 @@ public struct CodeEditorPaneView: View {
         self.copilotModel = copilotModel
         self.copilotDebounceMs = copilotDebounceMs
         self.copilotBlockSensitiveFiles = copilotBlockSensitiveFiles
-        self.copilotAuthStore = copilotAuthStore
-        self.copilotClient = copilotClient
+        self.inlineAIProviderID = inlineAIProviderID
+        self.llmProviderStore = llmProviderStore
+        self.inlineCompletionClient = inlineCompletionClient
         self.copilotAuthRevision = copilotAuthRevision
+        self.cloudConsentChecker = cloudConsentChecker
+        self.onRequestCloudConsent = onRequestCloudConsent
         self.onOpenCodeEditorSettings = onOpenCodeEditorSettings
         self.gitStatusProvider = gitStatusProvider
         self.onWorkspaceFilesMutated = onWorkspaceFilesMutated
@@ -503,7 +512,7 @@ public struct CodeEditorPaneView: View {
                 }
             }
             let didSyncActiveTab = syncWithDiskAndWorkspace()
-            refreshCopilotAuthState()
+            refreshInlineAIState()
             if tabs.isEmpty, let initialFilePath {
                 openFile(atPath: initialFilePath)
             } else if let active = activeTab {
@@ -559,12 +568,10 @@ public struct CodeEditorPaneView: View {
             }
         }
         .onChange(of: copilotEnabled) { _, newValue in
-            refreshCopilotAuthState()
+            refreshInlineAIState()
             if !newValue {
                 dismissCopilotSuggestion()
                 copilotStatus = .disabled
-            } else {
-                copilotStatus = .idle
             }
         }
         .onChange(of: copilotBlockSensitiveFiles) { _, newValue in
@@ -572,8 +579,15 @@ public struct CodeEditorPaneView: View {
                 dismissCopilotSuggestion()
             }
         }
+        .onChange(of: inlineAIProviderID) { _, _ in
+            dismissCopilotSuggestion()
+            refreshInlineAIState()
+        }
+        .onChange(of: copilotModel) { _, _ in
+            dismissCopilotSuggestion()
+        }
         .onChange(of: copilotAuthRevision) { _, _ in
-            refreshCopilotAuthState()
+            refreshInlineAIState()
         }
         .onChange(of: externalRefreshToken) { _, _ in
             syncWithDiskAndWorkspace()
@@ -584,7 +598,7 @@ public struct CodeEditorPaneView: View {
                 dismissCompletions()
                 dismissCopilotSuggestion()
             } else {
-                refreshCopilotAuthState()
+                refreshInlineAIState()
                 syncWithDiskAndWorkspace()
             }
         }
@@ -603,7 +617,7 @@ public struct CodeEditorPaneView: View {
         }
         .onChange(of: activeTabID) { _, _ in
             dismissCopilotSuggestion()
-            refreshCopilotAuthState()
+            refreshInlineAIState()
             if let active = activeTab, active.supportsTextEditing {
                 if showFindBar {
                     recomputeFindMatches(selectNearest: true)
@@ -1384,7 +1398,7 @@ public struct CodeEditorPaneView: View {
                 formatActiveDocument()
             },
             onEditorFocus: {
-                refreshCopilotAuthState()
+                refreshInlineAIState()
                 onRequestFocus?()
             },
             onEditorBlur: {
@@ -1606,7 +1620,7 @@ public struct CodeEditorPaneView: View {
         selectedCompletionIndex = 0
     }
 
-    // MARK: - GitHub Copilot Inline Suggestions
+    // MARK: - AI Inline Suggestions
 
     private var isActiveTabSensitiveBlocked: Bool {
         guard copilotBlockSensitiveFiles, let tab = activeTab else { return false }
@@ -1617,11 +1631,15 @@ public struct CodeEditorPaneView: View {
         if !copilotEnabled {
             return .disabled
         }
-        if !copilotAuthConnected {
-            return .signedOut
+        guard let provider = resolvedInlineProvider else {
+            return .notConfigured
         }
         if isActiveTabSensitiveBlocked {
             return .blockedSensitiveFile
+        }
+        if !provider.isLANEndpoint, let cloudConsentChecker, !cloudConsentChecker(provider) {
+            let host = AppPreferencesBacking.normalizedConsentHost(from: provider.baseURL) ?? provider.baseURL
+            return .consentRequired(providerName: provider.displayName, host: host)
         }
         return copilotStatus
     }
@@ -1631,20 +1649,20 @@ public struct CodeEditorPaneView: View {
         let config: (icon: String, variant: PaneIconButtonStyleVariant, isBusy: Bool, label: String, help: String) = {
             switch status {
             case .disabled:
-                return ("sparkles", .standard, false, "Copilot Disabled", "Copilot Disabled")
-            case .signedOut:
-                return ("person.crop.circle.badge.exclamationmark", .standard, false, "Copilot Signed Out", "Sign in to Copilot in Settings")
+                return ("sparkles", .standard, false, "AI Inline Disabled", "AI Inline Disabled")
+            case .notConfigured:
+                return ("person.crop.circle.badge.exclamationmark", .standard, false, "No AI Provider Configured", "Configure AI Provider in Settings")
+            case let .consentRequired(providerName, host):
+                return ("hand.raised.fill", .warning, false, "AI Data Consent Required", "Allow sending code context to \(providerName) (\(host))")
             case .blockedSensitiveFile:
-                return ("shield.slash", .warning, false, "Copilot Blocked: Sensitive File", "Sensitive file protected from Copilot")
+                return ("shield.slash", .warning, false, "AI Inline Blocked: Sensitive File", "Sensitive file protected from AI Inline")
             case .fetching:
-                return ("sparkles", .active, true, "Copilot Fetching Suggestion", "Fetching Copilot suggestion…")
-            case .authExpired:
-                return ("exclamationmark.triangle", .warning, false, "Copilot Authentication Expired", "Copilot session expired")
+                return ("sparkles", .active, true, "Fetching AI Suggestion", "Fetching AI inline suggestion…")
             case .error:
-                return ("exclamationmark.triangle", .destructive, false, "Copilot Error", "Copilot request error")
+                return ("exclamationmark.triangle", .destructive, false, "AI Inline Error", "AI inline request error")
             case .idle:
                 let isActive = copilotSuggestion != nil
-                return ("sparkles", isActive ? .active : .standard, false, isActive ? "Copilot Suggestion Active" : "Copilot Ready", "GitHub Copilot Status")
+                return ("sparkles", isActive ? .active : .standard, false, isActive ? "AI Inline Suggestion Active" : "AI Inline Ready", "AI Inline Status")
             }
         }()
 
@@ -1656,8 +1674,14 @@ public struct CodeEditorPaneView: View {
             accessibilityIdentifier: VibeArborAccessibilityID.Editor.copilotStatusButton,
             help: config.help
         ) {
-            refreshCopilotAuthState()
-            showCopilotPopover = true
+            refreshInlineAIState()
+            if case let .consentRequired(providerName, host) = effectiveCopilotStatus,
+               let onRequestCloudConsent
+            {
+                onRequestCloudConsent(providerName, host)
+            } else {
+                showCopilotPopover = true
+            }
         }
         .popover(isPresented: $showCopilotPopover) {
             copilotStatusPopover
@@ -1672,7 +1696,7 @@ public struct CodeEditorPaneView: View {
             HStack(spacing: 8) {
                 Image(systemName: "sparkles")
                     .foregroundStyle(Color.accentColor)
-                Text("GitHub Copilot")
+                Text("AI Inline")
                     .font(.headline)
             }
 
@@ -1683,16 +1707,30 @@ public struct CodeEditorPaneView: View {
 
             Divider()
 
-            Button {
-                showCopilotPopover = false
-                triggerCopilotCompletionNow()
-            } label: {
-                Label("Suggest Now", systemImage: "wand.and.sparkles")
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            if case let .consentRequired(providerName, host) = status,
+               let onRequestCloudConsent
+            {
+                Button {
+                    showCopilotPopover = false
+                    onRequestCloudConsent(providerName, host)
+                } label: {
+                    Label("Review & Allow…", systemImage: "hand.raised.shield")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            } else {
+                Button {
+                    showCopilotPopover = false
+                    triggerCopilotCompletionNow()
+                } label: {
+                    Label("Suggest Now", systemImage: "wand.and.sparkles")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(!canTrigger)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .disabled(!canTrigger)
 
             if let onOpenCodeEditorSettings {
                 Button {
@@ -1714,14 +1752,14 @@ public struct CodeEditorPaneView: View {
         switch status {
         case .disabled:
             return "Inline AI suggestions are disabled."
-        case .signedOut:
-            return "Sign in with GitHub Copilot in Code Editor Settings to enable inline suggestions."
+        case .notConfigured:
+            return "Configure an AI provider in Code Editor Settings to enable inline suggestions."
+        case let .consentRequired(providerName, host):
+            return "Permission is required before sending code context to \(providerName) (\(host))."
         case .blockedSensitiveFile:
             return "Blocked on sensitive files (.env, keys, credentials) while protection is enabled."
         case .fetching:
             return "Requesting inline suggestion…"
-        case let .authExpired(detail):
-            return detail
         case let .error(detail):
             return detail
         case .idle:
@@ -1787,33 +1825,61 @@ public struct CodeEditorPaneView: View {
         .shadow(color: Color.black.opacity(0.16), radius: 10, x: 0, y: 4)
     }
 
-    private func refreshCopilotAuthState() {
-        let wasConnected = copilotAuthConnected
-        let isNowConnected = (try? copilotAuthStore.loadAccount()) != nil
-        copilotAuthConnected = isNowConnected
-        if wasConnected != isNowConnected {
+    private func refreshInlineAIState() {
+        let providers = (try? llmProviderStore.listProviders()) ?? []
+        let preferredID = UUID(uuidString: inlineAIProviderID)
+        let resolved: LLMProviderConfig? = if let preferredID,
+            let match = providers.first(where: { $0.id == preferredID })
+        {
+            match
+        } else {
+            providers.first
+        }
+
+        let previousID = resolvedInlineProvider?.id
+        resolvedInlineProvider = resolved
+        if previousID != resolved?.id {
             dismissCopilotSuggestion()
-            copilotStatus = copilotEnabled ? .idle : .disabled
-        } else if isNowConnected {
-            switch copilotStatus {
-            case .authExpired, .error:
-                copilotStatus = copilotEnabled ? .idle : .disabled
-            default:
-                break
-            }
+        }
+
+        guard copilotEnabled else {
+            copilotStatus = .disabled
+            return
+        }
+        guard let resolved else {
+            copilotStatus = .notConfigured
+            return
+        }
+        if !resolved.isLANEndpoint, let cloudConsentChecker, !cloudConsentChecker(resolved) {
+            let host = AppPreferencesBacking.normalizedConsentHost(from: resolved.baseURL) ?? resolved.baseURL
+            copilotStatus = .consentRequired(providerName: resolved.displayName, host: host)
+            return
+        }
+        switch copilotStatus {
+        case .disabled, .notConfigured, .consentRequired, .error:
+            copilotStatus = .idle
+        case .idle, .fetching, .blockedSensitiveFile:
+            break
         }
     }
 
     private func isCopilotEligible(for tab: EditorTabModel) -> Bool {
-        copilotEnabled
-            && copilotAuthConnected
-            && copilotClient != nil
-            && !isReadOnly
-            && isFocused
-            && !showGlobalSearchSheet
-            && tab.supportsTextEditing
-            && dualPaneViewMode != .preview
-            && !(copilotBlockSensitiveFiles && CopilotSensitiveFileGuard.isSensitiveFile(path: tab.filePath))
+        guard copilotEnabled,
+              let provider = resolvedInlineProvider,
+              inlineCompletionClient != nil,
+              !isReadOnly,
+              isFocused,
+              !showGlobalSearchSheet,
+              tab.supportsTextEditing,
+              dualPaneViewMode != .preview,
+              !(copilotBlockSensitiveFiles && CopilotSensitiveFileGuard.isSensitiveFile(path: tab.filePath))
+        else {
+            return false
+        }
+        if !provider.isLANEndpoint, let cloudConsentChecker, !cloudConsentChecker(provider) {
+            return false
+        }
+        return true
     }
 
     private func handleCopilotCursorContext(_ context: EditorCursorContext, for tab: EditorTabModel) {
@@ -1869,7 +1935,11 @@ public struct CodeEditorPaneView: View {
 
     private func triggerCopilotCompletionNow() {
         guard let tab = activeTab else { return }
-        refreshCopilotAuthState()
+        refreshInlineAIState()
+        if case let .consentRequired(providerName, host) = effectiveCopilotStatus {
+            onRequestCloudConsent?(providerName, host)
+            return
+        }
         guard !hasSelectionOrMarkedText, isCopilotEligible(for: tab) else { return }
         dismissCopilotSuggestion()
         scheduleCopilotCompletion(
@@ -1884,7 +1954,7 @@ public struct CodeEditorPaneView: View {
         cursorUTF16Offset: Int,
         debounceMs: Int
     ) {
-        guard isCopilotEligible(for: tab), let client = copilotClient else {
+        guard isCopilotEligible(for: tab), let client = inlineCompletionClient else {
             return
         }
 
@@ -1895,6 +1965,7 @@ public struct CodeEditorPaneView: View {
         let filePath = tab.filePath
         let content = buffers[tab.id] ?? ""
         let modelSetting = copilotModel
+        let preferredProviderID = UUID(uuidString: inlineAIProviderID)
         let anchorOffset = cursorUTF16Offset
 
         if debounceMs <= 0 {
@@ -1927,7 +1998,11 @@ public struct CodeEditorPaneView: View {
             )
 
             do {
-                let result = try await client.fetchInlineCompletion(request)
+                let result = try await client.fetchInlineCompletion(
+                    request,
+                    preferredProviderID: preferredProviderID,
+                    modelOverride: modelSetting
+                )
                 guard !Task.isCancelled,
                       copilotRequestVersion == requestVersion,
                       let currentTab = activeTab,
@@ -1954,13 +2029,15 @@ public struct CodeEditorPaneView: View {
                 if copilotRequestVersion == requestVersion {
                     copilotStatus = .idle
                 }
-            } catch let authError as CopilotAuthError {
+            } catch let inlineError as InlineAICompletionError {
                 guard !Task.isCancelled, copilotRequestVersion == requestVersion else { return }
-                switch authError {
-                case .tokenRevoked, .notAuthenticated, .noCopilotSubscription:
-                    copilotStatus = .authExpired(authError.localizedDescription)
+                switch inlineError {
+                case let .cloudConsentRequired(name, host):
+                    copilotStatus = .consentRequired(providerName: name, host: host)
+                case .noProviderConfigured:
+                    copilotStatus = .notConfigured
                 default:
-                    copilotStatus = .error(authError.localizedDescription)
+                    copilotStatus = .error(inlineError.localizedDescription)
                 }
             } catch {
                 guard !Task.isCancelled, copilotRequestVersion == requestVersion else { return }

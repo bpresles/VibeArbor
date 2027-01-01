@@ -27,6 +27,9 @@ public final class AppPreferencesBacking: @unchecked Sendable {
         public static let editorCopilotModel = "\(keyPrefix)editorCopilotModel"
         public static let editorCopilotDebounceMs = "\(keyPrefix)editorCopilotDebounceMs"
         public static let editorCopilotBlockSensitiveFiles = "\(keyPrefix)editorCopilotBlockSensitiveFiles"
+        public static let editorInlineAIProviderID = "\(keyPrefix)editorInlineAIProviderID"
+        public static let cloudAIDataConsentGranted = "\(keyPrefix)cloudAIDataConsentGranted"
+        public static let consentedCloudAIHosts = "\(keyPrefix)consentedCloudAIHosts"
         public static let lastSelectedProviderID = "\(keyPrefix)lastSelectedProviderID"
         public static let lastSelectedModelID = "\(keyPrefix)lastSelectedModelID"
         public static let rightSidebarWidthFraction = "\(keyPrefix)rightSidebarWidthFraction"
@@ -53,6 +56,9 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             editorCopilotModel,
             editorCopilotDebounceMs,
             editorCopilotBlockSensitiveFiles,
+            editorInlineAIProviderID,
+            cloudAIDataConsentGranted,
+            consentedCloudAIHosts,
             lastSelectedProviderID,
             lastSelectedModelID,
             rightSidebarWidthFraction,
@@ -94,7 +100,10 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             editorCopilotEnabled: snapshot.editorCopilotEnabled,
             editorCopilotModel: snapshot.editorCopilotModel,
             editorCopilotDebounceMs: snapshot.editorCopilotDebounceMs,
-            editorCopilotBlockSensitiveFiles: snapshot.editorCopilotBlockSensitiveFiles
+            editorCopilotBlockSensitiveFiles: snapshot.editorCopilotBlockSensitiveFiles,
+            editorInlineAIProviderID: snapshot.editorInlineAIProviderID,
+            cloudAIDataConsentGranted: snapshot.cloudAIDataConsentGranted,
+            consentedCloudAIHosts: snapshot.consentedCloudAIHosts
         )
 
         lock.withLock {
@@ -118,6 +127,9 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             defaults.set(clamped.editorCopilotModel, forKey: Keys.editorCopilotModel)
             defaults.set(clamped.editorCopilotDebounceMs, forKey: Keys.editorCopilotDebounceMs)
             defaults.set(clamped.editorCopilotBlockSensitiveFiles, forKey: Keys.editorCopilotBlockSensitiveFiles)
+            defaults.set(clamped.editorInlineAIProviderID, forKey: Keys.editorInlineAIProviderID)
+            defaults.set(clamped.cloudAIDataConsentGranted, forKey: Keys.cloudAIDataConsentGranted)
+            defaults.set(clamped.consentedCloudAIHosts, forKey: Keys.consentedCloudAIHosts)
         }
     }
 
@@ -293,6 +305,95 @@ public final class AppPreferencesBacking: @unchecked Sendable {
         }
     }
 
+    @discardableResult
+    public func setEditorInlineAIProviderID(_ providerID: String) -> String {
+        let sanitized = AppSettingsSnapshot.sanitizeGitIdentityValue(providerID)
+        lock.withLock {
+            defaults.set(sanitized, forKey: Keys.editorInlineAIProviderID)
+        }
+        return sanitized
+    }
+
+    public func setCloudAIDataConsentGranted(_ granted: Bool) {
+        lock.withLock {
+            defaults.set(granted, forKey: Keys.cloudAIDataConsentGranted)
+        }
+    }
+
+    @discardableResult
+    public func setConsentedCloudAIHosts(_ hosts: [String]) -> [String] {
+        let sanitized = AppSettingsSnapshot.sanitizeConsentedCloudAIHosts(hosts)
+        lock.withLock {
+            defaults.set(sanitized, forKey: Keys.consentedCloudAIHosts)
+        }
+        return sanitized
+    }
+
+    public static func normalizedConsentHost(from rawURL: String) -> String? {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return nil
+        }
+        if let host = URLComponents(string: trimmed)?.host, !host.isEmpty {
+            return host.lowercased()
+        }
+        if !trimmed.contains("://"),
+           let host = URLComponents(string: "https://\(trimmed)")?.host,
+           !host.isEmpty
+        {
+            return host.lowercased()
+        }
+        return nil
+    }
+
+    public func hasCloudAIConsent(forHost host: String) -> Bool {
+        guard let normalized = Self.normalizedConsentHost(from: host) else {
+            return false
+        }
+        return lock.withLock {
+            guard readBool(forKey: Keys.cloudAIDataConsentGranted, default: false) else {
+                return false
+            }
+            let hosts = AppSettingsSnapshot.sanitizeConsentedCloudAIHosts(
+                defaults.stringArray(forKey: Keys.consentedCloudAIHosts) ?? []
+            )
+            return hosts.contains(normalized)
+        }
+    }
+
+    public func hasCloudAIConsent(forProvider provider: LLMProviderConfig) -> Bool {
+        if provider.isLANEndpoint {
+            return true
+        }
+        guard let host = Self.normalizedConsentHost(from: provider.baseURL) else {
+            return false
+        }
+        return hasCloudAIConsent(forHost: host)
+    }
+
+    public func grantCloudAIConsent(forHost host: String) {
+        guard let normalized = Self.normalizedConsentHost(from: host) else {
+            return
+        }
+        lock.withLock {
+            var hosts = Set(
+                AppSettingsSnapshot.sanitizeConsentedCloudAIHosts(
+                    defaults.stringArray(forKey: Keys.consentedCloudAIHosts) ?? []
+                )
+            )
+            hosts.insert(normalized)
+            defaults.set(hosts.sorted(), forKey: Keys.consentedCloudAIHosts)
+            defaults.set(true, forKey: Keys.cloudAIDataConsentGranted)
+        }
+    }
+
+    public func revokeAllCloudAIConsent() {
+        lock.withLock {
+            defaults.set([String](), forKey: Keys.consentedCloudAIHosts)
+            defaults.set(false, forKey: Keys.cloudAIDataConsentGranted)
+        }
+    }
+
     public func lastSelectedProviderID() -> String? {
         lock.withLock {
             Self.sanitizeOptionalSelection(defaults.string(forKey: Keys.lastSelectedProviderID))
@@ -461,7 +562,13 @@ public final class AppPreferencesBacking: @unchecked Sendable {
             editorCopilotBlockSensitiveFiles: readBool(
                 forKey: Keys.editorCopilotBlockSensitiveFiles,
                 default: defaultsSnap.editorCopilotBlockSensitiveFiles
-            )
+            ),
+            editorInlineAIProviderID: defaults.string(forKey: Keys.editorInlineAIProviderID) ?? defaultsSnap.editorInlineAIProviderID,
+            cloudAIDataConsentGranted: readBool(
+                forKey: Keys.cloudAIDataConsentGranted,
+                default: defaultsSnap.cloudAIDataConsentGranted
+            ),
+            consentedCloudAIHosts: defaults.stringArray(forKey: Keys.consentedCloudAIHosts) ?? defaultsSnap.consentedCloudAIHosts
         )
     }
 
@@ -658,6 +765,33 @@ public final class AppPreferencesStore {
         }
     }
 
+    public var editorInlineAIProviderID: String {
+        didSet {
+            guard !isSynchronizing else { return }
+            let sanitized = backing.setEditorInlineAIProviderID(editorInlineAIProviderID)
+            if sanitized != editorInlineAIProviderID {
+                withSynchronizing { editorInlineAIProviderID = sanitized }
+            }
+        }
+    }
+
+    public var cloudAIDataConsentGranted: Bool {
+        didSet {
+            guard !isSynchronizing else { return }
+            backing.setCloudAIDataConsentGranted(cloudAIDataConsentGranted)
+        }
+    }
+
+    public var consentedCloudAIHosts: [String] {
+        didSet {
+            guard !isSynchronizing else { return }
+            let sanitized = backing.setConsentedCloudAIHosts(consentedCloudAIHosts)
+            if sanitized != consentedCloudAIHosts {
+                withSynchronizing { consentedCloudAIHosts = sanitized }
+            }
+        }
+    }
+
     public var lastSelectedProviderID: String? {
         didSet {
             guard !isSynchronizing else { return }
@@ -699,7 +833,7 @@ public final class AppPreferencesStore {
     }
 
     @ObservationIgnored
-    private let backing: AppPreferencesBacking
+    public nonisolated let backing: AppPreferencesBacking
 
     @ObservationIgnored
     private var isSynchronizing = false
@@ -727,6 +861,9 @@ public final class AppPreferencesStore {
         self.editorCopilotModel = initial.editorCopilotModel
         self.editorCopilotDebounceMs = initial.editorCopilotDebounceMs
         self.editorCopilotBlockSensitiveFiles = initial.editorCopilotBlockSensitiveFiles
+        self.editorInlineAIProviderID = initial.editorInlineAIProviderID
+        self.cloudAIDataConsentGranted = initial.cloudAIDataConsentGranted
+        self.consentedCloudAIHosts = initial.consentedCloudAIHosts
         self.lastSelectedProviderID = backing.lastSelectedProviderID()
         self.lastSelectedModelID = backing.lastSelectedModelID()
         self.rightSidebarWidthFraction = backing.rightSidebarWidthFraction()
@@ -758,8 +895,40 @@ public final class AppPreferencesStore {
             editorCopilotEnabled: editorCopilotEnabled,
             editorCopilotModel: editorCopilotModel,
             editorCopilotDebounceMs: editorCopilotDebounceMs,
-            editorCopilotBlockSensitiveFiles: editorCopilotBlockSensitiveFiles
+            editorCopilotBlockSensitiveFiles: editorCopilotBlockSensitiveFiles,
+            editorInlineAIProviderID: editorInlineAIProviderID,
+            cloudAIDataConsentGranted: cloudAIDataConsentGranted,
+            consentedCloudAIHosts: consentedCloudAIHosts
         )
+    }
+
+    public static func normalizedConsentHost(from rawURL: String) -> String? {
+        AppPreferencesBacking.normalizedConsentHost(from: rawURL)
+    }
+
+    public func hasCloudAIConsent(forHost host: String) -> Bool {
+        backing.hasCloudAIConsent(forHost: host)
+    }
+
+    public func hasCloudAIConsent(forProvider provider: LLMProviderConfig) -> Bool {
+        backing.hasCloudAIConsent(forProvider: provider)
+    }
+
+    public func grantCloudAIConsent(forHost host: String) {
+        backing.grantCloudAIConsent(forHost: host)
+        let refreshed = backing.loadSnapshot()
+        withSynchronizing {
+            cloudAIDataConsentGranted = refreshed.cloudAIDataConsentGranted
+            consentedCloudAIHosts = refreshed.consentedCloudAIHosts
+        }
+    }
+
+    public func revokeAllCloudAIConsent() {
+        backing.revokeAllCloudAIConsent()
+        withSynchronizing {
+            cloudAIDataConsentGranted = false
+            consentedCloudAIHosts = []
+        }
     }
 
     public func resetToDefaults() {
@@ -785,6 +954,9 @@ public final class AppPreferencesStore {
             editorCopilotModel = defaults.editorCopilotModel
             editorCopilotDebounceMs = defaults.editorCopilotDebounceMs
             editorCopilotBlockSensitiveFiles = defaults.editorCopilotBlockSensitiveFiles
+            editorInlineAIProviderID = defaults.editorInlineAIProviderID
+            cloudAIDataConsentGranted = defaults.cloudAIDataConsentGranted
+            consentedCloudAIHosts = defaults.consentedCloudAIHosts
             lastSelectedProviderID = nil
             lastSelectedModelID = nil
             rightSidebarWidthFraction = SplitPaneTreeEngine.defaultSidebarWidthFraction

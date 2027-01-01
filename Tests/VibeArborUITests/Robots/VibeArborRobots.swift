@@ -581,6 +581,8 @@ struct SettingsRobot {
     var resetCodeEditorButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Settings.resetCodeEditorButton].firstMatch }
     var copilotEnabledToggle: XCUIElement { app.switches[VibeArborAccessibilityID.Copilot.enabledToggle].firstMatch }
     var copilotSignInButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Copilot.signInButton].firstMatch }
+    var inlineAIConfigureProvidersLink: XCUIElement { testCase.element(VibeArborAccessibilityID.Copilot.signInButton) }
+    var inlineAIProviderPicker: XCUIElement { testCase.element(VibeArborAccessibilityID.Copilot.modelPicker) }
     var copilotCancelSignInButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Copilot.cancelSignInButton].firstMatch }
     var copilotUserCodeLabel: XCUIElement { testCase.element(VibeArborAccessibilityID.Copilot.userCodeLabel) }
     var copilotCopyCodeButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Copilot.copyCodeButton].firstMatch }
@@ -592,6 +594,9 @@ struct SettingsRobot {
     var copilotAdvancedDisclosure: XCUIElement { testCase.element(VibeArborAccessibilityID.Copilot.advancedDisclosure) }
     var copilotStatusBanner: XCUIElement { testCase.element(VibeArborAccessibilityID.Copilot.statusBanner) }
     var copilotErrorBanner: XCUIElement { testCase.element(VibeArborAccessibilityID.Copilot.errorBanner) }
+    var aiConsentSheet: XCUIElement { testCase.element(VibeArborAccessibilityID.AIConsent.sheet) }
+    var aiConsentAllowButton: XCUIElement { app.buttons[VibeArborAccessibilityID.AIConsent.allowButton].firstMatch }
+    var aiConsentCancelButton: XCUIElement { app.buttons[VibeArborAccessibilityID.AIConsent.cancelButton].firstMatch }
     var terminalOptionAsMetaToggle: XCUIElement { app.switches[VibeArborAccessibilityID.Settings.terminalOptionAsMetaToggle].firstMatch }
     var resetGeneralButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Settings.resetGeneralButton].firstMatch }
     var gitUserNameField: XCUIElement { app.textFields[VibeArborAccessibilityID.Settings.gitUserNameField].firstMatch }

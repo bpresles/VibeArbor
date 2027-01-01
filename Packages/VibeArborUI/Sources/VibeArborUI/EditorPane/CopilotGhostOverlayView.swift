@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 /// Non-mutating UIKit overlay subview rendered inside `CodeEditorTextView` to display
-/// GitHub Copilot inline ghost text and multi-line preview cards without touching `textStorage`.
+/// AI inline ghost text and multi-line preview cards without touching `textStorage`.
 @MainActor
 final class CopilotGhostOverlayView: UIView {
     private static let maxPreviewLines = 10

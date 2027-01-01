@@ -12,7 +12,6 @@ public enum OmpStaticAssetResolver {
     private static let allowlist: [String: String] = [
         "index.html": "text/html; charset=utf-8",
         "omp-ios.bundle.js": "text/javascript; charset=utf-8",
-        "omp-ios-m7.bundle.js": "application/javascript; charset=utf-8",
         "pi_natives.wasm32-wasip1.wasm": "application/wasm",
     ]
 

@@ -7,8 +7,6 @@ public enum CopilotFIMPromptBuilder: Sendable {
     public static let maxPrefixCharacters = 8_000
     public static let maxSuffixCharacters = 4_000
 
-    private static let defaultEngine = "gpt-41-copilot"
-
     private static let languageMap: [String: String] = [
         "ts": "typescript",
         "mts": "typescript",
@@ -87,7 +85,7 @@ public enum CopilotFIMPromptBuilder: Sendable {
         let trimmedModel = modelSetting.trimmingCharacters(in: .whitespacesAndNewlines)
         let modelEngine: String
         if trimmedModel.isEmpty || trimmedModel.caseInsensitiveCompare("auto") == .orderedSame {
-            modelEngine = defaultEngine
+            modelEngine = ""
         } else {
             modelEngine = trimmedModel
         }
@@ -152,6 +150,56 @@ public enum CopilotFIMPromptBuilder: Sendable {
             return ""
         }
         return result
+    }
+
+    /// Strips leading and trailing Markdown code fences (` ```lang\n ... \n``` `)
+    /// if a chat model wraps its inline completion in a fenced block.
+    public static func stripMarkdownCodeFences(_ raw: String) -> String {
+        let normalized = normalizeNewlines(raw)
+        var startIndex = normalized.startIndex
+        while startIndex < normalized.endIndex,
+              normalized[startIndex] == " " || normalized[startIndex] == "\t" || normalized[startIndex] == "\n"
+        {
+            startIndex = normalized.index(after: startIndex)
+        }
+
+        let remainder = normalized[startIndex...]
+        guard remainder.hasPrefix("```") else {
+            return raw
+        }
+
+        var bodyStart = remainder.index(remainder.startIndex, offsetBy: 3)
+        if let firstNewline = remainder[bodyStart...].firstIndex(of: "\n") {
+            bodyStart = remainder.index(after: firstNewline)
+        }
+
+        var body = String(remainder[bodyStart...])
+
+        // Trim trailing whitespace/newlines only to locate a closing fence at the end.
+        var trimmedEnd = body.endIndex
+        while trimmedEnd > body.startIndex {
+            let prev = body.index(before: trimmedEnd)
+            if body[prev] == " " || body[prev] == "\t" || body[prev] == "\n" {
+                trimmedEnd = prev
+            } else {
+                break
+            }
+        }
+
+        let beforeTrailingWhitespace = body[..<trimmedEnd]
+        if beforeTrailingWhitespace.hasSuffix("```") {
+            let fenceStart = beforeTrailingWhitespace.index(beforeTrailingWhitespace.endIndex, offsetBy: -3)
+            var cutIndex = fenceStart
+            if cutIndex > beforeTrailingWhitespace.startIndex {
+                let prev = beforeTrailingWhitespace.index(before: cutIndex)
+                if beforeTrailingWhitespace[prev] == "\n" {
+                    cutIndex = prev
+                }
+            }
+            body = String(beforeTrailingWhitespace[..<cutIndex])
+        }
+
+        return body
     }
 
     /// Returns the next logical word/token chunk for `⌥→` partial acceptance.

@@ -255,6 +255,12 @@ public enum VibeArborAccessibilityID {
         public static let errorBanner = "copilot.errorBanner"
     }
 
+    public enum AIConsent {
+        public static let sheet = "aiConsent.sheet"
+        public static let allowButton = "aiConsent.allowButton"
+        public static let cancelButton = "aiConsent.cancelButton"
+    }
+
     public enum LLMProviders {
         public static let providerTypePicker = "llmProviders.providerTypePicker"
         public static let displayNameField = "llmProviders.displayNameField"

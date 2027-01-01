@@ -372,9 +372,13 @@ enum M7SmokeRunner {
 
         let originalClient = ompHost.llmClient
         let originalResolver = ompHost.providerResolver
+        let originalHostConsentChecker = ompHost.cloudConsentChecker
+        let originalOrchestratorConsentChecker = orchestrator.cloudConsentChecker
         defer {
             ompHost.llmClient = originalClient
             ompHost.providerResolver = originalResolver
+            ompHost.cloudConsentChecker = originalHostConsentChecker
+            orchestrator.cloudConsentChecker = originalOrchestratorConsentChecker
         }
 
         let mockProvider = LLMProviderConfig(
@@ -387,6 +391,8 @@ enum M7SmokeRunner {
         )
         ompHost.llmClient = UnifiedLLMClient(transport: MockM7LLMTransport())
         ompHost.providerResolver = { _ in (mockProvider, "sk-m7-smoke") }
+        ompHost.cloudConsentChecker = { _ in true }
+        orchestrator.cloudConsentChecker = { _ in true }
 
         await ompHost.syncProviders(
             [[

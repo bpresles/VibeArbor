@@ -613,4 +613,75 @@ struct M93WebSearchTests {
         #expect(!redacted.contains(rfc3986))
         #expect(redacted == "Request failed for q=[REDACTED] and raw=[REDACTED]")
     }
+
+    @Test("consentChecker blocks outbound search with consentRequired when false and succeeds when true")
+    func webSearchConsentCheckerGuard() async throws {
+        M93MockURLRegistry.shared.reset()
+        defer { M93MockURLRegistry.shared.reset() }
+
+        let (store, _, cleanup) = makeTempStore()
+        defer { cleanup() }
+
+        let secretKey = "BSA_consent_test_key"
+        try store.saveAPIKey(secretKey, for: .brave)
+
+        M93MockURLRegistry.shared.register(host: "api.search.brave.com") { _ in
+            let json = """
+            {
+              "web": {
+                "results": [
+                  {
+                    "title": "Swift Testing",
+                    "url": "https://developer.apple.com/xcode/swift-testing/",
+                    "description": "Write expressive tests."
+                  }
+                ]
+              }
+            }
+            """
+            return .success(statusCode: 200, headers: ["Content-Type": "application/json"], body: Data(json.utf8))
+        }
+
+        let auditLog = NetworkAuditLog()
+        let blockedService = WebSearchService(
+            configStore: store,
+            urlSession: makeMockURLSession(),
+            consentChecker: { _ in false }
+        )
+
+        do {
+            _ = try await blockedService.search(
+                query: "secret consent query",
+                provider: .brave,
+                auditLog: auditLog
+            )
+            Issue.record("Expected WebSearchError.consentRequired when consentChecker returns false")
+        } catch let error as WebSearchError {
+            #expect(error == .consentRequired(providerName: "Brave Search", host: "api.search.brave.com"))
+            #expect((error.errorDescription ?? "").contains("api.search.brave.com"))
+        }
+
+        // Verify zero outbound HTTP requests were issued when consent was denied
+        #expect(M93MockURLRegistry.shared.requests().isEmpty)
+        let deniedAudit = auditLog.entries().last
+        #expect(deniedAudit?.decision == .denied)
+        let deniedSummary = deniedAudit?.errorSummary ?? ""
+        #expect(!deniedSummary.contains("secret consent query"))
+        #expect(!deniedSummary.contains(secretKey))
+
+        // When consentChecker returns true for api.search.brave.com, the search proceeds normally
+        let allowedService = WebSearchService(
+            configStore: store,
+            urlSession: makeMockURLSession(),
+            consentChecker: { host in host == "api.search.brave.com" }
+        )
+        let response = try await allowedService.search(
+            query: "swift testing",
+            provider: .brave,
+            auditLog: auditLog
+        )
+        #expect(response.provider == .brave)
+        #expect(response.results.count == 1)
+        #expect(M93MockURLRegistry.shared.requests().count == 1)
+    }
 }

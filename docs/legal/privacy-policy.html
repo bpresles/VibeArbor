@@ -203,13 +203,13 @@
       </section>
 
       <section>
-        <h2>3. Direct User-Initiated Network Connections</h2>
+        <h2>3. Direct User-Initiated Network Connections &amp; Third-Party AI Data Sharing</h2>
         <p>VibeArbor makes network connections <strong>only</strong> when initiated by you directly to services or hosts you explicitly configure:</p>
         <ul>
           <li><strong>Git Forges:</strong> Direct HTTPS/TLS or SSH connections to GitHub, GitLab, or your configured Git remotes.</li>
-          <li><strong>LLM &amp; Search Providers:</strong> Direct HTTPS connections to your chosen BYOK endpoints (API keys remain in native Swift and never enter embedded JavaScript memory).</li>
-          <li><strong>Opt-in Local LAN &amp; Tailscale:</strong> Optional connections to local network dev servers or LAN LLM hosts (<code>NSLocalNetworkUsageDescription</code>), or encrypted Tailscale MagicDNS endpoints (<code>https://*.ts.net</code> via <code>tailscale serve</code>).</li>
-          <li><strong>App Store Purchases:</strong> Subscription and promo-code transactions are processed directly by Apple StoreKit 2.</li>
+          <li><strong>Third-Party Cloud AI &amp; Web Search Providers (Explicit Consent):</strong> When you configure and explicitly consent to a third-party cloud LLM provider (such as Anthropic, OpenAI, Google Gemini, OpenRouter, Mistral, or an OpenAI-compatible cloud endpoint) or BYOK web search provider (Brave Search, Tavily, Exa), your prompts, code snippets, relevant workspace file context, or search queries are transmitted directly from your iPad to that user-chosen provider under that provider's own privacy policy. VibeArbor operates zero intermediary servers and collects no telemetry, and your API keys remain strictly in native Swift Keychain without entering embedded JavaScript memory. You can review authorized cloud hosts or revoke consent at any time in <strong>Settings &rarr; Oh My Pi &rarr; Third-Party AI Data Sharing</strong>.</li>
+          <li><strong>Opt-in Local LAN &amp; Tailscale:</strong> Optional connections to local network dev servers or LAN LLM hosts such as Ollama or LM Studio (<code>NSLocalNetworkUsageDescription</code>), or encrypted Tailscale MagicDNS endpoints (<code>https://*.ts.net</code> via <code>tailscale serve</code>), never transmit data to third-party cloud services.</li>
+          <li><strong>App Store Purchases:</strong> Subscription, one-time Lifetime purchase, and offer/promo-code transactions are processed directly by Apple StoreKit 2.</li>
         </ul>
         <p>No third-party analytics SDKs, ad networks, or tracking pixels are embedded in VibeArbor or any of its extensions.</p>
       </section>

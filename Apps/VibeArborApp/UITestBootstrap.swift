@@ -11,8 +11,8 @@ struct UITestBootstrapContext {
     let keychainStore: any KeychainStoring
     let preferencesStore: AppPreferencesStore
     let llmHTTPTransport: (any HTTPTransport)?
-    let mockCopilot: Bool
-    let copilotHTTPTransport: (any HTTPTransport)?
+    let mockInlineAI: Bool
+    let inlineAIHTTPTransport: (any HTTPTransport)?
 }
 
 enum UITestBootstrap {
@@ -91,6 +91,9 @@ enum UITestBootstrap {
             } catch {
                 logger.error("Failed to seed mock OpenRouter provider: \(error.localizedDescription, privacy: .public)")
             }
+            if !args.contains("--ui-testing-require-ai-consent") {
+                preferencesStore.grantCloudAIConsent(forHost: "openrouter.ai")
+            }
         }
 
         if args.contains("--ui-testing-seed-openrouter") {
@@ -118,19 +121,46 @@ enum UITestBootstrap {
                 } catch {
                     logger.error("Failed to seed OpenRouter provider: \(error.localizedDescription, privacy: .public)")
                 }
+                if !args.contains("--ui-testing-require-ai-consent") {
+                    preferencesStore.grantCloudAIConsent(forHost: "openrouter.ai")
+                }
             }
         }
 
-        let mockCopilot = args.contains("--ui-testing-mock-copilot")
-        let copilotTransport: (any HTTPTransport)? = mockCopilot ? MockCopilotHTTPTransport() : nil
+        let mockInlineAI = args.contains("--ui-testing-mock-copilot")
+        if mockInlineAI {
+            let inlineID = UUID()
+            let inlineProvider = LLMProviderConfig(
+                id: inlineID,
+                kind: .openAI,
+                displayName: "Mock OpenAI",
+                baseURL: "https://api.openai.com/v1",
+                defaultModel: "gpt-4o-mini",
+                isLANEndpoint: false,
+                keychainTag: "\(LLMProviderStore.keyTagPrefix)\(inlineID.uuidString)"
+            )
+            do {
+                _ = try providerStore.saveProvider(
+                    inlineProvider,
+                    apiKey: "sk-mock-inline-test",
+                    requireBiometrics: false
+                )
+            } catch {
+                logger.error("Failed to seed mock inline AI provider: \(error.localizedDescription, privacy: .public)")
+            }
+            if !args.contains("--ui-testing-require-ai-consent") {
+                preferencesStore.grantCloudAIConsent(forHost: "api.openai.com")
+            }
+        }
+        let inlineAIHTTPTransport: (any HTTPTransport)? = mockInlineAI ? MockInlineAIHTTPTransport() : nil
 
         return UITestBootstrapContext(
             appGroupContainer: container,
             keychainStore: keychainStore,
             preferencesStore: preferencesStore,
             llmHTTPTransport: transport,
-            mockCopilot: mockCopilot,
-            copilotHTTPTransport: copilotTransport
+            mockInlineAI: mockInlineAI,
+            inlineAIHTTPTransport: inlineAIHTTPTransport
         )
     }
 
@@ -661,7 +691,7 @@ final class MockUITestHTTPTransport: HTTPTransport, Sendable {
 }
 
 /// Deterministic offline `HTTPTransport` for `--ui-testing-mock-copilot`.
-final class MockCopilotHTTPTransport: HTTPTransport, @unchecked Sendable {
+final class MockInlineAIHTTPTransport: HTTPTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var _completionRequestCount: Int = 0
 
@@ -670,39 +700,24 @@ final class MockCopilotHTTPTransport: HTTPTransport, @unchecked Sendable {
     }
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let url = request.url ?? URL(string: "https://github.com")!
+        let url = request.url ?? URL(string: "https://api.openai.com/v1")!
         let method = (request.httpMethod ?? "GET").uppercased()
         let path = url.path.lowercased()
 
-        if method == "POST" && path.hasSuffix("/login/device/code") {
-            let body = #"{"device_code":"mock-device-code","user_code":"TEST-1234","verification_uri":"https://github.com/login/device","expires_in":900,"interval":1}"#
+        if method == "GET" && path.hasSuffix("/models") {
+            let body = #"{"data":[{"id":"gpt-4o-mini","name":"GPT-4o Mini (Mock Inline AI)"}]}"#
             return makeResponse(url: url, statusCode: 200, contentType: "application/json", body: body)
         }
 
-        if method == "POST" && path.hasSuffix("/login/oauth/access_token") {
-            let body = #"{"access_token":"ghu_mock_copilot_token","token_type":"bearer","scope":"read:user"}"#
-            return makeResponse(url: url, statusCode: 200, contentType: "application/json", body: body)
-        }
-
-        if method == "GET" && (path == "/user" || path.hasSuffix("/api/v3/user")) {
-            let body = #"{"login":"mock-copilot-dev"}"#
-            return makeResponse(url: url, statusCode: 200, contentType: "application/json", body: body)
-        }
-
-        if method == "GET" && path.hasSuffix("/copilot_internal/v2/token") {
-            let body = #"{"token":"tid=mock_session;exp=4102444800","expires_at":4102444800,"refresh_in":1500,"plan":"pro","sku":"copilot_for_individuals","endpoints":{"api":"https://api.githubcopilot.com","proxy":"https://proxy.individual.githubcopilot.com"}}"#
-            return makeResponse(url: url, statusCode: 200, contentType: "application/json", body: body)
-        }
-
-        if method == "POST" && path.contains("/v1/engines/") && path.hasSuffix("/completions") {
+        if method == "POST" && path.hasSuffix("/chat/completions") {
             lock.withLock {
                 _completionRequestCount += 1
             }
-            let sse = "data: {\"choices\":[{\"index\":0,\"text\":\"console.log('copilot ready');\"}]}\n\ndata: [DONE]\n\n"
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"console.log('inline ai ready');\"}}]}\n\ndata: [DONE]\n\n"
             return makeResponse(url: url, statusCode: 200, contentType: "text/event-stream", body: sse)
         }
 
-        return makeResponse(url: url, statusCode: 404, contentType: "application/json", body: #"{"error":"Not found in mock copilot transport"}"#)
+        return makeResponse(url: url, statusCode: 404, contentType: "application/json", body: #"{"error":"Not found in mock inline AI transport"}"#)
     }
 
     private func makeResponse(url: URL, statusCode: Int, contentType: String, body: String) -> (Data, HTTPURLResponse) {

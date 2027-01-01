@@ -7,6 +7,7 @@ public enum WebSearchError: Error, LocalizedError, Sendable, Equatable {
     case emptyQuery
     case emptyAPIKey
     case notConfigured(String)
+    case consentRequired(providerName: String, host: String)
     case keychainFailure(String)
     case redirectBlocked(statusCode: Int)
     case responseTooLarge(bytes: Int, limit: Int)
@@ -23,6 +24,8 @@ public enum WebSearchError: Error, LocalizedError, Sendable, Equatable {
             return "Web search API key must not be empty."
         case let .notConfigured(guidance):
             return guidance
+        case let .consentRequired(providerName, host):
+            return "Third-party AI data sharing consent is required for \(providerName) (\(host)) before sending web search queries. Authorize it in Settings → Oh My Pi → Web Search."
         case let .keychainFailure(detail):
             return "Keychain error: \(detail)"
         case let .redirectBlocked(statusCode):
@@ -327,6 +330,7 @@ public final class WebSearchService: @unchecked Sendable {
     private let urlSession: URLSession
     private let timeoutSeconds: TimeInterval
     private let maxDownloadBytes: Int
+    private let consentChecker: (@Sendable (_ host: String) -> Bool)?
 
     public static func makeDefaultURLSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
@@ -344,12 +348,14 @@ public final class WebSearchService: @unchecked Sendable {
         configStore: WebSearchConfigStore = WebSearchConfigStore(),
         urlSession: URLSession = WebSearchService.makeDefaultURLSession(),
         timeoutSeconds: TimeInterval = WebSearchService.defaultTimeoutSeconds,
-        maxDownloadBytes: Int = WebSearchService.maxDownloadBytes
+        maxDownloadBytes: Int = WebSearchService.maxDownloadBytes,
+        consentChecker: (@Sendable (_ host: String) -> Bool)? = nil
     ) {
         self.configStore = configStore
         self.urlSession = urlSession
         self.timeoutSeconds = max(0.05, timeoutSeconds)
         self.maxDownloadBytes = max(1, maxDownloadBytes)
+        self.consentChecker = consentChecker
     }
 
     public static func unconfiguredMessage(requestedProvider: WebSearchProviderKind? = nil) -> String {
@@ -404,6 +410,21 @@ public final class WebSearchService: @unchecked Sendable {
             throw WebSearchError.notConfigured(guidance)
         }
 
+        let host = activeKind.endpointURL.host?.lowercased() ?? ""
+        if let consentChecker, !consentChecker(host) {
+            let err = WebSearchError.consentRequired(providerName: activeKind.displayName, host: host)
+            auditLog?.record(
+                tool: "web_search",
+                method: activeKind == .brave ? "GET" : "POST",
+                url: NetworkAuditLog.sanitizeURL(activeKind.endpointURL),
+                host: host,
+                decision: .denied,
+                durationMs: elapsedMs(since: start),
+                errorSummary: Self.redactSecrets(err.localizedDescription, secrets: [trimmedQuery])
+            )
+            throw err
+        }
+
         let clampedResults = max(1, min(maxResults, Self.maxAllowedResults))
         let request: URLRequest
         do {
@@ -429,7 +450,6 @@ public final class WebSearchService: @unchecked Sendable {
 
         let method = request.httpMethod ?? "GET"
         let endpointSanitized = NetworkAuditLog.sanitizeURL(activeKind.endpointURL)
-        let host = activeKind.endpointURL.host?.lowercased() ?? ""
 
         var recordedAudit = false
         do {
