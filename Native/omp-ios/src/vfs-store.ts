@@ -224,6 +224,7 @@ function makeFsError(code: string, syscall: string, targetPath: string, message?
 	const errnoMap: Record<string, number> = {
 		EPERM: -1,
 		ENOENT: -2,
+		EIO: -5,
 		EBADF: -9,
 		EACCES: -13,
 		EBUSY: -16,
@@ -231,6 +232,7 @@ function makeFsError(code: string, syscall: string, targetPath: string, message?
 		ENOTDIR: -20,
 		EISDIR: -21,
 		EINVAL: -22,
+		EFBIG: -27,
 		ENOSYS: -38,
 		ENOTEMPTY: -39,
 		ELOOP: -40,
@@ -545,6 +547,7 @@ class VfsStore {
 	#pendingRequests = new Map<string, PendingVfsRequest>();
 	#flushScheduled = false;
 	#inFlightFlushes = new Set<Promise<void>>();
+	#inFlightLoads = new Map<string, Promise<Uint8Array>>();
 
 	constructor() {
 		this.#seedRootDirs();
@@ -587,6 +590,7 @@ class VfsStore {
 		this.#fds.clear();
 		this.#pendingWrites.length = 0;
 		this.#pendingRequests.clear();
+		this.#inFlightLoads.clear();
 		this.#flushScheduled = false;
 		this.#nextIno = 1;
 		this.#nextFd = 3;
@@ -883,6 +887,11 @@ class VfsStore {
 			birthtimeMs,
 		};
 		this.#nodes.set(normPath, node);
+		for (const fdEntry of this.#fds.values()) {
+			if (fdEntry.path === normPath && fdEntry.node !== node) {
+				fdEntry.node = node;
+			}
+		}
 		return node;
 	}
 
@@ -906,6 +915,11 @@ class VfsStore {
 			birthtimeMs: mtimeMs,
 		};
 		this.#nodes.set(normPath, node);
+		for (const fdEntry of this.#fds.values()) {
+			if (fdEntry.path === normPath && fdEntry.node !== node) {
+				fdEntry.node = node;
+			}
+		}
 		return node;
 	}
 
@@ -924,6 +938,11 @@ class VfsStore {
 			birthtimeMs: mtimeMs,
 		};
 		this.#nodes.set(normPath, node);
+		for (const fdEntry of this.#fds.values()) {
+			if (fdEntry.path === normPath && fdEntry.node !== node) {
+				fdEntry.node = node;
+			}
+		}
 		return node;
 	}
 
@@ -1286,17 +1305,132 @@ class VfsStore {
 		if (!hit) throw makeFsError("ENOENT", "access", String(p));
 	}
 
+	#assertContentLoaded(node: InternalFileNode, syscall: string, targetPath: string): void {
+		if (!node.contentLoaded && (node.reportedSize ?? 0) > 0) {
+			const code = (node.reportedSize ?? 0) > 1_048_576 ? "EFBIG" : "EIO";
+			throw makeFsError(code, syscall, targetPath);
+		}
+	}
+
+	async ensureFileLoadedAsync(rawPath: unknown): Promise<Uint8Array> {
+		const norm = this.#normalizePath(rawPath);
+		const hit = this.#resolveNode(norm, true, false);
+		if (!hit) {
+			throw makeFsError("ENOENT", "open", String(rawPath));
+		}
+		if (hit.node.kind === "dir") throw makeFsError("EISDIR", "read", String(rawPath));
+		if (hit.node.kind === "file" && hit.node.contentLoaded) {
+			return hit.node.data;
+		}
+
+		const targetPath = hit.normPath;
+		const existingLoad = this.#inFlightLoads.get(targetPath);
+		if (existingLoad) {
+			return existingLoad;
+		}
+
+		const loadPromise = (async (): Promise<Uint8Array> => {
+			// In unit tests with an explicit sync fallback, try sync read first so passive write-spy transports never hang.
+			if (this.#syncFallback) {
+				const syncRes = this.#layer2Query("read", targetPath);
+				if (syncRes) {
+					const loaded = this.#nodes.get(targetPath);
+					if (loaded && loaded.kind === "file" && loaded.contentLoaded) {
+						return loaded.data;
+					}
+				}
+			}
+
+			const hasAsyncTransport =
+				this.#transport !== null ||
+				typeof (globalThis as any).webkit?.messageHandlers?.vaOmp?.postMessage === "function";
+
+			if (hasAsyncTransport) {
+				const result = await this.asyncOp("read", { path: targetPath });
+				if (this.#isTombstoned(targetPath)) {
+					throw makeFsError("ENOENT", "open", String(rawPath));
+				}
+				const existing = this.#nodes.get(targetPath);
+				if (!existing) {
+					throw makeFsError("ENOENT", "open", String(rawPath));
+				}
+				if (existing.kind === "dir") {
+					throw makeFsError("EISDIR", "read", String(rawPath));
+				}
+				if (existing.kind === "file" && existing.contentLoaded) {
+					return existing.data;
+				}
+				let bytes: Uint8Array | null = null;
+				if (typeof result.contentBase64 === "string") {
+					bytes = base64ToBytes(result.contentBase64);
+				} else if (typeof result.content === "string") {
+					bytes = textEncoder.encode(result.content);
+				} else if (result.content instanceof Uint8Array) {
+					bytes = result.content.slice();
+				}
+				if (bytes !== null && existing.kind === "file" && !existing.contentLoaded) {
+					const mtime = typeof result.mtimeMs === "number" ? result.mtimeMs : existing.mtimeMs;
+					const mode = typeof result.mode === "number" ? result.mode : existing.mode;
+					this.#putFileInMemory(targetPath, bytes, mtime, mode, true, true);
+					return bytes;
+				}
+			}
+
+			// Fallback to Layer 2 sync read (e.g. XHR or when no async transport is wired)
+			this.#layer2Query("read", targetPath);
+			if (this.#isTombstoned(targetPath)) throw makeFsError("ENOENT", "open", String(rawPath));
+			const afterSync = this.#nodes.get(targetPath);
+			if (!afterSync) throw makeFsError("ENOENT", "open", String(rawPath));
+			if (afterSync.kind === "dir") throw makeFsError("EISDIR", "read", String(rawPath));
+			if (afterSync.kind === "file") {
+				this.#assertContentLoaded(afterSync, "read", targetPath);
+			}
+			return afterSync.data;
+		})();
+
+		this.#inFlightLoads.set(targetPath, loadPromise);
+		try {
+			return await loadPromise;
+		} finally {
+			if (this.#inFlightLoads.get(targetPath) === loadPromise) {
+				this.#inFlightLoads.delete(targetPath);
+			}
+		}
+	}
+
+	async ensureFdLoadedAsync(fd: number): Promise<Uint8Array> {
+		const entry = this.#fds.get(fd);
+		if (!entry || !entry.readable) throw makeFsError("EBADF", "read", String(fd));
+		if (entry.node.contentLoaded) return entry.node.data;
+		const data = await this.ensureFileLoadedAsync(entry.path);
+		const refreshed = this.#nodes.get(entry.path);
+		if (refreshed && refreshed.kind === "file") {
+			entry.node = refreshed;
+		}
+		return data;
+	}
+
 	readFileSync(pOrFd: unknown, options?: string | { encoding?: string | null }): Buffer | string {
 		let bytes: Uint8Array;
 		if (typeof pOrFd === "number") {
 			const entry = this.#fds.get(pOrFd);
 			if (!entry || !entry.readable) throw makeFsError("EBADF", "read", String(pOrFd));
+			if (!entry.node.contentLoaded) {
+				this.#layer2Query("read", entry.path);
+				const refreshed = this.#nodes.get(entry.path);
+				if (refreshed && refreshed.kind === "file") {
+					entry.node = refreshed;
+				}
+				this.#assertContentLoaded(entry.node, "read", entry.path);
+			}
 			bytes = entry.node.data.slice();
 		} else {
 			const hit = this.#resolveNode(String(pOrFd), true, true);
 			if (!hit) throw makeFsError("ENOENT", "open", String(pOrFd));
 			if (hit.node.kind === "dir") throw makeFsError("EISDIR", "read", String(pOrFd));
-			bytes = (hit.node as InternalFileNode).data.slice();
+			const fileNode = hit.node as InternalFileNode;
+			this.#assertContentLoaded(fileNode, "read", hit.normPath);
+			bytes = fileNode.data.slice();
 		}
 		const encoding = typeof options === "string" ? options : options?.encoding;
 		if (encoding) {
@@ -1654,7 +1788,7 @@ class VfsStore {
 		const trunc = (numFlags & VFS_FS_CONSTANTS.O_TRUNC) !== 0;
 		const append = (numFlags & VFS_FS_CONSTANTS.O_APPEND) !== 0;
 
-		const hit = this.#resolveNode(norm, true, !trunc);
+		const hit = this.#resolveNode(norm, true, append && !trunc);
 		if (hit && hit.node.kind === "dir") throw makeFsError("EISDIR", "open", String(p));
 		if (hit && create && excl) throw makeFsError("EEXIST", "open", String(p));
 		let fileNode: InternalFileNode;
@@ -1718,6 +1852,14 @@ class VfsStore {
 		}
 		const entry = this.#fds.get(fd);
 		if (!entry || !entry.readable) throw makeFsError("EBADF", "read", String(fd));
+		if (!entry.node.contentLoaded) {
+			this.#layer2Query("read", entry.path);
+			const refreshed = this.#nodes.get(entry.path);
+			if (refreshed && refreshed.kind === "file") {
+				entry.node = refreshed;
+			}
+			this.#assertContentLoaded(entry.node, "read", entry.path);
+		}
 		const pos = position !== null && position !== undefined ? position : entry.position;
 		if (pos >= entry.node.data.byteLength || length <= 0) return 0;
 		const available = Math.min(length, entry.node.data.byteLength - pos, buffer.byteLength - offset);

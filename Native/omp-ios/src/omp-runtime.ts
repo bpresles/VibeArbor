@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import * as nodeFs from "../shims/node-fs";
 import * as bunStubs from "../shims/bun-stubs";
 import { AgentStorage } from "../shims/agent-storage-shim";
 import { HistoryStorage } from "../shims/history-storage-shim";
@@ -102,7 +103,7 @@ import {
 	warmHighlighter,
 } from "@oh-my-pi/pi-natives/browser";
 import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
-import { setProjectDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getSessionsDir, setAgentDir, setProjectDir } from "@oh-my-pi/pi-utils";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { reset as resetCapabilities } from "@oh-my-pi/pi-coding-agent/capability";
 import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -161,6 +162,7 @@ const g = globalThis as any;
 if (g.Bun) {
 	g.Bun.file = bunStubs.file;
 	g.Bun.write = bunStubs.write;
+	g.Bun.Glob = bunStubs.Glob;
 	if (!g.Bun.CryptoHasher?.hash) {
 		Object.assign(g.Bun, {
 			YAML: bunStubs.YAML,
@@ -210,6 +212,9 @@ export function handleHostMessage(payload: Record<string, unknown>): void {
 					: undefined;
 		if (ompConfigRoot !== undefined || worktreeRoot !== undefined) {
 			setVfsRootAliases({ ompConfigRoot, worktreeRoot });
+		}
+		if (typeof ompConfigRoot === "string" && ompConfigRoot.trim()) {
+			setAgentDir(path.posix.join(vfsStore.getRootAliases().ompConfigRoot, "agent"));
 		}
 		if (vfsPayload) {
 			hydrateVfs(vfsPayload as VfsHydratePayload);
@@ -764,7 +769,7 @@ function createModelRegistryAdapter(
 		fitContextWindow: (model: Model) => model,
 		hasLazyRuntimeMetadata: () => false,
 		clearSuppressedSelector: () => {},
-		modelsConfigPath: () => "/workspace/.omp/agent/models.yml",
+		modelsConfigPath: () => path.posix.join(getAgentDir(), "models.yml"),
 		contextWindowTiers: () => [],
 		getDiscoverableProviders: () => shim.getProviders().map(p => p.id),
 		getProviderDiscoveryState: () => undefined,
@@ -827,6 +832,9 @@ export class OmpAgentRuntime {
 	#pendingPermissions = new Map<string, PendingPermissionEntry>();
 	#permissionOrder: string[] = [];
 	#unsubs: Array<() => void> = [];
+	#sessionUnsubs: Array<() => void> = [];
+	#ensureSessionPromise: Promise<AgentSession> | null = null;
+	#reanchorPromise: Promise<void> = Promise.resolve();
 	#workspaceFiles: string[] = [];
 	#toolUiContext: ExtensionUIContext | null = null;
 	#pastelStatusline: PastelStatuslineController | null = null;
@@ -867,9 +875,11 @@ export class OmpAgentRuntime {
 		);
 		this.#unsubs.push(
 			this.bridge.onRuntimeHydrate(payload => {
-				if (payload.ompConfig && typeof payload.ompConfig === "object") {
-					void this.applyOmpConfig(payload.ompConfig as OmpConfigSyncPayload);
-				}
+				const task = this.#handleRuntimeHydrated(payload);
+				this.#reanchorPromise = this.#reanchorPromise.then(
+					() => task,
+					() => task,
+				);
 			}),
 			this.bridge.onOmpConfigSync(payload => {
 				void this.applyOmpConfig(payload);
@@ -924,16 +934,71 @@ export class OmpAgentRuntime {
 		return status;
 	}
 
+	async #handleRuntimeHydrated(payload: Record<string, unknown>): Promise<void> {
+		if (this.#disposed) return;
+		if (this.#ensureSessionPromise) {
+			await this.#ensureSessionPromise.catch(() => {});
+		}
+		const aliases = vfsStore.getRootAliases();
+		const expectedAgentDir = path.posix.join(aliases.ompConfigRoot, "agent");
+		const expectedWorktreeRoot = aliases.worktreeRoot || this.#worktreeRoot;
+		if (
+			this.session &&
+			!this.#tuiRunning &&
+			!this.session.isStreaming &&
+			this.session.messages.length === 0 &&
+			(this.#agentDir !== expectedAgentDir || this.#worktreeRoot !== expectedWorktreeRoot)
+		) {
+			await this.#teardownIdleSession();
+			await this.#ensureSession().catch(() => {});
+		}
+		if (payload.ompConfig && typeof payload.ompConfig === "object") {
+			await this.applyOmpConfig(payload.ompConfig as OmpConfigSyncPayload);
+		}
+	}
+
+	async #teardownIdleSession(): Promise<void> {
+		for (const unsub of this.#sessionUnsubs) {
+			try {
+				unsub();
+			} catch {
+				// Ignore listener teardown errors.
+			}
+		}
+		this.#sessionUnsubs.length = 0;
+		const oldSession = this.session;
+		this.session = null;
+		this.sessionManager = null;
+		this.agent = null;
+		this.settings = null;
+		this.mcpManager = null;
+		if (oldSession) {
+			await oldSession.dispose().catch(() => {});
+		}
+	}
+
 	async #ensureSession(): Promise<AgentSession> {
+		if (this.session) return this.session;
+		if (this.#ensureSessionPromise) return this.#ensureSessionPromise;
+		this.#ensureSessionPromise = this.#createSession();
+		try {
+			return await this.#ensureSessionPromise;
+		} finally {
+			this.#ensureSessionPromise = null;
+		}
+	}
+
+	async #createSession(): Promise<AgentSession> {
 		if (this.session) return this.session;
 
 		const aliases = vfsStore.getRootAliases();
-		if (aliases.worktreeRoot && aliases.worktreeRoot !== "/workspace") {
+		if (aliases.worktreeRoot) {
 			this.#worktreeRoot = aliases.worktreeRoot;
 		}
 		if (aliases.ompConfigRoot) {
 			this.#agentDir = path.posix.join(aliases.ompConfigRoot, "agent");
 		}
+		setAgentDir(this.#agentDir);
 		const sessionsDir = path.posix.join(this.#agentDir, "sessions");
 		vfsStore.mkdirSync(this.#worktreeRoot, { recursive: true });
 		vfsStore.mkdirSync(this.#agentDir, { recursive: true });
@@ -944,7 +1009,7 @@ export class OmpAgentRuntime {
 		if (cfgSymbolPreset.provenance(this.settings) === "default") {
 			await setSymbolPreset("nerd");
 		}
-		this.sessionManager = SessionManager.create(this.#worktreeRoot, sessionsDir);
+		this.sessionManager = SessionManager.create(this.#worktreeRoot);
 
 		const access = await mcpHostAccess();
 		this.mcpManager = new MCPManager(this.#worktreeRoot, undefined, undefined, access);
@@ -1012,7 +1077,7 @@ export class OmpAgentRuntime {
 			sideStreamFn: guardedHostStreamFn as any,
 		});
 
-		this.#unsubs.push(
+		this.#sessionUnsubs.push(
 			session.subscribe(event => {
 				try {
 					this.#onSessionEvent(event);
@@ -1106,6 +1171,14 @@ export class OmpAgentRuntime {
 	dispose(): void {
 		if (this.#disposed) return;
 		this.#disposed = true;
+		for (const unsub of this.#sessionUnsubs) {
+			try {
+				unsub();
+			} catch {
+				// Ignore teardown listener errors.
+			}
+		}
+		this.#sessionUnsubs.length = 0;
 		for (const unsub of this.#unsubs) {
 			try {
 				unsub();
@@ -1466,6 +1539,7 @@ export class OmpAgentRuntime {
 		worktreeRoot?: string;
 		systemPrompt?: string;
 	}): Promise<{ text: string; error: string | null }> {
+		await this.#reanchorPromise;
 		const session = await this.#ensureSession();
 		if (args.providerId) {
 			this.#providerId = args.providerId;
@@ -1626,6 +1700,7 @@ export class OmpAgentRuntime {
 			isApprovalModeOverride?: boolean;
 		} = {},
 	): Promise<void> {
+		await this.#reanchorPromise;
 		const session = await this.#ensureSession();
 		if (this.settings && isValidApprovalMode(args.approvalMode)) {
 			if (args.isApprovalModeOverride) {
@@ -1880,7 +1955,8 @@ export class OmpAgentRuntime {
 						return;
 					}
 					try {
-						await (this.sessionManager as { flush?: () => Promise<void> | void } | null)?.flush?.();
+						await this.sessionManager?.flush?.().catch(() => {});
+						await this.settings?.flush?.().catch(() => {});
 						await this.flushVfsWrites();
 						const result = await this.bridge.requestLaunchStatsDashboard(
 							parsedPort !== undefined ? { port: parsedPort } : undefined,
@@ -2225,7 +2301,9 @@ export class OmpAgentRuntime {
 		this.frame = null;
 		this.driver = null;
 
-		await this.flushVfsWrites();
+		await this.sessionManager?.flush?.().catch(() => {});
+		await this.settings?.flush?.().catch(() => {});
+		await this.flushVfsWrites().catch(() => {});
 
 		if (mode) {
 			mode.stop();
@@ -2470,7 +2548,8 @@ export class OmpAgentRuntime {
 				this.#pastelStatusline?.notifyTurnEnded();
 				void (async () => {
 					try {
-						await (this.sessionManager as { flush?: () => Promise<void> | void } | null)?.flush?.();
+						await this.sessionManager?.flush?.().catch(() => {});
+						await this.settings?.flush?.().catch(() => {});
 						await this.flushVfsWrites();
 					} catch {
 						// Non-fatal: keep turn completion clean even if a flush fails.
@@ -2558,6 +2637,9 @@ attachGlobalRuntime();
 
 export const StatusLineHost = statusLineHost;
 export const SessionIndex = SessionIndexMod.SessionIndex;
+export const VfsFileHandle = nodeFs.VfsFileHandle;
+export const vfsFsPromises = nodeFs.promises;
+export const vfsNodeFs = nodeFs;
 
 export {
 	AgentSession,
@@ -2585,8 +2667,10 @@ export {
 	createMcpHostAccess,
 	flushOmpStores,
 	flushVfsWrites,
+	getAgentDir,
 	getDefaultHostBridge,
 	getHostDefaultStreamFn,
+	getSessionsDir,
 	getVcsSnapshot,
 	getVfsBridgeConfig,
 	handleVfsResult,
@@ -2600,6 +2684,7 @@ export {
 	refreshVcsSnapshot,
 	resetVcsForTest,
 	resetVfsForTest,
+	setAgentDir,
 	setDefaultHostBridge,
 	setHostDefaultStreamFn,
 	setOmpStoreTransport,

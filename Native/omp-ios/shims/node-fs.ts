@@ -294,6 +294,7 @@ export class VfsFileHandle {
 	}
 
 	async read(buffer: Uint8Array, offset = 0, length = buffer.byteLength - offset, position: number | null = null) {
+		await vfsStore.ensureFdLoadedAsync(this.fd);
 		const bytesRead = vfsStore.readSync(this.fd, buffer, offset, length, position);
 		return { bytesRead, buffer };
 	}
@@ -309,7 +310,21 @@ export class VfsFileHandle {
 	}
 
 	async readFile(options?: string | { encoding?: string | null }): Promise<Buffer | string> {
+		await vfsStore.ensureFdLoadedAsync(this.fd);
 		return vfsStore.readFileSync(this.fd, options);
+	}
+
+	async *readLines(options?: { encoding?: string | null }): AsyncIterableIterator<string> {
+		const encoding = options?.encoding ?? "utf8";
+		const text = String(await this.readFile({ encoding }));
+		if (text.length === 0) return;
+		const lines = text.split(/\r?\n/);
+		if (text.endsWith("\n")) {
+			lines.pop();
+		}
+		for (const line of lines) {
+			yield line;
+		}
 	}
 
 	async writeFile(data: string | ArrayBufferView | ArrayBuffer, options?: string | { encoding?: string | null; mode?: number }): Promise<void> {
@@ -343,7 +358,14 @@ export class VfsFileHandle {
 export const promises = {
 	constants,
 	exists: async (p: unknown) => vfsStore.existsSync(p),
-	readFile: async (p: unknown, options?: string | { encoding?: string | null }) => vfsStore.readFileSync(p, options),
+	readFile: async (p: unknown, options?: string | { encoding?: string | null }) => {
+		if (typeof p === "number") {
+			await vfsStore.ensureFdLoadedAsync(p);
+		} else {
+			await vfsStore.ensureFileLoadedAsync(p);
+		}
+		return vfsStore.readFileSync(p, options);
+	},
 	writeFile: async (
 		p: unknown,
 		data: string | ArrayBufferView | ArrayBuffer,

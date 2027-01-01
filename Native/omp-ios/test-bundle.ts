@@ -48,6 +48,7 @@ const {
 	SessionManager,
 	Settings,
 	StatusLineHost,
+	VfsFileHandle,
 	applyExternalChange,
 	capToolOutput,
 	complete,
@@ -56,8 +57,10 @@ const {
 	createMcpHostAccess,
 	flushOmpStores,
 	flushVfsWrites,
+	getAgentDir,
 	getDefaultHostBridge,
 	getHostDefaultStreamFn,
+	getSessionsDir,
 	getVcsSnapshot,
 	handleHostMessage,
 	hydrateOmpKV,
@@ -69,6 +72,7 @@ const {
 	refreshVcsSnapshot,
 	resetVcsForTest,
 	resetVfsForTest,
+	setAgentDir,
 	setDefaultHostBridge,
 	setHostDefaultStreamFn,
 	setOmpStoreTransport,
@@ -82,6 +86,8 @@ const {
 	stream,
 	streamSimple,
 	vcsShim,
+	vfsFsPromises,
+	vfsNodeFs,
 	vfsStore,
 	warmHighlighter,
 } = mod;
@@ -2368,6 +2374,736 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 	}
 
 	console.log("[6/6] M11 omp.configSync + modelOverrides + PastelStatusline presets + CostGate + getEffectiveConfig + /settings + /stats OK");
+}
+
+// 7. Track C: Bun.Glob + VfsFileHandle.readLines() & lazy-load + agentDir/getSessionsDir alignment + full /resume lifecycle.
+{
+	// 7a. Bun.Glob (VFS-backed) match(), scanSync(), scan(), braces, char classes, dot, absolute, onlyFiles, ENOENT/ENOTDIR, symlink cycle + depth cap, ReDoS safety
+	{
+		resetVfsForTest();
+		setVfsRootAliases({ worktreeRoot: "/workspace/glob-proj", ompConfigRoot: "/workspace/.omp" });
+		hydrateVfs({
+			dirs: [
+				"/workspace/glob-proj",
+				"/workspace/glob-proj/sub",
+				"/workspace/glob-proj/sub/deep",
+				"/workspace/glob-proj/.hidden-dir",
+			],
+			files: {
+				"/workspace/glob-proj/2027-01-01_abc123.jsonl": "{\"type\":\"session\"}\n",
+				"/workspace/glob-proj/other.jsonl": "{\"type\":\"session\"}\n",
+				"/workspace/glob-proj/notes.bak": "backup\n",
+				"/workspace/glob-proj/.hidden.jsonl": "{}\n",
+				"/workspace/glob-proj/.hidden-dir/inside.jsonl": "{}\n",
+				"/workspace/glob-proj/sub/nested.jsonl": "{}\n",
+				"/workspace/glob-proj/sub/deep/leaf.jsonl": "{}\n",
+				"/workspace/glob-proj/file+name[1].ts": "export {};\n",
+			},
+		});
+
+		const gJsonl = new Bun.Glob("*.jsonl");
+		assert.equal(gJsonl.match("foo.jsonl"), true);
+		assert.equal(gJsonl.match("sub/foo.jsonl"), false);
+		assert.deepEqual(
+			Array.from(gJsonl.scanSync({ cwd: "/workspace/glob-proj" })),
+			["2027-01-01_abc123.jsonl", "other.jsonl"],
+		);
+		assert.deepEqual(
+			await Array.fromAsync(gJsonl.scan({ cwd: "/workspace/glob-proj", absolute: true })),
+			["/workspace/glob-proj/2027-01-01_abc123.jsonl", "/workspace/glob-proj/other.jsonl"],
+		);
+
+		// *_${id}.jsonl & *.bak
+		const gById = new Bun.Glob("*_abc123.jsonl");
+		assert.deepEqual(Array.from(gById.scanSync("/workspace/glob-proj")), ["2027-01-01_abc123.jsonl"]);
+		assert.deepEqual(Array.from(new Bun.Glob("*.bak").scanSync("/workspace/glob-proj")), ["notes.bak"]);
+
+		// **/*.jsonl and */*.jsonl
+		assert.deepEqual(
+			Array.from(new Bun.Glob("**/*.jsonl").scanSync({ cwd: "/workspace/glob-proj" })),
+			["2027-01-01_abc123.jsonl", "other.jsonl", "sub/deep/leaf.jsonl", "sub/nested.jsonl"],
+		);
+		assert.deepEqual(
+			Array.from(new Bun.Glob("*/*.jsonl").scanSync({ cwd: "/workspace/glob-proj" })),
+			["sub/nested.jsonl"],
+		);
+
+		// dot option + explicit leading dot pattern
+		assert.deepEqual(
+			Array.from(new Bun.Glob("*.jsonl").scanSync({ cwd: "/workspace/glob-proj", dot: true })),
+			[".hidden.jsonl", "2027-01-01_abc123.jsonl", "other.jsonl"],
+		);
+		assert.deepEqual(
+			Array.from(new Bun.Glob(".*.jsonl").scanSync({ cwd: "/workspace/glob-proj" })),
+			[".hidden.jsonl"],
+		);
+
+		// {a,b}, [abc], [!abc], ?, regex metachar escaping
+		const gBraces = new Bun.Glob("*{.jsonl,.bak}");
+		assert.equal(gBraces.match("a.jsonl"), true);
+		assert.equal(gBraces.match("a.bak"), true);
+		assert.equal(gBraces.match("a.txt"), false);
+		const gCharClass = new Bun.Glob("file_[ab][!c].ts");
+		assert.equal(gCharClass.match("file_ax.ts"), true);
+		assert.equal(gCharClass.match("file_ac.ts"), false);
+		assert.equal(gCharClass.match("file_cx.ts"), false);
+		assert.equal(new Bun.Glob("file+name[1].ts").match("file+name[1].ts"), false);
+		assert.equal(new Bun.Glob("file+name\\[1\\].ts").match("file+name[1].ts"), true);
+
+		// onlyFiles: false yields directories too
+		const allTop = Array.from(new Bun.Glob("*").scanSync({ cwd: "/workspace/glob-proj", onlyFiles: false }));
+		assert.ok(allTop.includes("sub") && allTop.includes("other.jsonl"));
+		const filesOnlyTop = Array.from(new Bun.Glob("*").scanSync({ cwd: "/workspace/glob-proj" }));
+		assert.equal(filesOnlyTop.includes("sub"), false);
+
+		// Non-existent cwd & file-as-cwd yield nothing gracefully (ENOENT / ENOTDIR)
+		assert.deepEqual(Array.from(gJsonl.scanSync({ cwd: "/workspace/does-not-exist" })), []);
+		assert.deepEqual(Array.from(gJsonl.scanSync({ cwd: "/workspace/glob-proj/other.jsonl" })), []);
+		assert.deepEqual(await Array.fromAsync(gJsonl.scan({ cwd: "/workspace/does-not-exist" })), []);
+
+		// Default cwd "." resolves via vfsStore
+		assert.deepEqual(
+			Array.from(new Bun.Glob("*.bak").scanSync()),
+			["notes.bak"],
+		);
+
+		// Symlink cycle guard & 32-level depth cap
+		applyExternalChange("/workspace/glob-proj/sub/loop", { kind: "symlink", target: "/workspace/glob-proj" });
+		const cycleRes = Array.from(
+			new Bun.Glob("**/*.jsonl").scanSync({ cwd: "/workspace/glob-proj", followSymlinks: true }),
+		);
+		assert.deepEqual(
+			cycleRes,
+			["2027-01-01_abc123.jsonl", "other.jsonl", "sub/deep/leaf.jsonl", "sub/nested.jsonl"],
+			"followSymlinks must guard visited directories and avoid infinite symlink loops",
+		);
+
+		let deepPath = "/workspace/glob-proj/depth";
+		for (let i = 1; i <= 36; i++) deepPath += `/d${i}`;
+		vfsStore.mkdirSync(deepPath, { recursive: true });
+		vfsStore.writeFileSync(`${deepPath}/too-deep.jsonl`, "{}\n");
+		const depthBounded = Array.from(new Bun.Glob("**/*.jsonl").scanSync({ cwd: "/workspace/glob-proj" }));
+		assert.equal(
+			depthBounded.some(p => p.endsWith("too-deep.jsonl")),
+			false,
+			"scanSync must cap recursion depth at 32",
+		);
+
+		// ReDoS safety: multi-star mismatch must complete near-instantly (< 50ms)
+		const t0 = performance.now();
+		assert.equal(new Bun.Glob("*a*a*a*a*a*a*a*a*a*a*b").match("a".repeat(80)), false);
+		assert.ok(performance.now() - t0 < 50, "Glob.match must not exhibit catastrophic backtracking");
+
+		// Leading "./" normalization in Glob constructor & scanSync, plus reversed char-class [z-a] safety
+		assert.equal(new Bun.Glob("./*.jsonl").match("a.jsonl"), true);
+		assert.equal(new Bun.Glob("./*.jsonl").match("./a.jsonl"), true);
+		assert.deepEqual(
+			Array.from(new Bun.Glob("./*.jsonl").scanSync({ cwd: "/workspace/glob-proj" })),
+			["2027-01-01_abc123.jsonl", "other.jsonl"],
+		);
+		assert.equal(new Bun.Glob("./.hidden.jsonl").match(".hidden.jsonl"), true);
+		assert.equal(new Bun.Glob("[z-a]").match("[z-a]"), true);
+		assert.equal(new Bun.Glob("[z-a]").match("a"), false);
+		assert.equal(new Bun.Glob("[z-a]*.txt").match("[z-a]ok.txt"), true);
+	}
+
+	// 7b. VfsFileHandle.readLines() + lazy-load (sync fallback & asyncOp > 1 MiB)
+	{
+		resetVfsForTest();
+		hydrateVfs({
+			dirs: ["/workspace/lines"],
+			files: {
+				"/workspace/lines/lf.txt": "alpha\nbeta\ngamma\n",
+				"/workspace/lines/crlf.txt": "one\r\ntwo\r\nthree\r\n",
+				"/workspace/lines/no-eol.txt": "first\nsecond",
+				"/workspace/lines/blank-mid.txt": "a\n\nb\n",
+				"/workspace/lines/empty.txt": "",
+			},
+		});
+
+		const readAllLines = async (p: string): Promise<string[]> => {
+			const h = await vfsFsPromises.open(p, "r");
+			try {
+				const out: string[] = [];
+				for await (const line of h.readLines()) out.push(line);
+				return out;
+			} finally {
+				await h.close();
+			}
+		};
+
+		assert.deepEqual(await readAllLines("/workspace/lines/lf.txt"), ["alpha", "beta", "gamma"]);
+		assert.deepEqual(await readAllLines("/workspace/lines/crlf.txt"), ["one", "two", "three"]);
+		assert.deepEqual(await readAllLines("/workspace/lines/no-eol.txt"), ["first", "second"]);
+		assert.deepEqual(await readAllLines("/workspace/lines/blank-mid.txt"), ["a", "", "b"]);
+		assert.deepEqual(await readAllLines("/workspace/lines/empty.txt"), []);
+
+		// Metadata-only hydrated file loaded lazily via sync fallback (openSync + readSync + VfsFileHandle)
+		const metaContent = "line-1\nline-2\nline-3\n";
+		hydrateVfs({
+			entries: [
+				{
+					path: "/workspace/lines/meta-sync.txt",
+					isDirectory: false,
+					size: metaContent.length,
+					mtimeMs: 1234,
+				},
+			],
+		});
+		setVfsSyncFallback((op, normPath) => {
+			if (normPath === "/workspace/lines/meta-sync.txt") {
+				if (op === "stat") return { found: true, kind: "file", size: metaContent.length, mtimeMs: 1234 };
+				if (op === "read") return { found: true, kind: "file", content: metaContent, size: metaContent.length, mtimeMs: 1234 };
+			}
+			return null;
+		});
+		const syncFd = vfsNodeFs.openSync("/workspace/lines/meta-sync.txt", "r");
+		const syncBuf = new Uint8Array(64);
+		const syncBytesRead = vfsNodeFs.readSync(syncFd, syncBuf, 0, syncBuf.byteLength, 0);
+		vfsNodeFs.closeSync(syncFd);
+		assert.equal(new TextDecoder().decode(syncBuf.subarray(0, syncBytesRead)), metaContent);
+		assert.deepEqual(await readAllLines("/workspace/lines/meta-sync.txt"), ["line-1", "line-2", "line-3"]);
+		setVfsSyncFallback(null);
+
+		// Metadata-only > 1 MiB file loaded via asyncOp({ op: "read" })
+		const bigPayload = `${"X".repeat(300_000)}\nsecond-big-line\n`;
+		hydrateVfs({
+			entries: [
+				{
+					path: "/workspace/lines/meta-async.txt",
+					isDirectory: false,
+					size: bigPayload.length,
+					mtimeMs: 5678,
+				},
+			],
+		});
+		const asyncReadOps: string[] = [];
+		setVfsTransport(msg => {
+			if (msg.type === "vfs.asyncOp" && msg.op === "read" && typeof msg.requestId === "string") {
+				asyncReadOps.push(String(msg.path));
+				queueMicrotask(() => {
+					handleHostMessage({
+						type: "vfs.result",
+						requestId: msg.requestId,
+						ok: true,
+						contentBase64: Buffer.from(bigPayload, "utf8").toString("base64"),
+						size: bigPayload.length,
+					});
+				});
+			}
+		});
+		assert.equal(await vfsFsPromises.readFile("/workspace/lines/meta-async.txt", "utf8"), bigPayload);
+		assert.deepEqual(asyncReadOps, ["/workspace/lines/meta-async.txt"]);
+		// Also verify VfsFileHandle.read + readLines on a fresh metadata-only file via asyncOp,
+		// ensuring fs.promises.open(p, "r") does NOT trigger an eager sync fallback read.
+		let syncReadDuringOpen = 0;
+		setVfsSyncFallback(op => {
+			if (op === "read") syncReadDuringOpen++;
+			return null;
+		});
+		hydrateVfs({
+			entries: [
+				{
+					path: "/workspace/lines/meta-handle.txt",
+					isDirectory: false,
+					size: bigPayload.length,
+					mtimeMs: 5679,
+				},
+			],
+		});
+		const hAsync = await vfsFsPromises.open("/workspace/lines/meta-handle.txt", "r");
+		assert.equal(syncReadDuringOpen, 0, "fs.promises.open(p, 'r') must not trigger eager Layer 2 sync read");
+		const headBuf = new Uint8Array(10);
+		const readRes = await hAsync.read(headBuf, 0, 10, 0);
+		assert.equal(readRes.bytesRead, 10);
+		assert.equal(new TextDecoder().decode(headBuf), "XXXXXXXXXX");
+		const asyncLines: string[] = [];
+		for await (const l of hAsync.readLines()) asyncLines.push(l);
+		await hAsync.close();
+		assert.equal(asyncLines.length, 2);
+		assert.equal(asyncLines[1], "second-big-line");
+
+		// Bun.file().text() / .json() / .bytes() / .arrayBuffer() must lazy-load metadata-only files via asyncOp
+		const jsonObj = { track: "c", ok: true };
+		const jsonStr = JSON.stringify(jsonObj);
+		hydrateVfs({
+			entries: [
+				{ path: "/workspace/lines/meta-bun.json", isDirectory: false, size: jsonStr.length, mtimeMs: 6000 },
+				{ path: "/workspace/lines/meta-bun-bytes.json", isDirectory: false, size: jsonStr.length, mtimeMs: 6001 },
+				{ path: "/workspace/lines/meta-bun-ab.json", isDirectory: false, size: jsonStr.length, mtimeMs: 6002 },
+			],
+		});
+		setVfsTransport(msg => {
+			if (msg.type === "vfs.asyncOp" && msg.op === "read" && typeof msg.requestId === "string") {
+				queueMicrotask(() => {
+					handleHostMessage({
+						type: "vfs.result",
+						requestId: msg.requestId,
+						ok: true,
+						contentBase64: Buffer.from(jsonStr, "utf8").toString("base64"),
+						size: jsonStr.length,
+					});
+				});
+			}
+		});
+		assert.equal(await Bun.file("/workspace/lines/meta-bun.json").text(), jsonStr);
+		assert.deepEqual(await Bun.file("/workspace/lines/meta-bun.json").json(), jsonObj);
+		assert.equal(new TextDecoder().decode(await Bun.file("/workspace/lines/meta-bun-bytes.json").bytes()), jsonStr);
+		assert.equal(new TextDecoder().decode(new Uint8Array(await Bun.file("/workspace/lines/meta-bun-ab.json").arrayBuffer())), jsonStr);
+
+		// Sync readFileSync / readSync on unloaded >0 byte file when Layer 2 sync fails must throw EIO / EFBIG (never 0 bytes)
+		hydrateVfs({
+			entries: [
+				{ path: "/workspace/lines/unloaded-small.txt", isDirectory: false, size: 128, mtimeMs: 6003 },
+				{ path: "/workspace/lines/unloaded-big.txt", isDirectory: false, size: 1_200_000, mtimeMs: 6004 },
+			],
+		});
+		assert.throws(() => vfsNodeFs.readFileSync("/workspace/lines/unloaded-small.txt", "utf8"), (err: any) => err?.code === "EIO");
+		assert.throws(() => vfsNodeFs.readFileSync("/workspace/lines/unloaded-big.txt", "utf8"), (err: any) => err?.code === "EFBIG");
+		const unloadedFd = vfsNodeFs.openSync("/workspace/lines/unloaded-big.txt", "r");
+		assert.throws(
+			() => vfsNodeFs.readSync(unloadedFd, new Uint8Array(16), 0, 16, 0),
+			(err: any) => err?.code === "EFBIG",
+		);
+		vfsNodeFs.closeSync(unloadedFd);
+		setVfsSyncFallback(null);
+
+		// ensureFileLoadedAsync: in-flight read deduplication + concurrent write/delete non-clobbering
+		hydrateVfs({
+			entries: [
+				{ path: "/workspace/lines/dedup.txt", isDirectory: false, size: 10, mtimeMs: 7000 },
+				{ path: "/workspace/lines/race-write.txt", isDirectory: false, size: 16, mtimeMs: 7001 },
+				{ path: "/workspace/lines/race-delete.txt", isDirectory: false, size: 16, mtimeMs: 7002 },
+			],
+		});
+		const deferredReads = new Map<string, string>();
+		let dedupReadCount = 0;
+		setVfsTransport(msg => {
+			if (msg.type === "vfs.asyncOp" && msg.op === "read" && typeof msg.requestId === "string") {
+				if (msg.path === "/workspace/lines/dedup.txt") dedupReadCount++;
+				deferredReads.set(String(msg.path), msg.requestId);
+			}
+		});
+		const pDedup1 = vfsStore.ensureFileLoadedAsync("/workspace/lines/dedup.txt");
+		const pDedup2 = vfsStore.ensureFileLoadedAsync("/workspace/lines/dedup.txt");
+		assert.equal(dedupReadCount, 1, "Concurrent ensureFileLoadedAsync calls must coalesce into a single asyncOp('read')");
+		handleHostMessage({
+			type: "vfs.result",
+			requestId: deferredReads.get("/workspace/lines/dedup.txt"),
+			ok: true,
+			contentBase64: Buffer.from("dedup-data", "utf8").toString("base64"),
+		});
+		const [rDedup1, rDedup2] = await Promise.all([pDedup1, pDedup2]);
+		assert.equal(new TextDecoder().decode(rDedup1), "dedup-data");
+		assert.equal(new TextDecoder().decode(rDedup2), "dedup-data");
+
+		const pRaceWrite = vfsStore.ensureFileLoadedAsync("/workspace/lines/race-write.txt");
+		vfsStore.writeFileSync("/workspace/lines/race-write.txt", "fresh-concurrent-write");
+		handleHostMessage({
+			type: "vfs.result",
+			requestId: deferredReads.get("/workspace/lines/race-write.txt"),
+			ok: true,
+			contentBase64: Buffer.from("stale-disk-bytes", "utf8").toString("base64"),
+		});
+		const raceWriteRes = await pRaceWrite;
+		assert.equal(new TextDecoder().decode(raceWriteRes), "fresh-concurrent-write");
+		assert.equal(vfsStore.readFileSync("/workspace/lines/race-write.txt", "utf8"), "fresh-concurrent-write");
+
+		const pRaceDelete = vfsStore.ensureFileLoadedAsync("/workspace/lines/race-delete.txt");
+		vfsStore.unlinkSync("/workspace/lines/race-delete.txt");
+		handleHostMessage({
+			type: "vfs.result",
+			requestId: deferredReads.get("/workspace/lines/race-delete.txt"),
+			ok: true,
+			contentBase64: Buffer.from("ghost-content", "utf8").toString("base64"),
+		});
+		await assert.rejects(() => pRaceDelete, (err: any) => err?.code === "ENOENT");
+		assert.equal(vfsStore.existsSync("/workspace/lines/race-delete.txt"), false);
+
+		setVfsTransport(null);
+	}
+
+	// 7c. Full /resume lifecycle: agentDir/getSessionsDir alignment, flush on stopTUI, reload & reopen (including >256 KiB metadata-only session)
+	{
+		resetVfsForTest();
+		resetVcsForTest();
+		modelRegistryShim.resetForTest();
+
+		const realOmpRoot = "/var/mobile/Containers/Shared/AppGroup/track-c/omp";
+		const realWorktreeA = "/var/mobile/Containers/Shared/AppGroup/track-c/worktrees/proj-a";
+		const realWorktreeB = "/var/mobile/Containers/Shared/AppGroup/track-c/worktrees/proj-b";
+		const realAgentDir = `${realOmpRoot}/agent`;
+		const realSessionsRoot = `${realAgentDir}/sessions`;
+
+		// Part 1: Verify OmpAgentRuntime startup order (init() BEFORE runtime.hydrate, then startTUI + stopTUI flushes SessionManager before VFS writes)
+		const vfsWrites: Array<Record<string, unknown>> = [];
+		setVfsTransport(msg => {
+			if (msg.type === "vfs.write" || msg.type === "vfs.append" || msg.type === "vfs.mkdir") {
+				vfsWrites.push(msg);
+			}
+		});
+
+		const runtime = new OmpAgentRuntime({
+			dark: true,
+			columns: 90,
+			rows: 26,
+			transport: () => {},
+		});
+		setDefaultHostBridge(runtime.bridge);
+		await runtime.init(wasmBytes);
+
+		// Now push runtime.hydrate with custom ompConfigRoot & worktreeRoot (matching WKWebView sequence)
+		handleHostMessage({
+			type: "runtime.hydrate",
+			vfs: {
+				ompConfigRoot: realOmpRoot,
+				worktreeRoot: realWorktreeA,
+				entries: [
+					{ path: realOmpRoot, isDirectory: true, size: 0, mtimeMs: 1000 },
+					{ path: realAgentDir, isDirectory: true, size: 0, mtimeMs: 1000 },
+					{ path: realWorktreeA, isDirectory: true, size: 0, mtimeMs: 1000 },
+				],
+			},
+		});
+		await runtime.startTUI({ worktreeRoot: realWorktreeA });
+
+		assert.equal(getAgentDir(), realAgentDir, "getAgentDir() must resolve inside <ompConfigRoot>/agent");
+		assert.equal(getSessionsDir(), realSessionsRoot, "getSessionsDir() must resolve inside <ompConfigRoot>/agent/sessions");
+		assert.ok(
+			runtime.sessionManager?.getSessionDir().startsWith(realSessionsRoot),
+			`SessionManager sessionDir (${runtime.sessionManager?.getSessionDir()}) must live under ${realSessionsRoot}`,
+		);
+
+		runtime.sessionManager!.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "Persist me before stopTUI" }],
+			timestamp: Date.now(),
+		});
+		runtime.sessionManager!.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "Persisted across reload!" }],
+			api: "openai-completions",
+			provider: "mock",
+			model: "mock/model",
+			usage: { input: 10, output: 12, cacheRead: 0, cacheWrite: 0, totalTokens: 22, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "stop",
+			timestamp: Date.now(),
+		});
+		await runtime.sessionManager!.setSessionName("Track C Runtime Session");
+		await runtime.sessionManager!.flush();
+		await flushVfsWrites();
+		const runtimeSessionPath = runtime.sessionManager!.getSessionFile()!;
+		const runtimeSessionId = runtime.sessionManager!.getSessionId();
+		const runtimeSessionDir = runtime.sessionManager!.getSessionDir();
+		const runtimeLaunchDir = runtime.sessionManager!.getLaunchSessionDir();
+
+		vfsWrites.length = 0;
+		runtime.sessionManager!.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "Unflushed before stopTUI" }],
+			timestamp: Date.now(),
+		});
+		await runtime.stopTUI(true);
+		await runtime.dispose();
+
+		const flushedContent = vfsStore.readFileSync(runtimeSessionPath, "utf8") as string;
+		assert.ok(flushedContent.includes("Persist me before stopTUI"));
+		assert.ok(flushedContent.includes("Persisted across reload!"));
+		assert.ok(flushedContent.includes("Unflushed before stopTUI"), "stopTUI must flush SessionManager before VFS flush");
+		assert.ok(
+			vfsWrites.some(w => typeof w.path === "string" && w.path === runtimeSessionPath),
+			"stopTUI must flush session file writes to VFS transport",
+		);
+
+		// Part 2: Create a second (>256 KiB) session in project B so we also test metadata-only hydration + All projects listing
+		const smB = SessionManager.create(realWorktreeB);
+		const largeBody = `Large context: ${"Z".repeat(280_000)}`;
+		smB.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: largeBody }],
+			timestamp: Date.now(),
+		});
+		smB.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "Large session answer" }],
+			api: "openai-completions",
+			provider: "mock",
+			model: "mock/model",
+			usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "stop",
+			timestamp: Date.now(),
+		});
+		await smB.setSessionName("Large Project B Session");
+		await smB.flush();
+		await flushVfsWrites();
+		const sessionBPath = smB.getSessionFile()!;
+		const sessionBId = smB.getSessionId();
+		const sessionBDir = smB.getSessionDir();
+		const sessionBContent = vfsStore.readFileSync(sessionBPath, "utf8") as string;
+		assert.ok(sessionBContent.length > 262_144, "Project B session must exceed 256 KiB");
+
+		// Part 3: Simulate full app reload (resetVfsForTest + hydrateVfs: session A inline, session B metadata-only loaded via asyncOp)
+		resetVfsForTest();
+		setVfsTransport(msg => {
+			if (msg.type === "vfs.asyncOp" && msg.op === "read" && msg.path === sessionBPath && typeof msg.requestId === "string") {
+				queueMicrotask(() => {
+					handleHostMessage({
+						type: "vfs.result",
+						requestId: msg.requestId,
+						ok: true,
+						contentBase64: Buffer.from(sessionBContent, "utf8").toString("base64"),
+						size: sessionBContent.length,
+					});
+				});
+			}
+		});
+
+		handleHostMessage({
+			type: "runtime.hydrate",
+			vfs: {
+				ompConfigRoot: realOmpRoot,
+				worktreeRoot: realWorktreeA,
+				entries: [
+					{ path: realOmpRoot, isDirectory: true, size: 0, mtimeMs: 2000 },
+					{ path: realAgentDir, isDirectory: true, size: 0, mtimeMs: 2000 },
+					{ path: realSessionsRoot, isDirectory: true, size: 0, mtimeMs: 2000 },
+					{ path: runtimeSessionDir, isDirectory: true, size: 0, mtimeMs: 2000 },
+					{
+						path: runtimeSessionPath,
+						isDirectory: false,
+						size: flushedContent.length,
+						mtimeMs: 2000,
+						contentBase64: Buffer.from(flushedContent, "utf8").toString("base64"),
+					},
+					{ path: sessionBDir, isDirectory: true, size: 0, mtimeMs: 2001 },
+					// >256 KiB metadata-only hydrated file (no contentBase64)
+					{
+						path: sessionBPath,
+						isDirectory: false,
+						size: sessionBContent.length,
+						mtimeMs: 2001,
+					},
+					{ path: realWorktreeA, isDirectory: true, size: 0, mtimeMs: 2000 },
+					{ path: realWorktreeB, isDirectory: true, size: 0, mtimeMs: 2000 },
+				],
+			},
+		});
+
+		assert.equal(getAgentDir(), realAgentDir);
+		assert.equal(getSessionsDir(), realSessionsRoot);
+
+		// Verify /resume current-project picker lists Session A
+		const pickerListing = await SessionManager.listForPicker(realWorktreeA, runtimeSessionDir);
+		const listedA = await pickerListing.complete;
+		assert.ok(
+			listedA.some((s: any) => s.id === runtimeSessionId && s.path === runtimeSessionPath),
+			`Expected Session A (${runtimeSessionId}) in listForPicker, got ${JSON.stringify(listedA)}`,
+		);
+
+		// Verify /resume Tab ("All projects") lists BOTH Session A and metadata-only >256 KiB Session B!
+		const allListing = await SessionManager.listAllForPicker(undefined, runtimeLaunchDir);
+		const listedAll = await allListing.complete;
+		assert.ok(
+			listedAll.some((s: any) => s.id === runtimeSessionId),
+			`Expected Session A in listAllForPicker, got ${JSON.stringify(listedAll.map((s: any) => s.id))}`,
+		);
+		assert.ok(
+			listedAll.some((s: any) => s.id === sessionBId),
+			`Expected >256 KiB metadata-only Session B in listAllForPicker, got ${JSON.stringify(listedAll.map((s: any) => s.id))}`,
+		);
+
+		// Reopen both sessions and verify messages are intact
+		const reopenedA = await SessionManager.open(runtimeSessionPath, runtimeSessionDir);
+		assert.equal(reopenedA.getSessionId(), runtimeSessionId);
+		assert.equal(reopenedA.getSessionName(), "Track C Runtime Session");
+		const msgsA = reopenedA.getEntries().filter((e: any) => e.type === "message");
+		assert.equal(msgsA.length, 3);
+		assert.equal(msgsA[0].message.content[0].text, "Persist me before stopTUI");
+		assert.equal(msgsA[1].message.content[0].text, "Persisted across reload!");
+		assert.equal(msgsA[2].message.content[0].text, "Unflushed before stopTUI");
+
+		const reopenedB = await SessionManager.open(sessionBPath, sessionBDir);
+		assert.equal(reopenedB.getSessionId(), sessionBId);
+		assert.equal(reopenedB.getSessionName(), "Large Project B Session");
+		const msgsB = reopenedB.getEntries().filter((e: any) => e.type === "message");
+		assert.equal(msgsB.length, 2);
+		assert.equal(msgsB[0].message.content[0].text, largeBody);
+		assert.equal(msgsB[1].message.content[0].text, "Large session answer");
+
+		setVfsTransport(null);
+	}
+
+	// 7d. >1 MiB metadata-only SessionManager.open() direct (with sync read returning null / 413 EFBIG) + negative re-anchor guard + stopTUI flush resilience
+	{
+		resetVfsForTest();
+		resetVcsForTest();
+		modelRegistryShim.resetForTest();
+
+		const bigOmpRoot = "/var/mobile/Containers/Shared/AppGroup/track-c-big/omp";
+		const bigAgentDir = `${bigOmpRoot}/agent`;
+		const bigWorktree = "/var/mobile/Containers/Shared/AppGroup/track-c-big/worktrees/big-proj";
+		setVfsRootAliases({ ompConfigRoot: bigOmpRoot, worktreeRoot: bigWorktree });
+		setAgentDir(bigAgentDir);
+		vfsStore.mkdirSync(bigWorktree, { recursive: true });
+		vfsStore.mkdirSync(`${bigAgentDir}/sessions`, { recursive: true });
+
+		const smOver1M = SessionManager.create(bigWorktree);
+		const bigChunk1 = `Over-1MiB-Part1: ${"M".repeat(450_000)}`;
+		const bigChunk2 = `Over-1MiB-Part2: ${"N".repeat(450_000)}`;
+		const bigChunk3 = `Over-1MiB-Part3: ${"P".repeat(450_000)}`;
+		for (const chunk of [bigChunk1, bigChunk2, bigChunk3]) {
+			smOver1M.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: chunk }],
+				timestamp: Date.now(),
+			});
+		}
+		smOver1M.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "Over 1 MiB reply" }],
+			api: "openai-completions",
+			provider: "mock",
+			model: "mock/model",
+			usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "stop",
+			timestamp: Date.now(),
+		});
+		await smOver1M.setSessionName("Over 1 MiB Session");
+		await smOver1M.flush();
+		await flushVfsWrites();
+
+		const bigSessionPath = smOver1M.getSessionFile()!;
+		const bigSessionId = smOver1M.getSessionId();
+		const bigSessionDir = smOver1M.getSessionDir();
+		const bigSessionContent = vfsStore.readFileSync(bigSessionPath, "utf8") as string;
+		assert.ok(bigSessionContent.length > 1_200_000, `Expected > 1.2 MiB session, got ${bigSessionContent.length}`);
+
+		// Fresh reload: metadata-only >1 MiB entry, sync fallback returns null on read (simulating 413 EFBIG), asyncOp("read") returns full bytes
+		resetVfsForTest();
+		setVfsSyncFallback((op, normPath) => {
+			if (op === "read" && normPath === bigSessionPath) return null;
+			return null;
+		});
+		const bigAsyncReads: string[] = [];
+		setVfsTransport(msg => {
+			if (msg.type === "vfs.asyncOp" && msg.op === "read" && msg.path === bigSessionPath && typeof msg.requestId === "string") {
+				bigAsyncReads.push(String(msg.path));
+				queueMicrotask(() => {
+					handleHostMessage({
+						type: "vfs.result",
+						requestId: msg.requestId,
+						ok: true,
+						contentBase64: Buffer.from(bigSessionContent, "utf8").toString("base64"),
+						size: bigSessionContent.length,
+					});
+				});
+			}
+		});
+		handleHostMessage({
+			type: "runtime.hydrate",
+			vfs: {
+				ompConfigRoot: bigOmpRoot,
+				worktreeRoot: bigWorktree,
+				entries: [
+					{ path: bigOmpRoot, isDirectory: true, size: 0, mtimeMs: 3000 },
+					{ path: bigAgentDir, isDirectory: true, size: 0, mtimeMs: 3000 },
+					{ path: `${bigAgentDir}/sessions`, isDirectory: true, size: 0, mtimeMs: 3000 },
+					{ path: bigSessionDir, isDirectory: true, size: 0, mtimeMs: 3000 },
+					{ path: bigSessionPath, isDirectory: false, size: bigSessionContent.length, mtimeMs: 3000 },
+					{ path: bigWorktree, isDirectory: true, size: 0, mtimeMs: 3000 },
+				],
+			},
+		});
+
+		assert.throws(
+			() => vfsNodeFs.readFileSync(bigSessionPath, "utf8"),
+			(err: any) => err?.code === "EFBIG",
+			"Sync read of >1 MiB unloaded session when Layer 2 sync fails must throw EFBIG",
+		);
+		// Open DIRECTLY without calling listAllForPicker() first
+		const reopenedBig = await SessionManager.open(bigSessionPath, bigSessionDir);
+		assert.deepEqual(bigAsyncReads, [bigSessionPath]);
+		assert.equal(reopenedBig.getSessionId(), bigSessionId);
+		assert.equal(reopenedBig.getSessionName(), "Over 1 MiB Session");
+		const msgsBig = reopenedBig.getEntries().filter((e: any) => e.type === "message");
+		assert.equal(msgsBig.length, 4);
+		assert.equal(msgsBig[0].message.content[0].text, bigChunk1);
+		assert.equal(msgsBig[1].message.content[0].text, bigChunk2);
+		assert.equal(msgsBig[2].message.content[0].text, bigChunk3);
+		assert.equal(msgsBig[3].message.content[0].text, "Over 1 MiB reply");
+
+		setVfsSyncFallback(null);
+		setVfsTransport(null);
+
+		// Negative re-anchor guard + /workspace alias reset + stopTUI flush resilience
+		resetVfsForTest();
+		resetVcsForTest();
+		modelRegistryShim.resetForTest();
+		const bridgeOut: Array<Record<string, unknown>> = [];
+		const guardRuntime = new OmpAgentRuntime({
+			dark: true,
+			columns: 80,
+			rows: 24,
+			transport: msg => bridgeOut.push(msg),
+		});
+		setDefaultHostBridge(guardRuntime.bridge);
+		await guardRuntime.init(wasmBytes);
+
+		// Idle hydrate to custom root, then back to "/workspace" verifies worktreeRoot reset without skipping "/workspace"
+		handleHostMessage({
+			type: "runtime.hydrate",
+			vfs: { ompConfigRoot: "/var/mobile/tmp-omp", worktreeRoot: "/var/mobile/tmp-wt", entries: [] },
+		});
+		await new Promise(r => setTimeout(r, 30));
+		assert.equal(guardRuntime.status().worktreeRoot, "/var/mobile/tmp-wt");
+
+		handleHostMessage({
+			type: "runtime.hydrate",
+			vfs: { ompConfigRoot: "/workspace/.omp", worktreeRoot: "/workspace", entries: [] },
+		});
+		await new Promise(r => setTimeout(r, 30));
+		assert.equal(guardRuntime.status().worktreeRoot, "/workspace");
+
+		// Append a user message to active session, then emit runtime.hydrate with different roots -> must NOT wipe session or messages!
+		const sessionBeforeHydrate = guardRuntime.session!;
+		sessionBeforeHydrate.agent.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "Preserve active message" }],
+			timestamp: Date.now(),
+		});
+		assert.equal(sessionBeforeHydrate.messages.length, 1);
+
+		handleHostMessage({
+			type: "runtime.hydrate",
+			vfs: {
+				ompConfigRoot: "/var/mobile/should-not-wipe/omp",
+				worktreeRoot: "/var/mobile/should-not-wipe/wt",
+				entries: [],
+			},
+		});
+		await new Promise(r => setTimeout(r, 30));
+		assert.equal(guardRuntime.session, sessionBeforeHydrate, "runtime.hydrate must NOT replace session when messages exist");
+		assert.equal(guardRuntime.session!.isDisposed, false);
+		assert.equal(guardRuntime.session!.messages.length, 1);
+		assert.equal((guardRuntime.session!.messages[0] as any).content[0].text, "Preserve active message");
+
+		// Also verify stopTUI completes teardown & emits tui.exit even if flushVfsWrites rejects
+		await guardRuntime.startTUI({ worktreeRoot: "/workspace" });
+		const origFlushVfs = guardRuntime.flushVfsWrites.bind(guardRuntime);
+		guardRuntime.flushVfsWrites = async () => {
+			throw new Error("Simulated VFS flush failure");
+		};
+		await guardRuntime.stopTUI(true);
+		assert.equal(guardRuntime.mode, null);
+		assert.equal(guardRuntime.driver, null);
+		assert.ok(bridgeOut.some(m => m.type === "tui.exit"), "stopTUI(true) must emit tui.exit even if flushVfsWrites fails");
+		guardRuntime.flushVfsWrites = origFlushVfs;
+
+		await guardRuntime.dispose();
+		modelRegistryShim.resetForTest();
+	}
+
+	console.log("[7/7] Track C: Bun.Glob + VfsFileHandle.readLines & lazy-load + agentDir/getSessionsDir + /resume lifecycle OK");
 }
 
 console.log(`OMP_BUNDLE_SIZE_BYTES=${bundleFile.size}`);

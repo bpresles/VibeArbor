@@ -1,8 +1,9 @@
 // Safe browser/iOS stubs for Bun-only and desktop-only builtins (Guideline 2.5.2 compliant).
 import * as YAMLImpl from "../../vendor/oh-my-pi/node_modules/yaml/browser/index.js";
 import { fallbackCryptoHasher, fallbackHash, fallbackSHA1, fallbackSHA256 } from "../../vendor/oh-my-pi/packages/utils/src/bun/crypto";
-import { vfsStore } from "../src/vfs-store";
+import { vfsStore, type VfsDirent } from "../src/vfs-store";
 import { Buffer } from "./node-buffer";
+import * as path from "./node-path";
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -293,10 +294,20 @@ export function file(filePath: string) {
 			}
 		},
 		exists: async () => vfsStore.existsSync(filePath),
-		text: async () => String(vfsStore.readFileSync(filePath, "utf8")),
-		json: async () => JSON.parse(String(vfsStore.readFileSync(filePath, "utf8"))),
-		bytes: async () => new Uint8Array(vfsStore.readFileSync(filePath) as Uint8Array),
+		text: async () => {
+			await vfsStore.ensureFileLoadedAsync(filePath);
+			return String(vfsStore.readFileSync(filePath, "utf8"));
+		},
+		json: async () => {
+			await vfsStore.ensureFileLoadedAsync(filePath);
+			return JSON.parse(String(vfsStore.readFileSync(filePath, "utf8")));
+		},
+		bytes: async () => {
+			await vfsStore.ensureFileLoadedAsync(filePath);
+			return new Uint8Array(vfsStore.readFileSync(filePath) as Uint8Array);
+		},
 		arrayBuffer: async () => {
+			await vfsStore.ensureFileLoadedAsync(filePath);
 			const b = vfsStore.readFileSync(filePath) as Uint8Array;
 			return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
 		},
@@ -353,11 +364,396 @@ export function randomUUIDv7(): string { return globalThis.crypto?.randomUUID?.(
 export function sleep(ms: number): Promise<void> { return new Promise(r => setTimeout(r, ms)); }
 export const semver = { satisfies: () => true, order: () => 0 };
 export const env: Record<string, string | undefined> = {};
-export const Glob = class {
-	match() { return false; }
-	*scanSync() {}
-	async *scan() {}
-};
+export interface GlobScanOptions {
+	cwd?: string;
+	dot?: boolean;
+	absolute?: boolean;
+	onlyFiles?: boolean;
+	followSymlinks?: boolean;
+}
+
+const REGEX_META_RE = /[\\^$.*+?()[\]{}|]/;
+const MAX_BRACE_EXPANSIONS = 256;
+const MAX_GLOB_DEPTH = 32;
+
+function escapeRegexChar(ch: string): string {
+	return REGEX_META_RE.test(ch) ? `\\${ch}` : ch;
+}
+
+function expandGlobBraces(pattern: string): string[] {
+	const results: string[] = [];
+	const queue: string[] = [pattern];
+	while (queue.length > 0 && results.length < MAX_BRACE_EXPANSIONS) {
+		const cur = queue.shift()!;
+		let open = -1;
+		let depth = 0;
+		let segmentStart = -1;
+		let close = -1;
+		const parts: string[] = [];
+		for (let i = 0; i < cur.length; i++) {
+			const ch = cur[i]!;
+			if (ch === "\\") {
+				i++;
+				continue;
+			}
+			if (ch === "{") {
+				if (depth === 0) {
+					open = i;
+					segmentStart = i + 1;
+				}
+				depth++;
+			} else if (ch === "}") {
+				depth--;
+				if (depth === 0 && open !== -1) {
+					parts.push(cur.slice(segmentStart, i));
+					close = i;
+					break;
+				}
+			} else if (ch === "," && depth === 1) {
+				parts.push(cur.slice(segmentStart, i));
+				segmentStart = i + 1;
+			}
+		}
+		if (close < 0 || parts.length <= 1) {
+			results.push(cur);
+			continue;
+		}
+		const prefix = cur.slice(0, open);
+		const suffix = cur.slice(close + 1);
+		for (const part of parts) {
+			if (results.length + queue.length >= MAX_BRACE_EXPANSIONS) break;
+			queue.push(prefix + part + suffix);
+		}
+	}
+	return results.length > 0 ? results : [pattern];
+}
+
+type SegmentToken = { kind: "star" } | { kind: "unit"; src: string };
+
+interface CompiledSegment {
+	match: (segment: string) => boolean;
+}
+
+function compileGlobSegment(segment: string): CompiledSegment {
+	const tokens: SegmentToken[] = [];
+	let unitBuf = "";
+	const flushUnit = () => {
+		if (unitBuf.length > 0) {
+			tokens.push({ kind: "unit", src: unitBuf });
+			unitBuf = "";
+		}
+	};
+
+	let i = 0;
+	while (i < segment.length) {
+		const ch = segment[i]!;
+		if (ch === "\\") {
+			const next = segment[i + 1];
+			if (next !== undefined) {
+				unitBuf += escapeRegexChar(next);
+				i += 2;
+			} else {
+				unitBuf += "\\\\";
+				i++;
+			}
+			continue;
+		}
+		if (ch === "*") {
+			flushUnit();
+			while (i + 1 < segment.length && segment[i + 1] === "*") i++;
+			if (tokens.length === 0 || tokens[tokens.length - 1]!.kind !== "star") {
+				tokens.push({ kind: "star" });
+			}
+			i++;
+			continue;
+		}
+		if (ch === "?") {
+			unitBuf += "[^/]";
+			i++;
+			continue;
+		}
+		if (ch === "[") {
+			let j = i + 1;
+			let cls = "";
+			if (segment[j] === "!" || segment[j] === "^") {
+				cls += "^/";
+				j++;
+			}
+			if (segment[j] === "]") {
+				cls += "\\]";
+				j++;
+			}
+			while (j < segment.length && segment[j] !== "]") {
+				const c = segment[j]!;
+				if (c === "\\") {
+					const next = segment[j + 1];
+					if (next !== undefined) {
+						cls += `\\${next}`;
+						j += 2;
+						continue;
+					}
+					cls += "\\\\";
+					j++;
+					continue;
+				}
+				cls += c === "/" ? "" : c;
+				j++;
+			}
+			if (j >= segment.length) {
+				unitBuf += "\\[";
+				i++;
+				continue;
+			}
+			const bracketExpr = `[${cls}]`;
+			try {
+				new RegExp(bracketExpr);
+				unitBuf += bracketExpr;
+			} catch {
+				// Invalid character class (e.g. reversed range [z-a]): treat literally.
+				for (let k = i; k <= j; k++) {
+					unitBuf += escapeRegexChar(segment[k]!);
+				}
+			}
+			i = j + 1;
+			continue;
+		}
+		unitBuf += escapeRegexChar(ch);
+		i++;
+	}
+	flushUnit();
+
+	if (tokens.length === 0) {
+		const exactEmpty = /^$/;
+		return { match: s => exactEmpty.test(s) };
+	}
+	if (tokens.length === 1 && tokens[0]!.kind === "star") {
+		const anyNonSlash = /^[^/]*$/;
+		return { match: s => anyNonSlash.test(s) };
+	}
+	if (tokens.length === 1 && tokens[0]!.kind === "unit") {
+		const re = new RegExp(`^${tokens[0]!.src}$`);
+		return { match: s => re.test(s) };
+	}
+	const starCount = tokens.filter(t => t.kind === "star").length;
+	if (starCount === 1) {
+		const left = tokens[0]!.kind === "unit" ? tokens[0]!.src : "";
+		const last = tokens[tokens.length - 1]!;
+		const right = last.kind === "unit" ? last.src : "";
+		const re = new RegExp(`^${left}[^/]*${right}$`);
+		return { match: s => re.test(s) };
+	}
+
+	// Deterministic multi-star segment matcher (O(N * K), zero catastrophic backtracking).
+	const leadingUnit = tokens[0]!.kind === "unit" ? new RegExp(`^${tokens[0]!.src}`) : null;
+	const trailingUnit =
+		tokens[tokens.length - 1]!.kind === "unit"
+			? new RegExp(`${tokens[tokens.length - 1]!.src}$`)
+			: null;
+	const startIdx = leadingUnit ? 1 : 0;
+	const endIdx = trailingUnit ? tokens.length - 1 : tokens.length;
+	const middleUnits: RegExp[] = [];
+	for (let k = startIdx; k < endIdx; k++) {
+		const tok = tokens[k]!;
+		if (tok.kind === "unit") {
+			middleUnits.push(new RegExp(tok.src));
+		}
+	}
+
+	return {
+		match(s: string): boolean {
+			let lo = 0;
+			let hi = s.length;
+			if (leadingUnit) {
+				const m = leadingUnit.exec(s);
+				if (!m) return false;
+				lo = m[0].length;
+			}
+			if (trailingUnit) {
+				const m = trailingUnit.exec(s.slice(lo));
+				if (!m) return false;
+				hi = s.length - m[0].length;
+			}
+			let cursor = lo;
+			for (const unitRe of middleUnits) {
+				const m = unitRe.exec(s.slice(cursor, hi));
+				if (!m) return false;
+				cursor += m.index + m[0].length;
+			}
+			return true;
+		},
+	};
+}
+
+interface CompiledGlobVariant {
+	segments: Array<{ kind: "globstar" } | { kind: "seg"; matcher: CompiledSegment }>;
+	hasGlobstar: boolean;
+	maxDepth: number;
+}
+
+function compileGlobVariant(expanded: string): CompiledGlobVariant {
+	const rawParts = expanded.split("/");
+	const normalizedParts: string[] = [];
+	for (let i = 0; i < rawParts.length; i++) {
+		const part = rawParts[i]!;
+		if (part === "**") {
+			if (normalizedParts.length === 0 || normalizedParts[normalizedParts.length - 1] !== "**") {
+				normalizedParts.push("**");
+			}
+		} else {
+			normalizedParts.push(part);
+		}
+	}
+	// Trailing "/**" (with a prefix) requires >= 1 child segment, equivalent to ".../**/*".
+	if (normalizedParts.length > 1 && normalizedParts[normalizedParts.length - 1] === "**") {
+		normalizedParts.push("*");
+	}
+	let hasGlobstar = false;
+	const segments = normalizedParts.map(part => {
+		if (part === "**") {
+			hasGlobstar = true;
+			return { kind: "globstar" as const };
+		}
+		return { kind: "seg" as const, matcher: compileGlobSegment(part) };
+	});
+	return {
+		segments,
+		hasGlobstar,
+		maxDepth: hasGlobstar ? MAX_GLOB_DEPTH : Math.min(MAX_GLOB_DEPTH, segments.length),
+	};
+}
+
+function matchGlobVariant(variant: CompiledGlobVariant, inputParts: string[]): boolean {
+	const p = variant.segments;
+	let pi = 0;
+	let si = 0;
+	let starPi = -1;
+	let starSi = 0;
+	while (si < inputParts.length) {
+		if (pi < p.length && p[pi]!.kind === "seg" && p[pi]!.matcher.match(inputParts[si]!)) {
+			pi++;
+			si++;
+		} else if (pi < p.length && p[pi]!.kind === "globstar") {
+			starPi = pi;
+			starSi = si;
+			pi++;
+		} else if (starPi !== -1) {
+			pi = starPi + 1;
+			starSi++;
+			si = starSi;
+		} else {
+			return false;
+		}
+	}
+	while (pi < p.length && p[pi]!.kind === "globstar") {
+		pi++;
+	}
+	return pi === p.length;
+}
+
+export class Glob {
+	readonly pattern: string;
+	readonly options: GlobScanOptions;
+	#variants: CompiledGlobVariant[];
+	#maxDepth: number;
+
+	constructor(pattern: string, options: GlobScanOptions = {}) {
+		this.pattern = String(pattern ?? "").replace(/^(?:\.\/)+/, "");
+		this.options = options;
+		const expanded = expandGlobBraces(this.pattern);
+		this.#variants = expanded.map(compileGlobVariant);
+		this.#maxDepth = this.#variants.reduce((acc, v) => Math.max(acc, v.maxDepth), 1);
+	}
+
+	match(input: string): boolean {
+		const normalized = String(input ?? "").replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+		if (normalized.length === 0) {
+			return this.pattern === "";
+		}
+		const inputParts = normalized.split("/");
+		for (const variant of this.#variants) {
+			if (matchGlobVariant(variant, inputParts)) return true;
+		}
+		return false;
+	}
+
+	*scanSync(options?: string | GlobScanOptions): IterableIterator<string> {
+		const opts: GlobScanOptions = typeof options === "string" ? { cwd: options } : (options ?? {});
+		const rawCwd = opts.cwd ?? this.options.cwd ?? ".";
+		const baseDir = path.isAbsolute(rawCwd) ? path.normalize(rawCwd) : vfsStore.resolvePath(rawCwd);
+		const dot = opts.dot ?? this.options.dot ?? this.pattern.startsWith(".");
+		const absolute = opts.absolute ?? this.options.absolute ?? false;
+		const onlyFiles = opts.onlyFiles ?? this.options.onlyFiles ?? true;
+		const followSymlinks = opts.followSymlinks ?? this.options.followSymlinks ?? false;
+
+		const visited = new Set<string>();
+		try {
+			visited.add(vfsStore.realpathSync(baseDir));
+		} catch {
+			visited.add(vfsStore.resolvePath(baseDir));
+		}
+
+		const maxDepth = this.#maxDepth;
+		const self = this;
+
+		function* walk(dir: string, relDir: string, depth: number): IterableIterator<string> {
+			let entries: VfsDirent[];
+			try {
+				entries = vfsStore.readdirSync(dir, { withFileTypes: true }) as VfsDirent[];
+			} catch (err: any) {
+				if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return;
+				throw err;
+			}
+			entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+			for (const entry of entries) {
+				if (!dot && entry.name.startsWith(".")) continue;
+				const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+				const fullPath = path.posix.join(baseDir, rel);
+				let isDir = entry.isDirectory();
+				let isFile = entry.isFile();
+				if (entry.isSymbolicLink()) {
+					if (followSymlinks) {
+						let st;
+						try {
+							st = vfsStore.statSync(fullPath, { throwIfNoEntry: false });
+						} catch {
+							continue;
+						}
+						if (!st) continue;
+						isDir = st.isDirectory();
+						isFile = st.isFile();
+					} else {
+						isDir = false;
+						isFile = false;
+					}
+				}
+				if ((!onlyFiles || isFile) && self.match(rel)) {
+					yield absolute ? fullPath : rel;
+				}
+				if (isDir && depth < maxDepth && depth < MAX_GLOB_DEPTH) {
+					if (followSymlinks) {
+						let real: string;
+						try {
+							real = vfsStore.realpathSync(fullPath);
+						} catch {
+							continue;
+						}
+						if (visited.has(real)) continue;
+						visited.add(real);
+					}
+					yield* walk(fullPath, rel, depth + 1);
+				}
+			}
+		}
+
+		yield* walk(baseDir, "", 1);
+	}
+
+	async *scan(options?: string | GlobScanOptions): AsyncIterableIterator<string> {
+		for (const item of this.scanSync(options)) {
+			yield item;
+		}
+	}
+}
 
 export default {
 	YAML,
