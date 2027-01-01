@@ -355,16 +355,16 @@ impl<'a> ArithParser<'a> {
     }
 
     fn parse_mul(&mut self, eval: bool) -> Result<i64, String> {
-        let mut lhs = self.parse_unary(eval)?;
+        let mut lhs = self.parse_pow(eval)?;
         loop {
             self.skip_ws();
-            if self.peek() == Some(b'*') && !self.starts_with(b"*=") {
+            if self.peek() == Some(b'*') && !self.starts_with(b"**") && !self.starts_with(b"*=") {
                 self.pos += 1;
-                let rhs = self.parse_unary(eval)?;
+                let rhs = self.parse_pow(eval)?;
                 lhs = lhs.wrapping_mul(rhs);
             } else if self.peek() == Some(b'/') && !self.starts_with(b"/=") {
                 self.pos += 1;
-                let rhs = self.parse_unary(eval)?;
+                let rhs = self.parse_pow(eval)?;
                 if eval {
                     if rhs == 0 {
                         return Err("arithmetic: division by zero".to_string());
@@ -373,7 +373,7 @@ impl<'a> ArithParser<'a> {
                 }
             } else if self.peek() == Some(b'%') && !self.starts_with(b"%=") {
                 self.pos += 1;
-                let rhs = self.parse_unary(eval)?;
+                let rhs = self.parse_pow(eval)?;
                 if eval {
                     if rhs == 0 {
                         return Err("arithmetic: division by zero".to_string());
@@ -383,6 +383,26 @@ impl<'a> ArithParser<'a> {
             } else {
                 break;
             }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_pow(&mut self, eval: bool) -> Result<i64, String> {
+        let lhs = self.parse_unary(eval)?;
+        self.skip_ws();
+        if self.starts_with(b"**") {
+            self.pos += 2;
+            self.enter_depth()?;
+            let rhs_res = self.parse_pow(eval);
+            self.leave_depth();
+            let rhs = rhs_res?;
+            if eval {
+                if rhs < 0 {
+                    return Err("arithmetic: exponent less than 0".to_string());
+                }
+                return Ok(wrapping_pow(lhs, rhs as u64));
+            }
+            return Ok(0);
         }
         Ok(lhs)
     }
@@ -595,6 +615,20 @@ impl<'a> ArithParser<'a> {
         }
         eval_arith_at_depth(&raw, self.env, self.depth + 1)
     }
+}
+
+fn wrapping_pow(mut base: i64, mut exp: u64) -> i64 {
+    let mut acc: i64 = 1;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = acc.wrapping_mul(base);
+        }
+        exp >>= 1;
+        if exp > 0 {
+            base = base.wrapping_mul(base);
+        }
+    }
+    acc
 }
 
 fn safe_shl(lhs: i64, rhs: i64) -> Result<i64, String> {

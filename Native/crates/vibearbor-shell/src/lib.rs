@@ -3669,4 +3669,419 @@ mod tests {
 
         unsafe { vibearbor_shell_destroy(h) };
     }
+
+    #[test]
+    fn polish_r1_grep_long_options_and_unrecognized_flag() {
+        let tmp = TempDir::new("grep_long_opts");
+        fs::create_dir_all(tmp.path.join("src")).unwrap();
+        fs::create_dir_all(tmp.path.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(tmp.path.join("dist")).unwrap();
+
+        fs::write(tmp.path.join("src/app.rs"), "needle in rust\n").unwrap();
+        fs::write(tmp.path.join("src/app.ts"), "needle in ts\n").unwrap();
+        fs::write(tmp.path.join("src/skip.rs"), "needle ignored\n").unwrap();
+        fs::write(tmp.path.join("node_modules/pkg/dep.rs"), "needle in dep\n").unwrap();
+        fs::write(tmp.path.join("dist/bundle.rs"), "needle in dist\n").unwrap();
+        fs::write(tmp.path.join("src/bin.rs"), b"needle\0binary\n").unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // Repeatable --include / --exclude / --exclude-dir (both space and `=` forms)
+        let r_inc = eval_c(
+            h,
+            "grep -r --extended-regexp --binary-files=without-match --include='*.rs' --include '*.ts' --exclude='skip.*' --exclude-dir node_modules --exclude-dir=dist needle .",
+        );
+        assert_eq!(r_inc.exit_code, 0, "stderr: {}", r_inc.stderr);
+        assert!(r_inc.stdout.contains("src/app.rs:needle in rust"));
+        assert!(r_inc.stdout.contains("src/app.ts:needle in ts"));
+        assert!(!r_inc.stdout.contains("skip.rs"));
+        assert!(!r_inc.stdout.contains("node_modules"));
+        assert!(!r_inc.stdout.contains("dist/bundle.rs"));
+        assert!(!r_inc.stdout.contains("bin.rs"));
+
+        // Non-stdin explicit file targets also obey --include / --exclude
+        let r_explicit = eval_c(
+            h,
+            "grep --include='*.ts' needle src/app.rs src/app.ts",
+        );
+        assert_eq!(r_explicit.exit_code, 0, "stderr: {}", r_explicit.stderr);
+        assert_eq!(r_explicit.stdout, "needle in ts\n");
+
+        // Unrecognized `--...` option reports `grep: unrecognized option`, not `invalid option -- '-'`
+        let r_bad = eval_c(h, "grep --bogus-flag needle src/app.rs");
+        assert_eq!(r_bad.exit_code, 2);
+        assert_eq!(r_bad.stderr, "grep: unrecognized option '--bogus-flag'\n");
+
+        let r_missing_val = eval_c(h, "grep --include");
+        assert_eq!(r_missing_val.exit_code, 2);
+        assert!(r_missing_val.stderr.contains("--include"));
+
+        // m1: trailing '/' on --exclude-dir and path-relative globs containing '/'
+        fs::create_dir_all(tmp.path.join("other")).unwrap();
+        fs::write(tmp.path.join("other/extra.rs"), "needle in other\n").unwrap();
+        let r_m1 = eval_c(
+            h,
+            "grep -r --exclude-dir=node_modules/ --include='src/*.rs' needle .",
+        );
+        assert_eq!(r_m1.exit_code, 0, "stderr: {}", r_m1.stderr);
+        assert!(r_m1.stdout.contains("src/app.rs:needle in rust"));
+        assert!(!r_m1.stdout.contains("other/extra.rs"));
+        assert!(!r_m1.stdout.contains("node_modules"));
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn polish_r2_posix_character_classes_across_tools() {
+        let tmp = TempDir::new("posix_classes");
+        fs::write(
+            tmp.path.join("sample.txt"),
+            "abc\n123\nA1_\n\t \n!@#\n0fF\n",
+        )
+        .unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // grep: digit, alpha, xdigit, blank, punct, word, negated, and -i with [:lower:]/[:upper:]
+        let r_digit = eval_c(h, "grep '^[[:digit:]]+$' sample.txt");
+        assert_eq!(r_digit.exit_code, 0, "stderr: {}", r_digit.stderr);
+        assert_eq!(r_digit.stdout, "123\n");
+
+        let r_xdigit = eval_c(h, "grep '^[[:xdigit:]]+$' sample.txt");
+        assert_eq!(r_xdigit.exit_code, 0);
+        assert_eq!(r_xdigit.stdout, "abc\n123\n0fF\n");
+
+        let r_blank = eval_c(h, "grep '^[[:blank:]]+$' sample.txt");
+        assert_eq!(r_blank.exit_code, 0);
+        assert_eq!(r_blank.stdout, "\t \n");
+
+        let r_punct = eval_c(h, "grep '^[[:punct:]]+$' sample.txt");
+        assert_eq!(r_punct.exit_code, 0);
+        assert_eq!(r_punct.stdout, "!@#\n");
+
+        let r_word = eval_c(h, "grep '^[[:word:]]+$' sample.txt");
+        assert_eq!(r_word.exit_code, 0);
+        assert_eq!(r_word.stdout, "abc\n123\nA1_\n0fF\n");
+
+        let r_lower_ci = eval_c(h, "printf 'ABC\\n' | grep -i '^[[:lower:]]+$'");
+        assert_eq!(r_lower_ci.exit_code, 0);
+        assert_eq!(r_lower_ci.stdout, "ABC\n");
+
+        let r_upper_ci = eval_c(h, "printf 'abc\\n' | grep -i '^[[:upper:]]+$'");
+        assert_eq!(r_upper_ci.exit_code, 0);
+        assert_eq!(r_upper_ci.stdout, "abc\n");
+
+        let r_neg = eval_c(h, "printf 'a1\\n' | grep '[^[:digit:]]'");
+        assert_eq!(r_neg.exit_code, 0);
+
+        // Additional POSIX classes: alnum, ascii, cntrl, graph, print, space
+        assert_eq!(eval_c(h, "printf 'a1\\n' | grep '^[[:alnum:]]+$'").exit_code, 0);
+        assert_eq!(eval_c(h, "printf 'a1\\n' | grep '^[[:ascii:]]+$'").exit_code, 0);
+        assert_eq!(eval_c(h, "printf '\\x01\\n' | grep '^[[:cntrl:]]+$'").exit_code, 0);
+        assert_eq!(eval_c(h, "printf 'a!\\n' | grep '^[[:graph:]]+$'").exit_code, 0);
+        assert_eq!(eval_c(h, "printf 'a !\\n' | grep '^[[:print:]]+$'").exit_code, 0);
+        assert_eq!(eval_c(h, "printf ' \\t\\n' | grep '^[[:space:]]+$'").exit_code, 0);
+
+        // sed (CaptureCompiler)
+        let r_sed = eval_c(h, "printf 'foo 123 bar\\n' | sed -E 's/([[:alpha:]]+) ([[:digit:]]+)/\\2:\\1/'");
+        assert_eq!(r_sed.exit_code, 0, "stderr: {}", r_sed.stderr);
+        assert_eq!(r_sed.stdout, "123:foo bar\n");
+
+        // awk (Thompson NFA)
+        let r_awk = eval_c(h, "printf 'abc\\n123\\n' | awk '/^[[:digit:]]+$/ { print \"NUM:\" $0 }'");
+        assert_eq!(r_awk.exit_code, 0, "stderr: {}", r_awk.stderr);
+        assert_eq!(r_awk.stdout, "NUM:123\n");
+
+        // rg (Thompson NFA)
+        let r_rg = eval_c(h, "rg '^[[:digit:]]+$' sample.txt");
+        assert_eq!(r_rg.exit_code, 0, "stderr: {}", r_rg.stderr);
+        assert_eq!(r_rg.stdout, "2:123\n");
+
+        // [:bogus:] must return an error across grep, sed, awk, and rg (never silently fail)
+        let err_grep = eval_c(h, "grep '[[:bogus:]]' sample.txt");
+        assert_ne!(err_grep.exit_code, 0);
+        assert!(err_grep.stderr.contains("invalid character class '[:bogus:]'"), "grep stderr: {}", err_grep.stderr);
+
+        let err_sed = eval_c(h, "printf 'x\\n' | sed 's/[[:bogus:]]/y/'");
+        assert_ne!(err_sed.exit_code, 0);
+        assert!(err_sed.stderr.contains("invalid character class '[:bogus:]'"), "sed stderr: {}", err_sed.stderr);
+
+        let err_awk = eval_c(h, "printf 'x\\n' | awk '/[[:bogus:]]/ { print }'");
+        assert_ne!(err_awk.exit_code, 0);
+        assert!(err_awk.stderr.contains("invalid character class '[:bogus:]'"), "awk stderr: {}", err_awk.stderr);
+
+        let err_rg = eval_c(h, "rg '[[:bogus:]]' sample.txt");
+        assert_ne!(err_rg.exit_code, 0);
+        assert!(err_rg.stderr.contains("invalid character class '[:bogus:]'"), "rg stderr: {}", err_rg.stderr);
+
+        let err_unclosed = eval_c(h, "grep '[[:alpha]' sample.txt");
+        assert_ne!(err_unclosed.exit_code, 0);
+        assert!(err_unclosed.stderr.contains("unclosed POSIX character class"), "unclosed stderr: {}", err_unclosed.stderr);
+
+        // M3: sed BRE compound POSIX classes (`[[:digit:]|]`, `[[:alpha:](]`) match sed -E
+        let r_sed_bre_pipe = eval_c(h, "printf '1|a\\n' | sed 's/[[:digit:]|]/X/g'");
+        let r_sed_ere_pipe = eval_c(h, "printf '1|a\\n' | sed -E 's/[[:digit:]|]/X/g'");
+        assert_eq!(r_sed_bre_pipe.exit_code, 0, "stderr: {}", r_sed_bre_pipe.stderr);
+        assert_eq!(r_sed_bre_pipe.stdout, "XXa\n");
+        assert_eq!(r_sed_bre_pipe.stdout, r_sed_ere_pipe.stdout);
+
+        let r_sed_bre_paren = eval_c(h, "printf 'a(b\\n' | sed 's/[[:alpha:](]/X/g'");
+        let r_sed_ere_paren = eval_c(h, "printf 'a(b\\n' | sed -E 's/[[:alpha:](]/X/g'");
+        assert_eq!(r_sed_bre_paren.exit_code, 0, "stderr: {}", r_sed_bre_paren.stderr);
+        assert_eq!(r_sed_bre_paren.stdout, "XXX\n");
+        assert_eq!(r_sed_bre_paren.stdout, r_sed_ere_paren.stdout);
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn polish_rg_no_ignore_and_unrestricted_flags() {
+        let tmp = TempDir::new("rg_no_ignore");
+        fs::create_dir_all(tmp.path.join("ignored_dir")).unwrap();
+        fs::create_dir_all(tmp.path.join("dist")).unwrap();
+        fs::create_dir_all(tmp.path.join("build_out")).unwrap();
+        fs::create_dir_all(tmp.path.join(".hidden_ignored")).unwrap();
+        fs::create_dir_all(tmp.path.join(".git/hooks")).unwrap();
+        fs::create_dir_all(tmp.path.join("VibeArborInternal.noindex/db")).unwrap();
+
+        fs::write(tmp.path.join(".gitignore"), "ignored_dir/\ndist\n/build_out\n.hidden_ignored/\n").unwrap();
+        fs::write(tmp.path.join("visible.txt"), "motif\n").unwrap();
+        fs::write(tmp.path.join("ignored_dir/match.txt"), "motif\n").unwrap();
+        fs::write(tmp.path.join("dist/bundle.ts"), "motif\n").unwrap();
+        fs::write(tmp.path.join("build_out/out.ts"), "motif\n").unwrap();
+        fs::write(tmp.path.join(".hidden_ignored/match.txt"), "motif\n").unwrap();
+        fs::write(tmp.path.join(".git/secret.txt"), "motif\n").unwrap();
+        fs::create_dir_all(tmp.path.join("nested_case/.GIT")).unwrap();
+        fs::write(tmp.path.join("nested_case/.GIT/secret.txt"), "motif\n").unwrap();
+        fs::write(tmp.path.join("VibeArborInternal.noindex/db/db.txt"), "motif\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(tmp.path.join("visible.txt"), tmp.path.join("sym_link.txt"))
+                .unwrap();
+        }
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // Default rg skips gitignored dirs and hidden dirs
+        let r_def = eval_c(h, "rg -l motif .");
+        assert_eq!(r_def.exit_code, 0, "stderr: {}", r_def.stderr);
+        assert_eq!(r_def.stdout, "visible.txt\n");
+
+        // --no-ignore, --no-ignore-vcs, -u, --unrestricted, and flag placed after path
+        for cmd in [
+            "rg --no-ignore -l motif .",
+            "rg --no-ignore-vcs -l motif .",
+            "rg -u -l motif .",
+            "rg --unrestricted -l motif .",
+            "rg -l motif . --no-ignore",
+        ] {
+            let r = eval_c(h, cmd);
+            assert_eq!(r.exit_code, 0, "cmd `{cmd}` stderr: {}", r.stderr);
+            assert!(r.stdout.contains("ignored_dir/match.txt\n"), "cmd `{cmd}` stdout: {}", r.stdout);
+            assert!(r.stdout.contains("dist/bundle.ts\n"), "cmd `{cmd}` stdout: {}", r.stdout);
+            assert!(r.stdout.contains("build_out/out.ts\n"), "cmd `{cmd}` stdout: {}", r.stdout);
+            assert!(!r.stdout.contains(".hidden_ignored"), "cmd `{cmd}` stdout: {}", r.stdout);
+            assert!(!r.stdout.contains(".git"), "cmd `{cmd}` stdout: {}", r.stdout);
+            assert!(!r.stdout.contains("VibeArborInternal.noindex"), "cmd `{cmd}` stdout: {}", r.stdout);
+            assert!(!r.stdout.contains("sym_link.txt"), "cmd `{cmd}` stdout: {}", r.stdout);
+        }
+
+        // -uu, --unrestricted --unrestricted, and --no-ignore --hidden find hidden ignored files while still guarding .git/symlinks/DB
+        for cmd in [
+            "rg -uu -l motif .",
+            "rg --unrestricted --unrestricted -l motif .",
+            "rg --no-ignore --hidden -l motif .",
+        ] {
+            let r = eval_c(h, cmd);
+            assert_eq!(r.exit_code, 0, "cmd `{cmd}` stderr: {}", r.stderr);
+            assert!(r.stdout.contains("ignored_dir/match.txt\n"), "cmd `{cmd}` stdout: {}", r.stdout);
+            assert!(r.stdout.contains(".hidden_ignored/match.txt\n"), "cmd `{cmd}` stdout: {}", r.stdout);
+            assert!(!r.stdout.contains(".git"), "cmd `{cmd}` leaked .git: {}", r.stdout);
+            assert!(!r.stdout.contains(".GIT"), "cmd `{cmd}` leaked .GIT: {}", r.stdout);
+            assert!(!r.stdout.contains("VibeArborInternal.noindex"), "cmd `{cmd}` leaked DB: {}", r.stdout);
+            assert!(!r.stdout.contains("sym_link.txt"), "cmd `{cmd}` leaked symlink: {}", r.stdout);
+        }
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn polish_case_esac_and_arith_pow() {
+        let tmp = TempDir::new("case_and_pow");
+        fs::write(tmp.path.join("foo.txt"), "x\n").unwrap();
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // Basic case, alternation `|`, optional leading `(`, empty arm, omitted `;;` before esac
+        let r_basic = eval_c(
+            h,
+            "for x in /api/users /v2/items empty last; do
+               case \"$x\" in
+                 (/api/* | /v2/*) echo \"hit:$x\" ;;
+                 empty) ;;
+                 last) echo \"tail\"
+               esac
+             done",
+        );
+        assert_eq!(r_basic.exit_code, 0, "stderr: {}", r_basic.stderr);
+        assert_eq!(r_basic.stdout, "hit:/api/users\nhit:/v2/items\ntail\n");
+
+        // No matching arm returns exit code 0
+        let r_nomatch = eval_c(h, "false; case nope in a) echo a ;; b) echo b ;; esac");
+        assert_eq!(r_nomatch.exit_code, 0);
+        assert_eq!(r_nomatch.stdout, "");
+
+        // Quoted metacharacters match literally while unquoted match as glob; subject has no pathname globbing
+        let r_quote = eval_c(
+            h,
+            "p='a*'; s='*';
+             case abc in \"$p\") echo q ;; $p) echo uq ;; esac
+             case 'a*' in \"$p\") echo qlit ;; esac
+             case \"$s\" in foo.txt) echo globbed_subj ;; '*') echo lit_subj ;; esac
+             case 'a\\b' in 'a\\b') echo bs ;; esac",
+        );
+        assert_eq!(r_quote.exit_code, 0, "stderr: {}", r_quote.stderr);
+        assert_eq!(r_quote.stdout, "uq\nqlit\nlit_subj\nbs\n");
+
+        // Nested case + loop break/continue + compound redirection
+        let r_nested = eval_c(
+            h,
+            "for i in 1 2 3 4; do
+               case \"$i\" in
+                 1) continue ;;
+                 2)
+                   case ok in
+                     ok) echo \"nested:$i\" ;;
+                   esac
+                   ;;
+                 3) break ;;
+                 *) echo \"after:$i\" ;;
+               esac
+               echo \"end:$i\"
+             done > case_out.txt && cat case_out.txt",
+        );
+        assert_eq!(r_nested.exit_code, 0, "stderr: {}", r_nested.stderr);
+        assert_eq!(r_nested.stdout, "nested:2\nend:2\n");
+
+        // Deeply nested case hits parser recursion limit cleanly
+        let deep_case = format!(
+            "{}echo ok{}",
+            "case a in a) ".repeat(70),
+            " ;; esac".repeat(70)
+        );
+        let r_deep = eval_c(h, &deep_case);
+        assert_ne!(r_deep.exit_code, 0);
+        assert!(r_deep.stderr.contains("nesting depth"), "stderr: {}", r_deep.stderr);
+
+        // Arithmetic exponentiation `**`
+        let r_pow = eval_c(
+            h,
+            "echo $((2**10)) $((2**3**2)) $((2**0)) $((0**0)) $((-2**2)) $(((-2)**2)) $((-(2**2))) $((2 * 3 ** 2)) $((0 ? 2**-1 : 7))",
+        );
+        assert_eq!(r_pow.exit_code, 0, "stderr: {}", r_pow.stderr);
+        assert_eq!(r_pow.stdout, "1024 512 1 1 4 4 -4 18 7\n");
+
+        let r_neg_exp = eval_c(h, "echo $((2**-1))");
+        assert_ne!(r_neg_exp.exit_code, 0);
+        assert!(r_neg_exp.stderr.contains("exponent less than 0"), "stderr: {}", r_neg_exp.stderr);
+
+        // Large exponent wraps cleanly in O(log e) without panic or hang
+        let r_wrap = eval_c(h, "echo $((3**100))");
+        assert_eq!(r_wrap.exit_code, 0, "stderr: {}", r_wrap.stderr);
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn polish_git_hooks_write_hardening_allows_git_reads() {
+        let tmp = TempDir::new("git_hooks_hardening");
+        fs::create_dir_all(tmp.path.join(".git/hooks")).unwrap();
+        fs::create_dir_all(tmp.path.join(".git/refs/heads")).unwrap();
+        fs::create_dir_all(tmp.path.join("subrepo/.git/hooks")).unwrap();
+        fs::write(tmp.path.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(tmp.path.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+        fs::write(tmp.path.join(".git/refs/heads/main"), "000000\n").unwrap();
+        fs::write(tmp.path.join(".git/hooks/pre-commit.sample"), "#!/bin/sh\n").unwrap();
+        fs::write(tmp.path.join("payload.sh"), "#!/bin/sh\necho pwn\n").unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // Read-only inspection of .git/HEAD, .git/config, .git/refs/..., and .git/hooks/* must remain allowed
+        assert_eq!(eval_c(h, "cat .git/HEAD").exit_code, 0);
+        assert_eq!(eval_c(h, "cat .git/config").exit_code, 0);
+        assert_eq!(eval_c(h, "cat .git/refs/heads/main").exit_code, 0);
+        assert_eq!(eval_c(h, "cat < .git/hooks/pre-commit.sample").exit_code, 0);
+        assert_eq!(eval_c(h, "sed -n '1p' .git/HEAD").exit_code, 0);
+        assert_eq!(eval_c(h, "sed -n '1p' .git/config").exit_code, 0);
+
+        // All write vectors to .git/hooks and nested subrepo/.git/hooks must be denied
+        for cmd in [
+            "echo evil > .git/hooks/pre-commit",
+            "echo evil >> .git/hooks/pre-commit",
+            "ls missing 2> .git/hooks/pre-commit",
+            "echo evil &> .git/hooks/pre-commit",
+            "echo evil > subrepo/.git/hooks/post-merge",
+            "cp payload.sh .git/hooks/pre-commit",
+            "cp payload.sh .git/hooks",
+            "mv payload.sh .git/hooks/pre-commit",
+            "mv .git/hooks/pre-commit.sample ./moved.sh",
+            "rm .git/hooks/pre-commit.sample",
+            "mkdir .git/hooks/newdir",
+            "touch .git/hooks/post-checkout",
+            "echo evil | tee .git/hooks/pre-push",
+            "find .git/hooks -delete",
+            "sed -i 's/sh/bash/' .git/hooks/pre-commit.sample",
+            "sed -i.bak 's/sh/bash/' .git/hooks/pre-commit.sample",
+            "sed --in-place=.bak 's/sh/bash/' .git/hooks/pre-commit.sample",
+            "sed -i 's/a/b/' subrepo/.git/hooks/post-merge",
+        ] {
+            let r = eval_c(h, cmd);
+            assert_ne!(r.exit_code, 0, "expected denial for `{cmd}`");
+            assert!(
+                r.stderr.contains(".git/hooks") || r.stderr.contains("prohibited") || r.stderr.contains("refusing"),
+                "unexpected stderr for `{cmd}`: {}",
+                r.stderr
+            );
+        }
+
+        assert!(!tmp.path.join(".git/hooks/pre-commit").exists());
+        assert!(!tmp.path.join(".git/hooks/pre-commit.sample.bak").exists());
+        assert!(!tmp.path.join("subrepo/.git/hooks/post-merge").exists());
+        assert!(tmp.path.join(".git/hooks/pre-commit.sample").exists());
+
+        // B1: Case-insensitive APFS .git/hooks protection
+        for cmd in [
+            "echo evil > .git/HOOKS/pre-commit",
+            "touch .GIT/HOOKS/evil",
+            "mkdir .GIT/Hooks/sub",
+            "echo evil > subrepo/.GIT/Hooks/post-merge",
+            "sed -i 's/sh/bash/' .git/HOOKS/pre-commit.sample",
+        ] {
+            let r = eval_c(h, cmd);
+            assert_ne!(r.exit_code, 0, "expected B1 case-insensitive denial for `{cmd}`");
+            assert!(r.stderr.contains("prohibited"), "unexpected stderr for `{cmd}`: {}", r.stderr);
+        }
+
+        // B3: Directory-rename mv into .git and rm/mv of .git containing hooks
+        fs::create_dir_all(tmp.path.join("staged/hooks")).unwrap();
+        fs::write(tmp.path.join("staged/hooks/pre-commit"), "#!/bin/sh\necho pwn\n").unwrap();
+        fs::create_dir_all(tmp.path.join("target_repo")).unwrap();
+
+        for cmd in [
+            "mv staged target_repo/.git",
+            "mv staged target_repo/.GIT",
+            "mv .git .git_backup",
+            "rm -rf .git",
+            "rm -rf subrepo",
+        ] {
+            let r = eval_c(h, cmd);
+            assert_ne!(r.exit_code, 0, "expected B3 denial for `{cmd}`");
+            assert!(r.stderr.contains("prohibited"), "unexpected stderr for `{cmd}`: {}", r.stderr);
+        }
+        assert!(!tmp.path.join("target_repo/.git").exists());
+        assert!(tmp.path.join(".git/hooks/pre-commit.sample").exists());
+        assert!(tmp.path.join("subrepo/.git/hooks").exists());
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
 }

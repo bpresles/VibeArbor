@@ -80,6 +80,11 @@ pub enum Command {
         body: Vec<ListNode>,
         redirections: Vec<Redirection>,
     },
+    Case {
+        word: Word,
+        arms: Vec<(Vec<Word>, Vec<ListNode>)>,
+        redirections: Vec<Redirection>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +131,7 @@ enum Token {
     AndIf,
     OrIf,
     Semi,
+    DoubleSemi,
     Newline,
     LParen,
     RParen,
@@ -195,8 +201,13 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
         }
 
         if b == b';' {
-            tokens.push(Token::Semi);
-            i += 1;
+            if i + 1 < len && bytes[i + 1] == b';' {
+                tokens.push(Token::DoubleSemi);
+                i += 2;
+            } else {
+                tokens.push(Token::Semi);
+                i += 1;
+            }
             continue;
         }
 
@@ -1115,12 +1126,29 @@ fn as_unquoted_keyword(tok: &Token) -> Option<&str> {
     }
 }
 
+const MAX_PARSE_DEPTH: usize = 64;
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
+    fn enter_depth(&mut self) -> Result<(), ParseError> {
+        self.depth += 1;
+        if self.depth > MAX_PARSE_DEPTH {
+            return Err(ParseError::new(format!(
+                "maximum compound command nesting depth ({MAX_PARSE_DEPTH}) exceeded"
+            )));
+        }
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.pos)
     }
@@ -1162,6 +1190,19 @@ impl Parser {
         &mut self,
         stop_keywords: &[&str],
         stop_on_rparen: bool,
+        stop_on_double_semi: bool,
+    ) -> Result<Vec<ListNode>, ParseError> {
+        self.enter_depth()?;
+        let res = self.parse_program_until_inner(stop_keywords, stop_on_rparen, stop_on_double_semi);
+        self.leave_depth();
+        res
+    }
+
+    fn parse_program_until_inner(
+        &mut self,
+        stop_keywords: &[&str],
+        stop_on_rparen: bool,
+        stop_on_double_semi: bool,
     ) -> Result<Vec<ListNode>, ParseError> {
         let mut lists = Vec::new();
         self.skip_separators();
@@ -1170,8 +1211,14 @@ impl Parser {
             if stop_on_rparen && matches!(tok, Token::RParen) {
                 break;
             }
+            if stop_on_double_semi && matches!(tok, Token::DoubleSemi) {
+                break;
+            }
             if matches!(tok, Token::RParen) {
                 return Err(ParseError::new("unexpected ')'"));
+            }
+            if matches!(tok, Token::DoubleSemi) {
+                return Err(ParseError::new("unexpected ';;'"));
             }
             if let Some(kw) = as_unquoted_keyword(tok) {
                 if stop_keywords.contains(&kw) {
@@ -1179,7 +1226,7 @@ impl Parser {
                 }
             }
 
-            let list = self.parse_list_until(stop_keywords, stop_on_rparen)?;
+            let list = self.parse_list_until(stop_keywords, stop_on_rparen, stop_on_double_semi)?;
             lists.push(list);
             self.skip_separators();
         }
@@ -1191,6 +1238,7 @@ impl Parser {
         &mut self,
         stop_keywords: &[&str],
         stop_on_rparen: bool,
+        stop_on_double_semi: bool,
     ) -> Result<ListNode, ParseError> {
         let first = self.parse_pipeline()?;
         let mut rest = Vec::new();
@@ -1202,7 +1250,7 @@ impl Parser {
                 Some(Token::Semi) => {
                     self.next();
                     self.skip_newlines();
-                    if self.at_list_end_until(stop_keywords, stop_on_rparen) {
+                    if self.at_list_end_until(stop_keywords, stop_on_rparen, stop_on_double_semi) {
                         break;
                     }
                     ListOp::Seq
@@ -1222,10 +1270,16 @@ impl Parser {
         Ok(ListNode { first, rest })
     }
 
-    fn at_list_end_until(&self, stop_keywords: &[&str], stop_on_rparen: bool) -> bool {
+    fn at_list_end_until(
+        &self,
+        stop_keywords: &[&str],
+        stop_on_rparen: bool,
+        stop_on_double_semi: bool,
+    ) -> bool {
         match self.peek() {
             None | Some(Token::Newline | Token::Semi) => true,
             Some(Token::RParen) => stop_on_rparen,
+            Some(Token::DoubleSemi) => stop_on_double_semi,
             Some(tok) => as_unquoted_keyword(tok).is_some_and(|kw| stop_keywords.contains(&kw)),
         }
     }
@@ -1253,7 +1307,7 @@ impl Parser {
     fn parse_command(&mut self) -> Result<Command, ParseError> {
         if matches!(self.peek(), Some(Token::LParen)) {
             self.next();
-            let body = self.parse_program_until(&[], true)?;
+            let body = self.parse_program_until(&[], true, false)?;
             if !matches!(self.next(), Some(Token::RParen)) {
                 return Err(ParseError::new("expected ')' to close subshell"));
             }
@@ -1271,7 +1325,8 @@ impl Parser {
                 "if" => return self.parse_if(),
                 "while" => return self.parse_while(false),
                 "until" => return self.parse_while(true),
-                "done" | "fi" | "then" | "elif" | "else" | "}" | "do" => {
+                "case" => return self.parse_case(),
+                "done" | "fi" | "then" | "elif" | "else" | "}" | "do" | "esac" => {
                     return Err(ParseError::new(format!("unexpected keyword '{kw}'")));
                 }
                 _ => {}
@@ -1317,7 +1372,7 @@ impl Parser {
 
     fn parse_brace_group(&mut self) -> Result<Command, ParseError> {
         self.next(); // consume '{'
-        let body = self.parse_program_until(&["}"], false)?;
+        let body = self.parse_program_until(&["}"], false, false)?;
         if !self.consume_keyword("}") {
             return Err(ParseError::new("expected '}' to close brace group"));
         }
@@ -1369,7 +1424,7 @@ impl Parser {
         if !self.consume_keyword("do") {
             return Err(ParseError::new("expected 'do' in 'for' loop"));
         }
-        let body = self.parse_program_until(&["done"], false)?;
+        let body = self.parse_program_until(&["done"], false, false)?;
         if !self.consume_keyword("done") {
             return Err(ParseError::new("expected 'done' to close 'for' loop"));
         }
@@ -1390,14 +1445,14 @@ impl Parser {
         let mut branches = Vec::new();
 
         loop {
-            let cond = self.parse_program_until(&["then"], false)?;
+            let cond = self.parse_program_until(&["then"], false, false)?;
             if cond.is_empty() {
                 return Err(ParseError::new("expected condition in 'if'/'elif'"));
             }
             if !self.consume_keyword("then") {
                 return Err(ParseError::new("expected 'then' in 'if' statement"));
             }
-            let body = self.parse_program_until(&["elif", "else", "fi"], false)?;
+            let body = self.parse_program_until(&["elif", "else", "fi"], false, false)?;
             if body.is_empty() {
                 return Err(ParseError::new("expected body after 'then'"));
             }
@@ -1409,7 +1464,7 @@ impl Parser {
         }
 
         let else_body = if self.consume_keyword("else") {
-            let eb = self.parse_program_until(&["fi"], false)?;
+            let eb = self.parse_program_until(&["fi"], false, false)?;
             if eb.is_empty() {
                 return Err(ParseError::new("expected body after 'else'"));
             }
@@ -1431,14 +1486,14 @@ impl Parser {
 
     fn parse_while(&mut self, until: bool) -> Result<Command, ParseError> {
         self.next(); // consume 'while' or 'until'
-        let cond = self.parse_program_until(&["do"], false)?;
+        let cond = self.parse_program_until(&["do"], false, false)?;
         if cond.is_empty() {
             return Err(ParseError::new("expected condition in loop"));
         }
         if !self.consume_keyword("do") {
             return Err(ParseError::new("expected 'do' in loop"));
         }
-        let body = self.parse_program_until(&["done"], false)?;
+        let body = self.parse_program_until(&["done"], false, false)?;
         if !self.consume_keyword("done") {
             return Err(ParseError::new("expected 'done' to close loop"));
         }
@@ -1450,6 +1505,74 @@ impl Parser {
             until,
             cond,
             body,
+            redirections,
+        })
+    }
+
+    fn parse_case(&mut self) -> Result<Command, ParseError> {
+        self.next(); // consume 'case'
+        let word = match self.next() {
+            Some(Token::Word(w)) => w,
+            _ => return Err(ParseError::new("expected word after 'case'")),
+        };
+
+        self.skip_newlines();
+        if !self.consume_keyword("in") {
+            return Err(ParseError::new("expected 'in' in 'case' statement"));
+        }
+        self.skip_newlines();
+
+        let mut arms = Vec::new();
+        loop {
+            self.skip_newlines();
+            if self.consume_keyword("esac") {
+                break;
+            }
+            if self.peek().is_none() {
+                return Err(ParseError::new("expected 'esac' to close 'case' statement"));
+            }
+
+            if matches!(self.peek(), Some(Token::LParen)) {
+                self.next();
+            }
+
+            let mut patterns = Vec::new();
+            loop {
+                match self.next() {
+                    Some(Token::Word(w)) => patterns.push(w),
+                    _ => return Err(ParseError::new("expected pattern in 'case' arm")),
+                }
+                if matches!(self.peek(), Some(Token::Pipe)) {
+                    self.next();
+                    continue;
+                }
+                break;
+            }
+
+            if !matches!(self.next(), Some(Token::RParen)) {
+                return Err(ParseError::new("expected ')' after 'case' pattern"));
+            }
+
+            let body = self.parse_program_until(&["esac"], false, true)?;
+            arms.push((patterns, body));
+
+            if matches!(self.peek(), Some(Token::DoubleSemi)) {
+                self.next();
+                continue;
+            }
+
+            self.skip_newlines();
+            if self.consume_keyword("esac") {
+                break;
+            }
+
+            return Err(ParseError::new("expected ';;' or 'esac' after 'case' arm"));
+        }
+
+        let redirections = self.parse_trailing_redirections()?;
+        Ok(Command::Case {
+            word,
+            arms,
             redirections,
         })
     }
@@ -1559,6 +1682,10 @@ fn try_split_assignment(word: &Word) -> Option<(String, Word)> {
 /// Parses a POSIX shell command string into a sequence of list nodes.
 pub fn parse(input: &str) -> Result<Vec<ListNode>, ParseError> {
     let tokens = tokenize(input)?;
-    let mut parser = Parser { tokens, pos: 0 };
-    parser.parse_program_until(&[], false)
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
+    parser.parse_program_until(&[], false, false)
 }

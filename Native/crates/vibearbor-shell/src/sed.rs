@@ -260,7 +260,7 @@ pub fn run_sed(
             };
             if !ext.is_empty() {
                 let backup_raw = format!("{raw}{ext}");
-                let backup_path = match sandbox.resolve_path(cwd, &backup_raw) {
+                let backup_path = match sandbox.resolve_write_path(cwd, &backup_raw) {
                     Ok(p) => p,
                     Err(err) => return (1, String::new(), format!("sed: {err}\n")),
                 };
@@ -330,13 +330,16 @@ fn resolve_inplace_target(raw: &str, cwd: &Path, sandbox: &SandboxPolicy) -> Res
                 "Access denied: protected internal database directory: {raw}"
             ));
         }
+        if sandbox.is_protected_git_hooks_path(&direct) {
+            return Err("Access denied: writing to .git/hooks is prohibited".to_string());
+        }
         if let Ok(meta) = fs::symlink_metadata(&direct) {
             if meta.file_type().is_symlink() {
                 return Err(format!("{raw}: refusing to edit symbolic link in-place"));
             }
         }
     }
-    sandbox.resolve_path(cwd, raw)
+    sandbox.resolve_write_path(cwd, raw)
 }
 
 fn write_atomic_in_place(path: &Path, content: &[u8]) -> Result<(), std::io::Error> {
@@ -725,6 +728,23 @@ pub fn bre_to_ere(pat: &str) -> String {
             let mut first = true;
             while i < chars.len() {
                 let c = chars[i];
+                if c == '[' && i + 1 < chars.len() && chars[i + 1] == ':' {
+                    out.push('[');
+                    out.push(':');
+                    i += 2;
+                    while i < chars.len() {
+                        if chars[i] == ':' && i + 1 < chars.len() && chars[i + 1] == ']' {
+                            out.push(':');
+                            out.push(']');
+                            i += 2;
+                            break;
+                        }
+                        out.push(chars[i]);
+                        i += 1;
+                    }
+                    first = false;
+                    continue;
+                }
                 out.push(c);
                 i += 1;
                 if c == '\\' && i < chars.len() {
@@ -788,6 +808,18 @@ fn ere_needs_capture_engine(ere: &str) -> bool {
     while i < chars.len() {
         let ch = chars[i];
         if in_class {
+            if ch == '[' && i + 1 < chars.len() && chars[i + 1] == ':' {
+                i += 2;
+                while i < chars.len() {
+                    if chars[i] == ':' && i + 1 < chars.len() && chars[i + 1] == ']' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                class_first = false;
+                continue;
+            }
             if ch == '\\' {
                 i += 2;
                 class_first = false;

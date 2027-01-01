@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use crate::gitignore::{self, GlobFilter, WalkOptions};
-use crate::regex_engine::{glob_match, is_word_char, RegexPattern};
+use crate::regex_engine::{glob_match, glob_match_path, is_word_char, RegexPattern};
 use crate::sandbox::SandboxPolicy;
 
 fn is_probably_binary(bytes: &[u8]) -> bool {
@@ -319,6 +319,9 @@ pub fn run_grep(
     let mut max_count: Option<usize> = None;
     let mut patterns: Vec<String> = Vec::new();
     let mut has_pattern_spec = false;
+    let mut include_globs: Vec<String> = Vec::new();
+    let mut exclude_globs: Vec<String> = Vec::new();
+    let mut exclude_dir_globs: Vec<String> = Vec::new();
     let mut paths: Vec<String> = Vec::new();
     let mut end_of_opts = false;
 
@@ -522,7 +525,75 @@ pub fn run_grep(
                     continue;
                 }
             }
+            if arg == "--include" {
+                i += 1;
+                if i >= args.len() {
+                    return (
+                        2,
+                        String::new(),
+                        "grep: option '--include' requires an argument\n".to_string(),
+                    );
+                }
+                include_globs.push(args[i].clone());
+                i += 1;
+                continue;
+            }
+            if let Some(g) = arg.strip_prefix("--include=") {
+                include_globs.push(g.to_string());
+                i += 1;
+                continue;
+            }
+            if arg == "--exclude" {
+                i += 1;
+                if i >= args.len() {
+                    return (
+                        2,
+                        String::new(),
+                        "grep: option '--exclude' requires an argument\n".to_string(),
+                    );
+                }
+                exclude_globs.push(args[i].clone());
+                i += 1;
+                continue;
+            }
+            if let Some(g) = arg.strip_prefix("--exclude=") {
+                exclude_globs.push(g.to_string());
+                i += 1;
+                continue;
+            }
+            if arg == "--exclude-dir" {
+                i += 1;
+                if i >= args.len() {
+                    return (
+                        2,
+                        String::new(),
+                        "grep: option '--exclude-dir' requires an argument\n".to_string(),
+                    );
+                }
+                let trimmed = args[i].trim_end_matches('/');
+                exclude_dir_globs.push(if trimmed.is_empty() {
+                    args[i].clone()
+                } else {
+                    trimmed.to_string()
+                });
+                i += 1;
+                continue;
+            }
+            if let Some(g) = arg.strip_prefix("--exclude-dir=") {
+                let trimmed = g.trim_end_matches('/');
+                exclude_dir_globs.push(if trimmed.is_empty() {
+                    g.to_string()
+                } else {
+                    trimmed.to_string()
+                });
+                i += 1;
+                continue;
+            }
             match arg.as_str() {
+                "--extended-regexp" | "--binary-files=without-match" => {
+                    i += 1;
+                    continue;
+                }
                 "--only-matching" => {
                     only_matching = true;
                     i += 1;
@@ -601,6 +672,13 @@ pub fn run_grep(
                     continue;
                 }
                 _ => {}
+            }
+            if arg.starts_with("--") {
+                return (
+                    2,
+                    String::new(),
+                    format!("grep: unrecognized option '{arg}'\n"),
+                );
             }
             if arg.starts_with('-') && arg.len() > 1 {
                 let mut chars = arg[1..].chars();
@@ -782,12 +860,22 @@ pub fn run_grep(
             collect_files_recursive(
                 &resolved,
                 Path::new(raw),
+                &include_globs,
+                &exclude_globs,
+                &exclude_dir_globs,
                 sandbox,
                 interrupt_flag,
                 &mut file_targets,
             );
         } else {
-            file_targets.push((resolved, raw.clone()));
+            let basename = Path::new(raw)
+                .file_name()
+                .or_else(|| resolved.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if grep_file_matches_globs(&basename, raw, &include_globs, &exclude_globs) {
+                file_targets.push((resolved, raw.clone()));
+            }
         }
     }
 
@@ -866,9 +954,46 @@ fn read_pattern_file(raw: &str, cwd: &Path, sandbox: &SandboxPolicy) -> Result<V
         .collect())
 }
 
+fn grep_glob_matches(glob: &str, basename: &str, rel_path: &str) -> bool {
+    if glob.contains('/') {
+        let norm_glob = glob.strip_prefix("./").unwrap_or(glob);
+        let norm_rel = rel_path.replace('\\', "/");
+        let norm_rel = norm_rel.strip_prefix("./").unwrap_or(&norm_rel);
+        glob_match_path(norm_glob, norm_rel)
+    } else {
+        glob_match(glob, basename)
+    }
+}
+
+fn grep_file_matches_globs(
+    basename: &str,
+    rel_path: &str,
+    include_globs: &[String],
+    exclude_globs: &[String],
+) -> bool {
+    if !include_globs.is_empty()
+        && !include_globs
+            .iter()
+            .any(|g| grep_glob_matches(g, basename, rel_path))
+    {
+        return false;
+    }
+    if exclude_globs
+        .iter()
+        .any(|g| grep_glob_matches(g, basename, rel_path))
+    {
+        return false;
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_files_recursive(
     dir: &Path,
     display: &Path,
+    include_globs: &[String],
+    exclude_globs: &[String],
+    exclude_dir_globs: &[String],
     sandbox: &SandboxPolicy,
     interrupt_flag: &AtomicBool,
     out: &mut Vec<(PathBuf, String)>,
@@ -895,11 +1020,28 @@ fn collect_files_recursive(
         if !path.starts_with(&sandbox.root) || sandbox.is_protected_db_path(&path) {
             continue;
         }
-        let disp = display.join(entry.file_name());
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let disp = display.join(&name);
         if ft.is_dir() {
-            collect_files_recursive(&path, &disp, sandbox, interrupt_flag, out);
+            if exclude_dir_globs.iter().any(|g| glob_match(g, &name_str)) {
+                continue;
+            }
+            collect_files_recursive(
+                &path,
+                &disp,
+                include_globs,
+                exclude_globs,
+                exclude_dir_globs,
+                sandbox,
+                interrupt_flag,
+                out,
+            );
         } else if ft.is_file() {
-            out.push((path, disp.to_string_lossy().into_owned()));
+            let disp_str = disp.to_string_lossy().into_owned();
+            if grep_file_matches_globs(&name_str, &disp_str, include_globs, exclude_globs) {
+                out.push((path, disp_str));
+            }
         }
     }
 }
@@ -980,8 +1122,13 @@ pub fn run_rg(
                 i += 1;
                 continue;
             }
-            if arg == "--no-ignore" {
+            if arg == "--no-ignore" || arg == "--no-ignore-vcs" {
                 no_ignore = true;
+                i += 1;
+                continue;
+            }
+            if arg == "--unrestricted" {
+                unrestricted += 1;
                 i += 1;
                 continue;
             }
@@ -2049,6 +2196,11 @@ fn eval_find_expr(
                     "find: refusing to delete protected path '{}'\n",
                     display_path.display()
                 ));
+                *exit_code = 1;
+                return false;
+            }
+            if sandbox.is_protected_git_hooks_path(real_path) {
+                err_out.push_str("find: Access denied: writing to .git/hooks is prohibited\n");
                 *exit_code = 1;
                 return false;
             }

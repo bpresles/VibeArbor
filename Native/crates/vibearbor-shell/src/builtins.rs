@@ -1049,6 +1049,9 @@ fn copy_dir_recursive(
     {
         return Err("Access denied: path outside VibeArbor sandbox".to_string());
     }
+    if sandbox.is_protected_git_hooks_path(dst) {
+        return Err("Access denied: writing to .git/hooks is prohibited".to_string());
+    }
     fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
     let entries = fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))?;
     for entry in entries.filter_map(Result::ok) {
@@ -1106,7 +1109,7 @@ fn cmd_cp(
     }
 
     let dst_raw = positional.pop().unwrap();
-    let dst_path = match sandbox.resolve_path(cwd, &dst_raw) {
+    let dst_path = match sandbox.resolve_write_path(cwd, &dst_raw) {
         Ok(p) => p,
         Err(err) => return (1, String::new(), format!("cp: {err}\n")),
     };
@@ -1150,6 +1153,11 @@ fn cmd_cp(
             code = 1;
             continue;
         }
+        if sandbox.is_protected_git_hooks_path(&target) {
+            err_out.push_str("cp: Access denied: writing to .git/hooks is prohibited\n");
+            code = 1;
+            continue;
+        }
 
         if src_path.is_dir() {
             if !recursive {
@@ -1170,6 +1178,43 @@ fn cmd_cp(
     }
 
     (code, String::new(), err_out)
+}
+
+fn dir_contains_protected_git_hooks(path: &Path, sandbox: &SandboxPolicy) -> bool {
+    if sandbox.is_protected_git_hooks_path(path) {
+        return true;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if sandbox.is_protected_git_hooks_path(&dir) {
+            return true;
+        }
+        let dir_is_git = dir
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".git"));
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name();
+            if dir_is_git && name.to_string_lossy().eq_ignore_ascii_case("hooks") {
+                return true;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_symlink() && ft.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    false
 }
 
 fn cmd_mv(args: &[String], cwd: &Path, sandbox: &SandboxPolicy) -> (i32, String, String) {
@@ -1197,7 +1242,7 @@ fn cmd_mv(args: &[String], cwd: &Path, sandbox: &SandboxPolicy) -> (i32, String,
     }
 
     let dst_raw = positional.pop().unwrap();
-    let dst_path = match sandbox.resolve_path(cwd, &dst_raw) {
+    let dst_path = match sandbox.resolve_write_path(cwd, &dst_raw) {
         Ok(p) => p,
         Err(err) => return (1, String::new(), format!("mv: {err}\n")),
     };
@@ -1215,7 +1260,7 @@ fn cmd_mv(args: &[String], cwd: &Path, sandbox: &SandboxPolicy) -> (i32, String,
     let mut code = 0;
 
     for src_raw in &positional {
-        let src_path = match sandbox.resolve_path(cwd, src_raw) {
+        let src_path = match sandbox.resolve_write_path(cwd, src_raw) {
             Ok(p) => p,
             Err(err) => {
                 err_out.push_str(&format!("mv: {err}\n"));
@@ -1238,6 +1283,17 @@ fn cmd_mv(args: &[String], cwd: &Path, sandbox: &SandboxPolicy) -> (i32, String,
         };
         if !target.starts_with(&sandbox.root) || sandbox.is_protected_db_path(&target) {
             err_out.push_str("mv: Access denied: path outside VibeArbor sandbox\n");
+            code = 1;
+            continue;
+        }
+        if sandbox.is_protected_git_hooks_path(&target)
+            || dir_contains_protected_git_hooks(&src_path, sandbox)
+            || (src_path.is_dir()
+                && target
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".git")))
+        {
+            err_out.push_str("mv: Access denied: writing to .git/hooks is prohibited\n");
             code = 1;
             continue;
         }
@@ -1293,7 +1349,7 @@ fn cmd_rm(
         if interrupt_flag.load(Ordering::SeqCst) {
             return (130, String::new(), "Interrupted\n".to_string());
         }
-        let path = match sandbox.resolve_path(cwd, &raw) {
+        let path = match sandbox.resolve_write_path(cwd, &raw) {
             Ok(p) => p,
             Err(err) => {
                 err_out.push_str(&format!("rm: {err}\n"));
@@ -1317,6 +1373,11 @@ fn cmd_rm(
         if meta.is_dir() {
             if !recursive {
                 err_out.push_str(&format!("rm: {raw}: is a directory\n"));
+                code = 1;
+                continue;
+            }
+            if dir_contains_protected_git_hooks(&path, sandbox) {
+                err_out.push_str("rm: Access denied: writing to .git/hooks is prohibited\n");
                 code = 1;
                 continue;
             }
@@ -1363,7 +1424,7 @@ fn cmd_mkdir(args: &[String], cwd: &Path, sandbox: &SandboxPolicy) -> (i32, Stri
     let mut code = 0;
 
     for raw in targets {
-        let path = match sandbox.resolve_path(cwd, &raw) {
+        let path = match sandbox.resolve_write_path(cwd, &raw) {
             Ok(p) => p,
             Err(err) => {
                 err_out.push_str(&format!("mkdir: {err}\n"));
@@ -1398,7 +1459,7 @@ fn cmd_touch(args: &[String], cwd: &Path, sandbox: &SandboxPolicy) -> (i32, Stri
     let mut code = 0;
 
     for raw in args {
-        let path = match sandbox.resolve_path(cwd, raw) {
+        let path = match sandbox.resolve_write_path(cwd, raw) {
             Ok(p) => p,
             Err(err) => {
                 err_out.push_str(&format!("touch: {err}\n"));
@@ -4172,7 +4233,7 @@ fn cmd_tee(
     let mut code = 0;
 
     for raw in files {
-        let path = match sandbox.resolve_path(cwd, &raw) {
+        let path = match sandbox.resolve_write_path(cwd, &raw) {
             Ok(p) => p,
             Err(err) => {
                 err_out.push_str(&format!("tee: {err}\n"));

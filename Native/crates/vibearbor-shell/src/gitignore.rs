@@ -173,7 +173,10 @@ pub fn walk_files_with_options(
         if !root.starts_with(&sandbox.root) || sandbox.is_protected_db_path(root) {
             continue;
         }
-        if root.components().any(|c| c.as_os_str() == ".git") {
+        if root
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git"))
+        {
             continue;
         }
         if fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -264,7 +267,7 @@ fn walk_dir_recursive(
         let name_str = file_name.to_string_lossy();
 
         // Security invariant: ALWAYS skip `.git` even with `--hidden` / `-u`.
-        if name_str == ".git" {
+        if name_str.eq_ignore_ascii_case(".git") {
             continue;
         }
         if !opts.include_hidden && name_str.starts_with('.') {

@@ -2,6 +2,77 @@
 
 use std::collections::VecDeque;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PosixClass {
+    Alnum,
+    Alpha,
+    Ascii,
+    Blank,
+    Cntrl,
+    Digit,
+    Graph,
+    Lower,
+    Print,
+    Punct,
+    Space,
+    Upper,
+    Word,
+    Xdigit,
+}
+
+impl PosixClass {
+    fn from_name(name: &str) -> Result<Self, String> {
+        match name {
+            "alnum" => Ok(Self::Alnum),
+            "alpha" => Ok(Self::Alpha),
+            "ascii" => Ok(Self::Ascii),
+            "blank" => Ok(Self::Blank),
+            "cntrl" => Ok(Self::Cntrl),
+            "digit" => Ok(Self::Digit),
+            "graph" => Ok(Self::Graph),
+            "lower" => Ok(Self::Lower),
+            "print" => Ok(Self::Print),
+            "punct" => Ok(Self::Punct),
+            "space" => Ok(Self::Space),
+            "upper" => Ok(Self::Upper),
+            "word" => Ok(Self::Word),
+            "xdigit" => Ok(Self::Xdigit),
+            _ => Err(format!("invalid character class '[:{name}:]'")),
+        }
+    }
+
+    fn matches(self, ch: char, case_insensitive: bool) -> bool {
+        match self {
+            Self::Alnum => ch.is_ascii_alphanumeric(),
+            Self::Alpha => ch.is_ascii_alphabetic(),
+            Self::Ascii => ch.is_ascii(),
+            Self::Blank => ch == ' ' || ch == '\t',
+            Self::Cntrl => ch.is_ascii_control(),
+            Self::Digit => ch.is_ascii_digit(),
+            Self::Graph => ch.is_ascii_graphic(),
+            Self::Lower => {
+                if case_insensitive {
+                    ch.is_ascii_alphabetic()
+                } else {
+                    ch.is_ascii_lowercase()
+                }
+            }
+            Self::Print => ch.is_ascii_graphic() || ch == ' ',
+            Self::Punct => ch.is_ascii_punctuation(),
+            Self::Space => matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'),
+            Self::Upper => {
+                if case_insensitive {
+                    ch.is_ascii_alphabetic()
+                } else {
+                    ch.is_ascii_uppercase()
+                }
+            }
+            Self::Word => ch.is_ascii_alphanumeric() || ch == '_',
+            Self::Xdigit => ch.is_ascii_hexdigit(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Atom {
     Any,
@@ -11,6 +82,7 @@ enum Atom {
         ranges: Vec<(char, char)>,
         singles: Vec<char>,
         shorthands: Vec<Shorthand>,
+        posix_classes: Vec<PosixClass>,
     },
     Shorthand(Shorthand),
 }
@@ -55,6 +127,7 @@ impl Atom {
                 ranges,
                 singles,
                 shorthands,
+                posix_classes,
             } => {
                 let mut hit = singles.iter().any(|&c| {
                     if case_insensitive {
@@ -77,6 +150,11 @@ impl Atom {
                 }
                 if !hit {
                     hit = shorthands.iter().any(|s| s.matches(ch));
+                }
+                if !hit {
+                    hit = posix_classes
+                        .iter()
+                        .any(|p| p.matches(ch, case_insensitive));
                 }
                 if *negated {
                     !hit
@@ -1298,6 +1376,7 @@ fn parse_char_class(chars: &[char], pos: &mut usize) -> Result<Atom, String> {
     let mut singles = Vec::new();
     let mut ranges = Vec::new();
     let mut shorthands = Vec::new();
+    let mut posix_classes = Vec::new();
     let mut first = true;
 
     while let Some(&ch) = chars.get(*pos) {
@@ -1308,9 +1387,31 @@ fn parse_char_class(chars: &[char], pos: &mut usize) -> Result<Atom, String> {
                 ranges,
                 singles,
                 shorthands,
+                posix_classes,
             });
         }
         first = false;
+
+        if ch == '[' && chars.get(*pos + 1) == Some(&':') {
+            *pos += 2;
+            let name_start = *pos;
+            let mut found_end = None;
+            let mut j = name_start;
+            while j + 1 < chars.len() {
+                if chars[j] == ':' && chars[j + 1] == ']' {
+                    found_end = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            let Some(name_end) = found_end else {
+                return Err("unclosed POSIX character class".to_string());
+            };
+            let name: String = chars[name_start..name_end].iter().collect();
+            *pos = name_end + 2;
+            posix_classes.push(PosixClass::from_name(&name)?);
+            continue;
+        }
 
         let item_char = if ch == '\\' {
             *pos += 1;
@@ -1424,20 +1525,28 @@ fn glob_match_slice(p: &[char], t: &[char], path_mode: bool) -> bool {
             continue;
         }
 
-        if pi < p.len() && p[pi] == '[' {
-            if let Some((matched, next_pi)) = match_glob_class(&p[pi..], t[ti]) {
-                if matched {
-                    pi += next_pi;
-                    ti += 1;
-                    continue;
+        if pi < p.len() && p[pi] == '\\' && pi + 1 < p.len() {
+            if p[pi + 1] == t[ti] {
+                pi += 2;
+                ti += 1;
+                continue;
+            }
+        } else {
+            if pi < p.len() && p[pi] == '[' {
+                if let Some((matched, next_pi)) = match_glob_class(&p[pi..], t[ti]) {
+                    if matched {
+                        pi += next_pi;
+                        ti += 1;
+                        continue;
+                    }
                 }
             }
-        }
 
-        if pi < p.len() && p[pi] == t[ti] {
-            pi += 1;
-            ti += 1;
-            continue;
+            if pi < p.len() && p[pi] == t[ti] {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
         }
 
         if let Some(sp) = star_pi {
@@ -1473,11 +1582,26 @@ fn match_glob_class(p: &[char], ch: char) -> Option<(bool, usize)> {
             return Some((if negated { !matched } else { matched }, i + 1));
         }
         first = false;
-        let start = p[i];
-        i += 1;
-        if i + 1 < p.len() && p[i] == '-' && p[i + 1] != ']' {
-            let end = p[i + 1];
+        let start = if p[i] == '\\' && i + 1 < p.len() {
+            let c = p[i + 1];
             i += 2;
+            c
+        } else {
+            let c = p[i];
+            i += 1;
+            c
+        };
+        if i + 1 < p.len() && p[i] == '-' && p[i + 1] != ']' {
+            i += 1; // skip '-'
+            let end = if p[i] == '\\' && i + 1 < p.len() {
+                let c = p[i + 1];
+                i += 2;
+                c
+            } else {
+                let c = p[i];
+                i += 1;
+                c
+            };
             if ch >= start && ch <= end {
                 matched = true;
             }

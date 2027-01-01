@@ -78,6 +78,15 @@ enum ShellCommandScanner {
         var hasUnquotedCommandSubst = false
         var parseFailed = false
 
+        enum CaseScanState: Equatable {
+            case expectingWord
+            case expectingIn
+            case expectingPatternOrEsac
+            case inPattern
+            case inBody
+        }
+        var caseStack: [CaseScanState] = []
+
         var pendingRedirectionOp: String?
         var currentText = ""
         var hasTokenStarted = false
@@ -86,10 +95,107 @@ enum ShellCommandScanner {
         var sawAnsiCQuote = false
         var sawUnquoted = false
 
+        func resetTokenState() {
+            currentText = ""
+            hasTokenStarted = false
+            sawSingleQuote = false
+            sawDoubleQuote = false
+            sawAnsiCQuote = false
+            sawUnquoted = false
+        }
+
+        func emitSilentSubstOrFailureSegment(upTo endIndex: Int) {
+            guard !commandSubstitutions.isEmpty || hasUnquotedCommandSubst || parseFailed else {
+                return
+            }
+            let rawSlice = String(chars[segStart..<endIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+            results.append((
+                raw: rawSlice,
+                segment: ScannedShellSegment(
+                    tokens: [],
+                    commandSubstitutions: commandSubstitutions,
+                    hasUnquotedRedirection: false,
+                    hasUnquotedCommandSubst: hasUnquotedCommandSubst,
+                    parseFailed: parseFailed
+                )
+            ))
+            commandSubstitutions = []
+            hasUnquotedCommandSubst = false
+            parseFailed = false
+        }
+
+        func isCompoundPrefixOnly(_ toks: [ScannedShellToken]) -> Bool {
+            let prefixes: Set<String> = ["then", "do", "else", "elif", "{", "!"]
+            return toks.allSatisfy { !$0.wasQuoted && $0.kind == .word && prefixes.contains($0.text) }
+        }
+
         func flushToken() {
             guard hasTokenStarted || !currentText.isEmpty else { return }
             let wasQuoted = sawSingleQuote || sawDoubleQuote || sawAnsiCQuote
             let wasSingleQuoted = sawSingleQuote && !sawDoubleQuote && !sawAnsiCQuote && !sawUnquoted
+            let isPlainUnquotedWord = (pendingRedirectionOp == nil) && !wasQuoted
+
+            if let caseState = caseStack.last {
+                switch caseState {
+                case .expectingWord:
+                    if pendingRedirectionOp != nil {
+                        parseFailed = true
+                        pendingRedirectionOp = nil
+                    }
+                    resetTokenState()
+                    caseStack[caseStack.count - 1] = .expectingIn
+                    return
+                case .expectingIn:
+                    if isPlainUnquotedWord && currentText == "in" {
+                        resetTokenState()
+                        emitSilentSubstOrFailureSegment(upTo: i)
+                        tokens = []
+                        hasUnquotedRedirection = false
+                        caseStack[caseStack.count - 1] = .expectingPatternOrEsac
+                        segStart = i
+                        return
+                    } else {
+                        parseFailed = true
+                        caseStack.removeLast()
+                    }
+                case .expectingPatternOrEsac:
+                    if isPlainUnquotedWord && currentText == "esac" {
+                        resetTokenState()
+                        caseStack.removeLast()
+                        segStart = i
+                        return
+                    }
+                    if pendingRedirectionOp != nil {
+                        parseFailed = true
+                        pendingRedirectionOp = nil
+                    }
+                    resetTokenState()
+                    caseStack[caseStack.count - 1] = .inPattern
+                    return
+                case .inPattern:
+                    if pendingRedirectionOp != nil {
+                        parseFailed = true
+                        pendingRedirectionOp = nil
+                    }
+                    resetTokenState()
+                    return
+                case .inBody:
+                    if isPlainUnquotedWord && currentText == "esac" && tokens.isEmpty {
+                        resetTokenState()
+                        caseStack.removeLast()
+                        segStart = i
+                        return
+                    }
+                }
+            }
+
+            if isPlainUnquotedWord && currentText == "case" && isCompoundPrefixOnly(tokens) {
+                resetTokenState()
+                tokens.removeAll()
+                caseStack.append(.expectingWord)
+                return
+            }
+
             let kind: ScannedShellToken.Kind
             if let op = pendingRedirectionOp {
                 kind = .redirectionTarget(op: op)
@@ -103,12 +209,7 @@ enum ShellCommandScanner {
                 wasSingleQuoted: wasSingleQuoted,
                 kind: kind
             ))
-            currentText = ""
-            hasTokenStarted = false
-            sawSingleQuote = false
-            sawDoubleQuote = false
-            sawAnsiCQuote = false
-            sawUnquoted = false
+            resetTokenState()
         }
 
         func finishSegment(upTo endIndex: Int) {
@@ -140,6 +241,61 @@ enum ShellCommandScanner {
         while i < chars.count {
             let ch = chars[i]
 
+            if caseStack.last == .expectingIn && ch == "\n" {
+                flushToken()
+                i += 1
+                continue
+            }
+
+            if caseStack.last == .expectingPatternOrEsac || caseStack.last == .inPattern {
+                if ch == "\n" {
+                    flushToken()
+                    i += 1
+                    continue
+                }
+                if ch == "(" && caseStack.last == .expectingPatternOrEsac && !hasTokenStarted && currentText.isEmpty {
+                    caseStack[caseStack.count - 1] = .inPattern
+                    i += 1
+                    continue
+                }
+                if ch == "|" {
+                    flushToken()
+                    if caseStack.last == .expectingPatternOrEsac {
+                        parseFailed = true
+                    }
+                    i += 1
+                    continue
+                }
+                if ch == ")" {
+                    flushToken()
+                    if caseStack.last == .expectingPatternOrEsac {
+                        parseFailed = true
+                    }
+                    emitSilentSubstOrFailureSegment(upTo: i + 1)
+                    tokens = []
+                    hasUnquotedRedirection = false
+                    caseStack[caseStack.count - 1] = .inBody
+                    i += 1
+                    segStart = i
+                    continue
+                }
+                if ch == ";" || ch == "&" || ch == "<" || ch == ">" {
+                    flushToken()
+                    parseFailed = true
+                    caseStack.removeLast()
+                }
+            }
+
+            if (caseStack.last == .expectingWord || caseStack.last == .expectingIn)
+                && (ch == ";" || ch == "|" || ch == "&" || ch == "(" || ch == ")")
+            {
+                flushToken()
+                if caseStack.last == .expectingWord || caseStack.last == .expectingIn {
+                    parseFailed = true
+                    caseStack.removeLast()
+                }
+            }
+
             // Whitespace terminates current token (newline also terminates segment).
             if ch == "\n" {
                 flushToken()
@@ -156,6 +312,13 @@ enum ShellCommandScanner {
 
             // Top-level command separators: `;`, `&&`, `||`, `|`, `&` (when not `&>` / `&>>`)
             if ch == ";" {
+                if caseStack.last == .inBody && i + 1 < chars.count && chars[i + 1] == ";" {
+                    finishSegment(upTo: i)
+                    i += 2
+                    segStart = i
+                    caseStack[caseStack.count - 1] = .expectingPatternOrEsac
+                    continue
+                }
                 finishSegment(upTo: i)
                 i += 1
                 segStart = i
@@ -374,7 +537,11 @@ enum ShellCommandScanner {
             i += 1
         }
 
-        if segStart < chars.count || hasTokenStarted || !currentText.isEmpty || !tokens.isEmpty || pendingRedirectionOp != nil || parseFailed {
+        flushToken()
+        if !caseStack.isEmpty {
+            parseFailed = true
+        }
+        if segStart < chars.count || hasTokenStarted || !currentText.isEmpty || !tokens.isEmpty || !commandSubstitutions.isEmpty || pendingRedirectionOp != nil || parseFailed {
             finishSegment(upTo: chars.count)
         }
 
@@ -393,11 +560,14 @@ enum ShellCommandScanner {
         // `.fdDuplication` tokens (`2>&1`, `1>&2`, `>&2`, `1>&1`, `2>&2`) are never paths.
         for token in segment.tokens {
             if case .redirectionTarget = token.kind, token.text != "/dev/null" {
-                pathOperands.append(token.text)
+                let normalized = normalizeUnquotedTokenText(token)
+                if !normalized.isEmpty {
+                    pathOperands.append(normalized)
+                }
             }
         }
 
-        let wordTokens = segment.tokens.filter { $0.kind == .word }
+        let wordTokens = normalizeGroupingTokens(in: segment.tokens.filter { $0.kind == .word })
         guard !wordTokens.isEmpty else {
             return (pathOperands, allRawTokens)
         }
@@ -446,15 +616,71 @@ enum ShellCommandScanner {
     /// Returns the unwrapped command token and argument word list after stripping leading
     /// `VAR=VAL` assignments and `command`/`timeout`/`xargs` wrappers.
     static func unwrappedCommandWords(in segment: ScannedShellSegment) -> [String] {
-        let wordTokens = segment.tokens.filter { $0.kind == .word }
+        unwrappedCommandTokens(in: segment).map(\.text)
+    }
+
+    /// Returns the unwrapped command and argument `ScannedShellToken`s after stripping leading
+    /// grouping tokens, `VAR=VAL` assignments, and `command`/`timeout`/`xargs`/`env`/`time`/`nohup`/`nice` wrappers.
+    static func unwrappedCommandTokens(in segment: ScannedShellSegment) -> [ScannedShellToken] {
+        let wordTokens = normalizeGroupingTokens(in: segment.tokens.filter { $0.kind == .word })
         var ignoredPaths: [String] = []
         guard let idx = unwrapPrefixesAndWrappers(in: wordTokens, pathOperands: &ignoredPaths) else {
             return []
         }
-        return wordTokens[idx...].map(\.text)
+        return Array(wordTokens[idx...])
     }
 
-    /// Unwraps leading `VAR=VAL` assignments and `command`/`timeout`/`xargs` wrappers,
+    static func normalizeUnquotedTokenText(_ token: ScannedShellToken) -> String {
+        guard !token.wasQuoted else { return token.text }
+        var text = token.text
+        while let first = text.first, first == "(" || first == "{" {
+            text.removeFirst()
+        }
+        while let last = text.last {
+            if last == "}" {
+                text.removeLast()
+            } else if last == ")" && parenBalance(text) < 0 {
+                text.removeLast()
+            } else {
+                break
+            }
+        }
+        return text
+    }
+
+    private static func parenBalance(_ s: String) -> Int {
+        var bal = 0
+        for ch in s {
+            if ch == "(" { bal += 1 }
+            else if ch == ")" { bal -= 1 }
+        }
+        return bal
+    }
+
+    private static func normalizeGroupingTokens(in wordTokens: [ScannedShellToken]) -> [ScannedShellToken] {
+        var out: [ScannedShellToken] = []
+        out.reserveCapacity(wordTokens.count)
+        for token in wordTokens {
+            let trimmed = normalizeUnquotedTokenText(token)
+            if trimmed.isEmpty && !token.wasQuoted {
+                continue
+            }
+            if trimmed == token.text {
+                out.append(token)
+            } else {
+                out.append(ScannedShellToken(
+                    text: trimmed,
+                    wasQuoted: token.wasQuoted,
+                    wasSingleQuoted: token.wasSingleQuoted,
+                    kind: token.kind
+                ))
+            }
+        }
+        return out
+    }
+
+    /// Unwraps leading grouping/compound tokens, `VAR=VAL` assignments, and
+    /// `command`/`timeout`/`xargs`/`env`/`time`/`nohup`/`nice` wrappers,
     /// appending any discovered wrapper/assignment/binary path operands to `pathOperands`.
     /// Returns the index of the wrapped command token in `wordTokens`, or `nil` if no
     /// wrapped command is executed (e.g., assignment-only or `command -v`).
@@ -463,9 +689,16 @@ enum ShellCommandScanner {
         pathOperands: inout [String]
     ) -> Int? {
         var idx = 0
+        let compoundPrefixKeywords: Set<String> = ["{", "(", "!", "then", "do", "else", "elif"]
 
         unwrapLoop: while idx < wordTokens.count {
             let token = wordTokens[idx]
+
+            // Leading shell grouping / compound control-flow prefix tokens
+            if !token.wasQuoted && compoundPrefixKeywords.contains(token.text) {
+                idx += 1
+                continue unwrapLoop
+            }
 
             // Leading `VAR=VAL` assignment
             if !token.wasSingleQuoted, let eqIdx = token.text.firstIndex(of: "=") {
@@ -488,6 +721,88 @@ enum ShellCommandScanner {
             let cmdBase = URL(fileURLWithPath: token.text).lastPathComponent.lowercased()
 
             switch cmdBase {
+            case "env":
+                idx += 1
+                while idx < wordTokens.count {
+                    let arg = wordTokens[idx].text
+                    if arg == "--" {
+                        idx += 1
+                        break
+                    }
+                    if arg == "-u" || arg == "--unset" || arg == "-S" || arg == "--split-string" {
+                        idx += 2
+                        continue
+                    }
+                    if arg == "-C" || arg == "--chdir" {
+                        idx += 1
+                        if idx < wordTokens.count {
+                            pathOperands.append(wordTokens[idx].text)
+                            idx += 1
+                        }
+                        continue
+                    }
+                    if arg.hasPrefix("--chdir=") {
+                        let val = String(arg.dropFirst("--chdir=".count))
+                        if !val.isEmpty {
+                            pathOperands.append(val)
+                        }
+                        idx += 1
+                        continue
+                    }
+                    if arg.hasPrefix("-") && arg.count > 1 {
+                        idx += 1
+                        continue
+                    }
+                    break
+                }
+                continue unwrapLoop
+
+            case "time":
+                idx += 1
+                while idx < wordTokens.count {
+                    let arg = wordTokens[idx].text
+                    if arg == "--" {
+                        idx += 1
+                        break
+                    }
+                    if arg == "-p" || arg == "--portability" {
+                        idx += 1
+                        continue
+                    }
+                    break
+                }
+                continue unwrapLoop
+
+            case "nohup":
+                idx += 1
+                if idx < wordTokens.count && wordTokens[idx].text == "--" {
+                    idx += 1
+                }
+                continue unwrapLoop
+
+            case "nice":
+                idx += 1
+                while idx < wordTokens.count {
+                    let arg = wordTokens[idx].text
+                    if arg == "--" {
+                        idx += 1
+                        break
+                    }
+                    if arg == "-n" || arg == "--adjustment" {
+                        idx += 2
+                        continue
+                    }
+                    if arg.hasPrefix("--adjustment=")
+                        || (arg.hasPrefix("-n") && arg.count > 2)
+                        || (arg.hasPrefix("-") && arg.count > 1 && arg.dropFirst().allSatisfy(\.isNumber))
+                    {
+                        idx += 1
+                        continue
+                    }
+                    break
+                }
+                continue unwrapLoop
+
             case "command":
                 idx += 1
                 var queryOnly = false

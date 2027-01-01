@@ -186,6 +186,16 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             if isSensitiveFilename(candidate.lastPathComponent) {
                 sensitiveFileReason = "Accessing sensitive file '\(candidate.lastPathComponent)' requires explicit confirmation."
             }
+
+            if (action.toolKind == .writeFile || action.toolKind == .editFileHashline),
+               isProtectedGitHooksPath(candidate, worktree: canonicalWorktree)
+            {
+                return ACPPolicyEvaluation(
+                    decision: .deny(reason: "Writing to .git/hooks ('\(candidate.path)') is strictly prohibited."),
+                    isDestructive: false,
+                    resolvedTargetPath: candidate.path
+                )
+            }
         }
 
         if let cmd = action.commandLine, !cmd.isEmpty {
@@ -773,6 +783,9 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             if let existing = strictestConfirmation, existing.isDestructive {
                 return existing
             }
+            if let nestedGitMutation = findGitMetadataMutationConfirmation(in: trimmed, worktree: worktree, depth: 0) {
+                return nestedGitMutation
+            }
             let hasSubst = scannedSegments.contains { $0.segment.hasUnquotedCommandSubst }
             let reason = hasSubst
                 ? "Shell command using subshells or command substitution requires confirmation."
@@ -820,6 +833,9 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
         mode: OmpApprovalMode
     ) -> ACPPolicyEvaluation {
         let trimmedSegment = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+        if mode != .yolo, let gitMetaConfirmation = checkGitMetadataMutation(in: scannedSegment, worktree: worktree) {
+            return gitMetaConfirmation
+        }
         let tokens = ShellCommandScanner.unwrappedCommandWords(in: scannedSegment)
         guard let rawCmd = tokens.first, !rawCmd.isEmpty else {
             return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
@@ -1001,6 +1017,487 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
         return false
     }
 
+    private func isPathCaseInsensitive(_ candidate: URL, insideDirectory directory: URL) -> Bool {
+        let dirComps = directory.pathComponents.map { $0.lowercased() }
+        let candComps = candidate.pathComponents.map { $0.lowercased() }
+        guard candComps.count >= dirComps.count else { return false }
+        return Array(candComps.prefix(dirComps.count)) == dirComps
+    }
+
+    private func isProtectedGitHooksPath(_ candidate: URL, worktree: URL) -> Bool {
+        let worktreeHooks = worktree
+            .appendingPathComponent(".git", isDirectory: true)
+            .appendingPathComponent("hooks", isDirectory: true)
+            .standardizedFileURL
+        if isPathCaseInsensitive(candidate, insideDirectory: worktreeHooks) {
+            return true
+        }
+        let comps = candidate.pathComponents
+        for idx in 0..<max(0, comps.count - 1) {
+            if comps[idx].lowercased() == ".git" && comps[idx + 1].lowercased() == "hooks" {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func isInsideGitMetadataDir(_ candidate: URL, worktree: URL) -> Bool {
+        let worktreeGit = worktree
+            .appendingPathComponent(".git", isDirectory: true)
+            .standardizedFileURL
+        if isPathCaseInsensitive(candidate, insideDirectory: worktreeGit) {
+            return true
+        }
+        if isPathCaseInsensitive(candidate, insideDirectory: worktree) {
+            let relComps = candidate.pathComponents.dropFirst(worktree.pathComponents.count)
+            if relComps.contains(where: { $0.lowercased() == ".git" }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func directoryContainsGitHooks(_ url: URL) -> Bool {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
+            return false
+        }
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           (attrs[.type] as? FileAttributeType) == .typeSymbolicLink
+        {
+            return false
+        }
+        var stack: [URL] = [url]
+        while let dir = stack.popLast() {
+            let dirIsGit = dir.lastPathComponent.lowercased() == ".git"
+            guard let children = try? FileManager.default.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: []
+            ) else {
+                continue
+            }
+            for child in children {
+                let nameLower = child.lastPathComponent.lowercased()
+                if dirIsGit && nameLower == "hooks" {
+                    return true
+                }
+                let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                if values?.isSymbolicLink == true {
+                    continue
+                }
+                if values?.isDirectory == true {
+                    stack.append(child)
+                }
+            }
+        }
+        return false
+    }
+
+    private struct MutatingWriteAnalysis {
+        var writeTargets: [String] = []
+        var gitDirTargetCandidates: [String] = []
+        var dirDeleteOrMoveCandidates: [String] = []
+        var findDeleteUnsafeRoots: [String] = []
+        var findDeleteHasGitOrHooksOperand = false
+    }
+
+    private func checkGitMetadataMutation(
+        in segment: ScannedShellSegment,
+        worktree: URL
+    ) -> ACPPolicyEvaluation? {
+        for rawTarget in analyzeMutatingWrites(in: segment).writeTargets {
+            let cleaned = rawTarget.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`()"))
+            guard !cleaned.isEmpty, cleaned != "/dev/null" else { continue }
+            guard let resolved = Self.canonicalizePath(cleaned, relativeTo: worktree) else { continue }
+            if isInsideGitMetadataDir(resolved, worktree: worktree) {
+                return ACPPolicyEvaluation(
+                    decision: .requireUserConfirmation(
+                        reason: "Mutating git internal metadata ('\(cleaned)') outside `git` requires confirmation."
+                    ),
+                    isDestructive: true,
+                    resolvedTargetPath: resolved.path
+                )
+            }
+        }
+        return nil
+    }
+
+    private func findGitMetadataMutationConfirmation(
+        in commandLine: String,
+        worktree: URL,
+        depth: Int
+    ) -> ACPPolicyEvaluation? {
+        guard depth <= ShellCommandScanner.maxRecursionDepth else { return nil }
+        let segments = ShellCommandScanner.scanCommandLine(commandLine, depth: depth)
+        for segment in segments {
+            if let hit = checkGitMetadataMutation(in: segment, worktree: worktree) {
+                return hit
+            }
+            for sub in segment.commandSubstitutions {
+                if let hit = findGitMetadataMutationConfirmation(in: sub, worktree: worktree, depth: depth + 1) {
+                    return hit
+                }
+            }
+        }
+        return nil
+    }
+
+    private func checkGitHooksWriteViolations(
+        analysis: MutatingWriteAnalysis,
+        worktree: URL
+    ) -> String? {
+        for rawToken in analysis.writeTargets {
+            let token = rawToken.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`()"))
+            guard !token.isEmpty, token != "/dev/null" else { continue }
+            guard let resolved = Self.canonicalizePath(token, relativeTo: worktree) else {
+                return "Write target '\(token)' could not be safely resolved."
+            }
+            if isProtectedGitHooksPath(resolved, worktree: worktree) {
+                return "Writing to .git/hooks ('\(resolved.path)') is strictly prohibited."
+            }
+        }
+
+        for rawToken in analysis.gitDirTargetCandidates {
+            let token = rawToken.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`()"))
+            guard !token.isEmpty, token != "/dev/null" else { continue }
+            guard let resolved = Self.canonicalizePath(token, relativeTo: worktree) else {
+                return "Target '\(token)' could not be safely resolved."
+            }
+            if resolved.lastPathComponent.lowercased() == ".git" {
+                return "Mutating .git directory ('\(resolved.path)') is prohibited to protect .git/hooks."
+            }
+        }
+
+        for rawToken in analysis.dirDeleteOrMoveCandidates {
+            let token = rawToken.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`()"))
+            guard !token.isEmpty, token != "/dev/null" else { continue }
+            guard let resolved = Self.canonicalizePath(token, relativeTo: worktree) else {
+                return "Target '\(token)' could not be safely resolved."
+            }
+            if directoryContainsGitHooks(resolved) {
+                return "Deleting or moving directory containing .git/hooks ('\(resolved.path)') is strictly prohibited."
+            }
+        }
+
+        if analysis.findDeleteHasGitOrHooksOperand {
+            return "Running `find -delete` with .git/hooks operand is strictly prohibited."
+        }
+
+        for rawRoot in analysis.findDeleteUnsafeRoots {
+            let token = rawRoot.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`()"))
+            guard !token.isEmpty else { continue }
+            guard let resolvedRoot = Self.canonicalizePath(token, relativeTo: worktree) else {
+                return "Search root '\(token)' could not be safely resolved."
+            }
+            if isProtectedGitHooksPath(resolvedRoot, worktree: worktree)
+                || isInsideGitMetadataDir(resolvedRoot, worktree: worktree)
+                || directoryContainsGitHooks(resolvedRoot)
+            {
+                return "Running `find -delete` across .git/hooks without pruning .git is strictly prohibited."
+            }
+        }
+
+        return nil
+    }
+
+    private func analyzeMutatingWrites(in segment: ScannedShellSegment) -> MutatingWriteAnalysis {
+        var analysis = MutatingWriteAnalysis()
+
+        for token in segment.tokens {
+            if case let .redirectionTarget(op) = token.kind,
+               token.text != "/dev/null",
+               op.contains(">")
+            {
+                let cleaned = ShellCommandScanner.normalizeUnquotedTokenText(token)
+                if !cleaned.isEmpty {
+                    analysis.writeTargets.append(cleaned)
+                }
+            }
+        }
+
+        guard !segment.parseFailed else {
+            return analysis
+        }
+
+        let wordTokens = ShellCommandScanner.unwrappedCommandTokens(in: segment)
+        guard let first = wordTokens.first else {
+            return analysis
+        }
+        let baseCmd = URL(fileURLWithPath: first.text).lastPathComponent.lowercased()
+        let args = Array(wordTokens.dropFirst())
+
+        switch baseCmd {
+        case "rm", "mkdir", "touch", "tee", "chmod":
+            var endOfFlags = false
+            var i = 0
+            while i < args.count {
+                let arg = args[i].text
+                if !endOfFlags && arg == "--" {
+                    endOfFlags = true
+                    i += 1
+                    continue
+                }
+                if !endOfFlags && arg.hasPrefix("-") && arg.count > 1 {
+                    if baseCmd == "mkdir" && (arg == "-m" || arg == "--mode") {
+                        i += 2
+                        continue
+                    }
+                    if baseCmd == "touch" && (arg == "-d" || arg == "-t" || arg == "-r" || arg == "--date" || arg == "--reference") {
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    continue
+                }
+                analysis.writeTargets.append(arg)
+                if baseCmd == "rm" {
+                    analysis.gitDirTargetCandidates.append(arg)
+                    analysis.dirDeleteOrMoveCandidates.append(arg)
+                }
+                i += 1
+            }
+
+        case "cp", "ln":
+            var endOfFlags = false
+            var positionals: [String] = []
+            var explicitDirs: [String] = []
+            var i = 0
+            while i < args.count {
+                let arg = args[i].text
+                if !endOfFlags && arg == "--" {
+                    endOfFlags = true
+                    i += 1
+                    continue
+                }
+                if !endOfFlags && arg.hasPrefix("--") {
+                    if arg == "--target-directory" {
+                        i += 1
+                        if i < args.count {
+                            explicitDirs.append(args[i].text)
+                            i += 1
+                        }
+                        continue
+                    }
+                    if arg.hasPrefix("--target-directory=") {
+                        explicitDirs.append(String(arg.dropFirst("--target-directory=".count)))
+                        i += 1
+                        continue
+                    }
+                    i += 1
+                    continue
+                }
+                if !endOfFlags && arg.hasPrefix("-") && arg.count > 1 {
+                    if arg == "-t" {
+                        i += 1
+                        if i < args.count {
+                            explicitDirs.append(args[i].text)
+                            i += 1
+                        }
+                        continue
+                    }
+                    if arg.hasPrefix("-t") && arg.count > 2 {
+                        explicitDirs.append(String(arg.dropFirst(2)))
+                        i += 1
+                        continue
+                    }
+                    i += 1
+                    continue
+                }
+                positionals.append(arg)
+                i += 1
+            }
+            analysis.writeTargets.append(contentsOf: explicitDirs)
+            if baseCmd == "cp" {
+                analysis.gitDirTargetCandidates.append(contentsOf: explicitDirs)
+            }
+            if let last = positionals.last {
+                analysis.writeTargets.append(last)
+                if baseCmd == "cp" {
+                    analysis.gitDirTargetCandidates.append(last)
+                }
+            }
+
+        case "mv":
+            var endOfFlags = false
+            var i = 0
+            while i < args.count {
+                let arg = args[i].text
+                if !endOfFlags && arg == "--" {
+                    endOfFlags = true
+                    i += 1
+                    continue
+                }
+                if !endOfFlags && arg.hasPrefix("--") {
+                    if arg == "--target-directory" {
+                        i += 1
+                        if i < args.count {
+                            let dir = args[i].text
+                            analysis.writeTargets.append(dir)
+                            analysis.gitDirTargetCandidates.append(dir)
+                            i += 1
+                        }
+                        continue
+                    }
+                    if arg.hasPrefix("--target-directory=") {
+                        let dir = String(arg.dropFirst("--target-directory=".count))
+                        analysis.writeTargets.append(dir)
+                        analysis.gitDirTargetCandidates.append(dir)
+                        i += 1
+                        continue
+                    }
+                    i += 1
+                    continue
+                }
+                if !endOfFlags && arg.hasPrefix("-") && arg.count > 1 {
+                    if arg == "-t" {
+                        i += 1
+                        if i < args.count {
+                            let dir = args[i].text
+                            analysis.writeTargets.append(dir)
+                            analysis.gitDirTargetCandidates.append(dir)
+                            i += 1
+                        }
+                        continue
+                    }
+                    if arg.hasPrefix("-t") && arg.count > 2 {
+                        let dir = String(arg.dropFirst(2))
+                        analysis.writeTargets.append(dir)
+                        analysis.gitDirTargetCandidates.append(dir)
+                        i += 1
+                        continue
+                    }
+                    i += 1
+                    continue
+                }
+                analysis.writeTargets.append(arg)
+                analysis.gitDirTargetCandidates.append(arg)
+                analysis.dirDeleteOrMoveCandidates.append(arg)
+                i += 1
+            }
+
+        case "dd":
+            for arg in args {
+                if arg.text.hasPrefix("of=") {
+                    analysis.writeTargets.append(String(arg.text.dropFirst(3)))
+                }
+            }
+
+        case "sed":
+            var inPlace = false
+            var hasExplicitScript = false
+            var seenScriptPositional = false
+            var endOfFlags = false
+            var i = 0
+            var sedFiles: [String] = []
+            while i < args.count {
+                let arg = args[i].text
+                if !endOfFlags && arg == "--" {
+                    endOfFlags = true
+                    i += 1
+                    continue
+                }
+                if !endOfFlags && arg.hasPrefix("--") {
+                    if arg == "--in-place" || arg.hasPrefix("--in-place=") {
+                        inPlace = true
+                    } else if arg == "--expression" {
+                        hasExplicitScript = true
+                        i += 2
+                        continue
+                    } else if arg.hasPrefix("--expression=") {
+                        hasExplicitScript = true
+                    } else if arg == "--file" {
+                        hasExplicitScript = true
+                        i += 2
+                        continue
+                    } else if arg.hasPrefix("--file=") {
+                        hasExplicitScript = true
+                    }
+                    i += 1
+                    continue
+                }
+                if !endOfFlags && arg.hasPrefix("-") && arg.count > 1 {
+                    let chars = Array(arg.dropFirst())
+                    var consumedNext = false
+                    var sawStandaloneI = false
+                    for (ci, c) in chars.enumerated() {
+                        let rest = ci + 1 < chars.count ? String(chars[(ci + 1)...]) : nil
+                        if c == "e" {
+                            hasExplicitScript = true
+                            if rest == nil || rest?.isEmpty == true { consumedNext = true }
+                            break
+                        }
+                        if c == "f" {
+                            hasExplicitScript = true
+                            if rest == nil || rest?.isEmpty == true { consumedNext = true }
+                            break
+                        }
+                        if c == "i" {
+                            inPlace = true
+                            if rest == nil || rest?.isEmpty == true { sawStandaloneI = true }
+                            break
+                        }
+                    }
+                    i += consumedNext ? 2 : 1
+                    if sawStandaloneI, i < args.count, args[i].text.isEmpty, args[i].wasQuoted {
+                        i += 1
+                    }
+                    continue
+                }
+                if !hasExplicitScript && !seenScriptPositional {
+                    seenScriptPositional = true
+                } else {
+                    sedFiles.append(arg)
+                }
+                i += 1
+            }
+            if inPlace {
+                analysis.writeTargets.append(contentsOf: sedFiles)
+            }
+
+        case "find":
+            if args.contains(where: { $0.text == "-delete" }) {
+                var roots: [String] = []
+                for arg in args {
+                    if arg.text.hasPrefix("-") || arg.text == "!" || arg.text == "(" {
+                        break
+                    }
+                    roots.append(arg.text)
+                }
+                if roots.isEmpty {
+                    roots.append(".")
+                }
+                analysis.writeTargets.append(contentsOf: roots)
+
+                let hasPrune = args.contains { $0.text == "-prune" }
+                let prunesGit = hasPrune && args.enumerated().contains { idx, tok in
+                    let pred = tok.text.lowercased()
+                    guard pred == "-name" || pred == "-iname" || pred == "-path" || pred == "-ipath",
+                          idx + 1 < args.count
+                    else {
+                        return false
+                    }
+                    let pat = args[idx + 1].text.lowercased()
+                    return pat == ".git" || pat.contains("/.git")
+                }
+                if !prunesGit {
+                    analysis.findDeleteUnsafeRoots.append(contentsOf: roots)
+                    if args.contains(where: {
+                        let lower = $0.text.lowercased()
+                        return lower.contains(".git") || lower.contains("hooks")
+                    }) {
+                        analysis.findDeleteHasGitOrHooksOperand = true
+                    }
+                }
+            }
+
+        default:
+            break
+        }
+
+        return analysis
+    }
+
     private func evaluateCommandLineSecurity(
         commandLine: String,
         worktree: URL,
@@ -1008,6 +1505,12 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
     ) -> (deniedReason: String?, sensitiveFileReason: String?) {
         if depth > ShellCommandScanner.maxRecursionDepth {
             let fallbackTokens = ShellCommandScanner.rawFallbackSplit(commandLine)
+            if let deniedReason = checkGitHooksWriteViolations(
+                analysis: MutatingWriteAnalysis(writeTargets: fallbackTokens),
+                worktree: worktree
+            ) {
+                return (deniedReason, nil)
+            }
             if let deniedReason = checkCommandLinePathViolations(candidates: fallbackTokens, worktree: worktree) {
                 return (deniedReason, nil)
             }
@@ -1032,6 +1535,17 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
                 if !allowedURLs.contains(rawToken) && rawToken.contains("VibeArborInternal.noindex/db") {
                     return ("Command references protected database directory ('\(rawToken)').", nil)
                 }
+            }
+
+            // Hard `.git/hooks` write guard (inviolable, even in `.yolo` mode).
+            let hooksAnalysis = segment.parseFailed
+                ? MutatingWriteAnalysis(writeTargets: fallbackTokens)
+                : analyzeMutatingWrites(in: segment)
+            if let hooksDenied = checkGitHooksWriteViolations(
+                analysis: hooksAnalysis,
+                worktree: worktree
+            ) {
+                return (hooksDenied, nil)
             }
 
             // Path violation check: check pathOperands (or fail-closed across ALL raw tokens when parseFailed).

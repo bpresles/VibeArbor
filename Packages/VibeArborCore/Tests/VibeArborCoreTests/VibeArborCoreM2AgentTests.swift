@@ -974,6 +974,222 @@ struct VibeArborCoreM2AgentTests {
         #expect(orchestrator.state == .idle)
         #expect(orchestrator.messages.contains(where: { $0.role == .assistant && $0.content.contains("LAN_OK") }))
     }
+
+    @Test("ACPPermissionPolicy hard-denies .git/hooks writes, gates .git/ metadata mutations, and safely scans case ... esac")
+    func gitHooksHardeningGitMetadataGatingAndCaseEsacScanner() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibearbor-acp-hardening-\(UUID().uuidString)", isDirectory: true)
+        let dbDir = tempRoot.appendingPathComponent("VibeArborInternal.noindex/db", isDirectory: true)
+        let worktreeDir = tempRoot.appendingPathComponent("worktree", isDirectory: true)
+        let hooksDir = worktreeDir.appendingPathComponent(".git/hooks", isDirectory: true)
+        let nestedHooksDir = worktreeDir.appendingPathComponent("subrepo/.git/hooks", isDirectory: true)
+        try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: hooksDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: nestedHooksDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let policy = ACPPermissionPolicy(protectedDBURL: dbDir)
+
+        // 1. `.git/hooks` hard `.deny` (even in `.yolo` mode) across shell mutations, redirections, and file write tools
+        policy.setApprovalMode(.yolo)
+
+        let deniedHooksCommands = [
+            "echo evil > .git/hooks/pre-commit",
+            "echo evil >> .git/hooks/pre-commit",
+            "ls missing 2> .git/hooks/pre-commit",
+            "echo evil &> .git/hooks/pre-commit",
+            "echo evil > subrepo/.git/hooks/post-merge",
+            "cp payload.sh .git/hooks/pre-commit",
+            "mv payload.sh .git/hooks/pre-commit",
+            "mv .git/hooks/pre-commit backup.sh",
+            "rm .git/hooks/pre-commit",
+            "mkdir .git/hooks/nested",
+            "touch .git/hooks/post-checkout",
+            "echo evil | tee .git/hooks/pre-push",
+            "sed -i 's/a/b/' .git/hooks/pre-commit",
+            "sed -i '' 's/a/b/' .git/hooks/pre-commit",
+            "find .git/hooks -delete",
+            "dd if=/dev/zero of=.git/hooks/pre-commit",
+            "ln -s /bin/sh .git/hooks/pre-commit",
+            "chmod +x .git/hooks/pre-commit",
+            "case \"$x\" in *) echo ok ;; esac > .git/hooks/pre-commit",
+        ]
+        for cmd in deniedHooksCommands {
+            let eval = policy.evaluate(
+                ACPActionDescriptor(toolKind: .runShell, commandLine: cmd),
+                worktreeRoot: worktreeDir.path
+            )
+            if case .deny = eval.decision {
+                // expected
+            } else {
+                Issue.record("Expected hard .deny in .yolo mode for `\(cmd)`, got \(eval.decision)")
+            }
+        }
+
+        for toolKind in [ACPToolKind.writeFile, .editFileHashline] {
+            let toolEval = policy.evaluate(
+                ACPActionDescriptor(toolKind: toolKind, targetPath: ".git/hooks/pre-commit"),
+                worktreeRoot: worktreeDir.path
+            )
+            if case .deny = toolEval.decision {
+                // expected
+            } else {
+                Issue.record("Expected hard .deny for \(toolKind) on .git/hooks/pre-commit, got \(toolEval.decision)")
+            }
+        }
+
+        // Read-only access to `.git/HEAD` and `.git/hooks/pre-commit` remains allowed
+        let readHead = policy.evaluate(
+            ACPActionDescriptor(toolKind: .readFile, targetPath: ".git/HEAD"),
+            worktreeRoot: worktreeDir.path
+        )
+        #expect(readHead.decision == .autoApprove)
+
+        // 2. Non-`git` shell mutations targeting other `.git/` paths require destructive confirmation outside `.yolo`
+        policy.setApprovalMode(.write)
+        policy.recordApproval(for: .runShell, response: .approveForWorktree, worktreeRoot: worktreeDir.path)
+        policy.recordApproval(for: .gitCommand, response: .approveForWorktree, worktreeRoot: worktreeDir.path)
+
+        let readHeadShell = policy.evaluate(
+            ACPActionDescriptor(toolKind: .runShell, commandLine: "cat .git/HEAD"),
+            worktreeRoot: worktreeDir.path
+        )
+        #expect(readHeadShell.decision == .autoApprove)
+
+        for gitMetaCmd in [
+            "echo '[core]' > .git/config",
+            "rm .git/index",
+            "sed -i 's/a/b/' .git/config",
+        ] {
+            let eval = policy.evaluate(
+                ACPActionDescriptor(toolKind: .runShell, commandLine: gitMetaCmd),
+                worktreeRoot: worktreeDir.path
+            )
+            #expect(eval.isDestructive == true, "Expected isDestructive=true for `\(gitMetaCmd)`")
+            if case .requireUserConfirmation = eval.decision {
+                // expected
+            } else {
+                Issue.record("Expected confirmation for `\(gitMetaCmd)`, got \(eval.decision)")
+            }
+        }
+
+        // Legitimate `git config` on `.gitCommand` (and via shell delegation) remains unaffected
+        let gitConfigDirect = policy.evaluate(
+            ACPActionDescriptor(toolKind: .gitCommand, commandLine: "git config user.name \"VibeArbor\""),
+            worktreeRoot: worktreeDir.path
+        )
+        #expect(gitConfigDirect.decision == .autoApprove)
+        #expect(gitConfigDirect.isDestructive == false)
+
+        let gitConfigShell = policy.evaluate(
+            ACPActionDescriptor(toolKind: .runShell, commandLine: "git config user.name \"VibeArbor\""),
+            worktreeRoot: worktreeDir.path
+        )
+        #expect(gitConfigShell.decision == .autoApprove)
+        #expect(gitConfigShell.isDestructive == false)
+
+        // 3. `case ... esac` scanner avoids false path escapes on `/api/*)` while scanning all arm bodies
+        policy.resetApprovals(forWorktree: worktreeDir.path)
+        let allowedCases = [
+            "case \"$x\" in /api/*) echo ok ;; esac",
+            "case /api/users in (/api/* | /v2/*) echo ok ;; empty) ;; *) echo fallback; esac",
+        ]
+        for cmd in allowedCases {
+            let eval = policy.evaluate(
+                ACPActionDescriptor(toolKind: .runShell, commandLine: cmd),
+                worktreeRoot: worktreeDir.path
+            )
+            #expect(eval.decision == .autoApprove, "Expected autoApprove for `\(cmd)`, got \(eval.decision)")
+        }
+
+        for deniedCase in [
+            "case \"$x\" in *) cat /etc/passwd ;; esac",
+            "case \"$(cat /etc/passwd)\" in *) echo ok ;; esac",
+            "case \"$x\" in $(cat /etc/passwd)) echo ok ;; esac",
+        ] {
+            let eval = policy.evaluate(
+                ACPActionDescriptor(toolKind: .runShell, commandLine: deniedCase),
+                worktreeRoot: worktreeDir.path
+            )
+            if case .deny = eval.decision {
+                // expected
+            } else {
+                Issue.record("Expected .deny for `\(deniedCase)`, got \(eval.decision)")
+            }
+        }
+
+        let destructiveCase = policy.evaluate(
+            ACPActionDescriptor(toolKind: .runShell, commandLine: "case \"$x\" in /api/*) echo ok ;; *) rm -rf src ;; esac"),
+            worktreeRoot: worktreeDir.path
+        )
+        #expect(destructiveCase.isDestructive == true)
+        if case .requireUserConfirmation = destructiveCase.decision {
+            // expected
+        } else {
+            Issue.record("Expected destructive confirmation for `case ... rm -rf src`, got \(destructiveCase.decision)")
+        }
+
+        // 4. Review regressions (B1 case-insensitive, B2 wrappers/grouping/find -delete, B3 mv/rm/cp .git)
+        policy.setApprovalMode(.yolo)
+        let reviewDeniedInYolo = [
+            // B1: case-insensitive .git/hooks
+            "echo evil > .git/HOOKS/pre-commit",
+            "touch .GIT/HOOKS/evil",
+            "echo evil > subrepo/.GIT/Hooks/post-merge",
+            // B2: compound prefixes, subshells, wrappers, find -delete
+            "{ rm .git/hooks/pre-commit; }",
+            "(rm .git/hooks/pre-commit)",
+            "! touch .git/hooks/pre-commit",
+            "if true; then cp payload.sh .git/hooks/pre-commit; fi",
+            "env cp payload.sh .git/hooks/pre-commit",
+            "env -i -u PATH FOO=bar cp payload.sh .git/hooks/pre-commit",
+            "time -p nohup nice -n 5 rm .git/hooks/pre-commit",
+            "(echo evil > .git/hooks/pre-commit)",
+            "find . -name pre-commit -delete",
+            "find .git -delete",
+            "find subrepo -delete",
+            // B3: directory-rename mv/cp into .git and rm/mv of .git or dir containing .git/hooks
+            "mv staged subrepo/.git",
+            "mv staged subrepo/.GIT",
+            "cp -r staged subrepo/.git",
+            "rm -rf .git",
+            "mv .git .git_backup",
+            "rm -rf subrepo",
+        ]
+        for cmd in reviewDeniedInYolo {
+            let eval = policy.evaluate(
+                ACPActionDescriptor(toolKind: .runShell, commandLine: cmd),
+                worktreeRoot: worktreeDir.path
+            )
+            if case .deny = eval.decision {
+                // expected
+            } else {
+                Issue.record("Expected hard .deny in .yolo mode for `\(cmd)`, got \(eval.decision)")
+            }
+        }
+
+        // `find ... -name .git -prune ... -delete` is not a .git/hooks violation (only normal destructive confirmation outside .yolo)
+        policy.setApprovalMode(.write)
+        let prunedFindDelete = policy.evaluate(
+            ACPActionDescriptor(toolKind: .runShell, commandLine: "find . -name .git -prune -o -name '*.tmp' -delete"),
+            worktreeRoot: worktreeDir.path
+        )
+        #expect(prunedFindDelete.isDestructive == true)
+        if case .requireUserConfirmation = prunedFindDelete.decision {
+            // expected
+        } else {
+            Issue.record("Expected destructive confirmation (not .deny) for pruned `find ... -delete`, got \(prunedFindDelete.decision)")
+        }
+
+        // Legitimate `git config` on `.gitCommand` remains unaffected
+        policy.recordApproval(for: .gitCommand, response: .approveForWorktree, worktreeRoot: worktreeDir.path)
+        let gitConfigStillAllowed = policy.evaluate(
+            ACPActionDescriptor(toolKind: .gitCommand, commandLine: "git config user.name \"VibeArbor\""),
+            worktreeRoot: worktreeDir.path
+        )
+        #expect(gitConfigStillAllowed.decision == .autoApprove)
+        #expect(gitConfigStillAllowed.isDestructive == false)
+    }
 }
 
 private final class M2MockHTTPTransport: HTTPTransport, @unchecked Sendable {

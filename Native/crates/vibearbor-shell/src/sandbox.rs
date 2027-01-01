@@ -66,6 +66,42 @@ impl SandboxPolicy {
 
         Ok(resolved)
     }
+
+    pub fn is_protected_git_hooks_path(&self, resolved: &Path) -> bool {
+        let comps: Vec<_> = resolved.components().collect();
+        if comps.windows(2).any(|w| {
+            w[0].as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(".git")
+                && w[1]
+                    .as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("hooks")
+        }) {
+            return true;
+        }
+        let hooks_dir = canonicalize_or_normalize(&self.root)
+            .join(".git")
+            .join("hooks");
+        let hooks_comps: Vec<_> = hooks_dir.components().collect();
+        comps.len() >= hooks_comps.len()
+            && comps[..hooks_comps.len()]
+                .iter()
+                .zip(hooks_comps.iter())
+                .all(|(a, b)| {
+                    a.as_os_str()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+                })
+    }
+
+    pub fn resolve_write_path(&self, cwd: &Path, raw: &str) -> Result<PathBuf, String> {
+        let resolved = self.resolve_path(cwd, raw)?;
+        if self.is_protected_git_hooks_path(&resolved) {
+            return Err("Access denied: writing to .git/hooks is prohibited".to_string());
+        }
+        Ok(resolved)
+    }
 }
 
 fn derive_sandbox_root(initial_cwd: &Path, env: &BTreeMap<String, String>) -> PathBuf {

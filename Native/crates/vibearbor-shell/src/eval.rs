@@ -452,6 +452,31 @@ fn eval_command(
                 )
             },
         ),
+        Command::Case {
+            word,
+            arms,
+            redirections,
+        } => eval_with_redirections(
+            session,
+            redirections,
+            stdin,
+            from_pipeline,
+            outer_stdout_captured,
+            outer_stderr_captured,
+            interrupt_flag,
+            |sess, eff_stdin, sub_pipe, sub_out_cap, sub_err_cap, flag| {
+                eval_case(
+                    sess,
+                    word,
+                    arms,
+                    eff_stdin,
+                    sub_pipe,
+                    sub_out_cap,
+                    sub_err_cap,
+                    flag,
+                )
+            },
+        ),
     }
 }
 
@@ -636,6 +661,125 @@ fn eval_if(
 
     session.last_exit_code = 0;
     EvalOutput::simple(0, total_out, total_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_case(
+    session: &mut ShellSession,
+    word: &Word,
+    arms: &[(Vec<Word>, Vec<ListNode>)],
+    stdin: &str,
+    from_pipeline: bool,
+    stdout_captured: bool,
+    stderr_captured: bool,
+    interrupt_flag: &AtomicBool,
+) -> EvalOutput {
+    let subject = match expand_word_single(word, session, interrupt_flag) {
+        Ok(s) => s,
+        Err(err) => return EvalOutput::simple(1, String::new(), err),
+    };
+
+    for (patterns, body) in arms {
+        if interrupt_flag.load(Ordering::SeqCst) {
+            return EvalOutput::simple(130, String::new(), "Interrupted\n".to_string());
+        }
+        for pat_word in patterns {
+            let pat = match expand_case_pattern(pat_word, session, interrupt_flag) {
+                Ok(p) => p,
+                Err(err) => return EvalOutput::simple(1, String::new(), err),
+            };
+            if crate::regex_engine::glob_match(&pat, &subject) {
+                if body.is_empty() {
+                    session.last_exit_code = 0;
+                    return EvalOutput::simple(0, String::new(), String::new());
+                }
+                return eval_lists(
+                    session,
+                    body,
+                    stdin,
+                    from_pipeline,
+                    stdout_captured,
+                    stderr_captured,
+                    interrupt_flag,
+                );
+            }
+        }
+    }
+
+    session.last_exit_code = 0;
+    EvalOutput::simple(0, String::new(), String::new())
+}
+
+fn push_case_pattern_fragment(out: &mut String, text: &str, quoted: bool) {
+    if quoted {
+        for ch in text.chars() {
+            if matches!(ch, '*' | '?' | '[' | ']' | '\\') {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+    } else {
+        out.push_str(text);
+    }
+}
+
+fn expand_case_pattern(
+    word: &Word,
+    session: &mut ShellSession,
+    interrupt_flag: &AtomicBool,
+) -> Result<String, String> {
+    let mut out = String::new();
+    let mut skip_leading_tilde = false;
+
+    if !word.quoted && word.tilde_prefix {
+        if let Some(WordPart::Literal {
+            text,
+            quoted: false,
+        }) = word.parts.first()
+        {
+            let applies = (text == "~" && word.parts.len() == 1) || text.starts_with("~/");
+            if applies {
+                if let Some(home) = session.env.get("HOME").cloned() {
+                    push_case_pattern_fragment(&mut out, &home, true);
+                    skip_leading_tilde = true;
+                }
+            }
+        }
+    }
+
+    for (idx, part) in word.parts.iter().enumerate() {
+        match part {
+            WordPart::Literal { text, quoted } => {
+                let slice = if idx == 0 && skip_leading_tilde {
+                    text.strip_prefix('~').unwrap_or(text.as_str())
+                } else {
+                    text.as_str()
+                };
+                push_case_pattern_fragment(&mut out, slice, *quoted);
+            }
+            WordPart::Var { name, quoted } => {
+                let val = lookup_var(name, &session.env, session.last_exit_code);
+                push_case_pattern_fragment(&mut out, &val, *quoted);
+            }
+            WordPart::BracedVar { expr, quoted } => {
+                let val = eval_braced_var(expr, &session.env, session.last_exit_code);
+                push_case_pattern_fragment(&mut out, &val, *quoted);
+            }
+            WordPart::CommandSubst { script, quoted } => {
+                let (val, _) = eval_command_subst(script, session, interrupt_flag)?;
+                push_case_pattern_fragment(&mut out, &val, *quoted);
+            }
+            WordPart::Arith { expr, quoted } => {
+                let expanded_expr = expand_arith_expr(expr, session, interrupt_flag)?;
+                let val = crate::arith::eval_arith(&expanded_expr, &mut session.env)
+                    .map_err(|e| format!("vibearbor-shell: {e}\n"))?
+                    .to_string();
+                push_case_pattern_fragment(&mut out, &val, *quoted);
+            }
+        }
+    }
+
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2032,7 +2176,7 @@ fn resolve_stream_dest(
             let raw = expand_word_single(word, session, interrupt_flag)?;
             let resolved = session
                 .sandbox
-                .resolve_path(&session.cwd, &raw)
+                .resolve_write_path(&session.cwd, &raw)
                 .map_err(|e| format!("vibearbor-shell: {e}\n"))?;
             Ok(StreamDest::File {
                 path: resolved,
