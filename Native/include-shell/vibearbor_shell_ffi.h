@@ -25,6 +25,14 @@ typedef struct {
     char *_Nullable cwd_utf8;
 } VibeArborShellEvalResult;
 
+typedef struct {
+    int32_t exit_code;
+    char *_Nullable stdout_utf8;
+    char *_Nullable stderr_utf8;
+    char *_Nullable cwd_utf8;
+    char *_Nullable pager_json_utf8;
+} VibeArborShellEvalResultEx;
+
 /**
  * Callback invoked for delegated external commands (git, bun, node, etc.).
  * Any non-NULL strings written to `out_stdout_utf8` or `out_stderr_utf8`
@@ -53,9 +61,22 @@ VibeArborShellEvalResult vibearbor_shell_eval(
     VibeArborShellHandle *_Nullable handle,
     const char *_Nonnull command_line
 );
+VibeArborShellEvalResultEx vibearbor_shell_eval_ex(
+    VibeArborShellHandle *_Nullable handle,
+    const char *_Nonnull command_line,
+    uint8_t is_tty,
+    uint16_t term_cols,
+    uint16_t term_rows
+);
 void vibearbor_shell_interrupt(VibeArborShellHandle *_Nullable handle);
 uint8_t vibearbor_shell_external_allows_streaming(const VibeArborShellHandle *_Nullable handle);
+uint8_t vibearbor_shell_external_stdout_is_tty(const VibeArborShellHandle *_Nullable handle);
+uint8_t vibearbor_shell_external_no_color(const VibeArborShellHandle *_Nullable handle);
+uint16_t vibearbor_shell_external_term_cols(const VibeArborShellHandle *_Nullable handle);
+uint8_t vibearbor_shell_external_pager_policy(const VibeArborShellHandle *_Nullable handle);
+void vibearbor_shell_external_request_pager(const VibeArborShellHandle *_Nullable handle);
 void vibearbor_shell_eval_result_free(VibeArborShellEvalResult result);
+void vibearbor_shell_eval_result_ex_free(VibeArborShellEvalResultEx result);
 char *_Nullable vibearbor_shell_alloc_string(const char *_Nonnull s);
 void vibearbor_shell_free_string(char *_Nullable s);
 

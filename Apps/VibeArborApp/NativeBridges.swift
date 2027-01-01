@@ -5,6 +5,20 @@ import VibeArborCore
 import VibeArborGitFFI
 import VibeArborShellFFI
 
+public struct GitExecOutput: Sendable, Equatable {
+    public let exitCode: Int32
+    public let stdout: String
+    public let stderr: String
+    public let wantsPager: Bool
+
+    public init(exitCode: Int32, stdout: String, stderr: String, wantsPager: Bool) {
+        self.exitCode = exitCode
+        self.stdout = stdout
+        self.stderr = stderr
+        self.wantsPager = wantsPager
+    }
+}
+
 /// Fast in-process Git service backed by `VibeArborGitFFI` (`git2` / `gix` static XCFramework)
 /// for UI status, diffs, and worktree inspection.
 public struct NativeGitService: Sendable {
@@ -124,57 +138,72 @@ public struct NativeGitService: Sendable {
         httpsUsername: String? = nil,
         httpsToken: String? = nil
     ) -> GitCommandOutput {
-        Self.configureKnownHostsPathIfNeeded()
-        let duplicatedArgs: [UnsafeMutablePointer<CChar>] = argv.compactMap { strdup($0) }
-        defer {
-            for ptr in duplicatedArgs {
-                free(ptr)
-            }
-        }
-
-        let constArgs: [UnsafePointer<CChar>] = duplicatedArgs.map { UnsafePointer($0) }
-        let raw: VibeArborGitResult = Self.withOptionalCString(sshPrivateKeyPEM) { sshPrivPtr in
-            Self.withOptionalCString(sshPublicKey) { sshPubPtr in
-                Self.withOptionalCString(httpsUsername) { httpsUserPtr in
-                    Self.withOptionalCString(httpsToken) { httpsTokenPtr in
-                        cwd.withCString { cwdPtr in
-                            if constArgs.isEmpty {
-                                return "".withCString { emptyCString in
-                                    var dummyArg = emptyCString
-                                    return withUnsafePointer(to: &dummyArg) { argvPtr in
-                                        vibearbor_git_cli_exec(
-                                            0,
-                                            argvPtr,
-                                            cwdPtr,
-                                            sshPrivPtr,
-                                            sshPubPtr,
-                                            httpsUserPtr,
-                                            httpsTokenPtr
-                                        )
-                                    }
-                                }
-                            }
-                            return constArgs.withUnsafeBufferPointer { buffer in
-                                vibearbor_git_cli_exec(
-                                    Int32(constArgs.count),
-                                    buffer.baseAddress!,
-                                    cwdPtr,
-                                    sshPrivPtr,
-                                    sshPubPtr,
-                                    httpsUserPtr,
-                                    httpsTokenPtr
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+        let raw: VibeArborGitResult = Self.withPreparedCLIInputs(
+            argv: argv,
+            cwd: cwd,
+            sshPrivateKeyPEM: sshPrivateKeyPEM,
+            sshPublicKey: sshPublicKey,
+            httpsUsername: httpsUsername,
+            httpsToken: httpsToken
+        ) { argc, argvPtr, cwdPtr, sshPrivPtr, sshPubPtr, httpsUserPtr, httpsTokenPtr in
+            vibearbor_git_cli_exec(
+                argc,
+                argvPtr,
+                cwdPtr,
+                sshPrivPtr,
+                sshPubPtr,
+                httpsUserPtr,
+                httpsTokenPtr
+            )
         }
         defer { vibearbor_git_result_free(raw) }
         return GitCommandOutput(
             exitCode: raw.exit_code,
             stdout: raw.stdout_utf8.map { String(cString: $0) } ?? "",
             stderr: raw.stderr_utf8.map { String(cString: $0) } ?? ""
+        )
+    }
+
+    public func runCLIEx(
+        argv: [String],
+        cwd: String,
+        sshPrivateKeyPEM: String? = nil,
+        sshPublicKey: String? = nil,
+        httpsUsername: String? = nil,
+        httpsToken: String? = nil,
+        stdoutIsTTY: Bool = false,
+        noColor: Bool = false,
+        termCols: UInt16 = 80,
+        pagerPolicy: UInt8 = 0
+    ) -> GitExecOutput {
+        let raw: VibeArborGitExecResult = Self.withPreparedCLIInputs(
+            argv: argv,
+            cwd: cwd,
+            sshPrivateKeyPEM: sshPrivateKeyPEM,
+            sshPublicKey: sshPublicKey,
+            httpsUsername: httpsUsername,
+            httpsToken: httpsToken
+        ) { argc, argvPtr, cwdPtr, sshPrivPtr, sshPubPtr, httpsUserPtr, httpsTokenPtr in
+            vibearbor_git_cli_exec_ex(
+                argc,
+                argvPtr,
+                cwdPtr,
+                sshPrivPtr,
+                sshPubPtr,
+                httpsUserPtr,
+                httpsTokenPtr,
+                stdoutIsTTY ? 1 : 0,
+                noColor ? 1 : 0,
+                termCols,
+                pagerPolicy
+            )
+        }
+        defer { vibearbor_git_exec_result_free(raw) }
+        return GitExecOutput(
+            exitCode: raw.exit_code,
+            stdout: raw.stdout_utf8.map { String(cString: $0) } ?? "",
+            stderr: raw.stderr_utf8.map { String(cString: $0) } ?? "",
+            wantsPager: raw.wants_pager != 0
         )
     }
 
@@ -197,6 +226,102 @@ public struct NativeGitService: Sendable {
                     httpsToken: httpsToken
                 )
                 continuation.resume(returning: output)
+            }
+        }
+    }
+
+    public func runCLIAsyncEx(
+        argv: [String],
+        cwd: String,
+        sshPrivateKeyPEM: String? = nil,
+        sshPublicKey: String? = nil,
+        httpsUsername: String? = nil,
+        httpsToken: String? = nil,
+        stdoutIsTTY: Bool = false,
+        noColor: Bool = false,
+        termCols: UInt16 = 80,
+        pagerPolicy: UInt8 = 0
+    ) async -> GitExecOutput {
+        await withCheckedContinuation { continuation in
+            Self.cliQueue.async {
+                let output = self.runCLIEx(
+                    argv: argv,
+                    cwd: cwd,
+                    sshPrivateKeyPEM: sshPrivateKeyPEM,
+                    sshPublicKey: sshPublicKey,
+                    httpsUsername: httpsUsername,
+                    httpsToken: httpsToken,
+                    stdoutIsTTY: stdoutIsTTY,
+                    noColor: noColor,
+                    termCols: termCols,
+                    pagerPolicy: pagerPolicy
+                )
+                continuation.resume(returning: output)
+            }
+        }
+    }
+
+    private static func withPreparedCLIInputs<R>(
+        argv: [String],
+        cwd: String,
+        sshPrivateKeyPEM: String?,
+        sshPublicKey: String?,
+        httpsUsername: String?,
+        httpsToken: String?,
+        _ body: (
+            Int32,
+            UnsafePointer<UnsafePointer<CChar>>,
+            UnsafePointer<CChar>,
+            UnsafePointer<CChar>?,
+            UnsafePointer<CChar>?,
+            UnsafePointer<CChar>?,
+            UnsafePointer<CChar>?
+        ) -> R
+    ) -> R {
+        configureKnownHostsPathIfNeeded()
+        let duplicatedArgs: [UnsafeMutablePointer<CChar>] = argv.compactMap { strdup($0) }
+        defer {
+            for ptr in duplicatedArgs {
+                free(ptr)
+            }
+        }
+
+        let constArgs: [UnsafePointer<CChar>] = duplicatedArgs.map { UnsafePointer($0) }
+        return withOptionalCString(sshPrivateKeyPEM) { sshPrivPtr in
+            withOptionalCString(sshPublicKey) { sshPubPtr in
+                withOptionalCString(httpsUsername) { httpsUserPtr in
+                    withOptionalCString(httpsToken) { httpsTokenPtr in
+                        cwd.withCString { cwdPtr in
+                            if constArgs.isEmpty {
+                                return "".withCString { emptyCString in
+                                    var dummyArg: UnsafePointer<CChar> = emptyCString
+                                    return withUnsafePointer(to: &dummyArg) { argvPtr in
+                                        body(
+                                            0,
+                                            argvPtr,
+                                            cwdPtr,
+                                            sshPrivPtr,
+                                            sshPubPtr,
+                                            httpsUserPtr,
+                                            httpsTokenPtr
+                                        )
+                                    }
+                                }
+                            }
+                            return constArgs.withUnsafeBufferPointer { buffer in
+                                body(
+                                    Int32(constArgs.count),
+                                    buffer.baseAddress!,
+                                    cwdPtr,
+                                    sshPrivPtr,
+                                    sshPubPtr,
+                                    httpsUserPtr,
+                                    httpsTokenPtr
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -363,11 +488,19 @@ public final class NativeShellRuntimeBridge: ShellRuntimeBridge, @unchecked Send
     }
 
     public func eval(_ commandLine: String) async -> ShellExecutionResult {
-        await eval(commandLine, onStreamOutput: nil)
+        await eval(commandLine, interactiveTTY: nil, onStreamOutput: nil)
     }
 
     public func eval(
         _ commandLine: String,
+        onStreamOutput: (@Sendable (String) -> Void)?
+    ) async -> ShellExecutionResult {
+        await eval(commandLine, interactiveTTY: nil, onStreamOutput: onStreamOutput)
+    }
+
+    public func eval(
+        _ commandLine: String,
+        interactiveTTY: TerminalSize?,
         onStreamOutput: (@Sendable (String) -> Void)?
     ) async -> ShellExecutionResult {
         await withCheckedContinuation { continuation in
@@ -406,18 +539,35 @@ public final class NativeShellRuntimeBridge: ShellRuntimeBridge, @unchecked Send
                     return
                 }
 
+                let isTTY: UInt8 = interactiveTTY != nil ? 1 : 0
+                let cols: UInt16 = interactiveTTY?.cols ?? 80
+                let rows: UInt16 = interactiveTTY?.rows ?? 24
                 let raw = commandLine.withCString { cmdPtr in
-                    vibearbor_shell_eval(currentHandle, cmdPtr)
+                    vibearbor_shell_eval_ex(currentHandle, cmdPtr, isTTY, cols, rows)
                 }
-                defer { vibearbor_shell_eval_result_free(raw) }
+                defer { vibearbor_shell_eval_result_ex_free(raw) }
 
                 let fallbackCwd = self.handleLock.withLock { self._initialCwd }
                 let stdout = raw.stdout_utf8.map { String(cString: $0) } ?? ""
-                let stderr = raw.stderr_utf8.map { String(cString: $0) } ?? ""
+                var stderr = raw.stderr_utf8.map { String(cString: $0) } ?? ""
                 let updatedCwd = raw.cwd_utf8.map { String(cString: $0) } ?? fallbackCwd
                 if !updatedCwd.isEmpty {
                     self.handleLock.withLock {
                         self._initialCwd = updatedCwd
+                    }
+                }
+                var pagerRequest: ShellPagerRequest?
+                if let ptr = raw.pager_json_utf8 {
+                    let json = String(cString: ptr)
+                    do {
+                        pagerRequest = try JSONDecoder().decode(ShellPagerRequest.self, from: Data(json.utf8))
+                    } catch {
+                        let diag = "vibearbor-shell: failed to decode pager request: \(error.localizedDescription)\n"
+                        if stderr.isEmpty {
+                            stderr = diag
+                        } else {
+                            stderr += (stderr.hasSuffix("\n") ? "" : "\n") + diag
+                        }
                     }
                 }
 
@@ -426,7 +576,8 @@ public final class NativeShellRuntimeBridge: ShellRuntimeBridge, @unchecked Send
                         exitCode: raw.exit_code,
                         stdout: stdout,
                         stderr: stderr,
-                        updatedCwd: updatedCwd
+                        updatedCwd: updatedCwd,
+                        pagerRequest: pagerRequest
                     )
                 )
             }
@@ -453,17 +604,27 @@ public final class NativeShellRuntimeBridge: ShellRuntimeBridge, @unchecked Send
             return (130, "", "Interrupted (^C)\n")
         }
 
-        let streamHandler: (@Sendable (String) -> Void)? = handleLock.withLock {
-            guard let activeStreamOutput, let currentHandle = handle else { return nil }
-            return vibearbor_shell_external_allows_streaming(currentHandle) != 0
+        let (streamHandler, commandContext) = handleLock.withLock { () -> ((@Sendable (String) -> Void)?, ExternalCommandContext) in
+            guard let currentHandle = handle else {
+                return (nil, ExternalCommandContext())
+            }
+            let stream = (activeStreamOutput != nil && vibearbor_shell_external_allows_streaming(currentHandle) != 0)
                 ? activeStreamOutput
                 : nil
+            let ctx = ExternalCommandContext(
+                stdoutIsTTY: vibearbor_shell_external_stdout_is_tty(currentHandle) != 0,
+                noColor: vibearbor_shell_external_no_color(currentHandle) != 0,
+                termCols: vibearbor_shell_external_term_cols(currentHandle),
+                pagerPolicy: vibearbor_shell_external_pager_policy(currentHandle)
+            )
+            return (stream, ctx)
         }
         let task = Task.detached(priority: .userInitiated) {
             let outcome = await router.executeExternalCommand(
                 argv: argv,
                 cwd: cwd,
                 stdin: stdin,
+                context: commandContext,
                 onStreamOutput: streamHandler
             )
             if !Task.isCancelled {
@@ -497,23 +658,31 @@ public final class NativeShellRuntimeBridge: ShellRuntimeBridge, @unchecked Send
         if interrupted {
             return (130, "", "Interrupted (^C)\n")
         }
-        return box.get()
+        let outcome = box.get()
+        if outcome.wantsPager {
+            handleLock.withLock {
+                if let currentHandle = handle {
+                    vibearbor_shell_external_request_pager(currentHandle)
+                }
+            }
+        }
+        return (outcome.exitCode, outcome.stdout, outcome.stderr)
     }
 }
 
 private final class ExternalResultBox: @unchecked Sendable {
     private let lock = NSLock()
-    private var result: (exitCode: Int32, stdout: String, stderr: String)?
+    private var result: ExternalCommandExecutionResult?
 
-    func set(_ value: (exitCode: Int32, stdout: String, stderr: String)) {
+    func set(_ value: ExternalCommandExecutionResult) {
         lock.withLock {
             result = value
         }
     }
 
-    func get() -> (exitCode: Int32, stdout: String, stderr: String) {
+    func get() -> ExternalCommandExecutionResult {
         lock.withLock {
-            result ?? (130, "", "Interrupted (^C)\n")
+            result ?? ExternalCommandExecutionResult(exitCode: 130, stdout: "", stderr: "Interrupted (^C)\n", wantsPager: false)
         }
     }
 }

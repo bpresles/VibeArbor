@@ -4,6 +4,7 @@ mod builtins;
 mod eval;
 mod gitignore;
 mod jq;
+mod pager;
 mod parser;
 mod regex_engine;
 mod rtk;
@@ -15,7 +16,7 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use eval::{eval_script, ShellSession, VibeArborExternalCmdFn};
@@ -27,6 +28,11 @@ const SHELL_VERSION: &[u8] = b"vibearbor-shell 0.1.0\0";
 pub struct VibeArborShellHandle {
     interrupt_flag: Arc<AtomicBool>,
     ext_allow_live_stream: Arc<AtomicBool>,
+    ext_stdout_is_tty: Arc<AtomicBool>,
+    ext_no_color: Arc<AtomicBool>,
+    ext_term_cols: Arc<AtomicU16>,
+    ext_pager_policy: Arc<AtomicU8>,
+    ext_pager_requested: Arc<AtomicBool>,
     session: Mutex<ShellSession>,
 }
 
@@ -37,6 +43,16 @@ pub struct VibeArborShellEvalResult {
     pub stdout_utf8: *mut c_char,
     pub stderr_utf8: *mut c_char,
     pub cwd_utf8: *mut c_char,
+}
+
+/// Extended command evaluation result including optional JSON pager request payload.
+#[repr(C)]
+pub struct VibeArborShellEvalResultEx {
+    pub exit_code: i32,
+    pub stdout_utf8: *mut c_char,
+    pub stderr_utf8: *mut c_char,
+    pub cwd_utf8: *mut c_char,
+    pub pager_json_utf8: *mut c_char,
 }
 
 fn into_c_string_ptr(s: &str) -> *mut c_char {
@@ -62,6 +78,22 @@ fn make_eval_result(
         stdout_utf8: into_c_string_ptr(stdout),
         stderr_utf8: into_c_string_ptr(stderr),
         cwd_utf8: into_c_string_ptr(cwd),
+    }
+}
+
+fn make_eval_result_ex(
+    exit_code: i32,
+    stdout: &str,
+    stderr: &str,
+    cwd: &str,
+    pager_json: Option<&str>,
+) -> VibeArborShellEvalResultEx {
+    VibeArborShellEvalResultEx {
+        exit_code,
+        stdout_utf8: into_c_string_ptr(stdout),
+        stderr_utf8: into_c_string_ptr(stderr),
+        cwd_utf8: into_c_string_ptr(cwd),
+        pager_json_utf8: pager_json.map(into_c_string_ptr).unwrap_or(ptr::null_mut()),
     }
 }
 
@@ -141,9 +173,19 @@ pub unsafe extern "C" fn vibearbor_shell_create(
             .or_insert_with(|| "xterm-256color".to_string());
 
         let ext_allow_live_stream = Arc::new(AtomicBool::new(false));
+        let ext_stdout_is_tty = Arc::new(AtomicBool::new(false));
+        let ext_no_color = Arc::new(AtomicBool::new(false));
+        let ext_term_cols = Arc::new(AtomicU16::new(80));
+        let ext_pager_policy = Arc::new(AtomicU8::new(0));
+        let ext_pager_requested = Arc::new(AtomicBool::new(false));
         let handle = VibeArborShellHandle {
             interrupt_flag: Arc::new(AtomicBool::new(false)),
             ext_allow_live_stream: Arc::clone(&ext_allow_live_stream),
+            ext_stdout_is_tty: Arc::clone(&ext_stdout_is_tty),
+            ext_no_color: Arc::clone(&ext_no_color),
+            ext_term_cols: Arc::clone(&ext_term_cols),
+            ext_pager_policy: Arc::clone(&ext_pager_policy),
+            ext_pager_requested: Arc::clone(&ext_pager_requested),
             session: Mutex::new(ShellSession {
                 cwd,
                 sandbox,
@@ -152,6 +194,15 @@ pub unsafe extern "C" fn vibearbor_shell_create(
                 ext_cb,
                 ext_ctx: ext_ctx as usize,
                 ext_allow_live_stream,
+                is_tty: false,
+                term_cols: 80,
+                term_rows: 24,
+                pending_pager: None,
+                ext_stdout_is_tty,
+                ext_no_color,
+                ext_term_cols,
+                ext_pager_policy,
+                ext_pager_requested,
             }),
         };
 
@@ -178,6 +229,56 @@ pub unsafe extern "C" fn vibearbor_shell_destroy(handle: *mut VibeArborShellHand
     }));
 }
 
+unsafe fn eval_with_tty_options(
+    handle: *mut VibeArborShellHandle,
+    command_line: *const c_char,
+    is_tty: bool,
+    term_cols: u16,
+    term_rows: u16,
+) -> VibeArborShellEvalResultEx {
+    if handle.is_null() {
+        return make_eval_result_ex(1, "", "vibearbor-shell: null shell handle\n", "", None);
+    }
+    if command_line.is_null() {
+        return make_eval_result_ex(2, "", "vibearbor-shell: null command_line\n", "", None);
+    }
+
+    // SAFETY: Caller guarantees `command_line` is a valid NUL-terminated string.
+    let Ok(cmd_str) = unsafe { CStr::from_ptr(command_line) }.to_str() else {
+        return make_eval_result_ex(
+            2,
+            "",
+            "vibearbor-shell: command_line is not valid UTF-8\n",
+            "",
+            None,
+        );
+    };
+
+    // SAFETY: Caller guarantees `handle` points to a live `VibeArborShellHandle`.
+    let handle_ref = unsafe { &*handle };
+    handle_ref.interrupt_flag.store(false, Ordering::SeqCst);
+
+    let mut session = handle_ref
+        .session
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    session.is_tty = is_tty;
+    session.term_cols = if term_cols == 0 { 80 } else { term_cols };
+    session.term_rows = if term_rows == 0 { 24 } else { term_rows };
+    let out = eval_script(&mut session, cmd_str, &handle_ref.interrupt_flag);
+    session.is_tty = false;
+    let cwd_str = session.cwd.to_string_lossy();
+    let pager_json = out.pager.as_ref().map(|p| p.to_json_string());
+    make_eval_result_ex(
+        out.exit_code,
+        &out.stdout,
+        &out.stderr,
+        &cwd_str,
+        pager_json.as_deref(),
+    )
+}
+
 /// Evaluates a POSIX shell command line in the isolated session.
 ///
 /// # Safety
@@ -189,39 +290,48 @@ pub unsafe extern "C" fn vibearbor_shell_eval(
     command_line: *const c_char,
 ) -> VibeArborShellEvalResult {
     let result = catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() {
-            return make_eval_result(1, "", "vibearbor-shell: null shell handle\n", "");
+        let ex = unsafe { eval_with_tty_options(handle, command_line, false, 80, 24) };
+        if !ex.pager_json_utf8.is_null() {
+            unsafe { vibearbor_shell_free_string(ex.pager_json_utf8) };
         }
-        if command_line.is_null() {
-            return make_eval_result(2, "", "vibearbor-shell: null command_line\n", "");
+        VibeArborShellEvalResult {
+            exit_code: ex.exit_code,
+            stdout_utf8: ex.stdout_utf8,
+            stderr_utf8: ex.stderr_utf8,
+            cwd_utf8: ex.cwd_utf8,
         }
-
-        // SAFETY: Caller guarantees `command_line` is a valid NUL-terminated string.
-        let Ok(cmd_str) = unsafe { CStr::from_ptr(command_line) }.to_str() else {
-            return make_eval_result(
-                2,
-                "",
-                "vibearbor-shell: command_line is not valid UTF-8\n",
-                "",
-            );
-        };
-
-        // SAFETY: Caller guarantees `handle` points to a live `VibeArborShellHandle`.
-        let handle_ref = unsafe { &*handle };
-        handle_ref.interrupt_flag.store(false, Ordering::SeqCst);
-
-        let mut session = handle_ref
-            .session
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        let out = eval_script(&mut session, cmd_str, &handle_ref.interrupt_flag);
-        let cwd_str = session.cwd.to_string_lossy();
-        make_eval_result(out.exit_code, &out.stdout, &out.stderr, &cwd_str)
     }));
 
     result.unwrap_or_else(|_| {
         make_eval_result(1, "", "vibearbor-shell: internal panic recovered\n", "")
+    })
+}
+
+/// Evaluates a POSIX shell command line with explicit TTY dimensions and interactive state.
+///
+/// # Safety
+/// - `handle` must be null or a valid pointer returned by `vibearbor_shell_create`.
+/// - `command_line` must be null or a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_shell_eval_ex(
+    handle: *mut VibeArborShellHandle,
+    command_line: *const c_char,
+    is_tty: u8,
+    term_cols: u16,
+    term_rows: u16,
+) -> VibeArborShellEvalResultEx {
+    let result = catch_unwind(AssertUnwindSafe(|| unsafe {
+        eval_with_tty_options(handle, command_line, is_tty != 0, term_cols, term_rows)
+    }));
+
+    result.unwrap_or_else(|_| {
+        make_eval_result_ex(
+            1,
+            "",
+            "vibearbor-shell: internal panic recovered\n",
+            "",
+            None,
+        )
     })
 }
 
@@ -264,6 +374,103 @@ pub unsafe extern "C" fn vibearbor_shell_external_allows_streaming(
     result.unwrap_or(0)
 }
 
+/// Returns `1` if the currently executing external command's stdout is connected to an interactive TTY.
+///
+/// # Safety
+/// `handle` must be null or a valid pointer returned by `vibearbor_shell_create`.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_shell_external_stdout_is_tty(
+    handle: *const VibeArborShellHandle,
+) -> u8 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return 0;
+        }
+        // SAFETY: Caller guarantees `handle` points to a live `VibeArborShellHandle`.
+        let handle_ref = unsafe { &*handle };
+        u8::from(handle_ref.ext_stdout_is_tty.load(Ordering::SeqCst))
+    }));
+
+    result.unwrap_or(0)
+}
+
+/// Returns `1` if `NO_COLOR` is non-empty in the active external command environment.
+///
+/// # Safety
+/// `handle` must be null or a valid pointer returned by `vibearbor_shell_create`.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_shell_external_no_color(
+    handle: *const VibeArborShellHandle,
+) -> u8 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return 0;
+        }
+        // SAFETY: Caller guarantees `handle` points to a live `VibeArborShellHandle`.
+        let handle_ref = unsafe { &*handle };
+        u8::from(handle_ref.ext_no_color.load(Ordering::SeqCst))
+    }));
+
+    result.unwrap_or(0)
+}
+
+/// Returns the active terminal column width for the currently executing external command.
+///
+/// # Safety
+/// `handle` must be null or a valid pointer returned by `vibearbor_shell_create`.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_shell_external_term_cols(
+    handle: *const VibeArborShellHandle,
+) -> u16 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return 80;
+        }
+        // SAFETY: Caller guarantees `handle` points to a live `VibeArborShellHandle`.
+        let handle_ref = unsafe { &*handle };
+        handle_ref.ext_term_cols.load(Ordering::SeqCst)
+    }));
+
+    result.unwrap_or(80)
+}
+
+/// Returns the pager environment policy code (`0..3`) for the currently executing external command.
+///
+/// # Safety
+/// `handle` must be null or a valid pointer returned by `vibearbor_shell_create`.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_shell_external_pager_policy(
+    handle: *const VibeArborShellHandle,
+) -> u8 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return 0;
+        }
+        // SAFETY: Caller guarantees `handle` points to a live `VibeArborShellHandle`.
+        let handle_ref = unsafe { &*handle };
+        handle_ref.ext_pager_policy.load(Ordering::SeqCst)
+    }));
+
+    result.unwrap_or(0)
+}
+
+/// Signals that the currently executing external command requested auto-paging of its stdout.
+///
+/// # Safety
+/// `handle` must be null or a valid pointer returned by `vibearbor_shell_create`.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_shell_external_request_pager(
+    handle: *const VibeArborShellHandle,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !handle.is_null() {
+            // SAFETY: Caller guarantees `handle` points to a live `VibeArborShellHandle`.
+            let handle_ref = unsafe { &*handle };
+            handle_ref.ext_pager_requested.store(true, Ordering::SeqCst);
+        }
+    }));
+}
+
 /// Frees the heap-allocated UTF-8 strings inside `VibeArborShellEvalResult`.
 ///
 /// # Safety
@@ -276,6 +483,23 @@ pub unsafe extern "C" fn vibearbor_shell_eval_result_free(result: VibeArborShell
             vibearbor_shell_free_string(result.stdout_utf8);
             vibearbor_shell_free_string(result.stderr_utf8);
             vibearbor_shell_free_string(result.cwd_utf8);
+        }
+    }));
+}
+
+/// Frees the heap-allocated UTF-8 strings inside `VibeArborShellEvalResultEx`.
+///
+/// # Safety
+/// Each non-null string field must have been allocated by `vibearbor-shell` and not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_shell_eval_result_ex_free(result: VibeArborShellEvalResultEx) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Each pointer is freed at most once via `vibearbor_shell_free_string`.
+        unsafe {
+            vibearbor_shell_free_string(result.stdout_utf8);
+            vibearbor_shell_free_string(result.stderr_utf8);
+            vibearbor_shell_free_string(result.cwd_utf8);
+            vibearbor_shell_free_string(result.pager_json_utf8);
         }
     }));
 }
@@ -1447,6 +1671,310 @@ mod tests {
             fs::read_to_string(tmp.path.join("sub.txt")).unwrap(),
             "out:foo:bun run test\nout:bar\n"
         );
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    struct OwnedEvalEx {
+        exit_code: i32,
+        stdout: String,
+        stderr: String,
+        pager_json: Option<serde_json::Value>,
+    }
+
+    fn eval_ex_c(
+        handle: *mut VibeArborShellHandle,
+        cmd: &str,
+        is_tty: bool,
+        term_cols: u16,
+        term_rows: u16,
+    ) -> OwnedEvalEx {
+        let c_cmd = CString::new(cmd).unwrap();
+        let res = unsafe {
+            vibearbor_shell_eval_ex(
+                handle,
+                c_cmd.as_ptr(),
+                u8::from(is_tty),
+                term_cols,
+                term_rows,
+            )
+        };
+        let stdout = if res.stdout_utf8.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(res.stdout_utf8) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let stderr = if res.stderr_utf8.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(res.stderr_utf8) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let pager_json = if res.pager_json_utf8.is_null() {
+            None
+        } else {
+            let s = unsafe { CStr::from_ptr(res.pager_json_utf8) }
+                .to_string_lossy()
+                .into_owned();
+            Some(serde_json::from_str(&s).expect("valid pager json"))
+        };
+        let exit_code = res.exit_code;
+        unsafe { vibearbor_shell_eval_result_ex_free(res) };
+        OwnedEvalEx {
+            exit_code,
+            stdout,
+            stderr,
+            pager_json,
+        }
+    }
+
+    #[test]
+    fn less_and_more_builtin_paging_and_passthrough() {
+        let tmp = TempDir::new("pager-builtin");
+        fs::write(tmp.path.join("notes.txt"), "alpha\nbeta\ngamma needle\n").unwrap();
+        fs::create_dir_all(tmp.path.join("subdir")).unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // `which` and `help` include `less` and `more`
+        let w = eval_c(h, "which less more");
+        assert_eq!(w.exit_code, 0);
+        assert!(w.stdout.contains("less: shell built-in command"));
+        assert!(w.stdout.contains("more: shell built-in command"));
+
+        let help = eval_c(h, "help");
+        assert_eq!(help.exit_code, 0);
+        assert!(help.stdout.contains("less"));
+        assert!(help.stdout.contains("more"));
+
+        // TTY: `less notes.txt`
+        let r1 = eval_ex_c(h, "less notes.txt", true, 100, 30);
+        assert_eq!(r1.exit_code, 0);
+        assert_eq!(r1.stdout, "");
+        let p1 = r1.pager_json.expect("pager_json expected");
+        assert_eq!(p1["content"], "alpha\nbeta\ngamma needle\n");
+        assert_eq!(p1["title"], "notes.txt");
+        assert_eq!(p1["quitIfOneScreen"], false);
+        assert_eq!(p1["rawControlChars"], true);
+
+        // TTY: flags `-N -S -i +10`
+        let r2 = eval_ex_c(h, "less -N -S -i +10 notes.txt", true, 100, 30);
+        assert_eq!(r2.exit_code, 0);
+        let p2 = r2.pager_json.expect("pager_json expected");
+        assert_eq!(p2["showLineNumbers"], true);
+        assert_eq!(p2["chopLongLines"], true);
+        assert_eq!(p2["smartCase"], true);
+        assert_eq!(p2["initialLine"], 10);
+
+        // TTY: +G and +/needle
+        let r_end = eval_ex_c(h, "less +G notes.txt", true, 80, 24);
+        assert_eq!(r_end.pager_json.unwrap()["startAtEnd"], true);
+
+        let r_search = eval_ex_c(h, "less +/needle notes.txt", true, 80, 24);
+        assert_eq!(r_search.pager_json.unwrap()["initialSearch"], "needle");
+
+        // TTY: piped stdin `cat notes.txt | less`
+        let r_pipe_in = eval_ex_c(h, "cat notes.txt | less", true, 80, 24);
+        assert_eq!(r_pipe_in.exit_code, 0);
+        assert_eq!(r_pipe_in.stdout, "");
+        let p_pipe = r_pipe_in.pager_json.expect("pager_json expected");
+        assert_eq!(p_pipe["title"], "(stdin)");
+        assert_eq!(p_pipe["content"], "alpha\nbeta\ngamma needle\n");
+
+        // TTY: `more notes.txt`
+        let r_more = eval_ex_c(h, "more notes.txt", true, 80, 24);
+        assert_eq!(r_more.exit_code, 0);
+        let p_more = r_more.pager_json.expect("pager_json expected");
+        assert_eq!(p_more["quitIfOneScreen"], true);
+        assert_eq!(p_more["quitAtEOF"], true);
+
+        // Non-TTY / piped stdout / redirected stdout -> pass-through without pager
+        let r_nontty = eval_ex_c(h, "less notes.txt", false, 80, 24);
+        assert_eq!(r_nontty.exit_code, 0);
+        assert_eq!(r_nontty.stdout, "alpha\nbeta\ngamma needle\n");
+        assert!(r_nontty.pager_json.is_none());
+
+        let r_piped_out = eval_ex_c(h, "less notes.txt | head -n 2", true, 80, 24);
+        assert_eq!(r_piped_out.exit_code, 0);
+        assert_eq!(r_piped_out.stdout, "alpha\nbeta\n");
+        assert!(r_piped_out.pager_json.is_none());
+
+        let r_redir = eval_ex_c(h, "less notes.txt > out.txt", true, 80, 24);
+        assert_eq!(r_redir.exit_code, 0);
+        assert_eq!(r_redir.stdout, "");
+        assert!(r_redir.pager_json.is_none());
+        assert_eq!(
+            fs::read_to_string(tmp.path.join("out.txt")).unwrap(),
+            "alpha\nbeta\ngamma needle\n"
+        );
+
+        // Error handling + --help / --version
+        let r_bare = eval_ex_c(h, "less", true, 80, 24);
+        assert_eq!(r_bare.exit_code, 1);
+        assert!(r_bare.stderr.contains("Missing filename"));
+        assert!(r_bare.pager_json.is_none());
+
+        let r_missing = eval_ex_c(h, "less missing.txt", true, 80, 24);
+        assert_eq!(r_missing.exit_code, 1);
+        assert!(r_missing.pager_json.is_none());
+
+        let r_dir = eval_ex_c(h, "less subdir", true, 80, 24);
+        assert_eq!(r_dir.exit_code, 1);
+        assert!(r_dir.stderr.contains("Is a directory"));
+        assert!(r_dir.pager_json.is_none());
+
+        let r_escape = eval_ex_c(h, "less ../../etc/passwd", true, 80, 24);
+        assert_eq!(r_escape.exit_code, 1);
+        assert!(r_escape.pager_json.is_none());
+
+        let r_help = eval_ex_c(h, "less --help", true, 80, 24);
+        assert_eq!(r_help.exit_code, 0);
+        assert!(r_help.stdout.contains("Usage: less"));
+        assert!(r_help.pager_json.is_none());
+
+        let r_ver = eval_ex_c(h, "less --version", true, 80, 24);
+        assert_eq!(r_ver.exit_code, 0);
+        assert!(r_ver.stdout.contains("VibeArbor built-in pager"));
+        assert!(!r_ver.stdout.contains("App Store"));
+        assert!(r_ver.pager_json.is_none());
+
+        // Huge +<line> saturates cleanly to i64::MAX so Swift `Int` decoding never overflows
+        let r_huge = eval_ex_c(h, "less +99999999999999999999 notes.txt", true, 80, 24);
+        assert_eq!(r_huge.exit_code, 0);
+        let huge_line = r_huge.pager_json.unwrap()["initialLine"].as_u64().unwrap();
+        assert!(huge_line <= i64::MAX as u64);
+        assert_eq!(huge_line, i64::MAX as u64);
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    struct PagerExtState {
+        handle: *mut VibeArborShellHandle,
+        observed_tty: Vec<u8>,
+        observed_no_color: Vec<u8>,
+        observed_cols: Vec<u16>,
+        observed_policy: Vec<u8>,
+        simulate_core_pager_less: bool,
+    }
+
+    unsafe extern "C" fn pager_probe_cb(
+        context: *mut c_void,
+        argc: i32,
+        argv: *const *const c_char,
+        _cwd: *const c_char,
+        _stdin_utf8: *const c_char,
+        out_stdout_utf8: *mut *mut c_char,
+        out_stderr_utf8: *mut *mut c_char,
+    ) -> i32 {
+        let state = unsafe { &mut *(context as *mut PagerExtState) };
+        state
+            .observed_tty
+            .push(unsafe { vibearbor_shell_external_stdout_is_tty(state.handle) });
+        state
+            .observed_no_color
+            .push(unsafe { vibearbor_shell_external_no_color(state.handle) });
+        state
+            .observed_cols
+            .push(unsafe { vibearbor_shell_external_term_cols(state.handle) });
+        let policy = unsafe { vibearbor_shell_external_pager_policy(state.handle) };
+        state.observed_policy.push(policy);
+
+        let mut args = Vec::new();
+        for i in 0..(argc as usize) {
+            let p = unsafe { *argv.add(i) };
+            args.push(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned());
+        }
+        let should_page = match policy {
+            0 | 1 => true,
+            2 => false,
+            3 => state.simulate_core_pager_less,
+            _ => false,
+        };
+        if should_page {
+            unsafe { vibearbor_shell_external_request_pager(state.handle) };
+        }
+        let msg = CString::new(format!("line1:{}\nline2\n", args.join(" "))).unwrap();
+        unsafe {
+            *out_stdout_utf8 = vibearbor_shell_alloc_string(msg.as_ptr());
+            *out_stderr_utf8 = ptr::null_mut();
+        }
+        0
+    }
+
+    #[test]
+    fn external_tty_and_git_auto_pager_handshake() {
+        let tmp = TempDir::new("pager-ext");
+        let mut state = Box::new(PagerExtState {
+            handle: ptr::null_mut(),
+            observed_tty: Vec::new(),
+            observed_no_color: Vec::new(),
+            observed_cols: Vec::new(),
+            observed_policy: Vec::new(),
+            simulate_core_pager_less: false,
+        });
+        let state_ptr: *mut PagerExtState = &mut *state;
+        let h = create_shell(&tmp.path, None, Some(pager_probe_cb), state_ptr.cast());
+        state.handle = h;
+
+        // 1. Direct TTY git log triggers auto-pager (policy == 0)
+        let r1 = eval_ex_c(h, "git -C . log -n 5", true, 120, 40);
+        assert_eq!(r1.exit_code, 0);
+        assert_eq!(r1.stdout, "");
+        assert_eq!(state.observed_tty.last().copied(), Some(1));
+        assert_eq!(state.observed_no_color.last().copied(), Some(0));
+        assert_eq!(state.observed_cols.last().copied(), Some(120));
+        assert_eq!(state.observed_policy.last().copied(), Some(0));
+        let p1 = r1.pager_json.expect("git auto-pager JSON expected");
+        assert_eq!(p1["title"], "git log");
+        assert_eq!(p1["quitIfOneScreen"], true);
+        assert_eq!(p1["rawControlChars"], true);
+        assert!(p1["content"].as_str().unwrap().contains("line1:git -C . log -n 5"));
+
+        // 2. Piped `git log | grep line1` -> stdout_is_tty == 0, no pager
+        let r_pipe = eval_ex_c(h, "git log | grep line1", true, 120, 40);
+        assert_eq!(r_pipe.exit_code, 0);
+        assert_eq!(state.observed_tty.last().copied(), Some(0));
+        assert!(r_pipe.pager_json.is_none());
+        assert_eq!(r_pipe.stdout, "line1:git log\n");
+
+        // 3. Redirected `git log > out.txt` -> stdout_is_tty == 0, no pager
+        let r_redir = eval_ex_c(h, "git log > out.txt", true, 120, 40);
+        assert_eq!(r_redir.exit_code, 0);
+        assert_eq!(state.observed_tty.last().copied(), Some(0));
+        assert!(r_redir.pager_json.is_none());
+
+        // 4. `NO_COLOR=1 git log` sets no_color == 1
+        let r_nc = eval_ex_c(h, "NO_COLOR=1 git log", true, 100, 30);
+        assert_eq!(r_nc.exit_code, 0);
+        assert_eq!(state.observed_no_color.last().copied(), Some(1));
+
+        // 5. `GIT_PAGER=less` -> policy == 1, `GIT_PAGER=cat` -> policy == 2, `PAGER=cat` -> policy == 3
+        let r_gp_less = eval_ex_c(h, "GIT_PAGER=less PAGER=cat git log", true, 100, 30);
+        assert_eq!(r_gp_less.exit_code, 0);
+        assert_eq!(state.observed_policy.last().copied(), Some(1));
+        assert!(r_gp_less.pager_json.is_some());
+
+        let r_gp = eval_ex_c(h, "GIT_PAGER=cat git log", true, 100, 30);
+        assert_eq!(r_gp.exit_code, 0);
+        assert_eq!(state.observed_policy.last().copied(), Some(2));
+        assert!(r_gp.pager_json.is_none());
+        assert!(r_gp.stdout.contains("line1:git log"));
+
+        let r_p = eval_ex_c(h, "PAGER=cat git log", true, 100, 30);
+        assert_eq!(r_p.exit_code, 0);
+        assert_eq!(state.observed_policy.last().copied(), Some(3));
+        assert!(r_p.pager_json.is_none());
+        assert!(r_p.stdout.contains("line1:git log"));
+
+        // 6. When core.pager=less wins over PAGER=cat (policy == 3 + request_pager), shell honors request
+        state.simulate_core_pager_less = true;
+        let r_p_override = eval_ex_c(h, "PAGER=cat git log", true, 100, 30);
+        assert_eq!(r_p_override.exit_code, 0);
+        assert_eq!(state.observed_policy.last().copied(), Some(3));
+        assert!(r_p_override.pager_json.is_some());
 
         unsafe { vibearbor_shell_destroy(h) };
     }

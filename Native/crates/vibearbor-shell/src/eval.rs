@@ -6,10 +6,11 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use crate::builtins::{execute_builtin, is_builtin, is_external_delegated, BuiltinContext};
+use crate::pager::{self, PagerRequest};
 use crate::parser::{
     parse, Command, ListNode, ListOp, Pipeline, RedirKind, RedirTarget, Redirection, SimpleCommand,
     Word, WordPart,
@@ -36,6 +37,15 @@ pub struct ShellSession {
     pub ext_cb: Option<VibeArborExternalCmdFn>,
     pub ext_ctx: usize,
     pub ext_allow_live_stream: Arc<AtomicBool>,
+    pub is_tty: bool,
+    pub term_cols: u16,
+    pub term_rows: u16,
+    pub pending_pager: Option<PagerRequest>,
+    pub ext_stdout_is_tty: Arc<AtomicBool>,
+    pub ext_no_color: Arc<AtomicBool>,
+    pub ext_term_cols: Arc<AtomicU16>,
+    pub ext_pager_policy: Arc<AtomicU8>,
+    pub ext_pager_requested: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +53,7 @@ pub struct EvalOutput {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+    pub pager: Option<PagerRequest>,
 }
 
 #[derive(Clone)]
@@ -58,12 +69,14 @@ pub fn eval_script(
     script: &str,
     interrupt_flag: &AtomicBool,
 ) -> EvalOutput {
+    session.pending_pager = None;
     if interrupt_flag.load(Ordering::SeqCst) {
         session.last_exit_code = 130;
         return EvalOutput {
             exit_code: 130,
             stdout: String::new(),
             stderr: "Interrupted\n".to_string(),
+            pager: None,
         };
     }
 
@@ -75,17 +88,19 @@ pub fn eval_script(
                 exit_code: 2,
                 stdout: String::new(),
                 stderr: format!("vibearbor-shell: {err}\n"),
+                pager: None,
             };
         }
     };
 
-    eval_lists(session, &lists, "", false, false, interrupt_flag)
+    eval_lists(session, &lists, "", false, false, false, interrupt_flag)
 }
 
 fn eval_lists(
     session: &mut ShellSession,
     lists: &[ListNode],
     initial_stdin: &str,
+    outer_from_pipeline: bool,
     outer_stdout_captured: bool,
     outer_stderr_captured: bool,
     interrupt_flag: &AtomicBool,
@@ -96,41 +111,60 @@ fn eval_lists(
 
     for list in lists {
         if interrupt_flag.load(Ordering::SeqCst) {
+            if let Some(prev) = session.pending_pager.take() {
+                total_out.push_str(&prev.content);
+            }
             session.last_exit_code = 130;
             total_err.push_str("Interrupted\n");
             return EvalOutput {
                 exit_code: 130,
                 stdout: total_out,
                 stderr: total_err,
+                pager: None,
             };
         }
 
-        let stdin_for_first = if first_cmd {
+        if let Some(prev) = session.pending_pager.take() {
+            total_out.push_str(&prev.content);
+        }
+
+        let (stdin_for_first, from_pipeline_for_first) = if first_cmd {
             first_cmd = false;
-            initial_stdin
+            (initial_stdin, outer_from_pipeline)
         } else {
-            ""
+            ("", false)
         };
         let res = eval_pipeline(
             session,
             &list.first,
             stdin_for_first,
+            from_pipeline_for_first,
             outer_stdout_captured,
             outer_stderr_captured,
             interrupt_flag,
         );
+        if let Some(pager_req) = res.pager {
+            if let Some(prev) = session.pending_pager.take() {
+                total_out.push_str(&prev.content);
+            }
+            session.pending_pager = Some(pager_req);
+        }
         total_out.push_str(&res.stdout);
         total_err.push_str(&res.stderr);
         session.last_exit_code = res.exit_code;
 
         for (op, pipeline) in &list.rest {
             if interrupt_flag.load(Ordering::SeqCst) {
+                if let Some(prev) = session.pending_pager.take() {
+                    total_out.push_str(&prev.content);
+                }
                 session.last_exit_code = 130;
                 total_err.push_str("Interrupted\n");
                 return EvalOutput {
                     exit_code: 130,
                     stdout: total_out,
                     stderr: total_err,
+                    pager: None,
                 };
             }
 
@@ -143,14 +177,25 @@ fn eval_lists(
                 continue;
             }
 
+            if let Some(prev) = session.pending_pager.take() {
+                total_out.push_str(&prev.content);
+            }
+
             let res = eval_pipeline(
                 session,
                 pipeline,
                 "",
+                false,
                 outer_stdout_captured,
                 outer_stderr_captured,
                 interrupt_flag,
             );
+            if let Some(pager_req) = res.pager {
+                if let Some(prev) = session.pending_pager.take() {
+                    total_out.push_str(&prev.content);
+                }
+                session.pending_pager = Some(pager_req);
+            }
             total_out.push_str(&res.stdout);
             total_err.push_str(&res.stderr);
             session.last_exit_code = res.exit_code;
@@ -161,6 +206,7 @@ fn eval_lists(
         exit_code: session.last_exit_code,
         stdout: total_out,
         stderr: total_err,
+        pager: session.pending_pager.take(),
     }
 }
 
@@ -168,6 +214,7 @@ fn eval_pipeline(
     session: &mut ShellSession,
     pipeline: &Pipeline,
     initial_stdin: &str,
+    outer_from_pipeline: bool,
     outer_stdout_captured: bool,
     outer_stderr_captured: bool,
     interrupt_flag: &AtomicBool,
@@ -175,6 +222,7 @@ fn eval_pipeline(
     let mut pipe_stdin = initial_stdin.to_string();
     let mut total_err = String::new();
     let mut last_code = 0;
+    let mut last_pager: Option<PagerRequest> = None;
 
     for (idx, cmd) in pipeline.commands.iter().enumerate() {
         if interrupt_flag.load(Ordering::SeqCst) {
@@ -182,14 +230,17 @@ fn eval_pipeline(
                 exit_code: 130,
                 stdout: String::new(),
                 stderr: format!("{total_err}Interrupted\n"),
+                pager: None,
             };
         }
 
         let cmd_stdout_captured = outer_stdout_captured || (idx + 1 < pipeline.commands.len());
+        let cmd_from_pipeline = if idx == 0 { outer_from_pipeline } else { true };
         let res = eval_command(
             session,
             cmd,
             &pipe_stdin,
+            cmd_from_pipeline,
             cmd_stdout_captured,
             outer_stderr_captured,
             interrupt_flag,
@@ -197,12 +248,14 @@ fn eval_pipeline(
         pipe_stdin = res.stdout;
         total_err.push_str(&res.stderr);
         last_code = res.exit_code;
+        last_pager = res.pager;
     }
 
     EvalOutput {
         exit_code: last_code,
         stdout: pipe_stdin,
         stderr: total_err,
+        pager: last_pager,
     }
 }
 
@@ -210,6 +263,7 @@ fn eval_command(
     session: &mut ShellSession,
     cmd: &Command,
     stdin: &str,
+    from_pipeline: bool,
     outer_stdout_captured: bool,
     outer_stderr_captured: bool,
     interrupt_flag: &AtomicBool,
@@ -219,6 +273,7 @@ fn eval_command(
             session,
             simple,
             stdin,
+            from_pipeline,
             outer_stdout_captured,
             outer_stderr_captured,
             interrupt_flag,
@@ -228,6 +283,7 @@ fn eval_command(
             body,
             redirections,
             stdin,
+            from_pipeline,
             outer_stdout_captured,
             outer_stderr_captured,
             interrupt_flag,
@@ -235,11 +291,13 @@ fn eval_command(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_subshell(
     session: &ShellSession,
     body: &[ListNode],
     redirections: &[Redirection],
     stdin: &str,
+    from_pipeline: bool,
     outer_stdout_captured: bool,
     outer_stderr_captured: bool,
     interrupt_flag: &AtomicBool,
@@ -257,6 +315,7 @@ fn eval_subshell(
                 exit_code: 1,
                 stdout: String::new(),
                 stderr: err,
+                pager: None,
             }
         }
     };
@@ -266,11 +325,15 @@ fn eval_subshell(
     let sub_stderr_captured =
         outer_stderr_captured || !matches!(stderr_dest, StreamDest::CaptureErr);
     let effective_stdin = input_override.as_deref().unwrap_or(stdin);
+    let sub_from_pipeline = input_override.is_some() || from_pipeline;
     let mut sub_session = session.clone();
+    sub_session.pending_pager = None;
+    sub_session.is_tty = session.is_tty && !sub_stdout_captured;
     let out = eval_lists(
         &mut sub_session,
         body,
         effective_stdin,
+        sub_from_pipeline,
         sub_stdout_captured,
         sub_stderr_captured,
         interrupt_flag,
@@ -282,6 +345,7 @@ fn eval_simple_command(
     session: &mut ShellSession,
     simple: &SimpleCommand,
     stdin: &str,
+    from_pipeline: bool,
     outer_stdout_captured: bool,
     outer_stderr_captured: bool,
     interrupt_flag: &AtomicBool,
@@ -299,6 +363,7 @@ fn eval_simple_command(
                 exit_code: 1,
                 stdout: String::new(),
                 stderr: err,
+                pager: None,
             }
         }
     };
@@ -323,6 +388,7 @@ fn eval_simple_command(
                 exit_code: 0,
                 stdout: String::new(),
                 stderr: String::new(),
+                pager: None,
             },
             stdout_dest,
             stderr_dest,
@@ -344,8 +410,13 @@ fn eval_simple_command(
     let cmd_name = &expanded_args[0];
     let cmd_args = &expanded_args[1..];
     let effective_stdin = input_override.as_deref().unwrap_or(stdin);
+    let stdout_redirected =
+        outer_stdout_captured || !matches!(stdout_dest, StreamDest::CaptureOut);
+    let stdout_is_tty = session.is_tty && !stdout_redirected;
+    let has_stdin_input = input_override.is_some() || from_pipeline;
 
     let raw_out = if is_builtin(cmd_name) {
+        let mut builtin_pager: Option<PagerRequest> = None;
         let (code, out, err) = match scoped_env.as_mut() {
             Some(temp_env) => {
                 // Builtin mutates temp_env when prefixed by inline assignments,
@@ -358,6 +429,9 @@ fn eval_simple_command(
                     scoped_env: &snapshot,
                     stdin: effective_stdin,
                     interrupt_flag,
+                    stdout_is_tty,
+                    has_stdin_input,
+                    pending_pager: &mut builtin_pager,
                 };
                 execute_builtin(cmd_name, cmd_args, &mut ctx)
             }
@@ -370,6 +444,9 @@ fn eval_simple_command(
                     scoped_env: &snapshot,
                     stdin: effective_stdin,
                     interrupt_flag,
+                    stdout_is_tty,
+                    has_stdin_input,
+                    pending_pager: &mut builtin_pager,
                 };
                 execute_builtin(cmd_name, cmd_args, &mut ctx)
             }
@@ -378,19 +455,39 @@ fn eval_simple_command(
             exit_code: code,
             stdout: out,
             stderr: err,
+            pager: builtin_pager,
         }
     } else if is_external_delegated(cmd_name) {
-        let stdout_redirected =
-            outer_stdout_captured || !matches!(stdout_dest, StreamDest::CaptureOut);
         let stderr_redirected =
             outer_stderr_captured || !matches!(stderr_dest, StreamDest::CaptureErr);
         let allow_live_streaming = !stdout_redirected && !stderr_redirected;
-        invoke_external_callback(session, &expanded_args, effective_stdin, allow_live_streaming)
+        let effective_env = scoped_env.as_ref().unwrap_or(&session.env);
+        let no_color = effective_env.get("NO_COLOR").is_some_and(|v| !v.is_empty());
+        let pager_policy = pager::compute_pager_policy(effective_env);
+        let (mut out, pager_requested) = invoke_external_callback(
+            session,
+            &expanded_args,
+            effective_stdin,
+            allow_live_streaming,
+            stdout_is_tty,
+            no_color,
+            pager_policy,
+        );
+        if stdout_is_tty && pager_requested && !out.stdout.is_empty() {
+            let content = std::mem::take(&mut out.stdout);
+            out.pager = Some(pager::build_git_pager_request_from_approved_signal(
+                content,
+                &expanded_args,
+                effective_env,
+            ));
+        }
+        out
     } else {
         EvalOutput {
             exit_code: 127,
             stdout: String::new(),
             stderr: format!("{cmd_name}: command not found\n"),
+            pager: None,
         }
     };
 
@@ -408,19 +505,58 @@ impl Drop for LiveStreamGuard<'_> {
     }
 }
 
+struct U16Guard<'a> {
+    flag: &'a AtomicU16,
+    previous: u16,
+}
+
+impl Drop for U16Guard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(self.previous, Ordering::SeqCst);
+    }
+}
+
+struct U8Guard<'a> {
+    flag: &'a AtomicU8,
+    previous: u8,
+}
+
+impl Drop for U8Guard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(self.previous, Ordering::SeqCst);
+    }
+}
+
+struct PagerRequestResetGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl Drop for PagerRequestResetGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+}
+
 fn invoke_external_callback(
     session: &ShellSession,
     argv: &[String],
     stdin: &str,
     allow_live_streaming: bool,
-) -> EvalOutput {
+    stdout_is_tty: bool,
+    no_color: bool,
+    pager_policy: u8,
+) -> (EvalOutput, bool) {
     let Some(cb) = session.ext_cb else {
         let cmd_name = argv.first().map(String::as_str).unwrap_or("");
-        return EvalOutput {
-            exit_code: 127,
-            stdout: String::new(),
-            stderr: format!("{cmd_name}: command not found (external callback unavailable)\n"),
-        };
+        return (
+            EvalOutput {
+                exit_code: 127,
+                stdout: String::new(),
+                stderr: format!("{cmd_name}: command not found (external callback unavailable)\n"),
+                pager: None,
+            },
+            false,
+        );
     };
 
     let c_args: Vec<CString> = argv
@@ -441,12 +577,50 @@ fn invoke_external_callback(
     let mut out_stdout: *mut c_char = ptr::null_mut();
     let mut out_stderr: *mut c_char = ptr::null_mut();
 
-    let previous = session
+    let previous_live = session
         .ext_allow_live_stream
         .swap(allow_live_streaming, Ordering::SeqCst);
-    let _guard = LiveStreamGuard {
+    let _live_guard = LiveStreamGuard {
         flag: &session.ext_allow_live_stream,
-        previous,
+        previous: previous_live,
+    };
+
+    let previous_tty = session
+        .ext_stdout_is_tty
+        .swap(stdout_is_tty, Ordering::SeqCst);
+    let _tty_guard = LiveStreamGuard {
+        flag: &session.ext_stdout_is_tty,
+        previous: previous_tty,
+    };
+
+    let previous_no_color = session.ext_no_color.swap(no_color, Ordering::SeqCst);
+    let _no_color_guard = LiveStreamGuard {
+        flag: &session.ext_no_color,
+        previous: previous_no_color,
+    };
+
+    let effective_cols = if session.term_cols == 0 {
+        80
+    } else {
+        session.term_cols
+    };
+    let previous_cols = session.ext_term_cols.swap(effective_cols, Ordering::SeqCst);
+    let _cols_guard = U16Guard {
+        flag: &session.ext_term_cols,
+        previous: previous_cols,
+    };
+
+    let previous_policy = session
+        .ext_pager_policy
+        .swap(pager_policy, Ordering::SeqCst);
+    let _policy_guard = U8Guard {
+        flag: &session.ext_pager_policy,
+        previous: previous_policy,
+    };
+
+    session.ext_pager_requested.store(false, Ordering::SeqCst);
+    let _pager_guard = PagerRequestResetGuard {
+        flag: &session.ext_pager_requested,
     };
 
     // SAFETY: All pointers passed (`ptrs`, `c_cwd`, `stdin_ptr`, `&mut out_stdout`, `&mut out_stderr`)
@@ -463,14 +637,19 @@ fn invoke_external_callback(
         )
     };
 
+    let pager_requested = session.ext_pager_requested.swap(false, Ordering::SeqCst);
     let stdout = read_and_free_c_string(out_stdout);
     let stderr = read_and_free_c_string(out_stderr);
 
-    EvalOutput {
-        exit_code,
-        stdout,
-        stderr,
-    }
+    (
+        EvalOutput {
+            exit_code,
+            stdout,
+            stderr,
+            pager: None,
+        },
+        pager_requested,
+    )
 }
 
 fn read_and_free_c_string(ptr: *mut c_char) -> String {
@@ -625,9 +804,16 @@ fn apply_stream_destinations(
                 exit_code,
                 stdout: captured_out,
                 stderr: captured_err,
+                pager: None,
             };
         }
     }
+
+    let pager = if matches!(stdout_dest, StreamDest::CaptureOut) {
+        output.pager
+    } else {
+        None
+    };
 
     match stdout_dest {
         StreamDest::CaptureOut => captured_out.push_str(&output.stdout),
@@ -657,6 +843,7 @@ fn apply_stream_destinations(
         exit_code,
         stdout: captured_out,
         stderr: captured_err,
+        pager,
     }
 }
 

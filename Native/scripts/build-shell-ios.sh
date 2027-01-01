@@ -77,9 +77,16 @@ EXPECTED_SYMBOLS=(
   "_vibearbor_shell_create"
   "_vibearbor_shell_destroy"
   "_vibearbor_shell_eval"
+  "_vibearbor_shell_eval_ex"
   "_vibearbor_shell_interrupt"
   "_vibearbor_shell_external_allows_streaming"
+  "_vibearbor_shell_external_stdout_is_tty"
+  "_vibearbor_shell_external_no_color"
+  "_vibearbor_shell_external_term_cols"
+  "_vibearbor_shell_external_pager_policy"
+  "_vibearbor_shell_external_request_pager"
   "_vibearbor_shell_eval_result_free"
+  "_vibearbor_shell_eval_result_ex_free"
   "_vibearbor_shell_free_string"
 )
 

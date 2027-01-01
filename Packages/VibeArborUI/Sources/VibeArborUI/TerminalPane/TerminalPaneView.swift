@@ -127,6 +127,7 @@ public struct TerminalPaneView: View {
     @State private var controlActive: Bool = false
     @State private var optionAsMetaActive: Bool
     @State private var isInTUIPassthrough: Bool = false
+    @State private var isInPager: Bool = false
     @State private var dedicatedTUIExited: Bool = false
     @State private var controller = TerminalPaneController()
 
@@ -203,6 +204,11 @@ public struct TerminalPaneView: View {
                         isInTUIPassthrough = active
                     }
                 },
+                onPagerStateChanged: { active in
+                    if isInPager != active {
+                        isInPager = active
+                    }
+                },
                 onDedicatedTUIExitedChanged: { exited in
                     if dedicatedTUIExited != exited {
                         dedicatedTUIExited = exited
@@ -262,6 +268,23 @@ public struct TerminalPaneView: View {
                     .foregroundStyle(SwiftUI.Color.accentColor)
                     .background(SwiftUI.Color.accentColor.opacity(0.14), in: Capsule())
                     .fixedSize()
+            } else if isInPager {
+                HStack(spacing: 6) {
+                    Text("Pager · q to quit")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .foregroundStyle(SwiftUI.Color.accentColor)
+                        .background(SwiftUI.Color.accentColor.opacity(0.14), in: Capsule())
+                        .fixedSize()
+                    PaneIconButton(
+                        systemImage: "xmark",
+                        accessibilityLabel: "Quit Pager",
+                        help: "Quit Pager (q)"
+                    ) {
+                        controller.quitPager()
+                    }
+                }
             } else {
                 PaneIconButton(
                     systemImage: "trash",
@@ -281,76 +304,111 @@ public struct TerminalPaneView: View {
     private var keyboardAccessoryBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                AccessoryKeyButton(
-                    label: "Esc",
-                    accessibilityIdentifier: VibeArborAccessibilityID.Terminal.accessoryEsc
-                ) {
-                    controller.sendBytes([0x1B])
-                }
-                AccessoryKeyButton(
-                    label: "Tab",
-                    accessibilityIdentifier: VibeArborAccessibilityID.Terminal.accessoryTab
-                ) {
-                    controller.sendBytes([0x09])
-                }
-                AccessoryKeyButton(
-                    label: "Ctrl",
-                    isActive: controlActive,
-                    accessibilityIdentifier: VibeArborAccessibilityID.Terminal.accessoryCtrl
-                ) {
-                    controller.toggleControlModifier()
-                }
-                AccessoryKeyButton(
-                    label: "Ctrl+C",
-                    tint: .red,
-                    accessibilityIdentifier: VibeArborAccessibilityID.Terminal.accessoryCtrlC
-                ) {
-                    controller.sendBytes([0x03])
-                }
-
-                Divider()
-                    .frame(height: 18)
-
-                AccessoryKeyButton(label: "/") { controller.sendText("/") }
-                AccessoryKeyButton(label: "-") { controller.sendText("-") }
-                AccessoryKeyButton(label: "|") { controller.sendText("|") }
-
-                Divider()
-                    .frame(height: 18)
-
-                AccessoryKeyButton(systemImage: "arrow.left") { controller.sendBytes([0x1B, 0x5B, 0x44]) }
-                AccessoryKeyButton(systemImage: "arrow.up") { controller.sendBytes([0x1B, 0x5B, 0x41]) }
-                AccessoryKeyButton(systemImage: "arrow.down") { controller.sendBytes([0x1B, 0x5B, 0x42]) }
-                AccessoryKeyButton(systemImage: "arrow.right") { controller.sendBytes([0x1B, 0x5B, 0x43]) }
-
-                Divider()
-                    .frame(height: 18)
-
-                AccessoryKeyButton(
-                    label: "Paste",
-                    systemImage: "doc.on.clipboard",
-                    accessibilityIdentifier: VibeArborAccessibilityID.Terminal.accessoryPaste
-                ) {
-                    if let pasted = UIPasteboard.general.string, !pasted.isEmpty {
-                        controller.sendText(pasted)
-                    }
-                }
-
-                Divider()
-                    .frame(height: 18)
-
-                AccessoryKeyButton(
-                    label: "⌥ Meta",
-                    isActive: optionAsMetaActive,
-                    accessibilityIdentifier: VibeArborAccessibilityID.Terminal.accessoryOptionAsMeta
-                ) {
-                    controller.toggleOptionAsMetaKey()
+                if isInPager {
+                    pagerAccessoryKeys
+                } else {
+                    shellAccessoryKeys
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
         }
         .background(SwiftUI.Color(.secondarySystemBackground))
+    }
+
+    @ViewBuilder
+    private var pagerAccessoryKeys: some View {
+        AccessoryKeyButton(label: "q", tint: .red) { controller.sendText("q") }
+        AccessoryKeyButton(label: "Esc") { controller.sendBytes([0x1B]) }
+        AccessoryKeyButton(label: "Space") { controller.sendText(" ") }
+        AccessoryKeyButton(label: "b") { controller.sendText("b") }
+
+        Divider()
+            .frame(height: 18)
+
+        AccessoryKeyButton(systemImage: "arrow.up") { controller.sendBytes([0x1B, 0x5B, 0x41]) }
+        AccessoryKeyButton(systemImage: "arrow.down") { controller.sendBytes([0x1B, 0x5B, 0x42]) }
+        AccessoryKeyButton(systemImage: "arrow.left") { controller.sendBytes([0x1B, 0x5B, 0x44]) }
+        AccessoryKeyButton(systemImage: "arrow.right") { controller.sendBytes([0x1B, 0x5B, 0x43]) }
+
+        Divider()
+            .frame(height: 18)
+
+        AccessoryKeyButton(label: "g") { controller.sendText("g") }
+        AccessoryKeyButton(label: "G") { controller.sendText("G") }
+        AccessoryKeyButton(label: "/") { controller.sendText("/") }
+        AccessoryKeyButton(label: "n") { controller.sendText("n") }
+        AccessoryKeyButton(label: "N") { controller.sendText("N") }
+        AccessoryKeyButton(label: "h") { controller.sendText("h") }
+    }
+
+    @ViewBuilder
+    private var shellAccessoryKeys: some View {
+        AccessoryKeyButton(
+            label: "Esc",
+            accessibilityIdentifier: VibeArborAccessibilityID.Terminal.accessoryEsc
+        ) {
+            controller.sendBytes([0x1B])
+        }
+        AccessoryKeyButton(
+            label: "Tab",
+            accessibilityIdentifier: VibeArborAccessibilityID.Terminal.accessoryTab
+        ) {
+            controller.sendBytes([0x09])
+        }
+        AccessoryKeyButton(
+            label: "Ctrl",
+            isActive: controlActive,
+            accessibilityIdentifier: VibeArborAccessibilityID.Terminal.accessoryCtrl
+        ) {
+            controller.toggleControlModifier()
+        }
+        AccessoryKeyButton(
+            label: "Ctrl+C",
+            tint: .red,
+            accessibilityIdentifier: VibeArborAccessibilityID.Terminal.accessoryCtrlC
+        ) {
+            controller.sendBytes([0x03])
+        }
+
+        Divider()
+            .frame(height: 18)
+
+        AccessoryKeyButton(label: "/") { controller.sendText("/") }
+        AccessoryKeyButton(label: "-") { controller.sendText("-") }
+        AccessoryKeyButton(label: "|") { controller.sendText("|") }
+
+        Divider()
+            .frame(height: 18)
+
+        AccessoryKeyButton(systemImage: "arrow.left") { controller.sendBytes([0x1B, 0x5B, 0x44]) }
+        AccessoryKeyButton(systemImage: "arrow.up") { controller.sendBytes([0x1B, 0x5B, 0x41]) }
+        AccessoryKeyButton(systemImage: "arrow.down") { controller.sendBytes([0x1B, 0x5B, 0x42]) }
+        AccessoryKeyButton(systemImage: "arrow.right") { controller.sendBytes([0x1B, 0x5B, 0x43]) }
+
+        Divider()
+            .frame(height: 18)
+
+        AccessoryKeyButton(
+            label: "Paste",
+            systemImage: "doc.on.clipboard",
+            accessibilityIdentifier: VibeArborAccessibilityID.Terminal.accessoryPaste
+        ) {
+            if let pasted = UIPasteboard.general.string, !pasted.isEmpty {
+                controller.sendText(pasted)
+            }
+        }
+
+        Divider()
+            .frame(height: 18)
+
+        AccessoryKeyButton(
+            label: "⌥ Meta",
+            isActive: optionAsMetaActive,
+            accessibilityIdentifier: VibeArborAccessibilityID.Terminal.accessoryOptionAsMeta
+        ) {
+            controller.toggleOptionAsMetaKey()
+        }
     }
 }
 
@@ -445,6 +503,10 @@ private final class TerminalPaneController {
     func restartDedicatedTUI() {
         coordinator?.restartDedicatedTUI()
     }
+
+    func quitPager() {
+        coordinator?.quitPager()
+    }
 }
 
 fileprivate final class TerminalContainerView: UIView {
@@ -469,6 +531,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
     let onControlStateChanged: @MainActor (Bool) -> Void
     let onOptionAsMetaKeyChanged: @MainActor (Bool) -> Void
     let onTUIPassthroughChanged: @MainActor (Bool) -> Void
+    let onPagerStateChanged: @MainActor (Bool) -> Void
     let onDedicatedTUIExitedChanged: @MainActor (Bool) -> Void
     let onOpenURL: @MainActor (URL) -> Void
     let onRequestFocus: (@MainActor () -> Void)?
@@ -545,6 +608,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             onControlStateChanged: onControlStateChanged,
             onOptionAsMetaKeyChanged: onOptionAsMetaKeyChanged,
             onTUIPassthroughChanged: onTUIPassthroughChanged,
+            onPagerStateChanged: onPagerStateChanged,
             onDedicatedTUIExitedChanged: onDedicatedTUIExitedChanged,
             onOpenURL: onOpenURL
         )
@@ -589,6 +653,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         coord.onControlStateChanged = onControlStateChanged
         coord.onOptionAsMetaKeyChanged = onOptionAsMetaKeyChanged
         coord.onTUIPassthroughChanged = onTUIPassthroughChanged
+        coord.onPagerStateChanged = onPagerStateChanged
         coord.onDedicatedTUIExitedChanged = onDedicatedTUIExitedChanged
         coord.onOpenURL = onOpenURL
 
@@ -636,6 +701,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         coord.onControlStateChanged = onControlStateChanged
         coord.onOptionAsMetaKeyChanged = onOptionAsMetaKeyChanged
         coord.onTUIPassthroughChanged = onTUIPassthroughChanged
+        coord.onPagerStateChanged = onPagerStateChanged
         coord.onDedicatedTUIExitedChanged = onDedicatedTUIExitedChanged
         coord.onOpenURL = onOpenURL
         controller.terminalView = termView
@@ -697,6 +763,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         var onControlStateChanged: @MainActor (Bool) -> Void
         var onOptionAsMetaKeyChanged: @MainActor (Bool) -> Void
         var onTUIPassthroughChanged: @MainActor (Bool) -> Void
+        var onPagerStateChanged: @MainActor (Bool) -> Void
         var onDedicatedTUIExitedChanged: @MainActor (Bool) -> Void
         var onOpenURL: @MainActor (URL) -> Void
 
@@ -722,6 +789,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
         private var tuiStartTask: Task<Void, Never>?
 
         private var isInTUIPassthrough = false
+        private var activePager: TerminalPagerEngine?
         private var hasStartedDedicatedTUI = false
         private var isDedicatedTUIActive = false
         private var dedicatedTUIExited = false
@@ -748,6 +816,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             onControlStateChanged: @escaping @MainActor (Bool) -> Void,
             onOptionAsMetaKeyChanged: @escaping @MainActor (Bool) -> Void,
             onTUIPassthroughChanged: @escaping @MainActor (Bool) -> Void,
+            onPagerStateChanged: @escaping @MainActor (Bool) -> Void,
             onDedicatedTUIExitedChanged: @escaping @MainActor (Bool) -> Void,
             onOpenURL: @escaping @MainActor (URL) -> Void
         ) {
@@ -762,6 +831,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             self.onControlStateChanged = onControlStateChanged
             self.onOptionAsMetaKeyChanged = onOptionAsMetaKeyChanged
             self.onTUIPassthroughChanged = onTUIPassthroughChanged
+            self.onPagerStateChanged = onPagerStateChanged
             self.onDedicatedTUIExitedChanged = onDedicatedTUIExitedChanged
             self.onOpenURL = onOpenURL
         }
@@ -866,6 +936,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             onControlStateChanged(terminalView.controlModifier)
             onOptionAsMetaKeyChanged(terminalView.optionAsMetaKey)
             onTUIPassthroughChanged(isInTUIPassthrough)
+            onPagerStateChanged(activePager != nil)
             onDedicatedTUIExitedChanged(dedicatedTUIExited)
         }
 
@@ -891,6 +962,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
             interruptTask = nil
             tuiStartTask?.cancel()
             tuiStartTask = nil
+            activePager = nil
             if isInTUIPassthrough || isDedicatedTUIActive {
                 tuiBridge?.stop()
                 isInTUIPassthrough = false
@@ -1030,6 +1102,26 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                     ?? String(decoding: data, as: UTF8.self)
                 if !decoded.isEmpty {
                     tuiBridge.sendRawInput(decoded)
+                }
+                return
+            }
+
+            if let pager = activePager {
+                switch pager.handleInput(Array(data)) {
+                case let .render(frame):
+                    source.feed(text: frame)
+                    #if DEBUG
+                    (source as? TerminalHostView)?.recordAccessibilityFeed(frame)
+                    #endif
+                case let .exit(cleanup):
+                    finishPagerExit(cleanup, on: source)
+                case let .printInlineAndExit(text):
+                    activePager = nil
+                    onPagerStateChanged(false)
+                    feedInlineText(text, on: source)
+                    renderPrompt(on: source)
+                case .none:
+                    break
                 }
                 return
             }
@@ -1522,8 +1614,12 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                         #endif
                     }
                 }
+                let ttySize = TerminalSize(
+                    cols: UInt16(max(1, self.lastCols)),
+                    rows: UInt16(max(1, self.lastRows))
+                )
                 let result = await withTaskCancellationHandler {
-                    await self.shellBridge.eval(command) { chunk in
+                    await self.shellBridge.eval(command, interactiveTTY: ttySize) { chunk in
                         continuation.yield(chunk)
                     }
                 } onCancel: {
@@ -1534,17 +1630,7 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                 await streamTask.value
                 guard !Task.isCancelled else { return }
                 if !result.stdout.isEmpty {
-                    let formattedOut = Self.normalizeLineEndings(result.stdout)
-                    source.feed(text: formattedOut)
-                    #if DEBUG
-                    (source as? TerminalHostView)?.recordAccessibilityFeed(formattedOut)
-                    #endif
-                    if !result.stdout.hasSuffix("\n") {
-                        source.feed(text: "\r\n")
-                        #if DEBUG
-                        (source as? TerminalHostView)?.recordAccessibilityFeed("\n")
-                        #endif
-                    }
+                    self.feedInlineText(result.stdout, on: source)
                 }
                 if !result.stderr.isEmpty {
                     let formattedErr = Self.normalizeLineEndings(result.stderr)
@@ -1564,8 +1650,67 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                     self.lastExternalCwd = result.updatedCwd
                     self.onCwdChanged(result.updatedCwd)
                 }
-                self.isEvaluating = false
-                self.renderPrompt(on: source)
+                if let pagerReq = result.pagerRequest {
+                    let engine = TerminalPagerEngine(
+                        request: pagerReq,
+                        cols: max(20, self.lastCols),
+                        rows: max(5, self.lastRows)
+                    )
+                    switch engine.start() {
+                    case let .printInlineAndExit(text):
+                        self.feedInlineText(text, on: source)
+                        self.isEvaluating = false
+                        self.renderPrompt(on: source)
+                    case let .render(frame):
+                        self.activePager = engine
+                        self.isEvaluating = false
+                        self.onPagerStateChanged(true)
+                        source.feed(text: frame)
+                        #if DEBUG
+                        (source as? TerminalHostView)?.recordAccessibilityFeed(frame)
+                        #endif
+                    case let .exit(cleanup):
+                        self.isEvaluating = false
+                        self.finishPagerExit(cleanup, on: source)
+                    case .none:
+                        self.isEvaluating = false
+                        self.renderPrompt(on: source)
+                    }
+                } else {
+                    self.isEvaluating = false
+                    self.renderPrompt(on: source)
+                }
+            }
+        }
+
+        func quitPager() {
+            guard let pager = activePager, let view = terminalView else { return }
+            if case let .exit(cleanup) = pager.forceQuit() {
+                finishPagerExit(cleanup, on: view)
+            }
+        }
+
+        private func finishPagerExit(_ cleanup: String, on source: TerminalView) {
+            activePager = nil
+            onPagerStateChanged(false)
+            source.feed(text: cleanup)
+            #if DEBUG
+            (source as? TerminalHostView)?.recordAccessibilityFeed(cleanup)
+            #endif
+            renderPrompt(on: source)
+        }
+
+        private func feedInlineText(_ text: String, on source: TerminalView) {
+            let formatted = Self.normalizeLineEndings(text)
+            source.feed(text: formatted)
+            #if DEBUG
+            (source as? TerminalHostView)?.recordAccessibilityFeed(formatted)
+            #endif
+            if !text.hasSuffix("\n") {
+                source.feed(text: "\r\n")
+                #if DEBUG
+                (source as? TerminalHostView)?.recordAccessibilityFeed("\n")
+                #endif
             }
         }
 
@@ -1647,6 +1792,13 @@ private struct SwiftTermRepresentable: UIViewRepresentable {
                 }
             } else if isInTUIPassthrough {
                 tuiBridge?.resize(newCols, newRows)
+            } else if let pager = activePager {
+                if case let .render(frame) = pager.resize(cols: newCols, rows: newRows) {
+                    source.feed(text: frame)
+                    #if DEBUG
+                    (source as? TerminalHostView)?.recordAccessibilityFeed(frame)
+                    #endif
+                }
             }
         }
         func setTerminalTitle(source: TerminalView, title: String) {}

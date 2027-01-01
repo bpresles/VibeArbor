@@ -851,7 +851,7 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
         }
 
-        let safeBuiltins: Set<String> = ["rg", "jq", "ls", "pwd", "cat", "echo", "mkdir", "touch", "head", "tail", "grep", "wc", "varbor"]
+        let safeBuiltins: Set<String> = ["rg", "jq", "ls", "pwd", "cat", "echo", "mkdir", "touch", "head", "tail", "less", "more", "grep", "wc", "varbor"]
         if (mode == .write && safeBuiltins.contains(cmd))
             || isToolApproved(.runShell, forWorktree: worktree.path)
             || matchesCustomCommandAllow(segment: trimmedSegment, toolKind: .runShell, rules: rules)
@@ -1334,7 +1334,7 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
         }
         let segments = CurlCommandParser.splitShellSegments(raw)
         var foundHost: String?
-        let safeBuiltins: Set<String> = ["rg", "jq", "ls", "pwd", "cat", "echo", "mkdir", "touch", "head", "tail", "grep", "wc", "varbor"]
+        let safeBuiltins: Set<String> = ["rg", "jq", "ls", "pwd", "cat", "echo", "mkdir", "touch", "head", "tail", "less", "more", "grep", "wc", "varbor"]
         for segment in segments {
             let tokens = CurlCommandParser.shellSplitTokens(segment)
             guard let cmd = tokens.first?.lowercased(), !cmd.isEmpty else { continue }

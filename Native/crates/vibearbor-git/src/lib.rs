@@ -4,7 +4,7 @@ mod models;
 mod ops;
 mod remote;
 
-use crate::cli::{execute_cli, version_string, CliOutput};
+use crate::cli::{execute_cli_with_options, version_string, CliOptions, CliOutput};
 use crate::ops::DiffMode;
 use crate::remote::AuthConfig;
 use std::ffi::{c_char, CStr, CString};
@@ -17,6 +17,14 @@ pub struct VibeArborGitResult {
     pub exit_code: i32,
     pub stdout_utf8: *mut c_char,
     pub stderr_utf8: *mut c_char,
+}
+
+#[repr(C)]
+pub struct VibeArborGitExecResult {
+    pub exit_code: i32,
+    pub stdout_utf8: *mut c_char,
+    pub stderr_utf8: *mut c_char,
+    pub wants_pager: u8,
 }
 
 static VERSION_CSTRING: OnceLock<CString> = OnceLock::new();
@@ -92,6 +100,68 @@ pub extern "C" fn vibearbor_git_version() -> *const c_char {
     }
 }
 
+fn exec_result_from_parts(
+    exit_code: i32,
+    stdout: &str,
+    stderr: &str,
+    wants_pager: bool,
+) -> VibeArborGitExecResult {
+    VibeArborGitExecResult {
+        exit_code,
+        stdout_utf8: to_cstring_sanitized(stdout).into_raw(),
+        stderr_utf8: to_cstring_sanitized(stderr).into_raw(),
+        wants_pager: u8::from(wants_pager),
+    }
+}
+
+fn guarded_exec_ffi<F>(f: F) -> VibeArborGitExecResult
+where
+    F: FnOnce() -> VibeArborGitExecResult,
+{
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(res) => res,
+        Err(_) => exec_result_from_parts(1, "", "internal panic in vibearbor-git FFI", false),
+    }
+}
+
+unsafe fn parse_cli_exec_inputs(
+    argc: i32,
+    argv: *const *const c_char,
+    cwd: *const c_char,
+    ssh_privkey_pem: *const c_char,
+    ssh_pubkey: *const c_char,
+    https_user: *const c_char,
+    https_token: *const c_char,
+) -> Result<(Vec<String>, String, AuthConfig), String> {
+    if argc < 0 {
+        return Err("invalid negative argc".to_string());
+    }
+    if argc > 0 && argv.is_null() {
+        return Err("null argv pointer with non-zero argc".to_string());
+    }
+
+    let cwd_str = match unsafe { required_str(cwd, "cwd") } {
+        Ok(s) if !s.is_empty() => s,
+        Ok(_) => return Err("empty cwd path".to_string()),
+        Err(e) => return Err(e),
+    };
+
+    let mut args = Vec::with_capacity(argc as usize);
+    for idx in 0..(argc as usize) {
+        let arg_ptr = unsafe { *argv.add(idx) };
+        args.push(unsafe { required_str(arg_ptr, "argv[i]") }?);
+    }
+
+    let auth = AuthConfig {
+        ssh_privkey_pem: unsafe { optional_str(ssh_privkey_pem, "ssh_privkey_pem") }?,
+        ssh_pubkey: unsafe { optional_str(ssh_pubkey, "ssh_pubkey") }?,
+        https_user: unsafe { optional_str(https_user, "https_user") }?,
+        https_token: unsafe { optional_str(https_token, "https_token") }?,
+    };
+
+    Ok((args, cwd_str, auth))
+}
+
 /// # Safety
 /// All non-null string pointers (`argv[0..argc]`, `cwd`, and optional auth strings)
 /// must point to valid, NUL-terminated C strings for the duration of this call.
@@ -106,49 +176,72 @@ pub unsafe extern "C" fn vibearbor_git_cli_exec(
     https_token: *const c_char,
 ) -> VibeArborGitResult {
     guarded_ffi(|| {
-        if argc < 0 {
-            return error_result(129, "invalid negative argc");
-        }
-        if argc > 0 && argv.is_null() {
-            return error_result(129, "null argv pointer with non-zero argc");
-        }
-
-        let cwd_str = match unsafe { required_str(cwd, "cwd") } {
-            Ok(s) if !s.is_empty() => s,
-            Ok(_) => return error_result(129, "empty cwd path"),
+        let (args, cwd_str, auth) = match unsafe {
+            parse_cli_exec_inputs(
+                argc,
+                argv,
+                cwd,
+                ssh_privkey_pem,
+                ssh_pubkey,
+                https_user,
+                https_token,
+            )
+        } {
+            Ok(v) => v,
             Err(e) => return error_result(129, &e),
         };
 
-        let mut args = Vec::with_capacity(argc as usize);
-        for idx in 0..(argc as usize) {
-            let arg_ptr = unsafe { *argv.add(idx) };
-            match unsafe { required_str(arg_ptr, "argv[i]") } {
-                Ok(s) => args.push(s),
-                Err(e) => return error_result(129, &e),
-            }
-        }
+        let out = execute_cli_with_options(
+            &args,
+            Path::new(&cwd_str),
+            &auth,
+            CliOptions::default(),
+        );
+        result_from_cli(out)
+    })
+}
 
-        let auth = AuthConfig {
-            ssh_privkey_pem: match unsafe { optional_str(ssh_privkey_pem, "ssh_privkey_pem") } {
-                Ok(v) => v,
-                Err(e) => return error_result(129, &e),
-            },
-            ssh_pubkey: match unsafe { optional_str(ssh_pubkey, "ssh_pubkey") } {
-                Ok(v) => v,
-                Err(e) => return error_result(129, &e),
-            },
-            https_user: match unsafe { optional_str(https_user, "https_user") } {
-                Ok(v) => v,
-                Err(e) => return error_result(129, &e),
-            },
-            https_token: match unsafe { optional_str(https_token, "https_token") } {
-                Ok(v) => v,
-                Err(e) => return error_result(129, &e),
-            },
+/// # Safety
+/// All non-null string pointers (`argv[0..argc]`, `cwd`, and optional auth strings)
+/// must point to valid, NUL-terminated C strings for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn vibearbor_git_cli_exec_ex(
+    argc: i32,
+    argv: *const *const c_char,
+    cwd: *const c_char,
+    ssh_privkey_pem: *const c_char,
+    ssh_pubkey: *const c_char,
+    https_user: *const c_char,
+    https_token: *const c_char,
+    stdout_is_tty: u8,
+    no_color: u8,
+    term_cols: u16,
+    pager_policy: u8,
+) -> VibeArborGitExecResult {
+    guarded_exec_ffi(|| {
+        let (args, cwd_str, auth) = match unsafe {
+            parse_cli_exec_inputs(
+                argc,
+                argv,
+                cwd,
+                ssh_privkey_pem,
+                ssh_pubkey,
+                https_user,
+                https_token,
+            )
+        } {
+            Ok(v) => v,
+            Err(e) => return exec_result_from_parts(129, "", &e, false),
         };
 
-        let out = execute_cli(&args, Path::new(&cwd_str), &auth);
-        result_from_cli(out)
+        let opts = CliOptions {
+            stdout_is_tty: stdout_is_tty != 0,
+            no_color: no_color != 0,
+            term_cols: if term_cols == 0 { 80 } else { term_cols },
+            pager_policy,
+        };
+        let out = execute_cli_with_options(&args, Path::new(&cwd_str), &auth, opts);
+        exec_result_from_parts(out.exit_code, &out.stdout, &out.stderr, out.wants_pager)
     })
 }
 
@@ -304,6 +397,18 @@ pub unsafe extern "C" fn vibearbor_git_worktree_remove(
 
 #[no_mangle]
 pub extern "C" fn vibearbor_git_result_free(result: VibeArborGitResult) {
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        if !result.stdout_utf8.is_null() {
+            drop(CString::from_raw(result.stdout_utf8));
+        }
+        if !result.stderr_utf8.is_null() {
+            drop(CString::from_raw(result.stderr_utf8));
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "C" fn vibearbor_git_exec_result_free(result: VibeArborGitExecResult) {
     let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
         if !result.stdout_utf8.is_null() {
             drop(CString::from_raw(result.stdout_utf8));
@@ -2175,5 +2280,384 @@ mod tests {
         assert_eq!(code, 0, "bare reset on unborn HEAD failed: {err}");
         let (_, st_unborn, _) = run_cli(&unborn_dir, &["status", "--porcelain"]);
         assert!(st_unborn.contains("?? staged.txt"), "got: {st_unborn}");
+    }
+
+    fn run_cli_ex(
+        cwd: &Path,
+        args: &[&str],
+        stdout_is_tty: bool,
+        no_color: bool,
+        term_cols: u16,
+    ) -> (i32, String, String, bool) {
+        run_cli_ex_with_policy(cwd, args, stdout_is_tty, no_color, term_cols, 0)
+    }
+
+    fn run_cli_ex_with_policy(
+        cwd: &Path,
+        args: &[&str],
+        stdout_is_tty: bool,
+        no_color: bool,
+        term_cols: u16,
+        pager_policy: u8,
+    ) -> (i32, String, String, bool) {
+        let c_args: Vec<CString> = args
+            .iter()
+            .map(|a| CString::new(*a).expect("arg CString"))
+            .collect();
+        let ptrs: Vec<*const c_char> = c_args.iter().map(|c| c.as_ptr()).collect();
+        let c_cwd = CString::new(cwd.to_str().expect("utf8 path")).expect("cwd CString");
+
+        let res = unsafe {
+            vibearbor_git_cli_exec_ex(
+                ptrs.len() as i32,
+                ptrs.as_ptr(),
+                c_cwd.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                u8::from(stdout_is_tty),
+                u8::from(no_color),
+                term_cols,
+                pager_policy,
+            )
+        };
+        let code = res.exit_code;
+        let wants_pager = res.wants_pager != 0;
+        let stdout = if res.stdout_utf8.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(res.stdout_utf8) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let stderr = if res.stderr_utf8.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(res.stderr_utf8) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        vibearbor_git_exec_result_free(res);
+        (code, stdout, stderr, wants_pager)
+    }
+
+    #[test]
+    fn test_color_and_auto_pager_policy() {
+        let tmp = TempDir::new("color_pager");
+        let bare_dir = tmp.path.join("remote.git");
+        let repo = tmp.path.join("repo");
+
+        assert_eq!(
+            run_cli(
+                &tmp.path,
+                &["init", "--bare", "-b", "main", bare_dir.to_str().unwrap()]
+            )
+            .0,
+            0
+        );
+        let remote_url = format!("file://{}", bare_dir.display());
+        assert_eq!(
+            run_cli(&tmp.path, &["init", "-b", "main", repo.to_str().unwrap()]).0,
+            0
+        );
+
+        fs::write(
+            repo.join("app.rs"),
+            "fn main() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    let e = 5;\n    let x = 1;\n}\n",
+        )
+        .unwrap();
+        assert_eq!(run_cli(&repo, &["add", "app.rs"]).0, 0);
+        assert_eq!(run_cli(&repo, &["commit", "-m", "initial"]).0, 0);
+        assert_eq!(run_cli(&repo, &["tag", "v1.0"]).0, 0);
+        assert_eq!(
+            run_cli(&repo, &["remote", "add", "origin", &remote_url]).0,
+            0
+        );
+        assert_eq!(run_cli(&repo, &["push", "-u", "origin", "main"]).0, 0);
+
+        // Create a second commit + stash + working tree edits
+        fs::write(
+            repo.join("app.rs"),
+            "fn main() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    let e = 5;\n    let x = 2;\n    let y = 3;\n}\n",
+        )
+        .unwrap();
+        assert_eq!(run_cli(&repo, &["add", "app.rs"]).0, 0);
+        assert_eq!(run_cli(&repo, &["commit", "-m", "second"]).0, 0);
+
+        // Stash an edit
+        fs::write(
+            repo.join("app.rs"),
+            "fn main() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    let e = 5;\n    let stashed = 1;\n}\n",
+        )
+        .unwrap();
+        assert_eq!(run_cli(&repo, &["stash", "push", "-m", "wip-stash"]).0, 0);
+
+        // Create unstaged, staged, and untracked changes for status & diff
+        fs::write(repo.join("staged.txt"), "staged\n").unwrap();
+        assert_eq!(run_cli(&repo, &["add", "staged.txt"]).0, 0);
+        fs::write(
+            repo.join("app.rs"),
+            "fn main() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    let e = 5;\n    let x = 99;\n    let y = 3;\n}\n",
+        )
+        .unwrap();
+        fs::write(repo.join("untracked.txt"), "new\n").unwrap();
+
+        // 1. Non-TTY default emits zero ANSI codes and wants_pager == false
+        for args in [
+            vec!["log", "-n", "2"],
+            vec!["diff"],
+            vec!["show", "HEAD"],
+            vec!["status"],
+            vec!["status", "-s"],
+            vec!["branch", "-a"],
+            vec!["stash", "list"],
+        ] {
+            let (code, out, err, pager) = run_cli_ex(&repo, &args, false, false, 80);
+            assert_eq!(code, 0, "non-tty {args:?} failed: {err}");
+            assert!(!out.contains('\x1b'), "unexpected ANSI in non-tty {args:?}: {out}");
+            assert!(!pager, "unexpected wants_pager in non-tty {args:?}");
+        }
+
+        // 2. TTY log emits yellow commit, colored HEAD -> main decoration, and wants_pager == true
+        let (code, log_tty, err, pager) = run_cli_ex(&repo, &["log", "-n", "2"], true, false, 100);
+        assert_eq!(code, 0, "tty log failed: {err}");
+        assert!(pager, "tty log must want pager");
+        assert!(log_tty.contains("\x1b[33mcommit "), "got: {log_tty}");
+        assert!(log_tty.contains("\x1b[1;36mHEAD -> \x1b[1;32mmain\x1b[m"), "got: {log_tty}");
+        assert!(log_tty.contains("\x1b[1;31morigin/main\x1b[m"), "got: {log_tty}");
+        assert!(log_tty.contains("\x1b[1;33mtag: v1.0\x1b[m"), "got: {log_tty}");
+
+        // 3. TTY log --oneline and custom --format color placeholders
+        let (_, oneline_tty, _, _) = run_cli_ex(&repo, &["log", "--oneline", "-n", "1"], true, false, 80);
+        assert!(oneline_tty.contains("\x1b[33m"));
+        assert!(oneline_tty.contains("HEAD -> "));
+
+        let (_, fmt_tty, _, _) = run_cli_ex(
+            &repo,
+            &["log", "-n", "1", "--format=%C(red)%h%C(reset)%C(auto)%d %s"],
+            true,
+            false,
+            80,
+        );
+        assert!(fmt_tty.contains("\x1b[31m"));
+        assert!(fmt_tty.contains("\x1b[1;36mHEAD -> "));
+        let (_, fmt_multi, _, _) = run_cli_ex(
+            &repo,
+            &["log", "-n", "1", "--format=%C(bold ul red)%h%Creset %Cyellow%s%Creset"],
+            true,
+            false,
+            80,
+        );
+        assert!(fmt_multi.contains("\x1b[1;4;31m"));
+        assert!(fmt_multi.contains("\x1b[33m"));
+        let (_, fmt_plain, _, _) = run_cli_ex(
+            &repo,
+            &["log", "-n", "1", "--no-color", "--format=%C(red)%h%C(reset) %s"],
+            true,
+            false,
+            80,
+        );
+        assert!(!fmt_plain.contains('\x1b'));
+        assert!(!fmt_plain.contains("%C"));
+
+        // 4. TTY diff, show, diff --stat, and diff --no-index
+        let (code, diff_tty, _, pager) = run_cli_ex(&repo, &["diff"], true, false, 100);
+        assert_eq!(code, 0);
+        assert!(pager);
+        assert!(diff_tty.contains("\x1b[1mdiff --git "));
+        assert!(diff_tty.contains("\x1b[36m@@ "));
+        assert!(diff_tty.contains("\x1b[32m+    let x = 99;\x1b[m\n"));
+        assert!(diff_tty.contains("\x1b[31m-    let x = 2;\x1b[m\n"));
+        // Trailing context after closing @@ must stay uncolored
+        assert!(diff_tty.contains("@@\x1b[m fn main()"));
+
+        let (code, stat_tty, _, pager) = run_cli_ex(&repo, &["diff", "--stat"], true, false, 80);
+        assert_eq!(code, 0);
+        assert!(pager);
+        assert!(stat_tty.contains("\x1b[32m+\x1b[m"));
+        assert!(stat_tty.contains("\x1b[31m-\x1b[m"));
+
+        let (code, show_tty, _, pager) = run_cli_ex(&repo, &["show", "HEAD"], true, false, 80);
+        assert_eq!(code, 0);
+        assert!(pager);
+        assert!(show_tty.contains("\x1b[33mcommit "));
+        assert!(show_tty.contains("\x1b[32m+"));
+
+        fs::write(repo.join("left.txt"), "one\n").unwrap();
+        fs::write(repo.join("right.txt"), "two\n").unwrap();
+        let (code, noidx_tty, err, pager) = run_cli_ex(
+            &repo,
+            &["diff", "--no-index", "--", "left.txt", "right.txt"],
+            true,
+            false,
+            80,
+        );
+        assert_eq!(code, 1);
+        assert!(err.is_empty());
+        assert!(pager, "diff --no-index with exit 1 & empty stderr must page on TTY");
+        assert!(noidx_tty.contains("\x1b[31m-one\x1b[m"));
+        assert!(noidx_tty.contains("\x1b[32m+two\x1b[m"));
+
+        // 5. status: long & -s colored on TTY, --porcelain NEVER colored even with --color=always
+        let (_, st_long, _, st_pager) = run_cli_ex(&repo, &["status"], true, false, 80);
+        assert!(!st_pager);
+        assert!(st_long.contains("\x1b[32m\tAdded:   staged.txt\x1b[m"));
+        assert!(st_long.contains("\x1b[31m\tModified:   app.rs\x1b[m"));
+        assert!(st_long.contains("\x1b[31m\tuntracked.txt\x1b[m"));
+
+        let (_, st_short, _, _) = run_cli_ex(&repo, &["status", "-s", "-b"], true, false, 80);
+        assert!(st_short.contains("## \x1b[32mmain\x1b[m...\x1b[31morigin/main\x1b[m"));
+        assert!(st_short.contains("\x1b[32mA\x1b[m "));
+        assert!(st_short.contains(" \x1b[31mM\x1b[m app.rs"));
+        assert!(st_short.contains("\x1b[31m??\x1b[m untracked.txt"));
+
+        let (_, st_porcelain, _, _) =
+            run_cli_ex(&repo, &["status", "--porcelain", "--color=always"], true, false, 80);
+        assert!(!st_porcelain.contains('\x1b'), "porcelain must NEVER emit ANSI");
+
+        // 6. branch: colored list, uncolored --show-current & --format, pager list-only
+        let (_, br_list, _, br_pager) = run_cli_ex(&repo, &["branch", "-a", "-vv"], true, false, 80);
+        assert!(br_pager);
+        assert!(br_list.contains("* \x1b[32mmain\x1b[m"));
+        assert!(br_list.contains("  \x1b[31mremotes/origin/main\x1b[m"));
+        assert!(br_list.contains("[\x1b[34morigin/main\x1b[m"));
+
+        let (_, br_cur, _, cur_pager) =
+            run_cli_ex(&repo, &["branch", "--show-current", "--color=always"], true, false, 80);
+        assert!(!cur_pager);
+        assert_eq!(br_cur, "main\n");
+
+        let (_, br_fmt, _, _) = run_cli_ex(
+            &repo,
+            &["branch", "--format=%(refname:short)", "--color=always"],
+            true,
+            false,
+            80,
+        );
+        assert!(!br_fmt.contains('\x1b'));
+
+        let (code, _, _, create_pager) =
+            run_cli_ex(&repo, &["branch", "topic"], true, false, 80);
+        assert_eq!(code, 0);
+        assert!(!create_pager);
+        let (code, _, _, del_pager) =
+            run_cli_ex(&repo, &["branch", "-d", "topic"], true, false, 80);
+        assert_eq!(code, 0);
+        assert!(!del_pager);
+
+        // 7. tag list vs create/delete & stash list/show
+        let (_, _, _, tag_list_pager) = run_cli_ex(&repo, &["tag"], true, false, 80);
+        assert!(tag_list_pager);
+        let (_, _, _, tag_create_pager) = run_cli_ex(&repo, &["tag", "v2.0"], true, false, 80);
+        assert!(!tag_create_pager);
+
+        let (_, stash_list_tty, _, stash_list_pager) =
+            run_cli_ex(&repo, &["stash", "list"], true, false, 80);
+        assert!(stash_list_pager);
+        assert!(stash_list_tty.contains("\x1b[33mstash@{0}\x1b[m:"));
+
+        let (_, stash_show_tty, _, stash_show_pager) =
+            run_cli_ex(&repo, &["stash", "show", "-p"], true, false, 80);
+        assert!(stash_show_pager);
+        assert!(stash_show_tty.contains("\x1b[32m+    let stashed = 1;\x1b[m"));
+
+        // 8. Color precedence & invalid --color=<bad>
+        let (_, out_no_color_flag, _, _) =
+            run_cli_ex(&repo, &["log", "-n", "1", "--no-color"], true, false, 80);
+        assert!(!out_no_color_flag.contains('\x1b'));
+
+        let (_, out_never_flag, _, _) =
+            run_cli_ex(&repo, &["log", "-n", "1", "--color=never"], true, false, 80);
+        assert!(!out_never_flag.contains('\x1b'));
+
+        let (_, out_env_no_color, _, _) =
+            run_cli_ex(&repo, &["log", "-n", "1"], true, true, 80);
+        assert!(!out_env_no_color.contains('\x1b'));
+
+        let (_, out_cfg_never, _, _) =
+            run_cli_ex(&repo, &["-c", "color.ui=never", "log", "-n", "1"], true, false, 80);
+        assert!(!out_cfg_never.contains('\x1b'));
+
+        let (_, out_always_nontty, _, _) =
+            run_cli_ex(&repo, &["log", "-n", "1", "--color=always"], false, false, 80);
+        assert!(out_always_nontty.contains("\x1b[33mcommit "));
+
+        let (_, out_cfg_always_nontty, _, _) =
+            run_cli_ex(&repo, &["-c", "color.ui=always", "log", "-n", "1"], false, false, 80);
+        assert!(out_cfg_always_nontty.contains("\x1b[33mcommit "));
+
+        let (bad_code, _, bad_err, _) =
+            run_cli_ex(&repo, &["diff", "--color=bogus"], true, false, 80);
+        assert_ne!(bad_code, 0);
+        assert!(bad_err.contains("always"));
+
+        // 9. Pager overrides: -P, core.pager=cat, pager.log=false, -p status
+        let (_, _, _, p_no_pager) = run_cli_ex(&repo, &["-P", "log", "-n", "1"], true, false, 80);
+        assert!(!p_no_pager);
+
+        let (_, _, _, p_core_cat) =
+            run_cli_ex(&repo, &["-c", "core.pager=cat", "log", "-n", "1"], true, false, 80);
+        assert!(!p_core_cat);
+
+        let (_, _, _, p_log_false) =
+            run_cli_ex(&repo, &["-c", "pager.log=false", "log", "-n", "1"], true, false, 80);
+        assert!(!p_log_false);
+
+        let (_, _, _, p_force_status) =
+            run_cli_ex(&repo, &["-p", "status"], true, false, 80);
+        assert!(p_force_status);
+
+        // 10. pager.<cmd>=cat / empty & GIT_PAGER > core.pager > PAGER precedence via pager_policy
+        let (_, _, _, p_log_cat) =
+            run_cli_ex(&repo, &["-c", "pager.log=cat", "log", "-n", "1"], true, false, 80);
+        assert!(!p_log_cat);
+
+        let (_, _, _, p_diff_empty) =
+            run_cli_ex(&repo, &["-c", "pager.diff=", "diff"], true, false, 80);
+        assert!(!p_diff_empty);
+
+        // GIT_PAGER=less (policy 1) + core.pager=cat => wants_pager == true
+        let (_, _, _, p_git_pager_wins_over_core) = run_cli_ex_with_policy(
+            &repo,
+            &["-c", "core.pager=cat", "log", "-n", "1"],
+            true,
+            false,
+            80,
+            1,
+        );
+        assert!(p_git_pager_wins_over_core);
+
+        // -P still wins over GIT_PAGER=less (policy 1)
+        let (_, _, _, p_no_pager_wins_over_policy1) =
+            run_cli_ex_with_policy(&repo, &["-P", "log", "-n", "1"], true, false, 80, 1);
+        assert!(!p_no_pager_wins_over_policy1);
+
+        // GIT_PAGER=cat (policy 2) + core.pager=less => wants_pager == false
+        let (_, _, _, p_git_pager_cat_wins) = run_cli_ex_with_policy(
+            &repo,
+            &["-c", "core.pager=less", "log", "-n", "1"],
+            true,
+            false,
+            80,
+            2,
+        );
+        assert!(!p_git_pager_cat_wins);
+
+        // PAGER=cat (policy 3) + core.pager=less => wants_pager == true
+        let (_, _, _, p_core_wins_over_pager_cat) = run_cli_ex_with_policy(
+            &repo,
+            &["-c", "core.pager=less", "log", "-n", "1"],
+            true,
+            false,
+            80,
+            3,
+        );
+        assert!(p_core_wins_over_pager_cat);
+
+        // PAGER=cat (policy 3) with no core.pager => wants_pager == false
+        let (_, _, _, p_pager_cat_no_core) =
+            run_cli_ex_with_policy(&repo, &["log", "-n", "1"], true, false, 80, 3);
+        assert!(!p_pager_cat_no_core);
     }
 }

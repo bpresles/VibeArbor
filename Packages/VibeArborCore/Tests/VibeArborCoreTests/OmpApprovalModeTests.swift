@@ -507,5 +507,16 @@ struct OmpApprovalModeTests {
                 Issue.record("Expected .alwaysAsk mode to prompt for '\(cmd)'")
             }
         }
+
+        // `less` and `more` are safe shell builtins in .write mode
+        policy.setApprovalMode(.write)
+        for pagerCmd in ["less README.md", "more README.md"] {
+            let eval = policy.evaluate(
+                ACPActionDescriptor(toolKind: .runShell, commandLine: pagerCmd),
+                worktreeRoot: sandbox.worktree.path
+            )
+            #expect(eval.decision == .autoApprove, "Expected .write mode to auto-approve '\(pagerCmd)'")
+            #expect(eval.isDestructive == false)
+        }
     }
 }

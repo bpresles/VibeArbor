@@ -75,12 +75,14 @@ done
 REQUIRED_SYMBOLS=(
   "_vibearbor_git_version"
   "_vibearbor_git_cli_exec"
+  "_vibearbor_git_cli_exec_ex"
   "_vibearbor_git_status_json"
   "_vibearbor_git_diff_json"
   "_vibearbor_git_worktree_list_json"
   "_vibearbor_git_worktree_add"
   "_vibearbor_git_worktree_remove"
   "_vibearbor_git_result_free"
+  "_vibearbor_git_exec_result_free"
 )
 
 for slice_lib in \

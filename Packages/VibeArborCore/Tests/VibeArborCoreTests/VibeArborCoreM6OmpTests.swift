@@ -608,6 +608,17 @@ struct VibeArborCoreM6OmpTests {
         #expect(ompSub.candidates == ["tui"])
         #expect(ompSub.insertedText == "tui ")
         #expect(ompSub.isUniqueMatch == true)
+
+        // Pager commands (`less` and `more`)
+        let lessMatch = ShellTabCompleter.complete(line: "les", cursorOffset: 3, cwd: cwd)
+        #expect(lessMatch.candidates == ["less"])
+        #expect(lessMatch.insertedText == "less ")
+        #expect(lessMatch.isUniqueMatch == true)
+
+        let moreMatch = ShellTabCompleter.complete(line: "mor", cursorOffset: 3, cwd: cwd)
+        #expect(moreMatch.candidates == ["more"])
+        #expect(moreMatch.insertedText == "more ")
+        #expect(moreMatch.isUniqueMatch == true)
     }
 
     @Test("ShellTabCompleter completes nested paths, directories, dotfiles, escaped spaces, and missing dirs safely")

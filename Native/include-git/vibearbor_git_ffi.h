@@ -22,6 +22,13 @@ typedef struct {
     char *_Nullable stderr_utf8;
 } VibeArborGitResult;
 
+typedef struct {
+    int32_t exit_code;
+    char *_Nullable stdout_utf8;
+    char *_Nullable stderr_utf8;
+    uint8_t wants_pager;
+} VibeArborGitExecResult;
+
 const char *_Nonnull vibearbor_git_version(void);
 VibeArborGitResult vibearbor_git_cli_exec(
     int32_t argc,
@@ -31,6 +38,19 @@ VibeArborGitResult vibearbor_git_cli_exec(
     const char *_Nullable ssh_pubkey,
     const char *_Nullable https_user,
     const char *_Nullable https_token
+);
+VibeArborGitExecResult vibearbor_git_cli_exec_ex(
+    int32_t argc,
+    const char *_Nonnull const *_Nonnull argv,
+    const char *_Nonnull cwd,
+    const char *_Nullable ssh_privkey_pem,
+    const char *_Nullable ssh_pubkey,
+    const char *_Nullable https_user,
+    const char *_Nullable https_token,
+    uint8_t stdout_is_tty,
+    uint8_t no_color,
+    uint16_t term_cols,
+    uint8_t pager_policy
 );
 VibeArborGitResult vibearbor_git_status_json(const char *_Nonnull repo_path);
 VibeArborGitResult vibearbor_git_diff_json(
@@ -51,6 +71,7 @@ VibeArborGitResult vibearbor_git_worktree_remove(
     uint8_t force
 );
 void vibearbor_git_result_free(VibeArborGitResult result);
+void vibearbor_git_exec_result_free(VibeArborGitExecResult result);
 
 #ifdef __cplusplus
 }

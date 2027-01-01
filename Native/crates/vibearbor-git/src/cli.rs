@@ -15,11 +15,124 @@ use git2::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
+#[derive(Debug, Clone, Copy)]
+pub struct CliOptions {
+    pub stdout_is_tty: bool,
+    pub no_color: bool,
+    pub term_cols: u16,
+    pub pager_policy: u8,
+}
+
+impl Default for CliOptions {
+    fn default() -> Self {
+        Self {
+            stdout_is_tty: false,
+            no_color: false,
+            term_cols: 80,
+            pager_policy: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColorWhen {
+    Never,
+    Auto,
+    Always,
+}
+
+pub(crate) fn parse_color_when(raw: &str) -> Option<ColorWhen> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "always" => Some(ColorWhen::Always),
+        "auto" | "true" | "yes" | "1" => Some(ColorWhen::Auto),
+        "never" | "false" | "no" | "0" => Some(ColorWhen::Never),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_color_arg(arg: &str) -> Result<Option<ColorWhen>, String> {
+    match arg {
+        "--color" => Ok(Some(ColorWhen::Always)),
+        "--no-color" => Ok(Some(ColorWhen::Never)),
+        s if s.starts_with("--color=") => {
+            let val = s.strip_prefix("--color=").unwrap_or("");
+            parse_color_when(val).map(Some).ok_or_else(|| {
+                format!(
+                    "option `--color' expects \"always\", \"auto\", or \"never\", got \"{}\"",
+                    val
+                )
+            })
+        }
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn resolve_color(
+    repo: Option<&Repository>,
+    config_overrides: &HashMap<String, String>,
+    subcmd_key: &str,
+    cli_flag: Option<ColorWhen>,
+    opts: CliOptions,
+) -> bool {
+    let mut when = ColorWhen::Auto;
+
+    if let Some(cfg) = repo.and_then(|r| r.config().ok()) {
+        if let Some(parsed) = cfg
+            .get_string("color.ui")
+            .ok()
+            .and_then(|v| parse_color_when(&v))
+        {
+            when = parsed;
+        }
+        let sub_key = format!("color.{}", subcmd_key);
+        if let Some(parsed) = cfg
+            .get_string(&sub_key)
+            .ok()
+            .and_then(|v| parse_color_when(&v))
+        {
+            when = parsed;
+        }
+    }
+
+    if let Some(parsed) = config_overrides
+        .get("color.ui")
+        .and_then(|v| parse_color_when(v))
+    {
+        when = parsed;
+    }
+    let sub_key = format!("color.{}", subcmd_key);
+    if let Some(parsed) = config_overrides
+        .get(&sub_key)
+        .and_then(|v| parse_color_when(v))
+    {
+        when = parsed;
+    }
+
+    if let Some(flag) = cli_flag {
+        when = flag;
+    }
+
+    match when {
+        ColorWhen::Always => true,
+        ColorWhen::Never => false,
+        ColorWhen::Auto => opts.stdout_is_tty && !opts.no_color,
+    }
+}
+
+fn parse_pager_setting(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "false" | "0" | "no" | "off" | "" | "cat" => Some(false),
+        "true" | "1" | "yes" | "on" => Some(true),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CliOutput {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+    pub wants_pager: bool,
 }
 
 impl CliOutput {
@@ -28,6 +141,7 @@ impl CliOutput {
             exit_code: 0,
             stdout: stdout.into(),
             stderr: String::new(),
+            wants_pager: false,
         }
     }
 
@@ -36,6 +150,7 @@ impl CliOutput {
             exit_code: code,
             stdout: String::new(),
             stderr: stderr.into(),
+            wants_pager: false,
         }
     }
 }
@@ -66,7 +181,17 @@ fn help_string() -> String {
     )
 }
 
+#[allow(dead_code)]
 pub fn execute_cli(args: &[String], cwd: &Path, auth: &AuthConfig) -> CliOutput {
+    execute_cli_with_options(args, cwd, auth, CliOptions::default())
+}
+
+pub fn execute_cli_with_options(
+    args: &[String],
+    cwd: &Path,
+    auth: &AuthConfig,
+    opts: CliOptions,
+) -> CliOutput {
     let mut idx = 0;
     if let Some(first) = args.first() {
         let name = Path::new(first)
@@ -80,6 +205,7 @@ pub fn execute_cli(args: &[String], cwd: &Path, auth: &AuthConfig) -> CliOutput 
 
     let mut effective_cwd = cwd.to_path_buf();
     let mut config_overrides: HashMap<String, String> = HashMap::new();
+    let mut pager_override: Option<bool> = None;
     while idx < args.len() {
         match args[idx].as_str() {
             "-C" => {
@@ -105,6 +231,14 @@ pub fn execute_cli(args: &[String], cwd: &Path, auth: &AuthConfig) -> CliOutput 
                 }
                 idx += 1;
             }
+            "-p" | "--paginate" => {
+                pager_override = Some(true);
+                idx += 1;
+            }
+            "-P" | "--no-pager" => {
+                pager_override = Some(false);
+                idx += 1;
+            }
             "--version" | "-v" => {
                 return CliOutput::ok(format!("{}\n", version_string()));
             }
@@ -118,15 +252,28 @@ pub fn execute_cli(args: &[String], cwd: &Path, auth: &AuthConfig) -> CliOutput 
 
     let cmd = args[idx].as_str();
     let rest = &args[idx + 1..];
+    let mut default_paginate = false;
 
     let res: Result<CliOutput, String> = match cmd {
         "init" => wrap_str(cmd_init(&effective_cwd, rest, &config_overrides)),
         "clone" => wrap_str(cmd_clone(&effective_cwd, rest, auth)),
-        "status" => wrap_str(cmd_status(&effective_cwd, rest)),
-        "diff" => cli_inspect::cmd_diff(&effective_cwd, rest),
-        "diff-tree" => cli_inspect::cmd_diff_tree(&effective_cwd, rest),
-        "show" => cli_inspect::cmd_show(&effective_cwd, rest),
-        "log" => cli_inspect::cmd_log(&effective_cwd, rest),
+        "status" => wrap_str(cmd_status(&effective_cwd, rest, &config_overrides, opts)),
+        "diff" => {
+            default_paginate = true;
+            cli_inspect::cmd_diff(&effective_cwd, rest, &config_overrides, opts)
+        }
+        "diff-tree" => {
+            default_paginate = true;
+            cli_inspect::cmd_diff_tree(&effective_cwd, rest, &config_overrides, opts)
+        }
+        "show" => {
+            default_paginate = true;
+            cli_inspect::cmd_show(&effective_cwd, rest, &config_overrides, opts)
+        }
+        "log" => {
+            default_paginate = true;
+            cli_inspect::cmd_log(&effective_cwd, rest, &config_overrides, opts)
+        }
         "rev-list" => cli_inspect::cmd_rev_list(&effective_cwd, rest),
         "merge-base" => cli_inspect::cmd_merge_base(&effective_cwd, rest),
         "cat-file" => cli_inspect::cmd_cat_file(&effective_cwd, rest),
@@ -140,7 +287,10 @@ pub fn execute_cli(args: &[String], cwd: &Path, auth: &AuthConfig) -> CliOutput 
         "add" => wrap_str(cmd_add(&effective_cwd, rest)),
         "rm" => wrap_str(cmd_rm(&effective_cwd, rest)),
         "commit" => wrap_str(cmd_commit(&effective_cwd, rest, &config_overrides)),
-        "branch" => wrap_str(cmd_branch(&effective_cwd, rest)),
+        "branch" => cmd_branch(&effective_cwd, rest, &config_overrides, opts).map(|(s, pag)| {
+            default_paginate = pag;
+            CliOutput::ok(s)
+        }),
         "checkout" => wrap_str(cmd_checkout(&effective_cwd, rest)),
         "switch" => wrap_str(cmd_switch(&effective_cwd, rest)),
         "restore" => wrap_str(cmd_restore(&effective_cwd, rest)),
@@ -153,14 +303,20 @@ pub fn execute_cli(args: &[String], cwd: &Path, auth: &AuthConfig) -> CliOutput 
         "cherry-pick" => wrap_str(cmd_cherry_pick(&effective_cwd, rest, &config_overrides)),
         "clean" => wrap_str(cmd_clean(&effective_cwd, rest)),
         "rev-parse" => cmd_rev_parse(&effective_cwd, rest),
-        "tag" => wrap_str(cmd_tag(&effective_cwd, rest, &config_overrides)),
+        "tag" => cmd_tag(&effective_cwd, rest, &config_overrides, opts).map(|(s, pag)| {
+            default_paginate = pag;
+            CliOutput::ok(s)
+        }),
         "reset" => wrap_str(cmd_reset(&effective_cwd, rest)),
-        "stash" => wrap_str(cmd_stash(&effective_cwd, rest, &config_overrides)),
+        "stash" => cmd_stash(&effective_cwd, rest, &config_overrides, opts).map(|(s, pag)| {
+            default_paginate = pag;
+            CliOutput::ok(s)
+        }),
         "--help" | "-h" | "help" => Ok(CliOutput::ok(help_string())),
         other => Err(format!("git: '{}' is not a git command.\n", other)),
     };
 
-    match res {
+    let mut out = match res {
         Ok(out) => out,
         Err(msg) => {
             let formatted = if msg.ends_with('\n') {
@@ -170,7 +326,57 @@ pub fn execute_cli(args: &[String], cwd: &Path, auth: &AuthConfig) -> CliOutput 
             };
             CliOutput::err(1, formatted)
         }
+    };
+
+    if opts.stdout_is_tty
+        && !out.stdout.is_empty()
+        && (out.exit_code == 0 || (cmd == "diff" && out.exit_code == 1 && out.stderr.is_empty()))
+    {
+        let repo_opt = ops::open_repo(&effective_cwd).ok();
+        let core_pager = config_overrides.get("core.pager").cloned().or_else(|| {
+            repo_opt
+                .as_ref()
+                .and_then(|r| r.config().ok())
+                .and_then(|c| c.get_string("core.pager").ok())
+        });
+        let core_pager_trimmed = core_pager.as_deref().map(str::trim);
+        let core_pager_disabled = matches!(core_pager_trimmed, Some("" | "cat"));
+        let core_pager_enabled = core_pager_trimmed.is_some_and(|v| !v.is_empty() && v != "cat");
+
+        // Precedence: GIT_PAGER (policy 1/2) > core.pager > PAGER (policy 3) > default (0)
+        let env_and_core_allows_pager = match opts.pager_policy {
+            1 => true,
+            2 => false,
+            3 => core_pager_enabled,
+            _ => !core_pager_disabled,
+        };
+
+        out.wants_pager = match pager_override {
+            Some(false) => false,
+            Some(true) => env_and_core_allows_pager,
+            None => {
+                let mut paginate = default_paginate;
+                let pager_key = format!("pager.{}", cmd);
+                if let Some(repo_val) = repo_opt
+                    .as_ref()
+                    .and_then(|r| r.config().ok())
+                    .and_then(|c| c.get_string(&pager_key).ok())
+                {
+                    if let Some(b) = parse_pager_setting(&repo_val) {
+                        paginate = b;
+                    }
+                }
+                if let Some(override_val) = config_overrides.get(&pager_key) {
+                    if let Some(b) = parse_pager_setting(override_val) {
+                        paginate = b;
+                    }
+                }
+                paginate && env_and_core_allows_pager
+            }
+        };
     }
+
+    out
 }
 
 pub(crate) fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
@@ -376,11 +582,18 @@ enum UntrackedMode {
     All,
 }
 
-fn cmd_status(cwd: &Path, args: &[String]) -> Result<String, String> {
+fn cmd_status(
+    cwd: &Path,
+    args: &[String],
+    config_overrides: &HashMap<String, String>,
+    cli_opts: CliOptions,
+) -> Result<String, String> {
     let mut porcelain = false;
+    let mut short_format = false;
     let mut show_branch = false;
     let mut show_ignored = false;
     let mut untracked = UntrackedMode::All;
+    let mut color_flag: Option<ColorWhen> = None;
     let mut saw_dd = false;
     let mut raw_paths: Vec<String> = Vec::new();
 
@@ -391,13 +604,17 @@ fn cmd_status(cwd: &Path, args: &[String]) -> Result<String, String> {
         }
         match arg.as_str() {
             "--" => saw_dd = true,
-            "--porcelain" | "--porcelain=v1" | "--short" => porcelain = true,
+            "--porcelain" | "--porcelain=v1" => porcelain = true,
+            "--short" => short_format = true,
             "--branch" => show_branch = true,
             "--ignored" => show_ignored = true,
             "--untracked-files" | "-u" => untracked = UntrackedMode::All,
             "--untracked-files=no" | "-uno" => untracked = UntrackedMode::No,
             "--untracked-files=normal" | "-unormal" => untracked = UntrackedMode::Normal,
             "--untracked-files=all" | "-uall" => untracked = UntrackedMode::All,
+            s if parse_color_arg(s)?.is_some() => {
+                color_flag = parse_color_arg(s)?;
+            }
             s if s.starts_with("--untracked-files=") => {
                 let val = s.strip_prefix("--untracked-files=").unwrap_or("");
                 return Err(format!("Invalid untracked files mode '{}'", val));
@@ -409,7 +626,7 @@ fn cmd_status(cwd: &Path, args: &[String]) -> Result<String, String> {
             s if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 => {
                 for ch in s[1..].chars() {
                     match ch {
-                        's' => porcelain = true,
+                        's' => short_format = true,
                         'b' => show_branch = true,
                         'u' => untracked = UntrackedMode::All,
                         _ => return Err(format!("unknown option '-{}'", ch)),
@@ -424,6 +641,11 @@ fn cmd_status(cwd: &Path, args: &[String]) -> Result<String, String> {
     let repo = ops::open_repo(cwd)?;
     let (branch, head_oid, is_detached) = ops::head_info(&repo);
     let is_unborn = matches!(repo.head(), Err(ref e) if e.code() == ErrorCode::UnbornBranch);
+    let use_color = if porcelain {
+        false
+    } else {
+        resolve_color(Some(&repo), config_overrides, "status", color_flag, cli_opts)
+    };
 
     let mut opts = StatusOptions::new();
     match untracked {
@@ -454,7 +676,7 @@ fn cmd_status(cwd: &Path, args: &[String]) -> Result<String, String> {
         .statuses(Some(&mut opts))
         .map_err(|e| format!("failed to read repository status: {}", e))?;
 
-    if porcelain {
+    if porcelain || short_format {
         let mut by_path: BTreeMap<String, (char, char)> = BTreeMap::new();
         for entry in statuses.iter() {
             let st = entry.status();
@@ -509,14 +731,37 @@ fn cmd_status(cwd: &Path, args: &[String]) -> Result<String, String> {
                 head_oid.as_deref(),
                 is_detached,
                 is_unborn,
+                use_color,
             ));
         }
         for (path, (x, y)) in by_path {
-            out.push(x);
-            out.push(y);
-            out.push(' ');
-            out.push_str(&path);
-            out.push('\n');
+            if use_color {
+                match (x, y) {
+                    ('?', '?') => out.push_str(&format!("\x1b[31m??\x1b[m {}\n", path)),
+                    ('U', 'U') => out.push_str(&format!("\x1b[31mUU\x1b[m {}\n", path)),
+                    _ => {
+                        if x != ' ' {
+                            out.push_str(&format!("\x1b[32m{}\x1b[m", x));
+                        } else {
+                            out.push(' ');
+                        }
+                        if y != ' ' {
+                            out.push_str(&format!("\x1b[31m{}\x1b[m", y));
+                        } else {
+                            out.push(' ');
+                        }
+                        out.push(' ');
+                        out.push_str(&path);
+                        out.push('\n');
+                    }
+                }
+            } else {
+                out.push(x);
+                out.push(y);
+                out.push(' ');
+                out.push_str(&path);
+                out.push('\n');
+            }
         }
         return Ok(out);
     }
@@ -579,19 +824,31 @@ fn cmd_status(cwd: &Path, args: &[String]) -> Result<String, String> {
     if !staged.is_empty() {
         out.push_str("Changes to be committed:\n");
         for (st, p) in staged {
-            out.push_str(&format!("\t{:?}:   {}\n", st, p));
+            if use_color {
+                out.push_str(&format!("\x1b[32m\t{:?}:   {}\x1b[m\n", st, p));
+            } else {
+                out.push_str(&format!("\t{:?}:   {}\n", st, p));
+            }
         }
     }
     if !unstaged.is_empty() {
         out.push_str("Changes not staged for commit:\n");
         for (st, p) in unstaged {
-            out.push_str(&format!("\t{:?}:   {}\n", st, p));
+            if use_color {
+                out.push_str(&format!("\x1b[31m\t{:?}:   {}\x1b[m\n", st, p));
+            } else {
+                out.push_str(&format!("\t{:?}:   {}\n", st, p));
+            }
         }
     }
     if !untracked_list.is_empty() {
         out.push_str("Untracked files:\n");
         for p in untracked_list {
-            out.push_str(&format!("\t{}\n", p));
+            if use_color {
+                out.push_str(&format!("\x1b[31m\t{}\x1b[m\n", p));
+            } else {
+                out.push_str(&format!("\t{}\n", p));
+            }
         }
     }
 
@@ -604,16 +861,33 @@ fn format_branch_header_porcelain(
     head_oid: Option<&str>,
     is_detached: bool,
     is_unborn: bool,
+    use_color: bool,
 ) -> String {
     if is_unborn {
-        return format!("## No commits yet on {}\n", branch);
+        return if use_color {
+            format!("## No commits yet on \x1b[32m{}\x1b[m\n", branch)
+        } else {
+            format!("## No commits yet on {}\n", branch)
+        };
     }
     if is_detached {
-        return "## HEAD (no branch)\n".to_string();
+        return if use_color {
+            "## \x1b[31mHEAD (no branch)\x1b[m\n".to_string()
+        } else {
+            "## HEAD (no branch)\n".to_string()
+        };
     }
-    let mut line = format!("## {}", branch);
+    let mut line = if use_color {
+        format!("## \x1b[32m{}\x1b[m", branch)
+    } else {
+        format!("## {}", branch)
+    };
     if let Some((up_short, up_oid)) = resolve_upstream_ref(repo, branch) {
-        line.push_str(&format!("...{}", up_short));
+        if use_color {
+            line.push_str(&format!("...\x1b[31m{}\x1b[m", up_short));
+        } else {
+            line.push_str(&format!("...{}", up_short));
+        }
         if let Some(head_id) = head_oid.and_then(|s| Oid::from_str(s).ok()) {
             if let Ok((ahead, behind)) = repo.graph_ahead_behind(head_id, up_oid) {
                 match (ahead, behind) {
@@ -958,7 +1232,12 @@ fn format_branch_with_template(
         .replace("%(subject)", &subject)
 }
 
-fn cmd_branch(cwd: &Path, args: &[String]) -> Result<String, String> {
+fn cmd_branch(
+    cwd: &Path,
+    args: &[String],
+    config_overrides: &HashMap<String, String>,
+    opts: CliOptions,
+) -> Result<(String, bool), String> {
     let mut show_all = false;
     let mut show_remote = false;
     let mut delete = false;
@@ -969,6 +1248,7 @@ fn cmd_branch(cwd: &Path, args: &[String]) -> Result<String, String> {
     let mut verbose: u8 = 0;
     let mut show_current = false;
     let mut list_mode = false;
+    let mut color_flag: Option<ColorWhen> = None;
     let mut format_str: Option<String> = None;
     let mut contains_rev: Option<String> = None;
     let mut merged_rev: Option<String> = None;
@@ -1061,6 +1341,9 @@ fn cmd_branch(cwd: &Path, args: &[String]) -> Result<String, String> {
             s if s.starts_with("-u") && s.len() > 2 => {
                 set_upstream_to = Some(s.strip_prefix("-u").unwrap_or("").to_string());
             }
+            s if parse_color_arg(s)?.is_some() => {
+                color_flag = parse_color_arg(s)?;
+            }
             s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
             name => positional.push(name.to_string()),
         }
@@ -1071,12 +1354,12 @@ fn cmd_branch(cwd: &Path, args: &[String]) -> Result<String, String> {
 
     if show_current {
         if repo.head_detached().unwrap_or(false) {
-            return Ok(String::new());
+            return Ok((String::new(), false));
         }
         if let Ok(branch) = current_local_branch_name(&repo) {
-            return Ok(format!("{}\n", branch));
+            return Ok((format!("{}\n", branch), false));
         }
-        return Ok(String::new());
+        return Ok((String::new(), false));
     }
 
     if let Some(upstream_name) = set_upstream_to {
@@ -1090,9 +1373,9 @@ fn cmd_branch(cwd: &Path, args: &[String]) -> Result<String, String> {
         branch
             .set_upstream(Some(&upstream_name))
             .map_err(|e| format!("failed to set upstream '{}': {}", upstream_name, e))?;
-        return Ok(format!(
-            "Branch '{}' set up to track '{}'.\n",
-            local_name, upstream_name
+        return Ok((
+            format!("Branch '{}' set up to track '{}'.\n", local_name, upstream_name),
+            false,
         ));
     }
 
@@ -1112,7 +1395,7 @@ fn cmd_branch(cwd: &Path, args: &[String]) -> Result<String, String> {
         branch
             .delete()
             .map_err(|e| format!("failed to delete branch '{}': {}", name, e))?;
-        return Ok(format!("Deleted branch {}.\n", name));
+        return Ok((format!("Deleted branch {}.\n", name), false));
     }
 
     if rename {
@@ -1130,7 +1413,7 @@ fn cmd_branch(cwd: &Path, args: &[String]) -> Result<String, String> {
                 old_name, new_name, e
             )
         })?;
-        return Ok(String::new());
+        return Ok((String::new(), false));
     }
 
     let is_listing_query = list_mode
@@ -1156,7 +1439,7 @@ fn cmd_branch(cwd: &Path, args: &[String]) -> Result<String, String> {
         };
         repo.branch(new_name, &commit, force)
             .map_err(|e| format!("failed to create branch '{}': {}", new_name, e))?;
-        return Ok(String::new());
+        return Ok((String::new(), false));
     }
 
     let contains_oid = match contains_rev.as_deref() {
@@ -1203,6 +1486,9 @@ fn cmd_branch(cwd: &Path, args: &[String]) -> Result<String, String> {
     } else {
         None
     };
+
+    let use_color = format_str.is_none()
+        && resolve_color(Some(&repo), config_overrides, "branch", color_flag, opts);
 
     let branches = repo
         .branches(filter)
@@ -1261,6 +1547,17 @@ fn cmd_branch(cwd: &Path, args: &[String]) -> Result<String, String> {
         } else {
             name.to_string()
         };
+        let rendered_name = if use_color {
+            if branch.is_head() {
+                format!("\x1b[32m{}\x1b[m", display_name)
+            } else if btype == BranchType::Remote {
+                format!("\x1b[31m{}\x1b[m", display_name)
+            } else {
+                display_name
+            }
+        } else {
+            display_name
+        };
 
         if verbose > 0 {
             let short_id = branch_oid
@@ -1277,12 +1574,17 @@ fn cmd_branch(cwd: &Path, args: &[String]) -> Result<String, String> {
                 if let (Some(bid), Some((up_short, up_oid))) =
                     (branch_oid, resolve_upstream_ref(&repo, name))
                 {
+                    let up_display = if use_color {
+                        format!("\x1b[34m{}\x1b[m", up_short)
+                    } else {
+                        up_short
+                    };
                     match repo.graph_ahead_behind(bid, up_oid) {
-                        Ok((0, 0)) => format!("[{}] ", up_short),
-                        Ok((a, 0)) => format!("[{}: ahead {}] ", up_short, a),
-                        Ok((0, b)) => format!("[{}: behind {}] ", up_short, b),
-                        Ok((a, b)) => format!("[{}: ahead {}, behind {}] ", up_short, a, b),
-                        Err(_) => format!("[{}] ", up_short),
+                        Ok((0, 0)) => format!("[{}] ", up_display),
+                        Ok((a, 0)) => format!("[{}: ahead {}] ", up_display, a),
+                        Ok((0, b)) => format!("[{}: behind {}] ", up_display, b),
+                        Ok((a, b)) => format!("[{}: ahead {}, behind {}] ", up_display, a, b),
+                        Err(_) => format!("[{}] ", up_display),
                     }
                 } else {
                     String::new()
@@ -1292,13 +1594,13 @@ fn cmd_branch(cwd: &Path, args: &[String]) -> Result<String, String> {
             };
             out.push_str(&format!(
                 "{}{} {} {}{}\n",
-                prefix, display_name, short_id, track_info, subject
+                prefix, rendered_name, short_id, track_info, subject
             ));
         } else {
-            out.push_str(&format!("{}{}\n", prefix, display_name));
+            out.push_str(&format!("{}{}\n", prefix, rendered_name));
         }
     }
-    Ok(out)
+    Ok((out, true))
 }
 
 fn clean_lexical_path(path: &Path) -> PathBuf {
@@ -3012,6 +3314,7 @@ fn cmd_rev_parse(cwd: &Path, args: &[String]) -> Result<CliOutput, String> {
                 exit_code: 1,
                 stdout: String::new(),
                 stderr: String::new(),
+                wants_pager: false,
             });
         }
         return Err("usage: git rev-parse <args>".to_string());
@@ -3023,6 +3326,7 @@ fn cmd_rev_parse(cwd: &Path, args: &[String]) -> Result<CliOutput, String> {
                 exit_code: 1,
                 stdout: String::new(),
                 stderr: String::new(),
+                wants_pager: false,
             });
         }
         return Err("fatal: Needed a single revision".to_string());
@@ -3038,6 +3342,7 @@ fn cmd_rev_parse(cwd: &Path, args: &[String]) -> Result<CliOutput, String> {
                         exit_code: 1,
                         stdout: String::new(),
                         stderr: String::new(),
+                        wants_pager: false,
                     });
                 }
                 return Err(e);
@@ -3074,6 +3379,7 @@ fn cmd_rev_parse(cwd: &Path, args: &[String]) -> Result<CliOutput, String> {
                     exit_code: 1,
                     stdout: String::new(),
                     stderr: String::new(),
+                    wants_pager: false,
                 });
             } else {
                 return Err(format!("fatal: '{}' is not a valid ref", target));
@@ -3102,6 +3408,7 @@ fn cmd_rev_parse(cwd: &Path, args: &[String]) -> Result<CliOutput, String> {
                         exit_code: 1,
                         stdout: String::new(),
                         stderr: String::new(),
+                        wants_pager: false,
                     });
                 }
                 return Err(e);
@@ -3122,13 +3429,15 @@ fn cmd_tag(
     cwd: &Path,
     args: &[String],
     config_overrides: &HashMap<String, String>,
-) -> Result<String, String> {
+    opts: CliOptions,
+) -> Result<(String, bool), String> {
     let mut list_mode = false;
     let mut delete_mode = false;
     let mut annotate = false;
     let mut force = false;
     let mut message: Option<String> = None;
     let mut points_at: Option<String> = None;
+    let mut color_flag: Option<ColorWhen> = None;
     let mut positional: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -3167,6 +3476,9 @@ fn cmd_tag(
                 points_at = Some(s.strip_prefix("--points-at=").unwrap_or("").to_string());
                 list_mode = true;
             }
+            s if parse_color_arg(s)?.is_some() => {
+                color_flag = parse_color_arg(s)?;
+            }
             s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
             p => positional.push(p.to_string()),
         }
@@ -3174,6 +3486,7 @@ fn cmd_tag(
     }
 
     let repo = ops::open_repo(cwd)?;
+    let _use_color = resolve_color(Some(&repo), config_overrides, "tag", color_flag, opts);
 
     if delete_mode {
         let name = positional
@@ -3181,7 +3494,7 @@ fn cmd_tag(
             .ok_or_else(|| "usage: git tag -d <tagname>".to_string())?;
         repo.tag_delete(name)
             .map_err(|e| format!("failed to delete tag '{}': {}", name, e))?;
-        return Ok(format!("Deleted tag '{}'\n", name));
+        return Ok((format!("Deleted tag '{}'\n", name), false));
     }
 
     if list_mode || (positional.is_empty() && !annotate) {
@@ -3212,7 +3525,7 @@ fn cmd_tag(
             }
             out.push_str(&format!("{}\n", name));
         }
-        return Ok(out);
+        return Ok((out, true));
     }
 
     let tag_name = positional
@@ -3230,7 +3543,7 @@ fn cmd_tag(
         repo.tag_lightweight(tag_name, &obj, force)
             .map_err(|e| format!("failed to create tag '{}': {}", tag_name, e))?;
     }
-    Ok(String::new())
+    Ok((String::new(), false))
 }
 
 fn cmd_reset(cwd: &Path, args: &[String]) -> Result<String, String> {
@@ -3342,7 +3655,8 @@ fn cmd_stash(
     cwd: &Path,
     args: &[String],
     config_overrides: &HashMap<String, String>,
-) -> Result<String, String> {
+    opts: CliOptions,
+) -> Result<(String, bool), String> {
     let mut repo = ops::open_repo(cwd)?;
     let sub = args.first().map(String::as_str).unwrap_or("push");
 
@@ -3366,6 +3680,7 @@ fn cmd_stash(
                     s if s.starts_with("-m") && s.len() > 2 => {
                         msg = Some(s.strip_prefix("-m").unwrap_or("").to_string());
                     }
+                    s if parse_color_arg(s)?.is_some() => {}
                     s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
                     pos => {
                         if sub == "save" && msg.is_none() {
@@ -3381,22 +3696,25 @@ fn cmd_stash(
                 i += 1;
             }
             let sig = default_signature(&repo, config_overrides)?;
-            let mut opts = StatusOptions::new();
-            opts.include_untracked(false);
+            let mut st_opts = StatusOptions::new();
+            st_opts.include_untracked(false);
             let has_changes = repo
-                .statuses(Some(&mut opts))
+                .statuses(Some(&mut st_opts))
                 .map(|s| !s.is_empty())
                 .unwrap_or(false);
             if !has_changes {
-                return Ok("No local changes to save\n".to_string());
+                return Ok(("No local changes to save\n".to_string(), false));
             }
             let stash_msg = msg.as_deref().unwrap_or("WIP");
             let oid = repo
                 .stash_save(&sig, stash_msg, Some(StashFlags::DEFAULT))
                 .map_err(|e| format!("stash save failed: {}", e))?;
-            Ok(format!(
-                "Saved working directory and index state ({})\n",
-                &oid.to_string()[..7]
+            Ok((
+                format!(
+                    "Saved working directory and index state ({})\n",
+                    &oid.to_string()[..7]
+                ),
+                false,
             ))
         }
         "pop" => {
@@ -3405,6 +3723,7 @@ fn cmd_stash(
             for arg in &args[1..] {
                 if arg == "--index" {
                     reinstate_index = true;
+                } else if parse_color_arg(arg)?.is_some() {
                 } else if arg.starts_with('-') {
                     return Err(format!("unknown option '{}'", arg));
                 } else if let Some(idx) = parse_stash_index(Some(arg.as_str())) {
@@ -3413,13 +3732,13 @@ fn cmd_stash(
                     return Err(format!("fatal: '{}' is not a valid stash reference", arg));
                 }
             }
-            let mut opts = StashApplyOptions::new();
+            let mut apply_opts = StashApplyOptions::new();
             if reinstate_index {
-                opts.reinstantiate_index();
+                apply_opts.reinstantiate_index();
             }
-            repo.stash_pop(stash_idx, Some(&mut opts))
+            repo.stash_pop(stash_idx, Some(&mut apply_opts))
                 .map_err(|e| format!("stash pop failed: {}", e))?;
-            Ok(format!("Dropped refs/stash@{{{}}}\n", stash_idx))
+            Ok((format!("Dropped refs/stash@{{{}}}\n", stash_idx), false))
         }
         "apply" => {
             let mut reinstate_index = false;
@@ -3427,6 +3746,7 @@ fn cmd_stash(
             for arg in &args[1..] {
                 if arg == "--index" {
                     reinstate_index = true;
+                } else if parse_color_arg(arg)?.is_some() {
                 } else if arg.starts_with('-') {
                     return Err(format!("unknown option '{}'", arg));
                 } else if let Some(idx) = parse_stash_index(Some(arg.as_str())) {
@@ -3435,18 +3755,19 @@ fn cmd_stash(
                     return Err(format!("fatal: '{}' is not a valid stash reference", arg));
                 }
             }
-            let mut opts = StashApplyOptions::new();
+            let mut apply_opts = StashApplyOptions::new();
             if reinstate_index {
-                opts.reinstantiate_index();
+                apply_opts.reinstantiate_index();
             }
-            repo.stash_apply(stash_idx, Some(&mut opts))
+            repo.stash_apply(stash_idx, Some(&mut apply_opts))
                 .map_err(|e| format!("stash apply failed: {}", e))?;
-            Ok(String::new())
+            Ok((String::new(), false))
         }
         "drop" => {
             let mut stash_idx = 0usize;
             for arg in &args[1..] {
-                if arg.starts_with('-') {
+                if parse_color_arg(arg)?.is_some() {
+                } else if arg.starts_with('-') {
                     return Err(format!("unknown option '{}'", arg));
                 } else if let Some(idx) = parse_stash_index(Some(arg.as_str())) {
                     stash_idx = idx;
@@ -3456,10 +3777,11 @@ fn cmd_stash(
             }
             repo.stash_drop(stash_idx)
                 .map_err(|e| format!("stash drop failed: {}", e))?;
-            Ok(format!("Dropped refs/stash@{{{}}}\n", stash_idx))
+            Ok((format!("Dropped refs/stash@{{{}}}\n", stash_idx), false))
         }
         "show" => {
             let mut diff_format = DiffOutputFormat::Stat;
+            let mut color_flag: Option<ColorWhen> = None;
             let mut stash_idx = 0usize;
             for arg in &args[1..] {
                 match arg.as_str() {
@@ -3468,6 +3790,9 @@ fn cmd_stash(
                     "--numstat" => diff_format = DiffOutputFormat::NumStat,
                     "--name-only" => diff_format = DiffOutputFormat::NameOnly,
                     "--name-status" => diff_format = DiffOutputFormat::NameStatus,
+                    s if parse_color_arg(s)?.is_some() => {
+                        color_flag = parse_color_arg(s)?;
+                    }
                     s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
                     other => {
                         if let Some(idx) = parse_stash_index(Some(other)) {
@@ -3481,6 +3806,8 @@ fn cmd_stash(
                     }
                 }
             }
+            let use_color = resolve_color(Some(&repo), config_overrides, "stash", color_flag, opts);
+            let stat_width = opts.term_cols.clamp(40, 200) as usize;
             let mut target_oid: Option<Oid> = None;
             repo.stash_foreach(|index: usize, _name: &str, oid: &Oid| {
                 if index == stash_idx {
@@ -3498,22 +3825,32 @@ fn cmd_stash(
                 .map_err(|e| format!("failed to load stash commit: {}", e))?;
             let mut diff_opts = DiffOptions::new();
             let diff = diff_commit_against_parent(&repo, &commit, &[], &mut diff_opts)?;
-            format_diff_output(&diff, diff_format)
+            let out = format_diff_output(&diff, diff_format, use_color, stat_width)?;
+            Ok((out, true))
         }
         "list" => {
+            let mut color_flag: Option<ColorWhen> = None;
             for arg in &args[1..] {
-                if arg.starts_with('-') {
+                if let Some(when) = parse_color_arg(arg)? {
+                    color_flag = Some(when);
+                } else if arg.starts_with('-') {
                     return Err(format!("unknown option '{}'", arg));
+                } else {
+                    return Err(format!("error: unexpected argument '{}' in stash list", arg));
                 }
-                return Err(format!("error: unexpected argument '{}' in stash list", arg));
             }
+            let use_color = resolve_color(Some(&repo), config_overrides, "stash", color_flag, opts);
             let mut lines: Vec<String> = Vec::new();
             repo.stash_foreach(|index: usize, name: &str, _oid: &Oid| {
-                lines.push(format!("stash@{{{}}}: {}\n", index, name));
+                if use_color {
+                    lines.push(format!("\x1b[33mstash@{{{}}}\x1b[m: {}\n", index, name));
+                } else {
+                    lines.push(format!("stash@{{{}}}: {}\n", index, name));
+                }
                 true
             })
             .map_err(|e| format!("stash list failed: {}", e))?;
-            Ok(lines.concat())
+            Ok((lines.concat(), true))
         }
         other => Err(format!("unknown stash subcommand '{}'", other)),
     }

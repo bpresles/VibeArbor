@@ -1,10 +1,50 @@
 import Foundation
 import VibeArborContracts
 
+/// TTY metadata passed to external commands invoked from an interactive terminal session.
+public struct ExternalCommandContext: Sendable, Equatable {
+    public let stdoutIsTTY: Bool
+    public let noColor: Bool
+    public let termCols: UInt16
+    public let pagerPolicy: UInt8
+
+    public init(
+        stdoutIsTTY: Bool = false,
+        noColor: Bool = false,
+        termCols: UInt16 = 80,
+        pagerPolicy: UInt8 = 0
+    ) {
+        self.stdoutIsTTY = stdoutIsTTY
+        self.noColor = noColor
+        self.termCols = termCols
+        self.pagerPolicy = pagerPolicy
+    }
+}
+
+/// Outcome of an external command execution, including optional pager hint.
+public struct ExternalCommandExecutionResult: Sendable, Equatable {
+    public let exitCode: Int32
+    public let stdout: String
+    public let stderr: String
+    public let wantsPager: Bool
+
+    public init(exitCode: Int32, stdout: String, stderr: String, wantsPager: Bool = false) {
+        self.exitCode = exitCode
+        self.stdout = stdout
+        self.stderr = stderr
+        self.wantsPager = wantsPager
+    }
+}
+
 /// Bridge implemented by `NativeShellRuntimeBridge` (using `VibeArborShellFFI`) or mocked in unit tests.
 public protocol ShellRuntimeBridge: Sendable {
     func eval(_ commandLine: String) async -> ShellExecutionResult
     func eval(_ commandLine: String, onStreamOutput: (@Sendable (String) -> Void)?) async -> ShellExecutionResult
+    func eval(
+        _ commandLine: String,
+        interactiveTTY: TerminalSize?,
+        onStreamOutput: (@Sendable (String) -> Void)?
+    ) async -> ShellExecutionResult
     func interrupt() async
     func version() async -> String
 }
@@ -12,6 +52,14 @@ public protocol ShellRuntimeBridge: Sendable {
 public extension ShellRuntimeBridge {
     func eval(_ commandLine: String, onStreamOutput: (@Sendable (String) -> Void)?) async -> ShellExecutionResult {
         await eval(commandLine)
+    }
+
+    func eval(
+        _ commandLine: String,
+        interactiveTTY: TerminalSize?,
+        onStreamOutput: (@Sendable (String) -> Void)?
+    ) async -> ShellExecutionResult {
+        await eval(commandLine, onStreamOutput: onStreamOutput)
     }
 }
 
@@ -30,6 +78,14 @@ public protocol ExternalCommandRouting: Sendable {
         stdin: String?,
         onStreamOutput: (@Sendable (String) -> Void)?
     ) async -> (exitCode: Int32, stdout: String, stderr: String)
+
+    func executeExternalCommand(
+        argv: [String],
+        cwd: String,
+        stdin: String?,
+        context: ExternalCommandContext,
+        onStreamOutput: (@Sendable (String) -> Void)?
+    ) async -> ExternalCommandExecutionResult
 }
 
 public extension ExternalCommandRouting {
@@ -40,6 +96,27 @@ public extension ExternalCommandRouting {
         onStreamOutput: (@Sendable (String) -> Void)?
     ) async -> (exitCode: Int32, stdout: String, stderr: String) {
         await executeExternalCommand(argv: argv, cwd: cwd, stdin: stdin)
+    }
+
+    func executeExternalCommand(
+        argv: [String],
+        cwd: String,
+        stdin: String?,
+        context: ExternalCommandContext,
+        onStreamOutput: (@Sendable (String) -> Void)?
+    ) async -> ExternalCommandExecutionResult {
+        let res = await executeExternalCommand(
+            argv: argv,
+            cwd: cwd,
+            stdin: stdin,
+            onStreamOutput: onStreamOutput
+        )
+        return ExternalCommandExecutionResult(
+            exitCode: res.exitCode,
+            stdout: res.stdout,
+            stderr: res.stderr,
+            wantsPager: false
+        )
     }
 }
 
@@ -158,6 +235,12 @@ public actor ShellSessionManager {
 /// to their iPadOS native/worker implementations.
 public struct CompositeExternalCommandRouter: ExternalCommandRouting {
     public typealias CommandHandler = @Sendable (_ argv: [String], _ cwd: String, _ stdin: String?) async -> (exitCode: Int32, stdout: String, stderr: String)
+    public typealias TTYCommandHandler = @Sendable (
+        _ argv: [String],
+        _ cwd: String,
+        _ stdin: String?,
+        _ context: ExternalCommandContext
+    ) async -> ExternalCommandExecutionResult
     public typealias StreamingCommandHandler = @Sendable (
         _ argv: [String],
         _ cwd: String,
@@ -167,6 +250,7 @@ public struct CompositeExternalCommandRouter: ExternalCommandRouting {
 
     private let internalCLIRouter: InternalCLIRouter
     private let gitHandler: CommandHandler
+    private let ttyGitHandler: TTYCommandHandler?
     private let bunHandler: CommandHandler
     private let streamingBunHandler: StreamingCommandHandler?
     private let curlHandler: CommandHandler
@@ -177,6 +261,7 @@ public struct CompositeExternalCommandRouter: ExternalCommandRouting {
         gitHandler: @escaping CommandHandler = { argv, _, _ in
             (127, "", "git worker unavailable for command: git \(argv.joined(separator: " "))\n")
         },
+        ttyGitHandler: TTYCommandHandler? = nil,
         bunHandler: @escaping CommandHandler = { argv, _, _ in
             (127, "", "bun worker unavailable for command: bun \(argv.joined(separator: " "))\n")
         },
@@ -190,6 +275,7 @@ public struct CompositeExternalCommandRouter: ExternalCommandRouting {
     ) {
         self.internalCLIRouter = internalCLIRouter
         self.gitHandler = gitHandler
+        self.ttyGitHandler = ttyGitHandler
         self.bunHandler = bunHandler
         self.streamingBunHandler = streamingBunHandler
         self.curlHandler = curlHandler
@@ -202,6 +288,34 @@ public struct CompositeExternalCommandRouter: ExternalCommandRouting {
         stdin: String?
     ) async -> (exitCode: Int32, stdout: String, stderr: String) {
         await executeExternalCommand(argv: argv, cwd: cwd, stdin: stdin, onStreamOutput: nil)
+    }
+
+    public func executeExternalCommand(
+        argv: [String],
+        cwd: String,
+        stdin: String?,
+        context: ExternalCommandContext,
+        onStreamOutput: (@Sendable (String) -> Void)?
+    ) async -> ExternalCommandExecutionResult {
+        if let first = argv.first,
+           !first.isEmpty,
+           URL(fileURLWithPath: first).lastPathComponent.lowercased() == "git",
+           let ttyGitHandler
+        {
+            return await ttyGitHandler(Array(argv.dropFirst()), cwd, stdin, context)
+        }
+        let res = await executeExternalCommand(
+            argv: argv,
+            cwd: cwd,
+            stdin: stdin,
+            onStreamOutput: onStreamOutput
+        )
+        return ExternalCommandExecutionResult(
+            exitCode: res.exitCode,
+            stdout: res.stdout,
+            stderr: res.stderr,
+            wantsPager: false
+        )
     }
 
     public func executeExternalCommand(

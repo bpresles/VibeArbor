@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Utc};
 
 use crate::jq;
+use crate::pager::{self, PagerRequest};
 use crate::parser::is_valid_assignment_name;
 use crate::sandbox::SandboxPolicy;
 use crate::search;
@@ -48,6 +49,8 @@ pub const BUILTIN_CMDS: &[&str] = &[
     "cat",
     "head",
     "tail",
+    "less",
+    "more",
     "cp",
     "mv",
     "rm",
@@ -94,6 +97,9 @@ pub struct BuiltinContext<'a> {
     pub scoped_env: &'a BTreeMap<String, String>,
     pub stdin: &'a str,
     pub interrupt_flag: &'a AtomicBool,
+    pub stdout_is_tty: bool,
+    pub has_stdin_input: bool,
+    pub pending_pager: &'a mut Option<PagerRequest>,
 }
 
 pub fn execute_builtin(
@@ -108,6 +114,7 @@ pub fn execute_builtin(
         "cat" => cmd_cat(args, ctx.stdin, ctx.cwd, ctx.sandbox),
         "head" => cmd_head(args, ctx.stdin, ctx.cwd, ctx.sandbox),
         "tail" => cmd_tail(args, ctx.stdin, ctx.cwd, ctx.sandbox),
+        "less" | "more" => pager::run_less_or_more(cmd, args, ctx),
         "cp" => cmd_cp(args, ctx.cwd, ctx.sandbox, ctx.interrupt_flag),
         "mv" => cmd_mv(args, ctx.cwd, ctx.sandbox),
         "rm" => cmd_rm(args, ctx.cwd, ctx.sandbox, ctx.interrupt_flag),

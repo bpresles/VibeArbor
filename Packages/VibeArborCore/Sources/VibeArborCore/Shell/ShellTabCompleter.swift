@@ -31,8 +31,9 @@ public struct ShellCompletionResult: Sendable, Equatable {
 public enum ShellTabCompleter {
     private static let commands: [String] = [
         "bun", "cat", "cd", "clear", "cp", "echo", "env", "exit", "export",
-        "find", "git", "grep", "head", "help", "history", "ls", "mkdir", "mv",
-        "omp", "pwd", "rm", "ssh-keygen", "tail", "touch", "unset", "varbor", "wc",
+        "find", "git", "grep", "head", "help", "history", "less", "ls", "mkdir",
+        "more", "mv", "omp", "pwd", "rm", "ssh-keygen", "tail", "touch", "unset",
+        "varbor", "wc",
     ]
 
     private static let subcommands: [String: [String]] = [

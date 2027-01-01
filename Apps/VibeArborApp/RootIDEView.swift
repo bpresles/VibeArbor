@@ -3006,43 +3006,62 @@ struct RootIDEView: View {
                 onStreamOutput: onStreamOutput
             )
         }
+        let executeGit: @Sendable (
+            _ argv: [String],
+            _ cwd: String,
+            _ stdin: String?,
+            _ context: ExternalCommandContext
+        ) async -> ExternalCommandExecutionResult = { [nativeGit, sshKeyManager, canExecute] argv, cwd, _, context in
+            guard await canExecute() else {
+                return ExternalCommandExecutionResult(exitCode: 1, stdout: "", stderr: Self.readOnlyExecuteMessage, wantsPager: false)
+            }
+
+            let requiresNetworkCredentials = Self.isGitNetworkCommand(argv)
+            let preferredKey: SSHKeyMetadata?
+            let pem: String?
+            if requiresNetworkCredentials {
+                let keys = (try? sshKeyManager.listKeys()) ?? []
+                preferredKey = keys.first
+                pem = preferredKey.flatMap { try? sshKeyManager.loadPrivateKeyPEM(for: $0.id) }
+            } else {
+                preferredKey = nil
+                pem = nil
+            }
+
+            let (gitUserName, gitUserEmail) = await MainActor.run {
+                (self.preferencesStore.gitUserName, self.preferencesStore.gitUserEmail)
+            }
+            let effectiveArgv = GitIdentityInjector.injectIfNeeded(
+                argv: argv,
+                repoPath: cwd,
+                userName: gitUserName,
+                userEmail: gitUserEmail
+            )
+
+            let output = await nativeGit.runCLIAsyncEx(
+                argv: effectiveArgv,
+                cwd: cwd,
+                sshPrivateKeyPEM: pem,
+                sshPublicKey: preferredKey?.publicKeyOpenSSH,
+                stdoutIsTTY: context.stdoutIsTTY,
+                noColor: context.noColor,
+                termCols: context.termCols,
+                pagerPolicy: context.pagerPolicy
+            )
+            return ExternalCommandExecutionResult(
+                exitCode: output.exitCode,
+                stdout: output.stdout,
+                stderr: output.stderr,
+                wantsPager: output.wantsPager
+            )
+        }
         let baseRouter = CompositeExternalCommandRouter(
             internalCLIRouter: cliRouter,
-            gitHandler: { [nativeGit, sshKeyManager, canExecute] argv, cwd, _ in
-                guard await canExecute() else {
-                    return (1, "", Self.readOnlyExecuteMessage)
-                }
-
-                let requiresNetworkCredentials = Self.isGitNetworkCommand(argv)
-                let preferredKey: SSHKeyMetadata?
-                let pem: String?
-                if requiresNetworkCredentials {
-                    let keys = (try? sshKeyManager.listKeys()) ?? []
-                    preferredKey = keys.first
-                    pem = preferredKey.flatMap { try? sshKeyManager.loadPrivateKeyPEM(for: $0.id) }
-                } else {
-                    preferredKey = nil
-                    pem = nil
-                }
-
-                let (gitUserName, gitUserEmail) = await MainActor.run {
-                    (self.preferencesStore.gitUserName, self.preferencesStore.gitUserEmail)
-                }
-                let effectiveArgv = GitIdentityInjector.injectIfNeeded(
-                    argv: argv,
-                    repoPath: cwd,
-                    userName: gitUserName,
-                    userEmail: gitUserEmail
-                )
-
-                let output = await nativeGit.runCLIAsync(
-                    argv: effectiveArgv,
-                    cwd: cwd,
-                    sshPrivateKeyPEM: pem,
-                    sshPublicKey: preferredKey?.publicKeyOpenSSH
-                )
-                return (output.exitCode, output.stdout, output.stderr)
+            gitHandler: { argv, cwd, stdin in
+                let res = await executeGit(argv, cwd, stdin, ExternalCommandContext())
+                return (res.exitCode, res.stdout, res.stderr)
             },
+            ttyGitHandler: executeGit,
             bunHandler: { argv, cwd, stdin in
                 await executeHostBun(argv, cwd, stdin, nil)
             },
@@ -8138,11 +8157,19 @@ private final class GatedShellRuntimeBridge: ShellRuntimeBridge, @unchecked Send
     }
 
     func eval(_ commandLine: String) async -> ShellExecutionResult {
-        await eval(commandLine, onStreamOutput: nil)
+        await eval(commandLine, interactiveTTY: nil, onStreamOutput: nil)
     }
 
     func eval(
         _ commandLine: String,
+        onStreamOutput: (@Sendable (String) -> Void)?
+    ) async -> ShellExecutionResult {
+        await eval(commandLine, interactiveTTY: nil, onStreamOutput: onStreamOutput)
+    }
+
+    func eval(
+        _ commandLine: String,
+        interactiveTTY: TerminalSize?,
         onStreamOutput: (@Sendable (String) -> Void)?
     ) async -> ShellExecutionResult {
         guard await canExecute() else {
@@ -8154,7 +8181,11 @@ private final class GatedShellRuntimeBridge: ShellRuntimeBridge, @unchecked Send
                 updatedCwd: cwd
             )
         }
-        let result = await underlying.eval(commandLine, onStreamOutput: onStreamOutput)
+        let result = await underlying.eval(
+            commandLine,
+            interactiveTTY: interactiveTTY,
+            onStreamOutput: onStreamOutput
+        )
         if !result.updatedCwd.isEmpty {
             cwdLock.withLock {
                 lastKnownCwd = result.updatedCwd
@@ -8365,10 +8396,27 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
         stdin: String?,
         onStreamOutput: (@Sendable (String) -> Void)?
     ) async -> (exitCode: Int32, stdout: String, stderr: String) {
+        let res = await executeExternalCommand(
+            argv: argv,
+            cwd: cwd,
+            stdin: stdin,
+            context: ExternalCommandContext(),
+            onStreamOutput: onStreamOutput
+        )
+        return (res.exitCode, res.stdout, res.stderr)
+    }
+
+    func executeExternalCommand(
+        argv: [String],
+        cwd: String,
+        stdin: String?,
+        context: ExternalCommandContext,
+        onStreamOutput: (@Sendable (String) -> Void)?
+    ) async -> ExternalCommandExecutionResult {
         let command = argv.first?.lowercased() ?? ""
         if !InternalCLIRouter.handlesCommand(command) {
             guard await canExecute() else {
-                return (1, "", RootIDEView.readOnlyExecuteMessage)
+                return ExternalCommandExecutionResult(exitCode: 1, stdout: "", stderr: RootIDEView.readOnlyExecuteMessage, wantsPager: false)
             }
         }
 
@@ -8379,14 +8427,14 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
             case let .success(ok):
                 extracted = ok
             case let .failure(err):
-                return (1, "", err.message + "\n")
+                return ExternalCommandExecutionResult(exitCode: 1, stdout: "", stderr: err.message + "\n", wantsPager: false)
             }
 
             let args = extracted.remainingArgs
             let sub = args.first?.lowercased() ?? ""
             switch sub {
             case "version", "--version", "-v":
-                return (0, "oh-my-pi 19.8.15\n", "")
+                return ExternalCommandExecutionResult(exitCode: 0, stdout: "oh-my-pi 19.8.15\n", stderr: "", wantsPager: false)
 
             case "--help", "-h", "help":
                 let usage = """
@@ -8405,7 +8453,7 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
                   write               Write (default) — auto-approve reads & writes; ask for exec
                   yolo                Yolo (--yolo) — auto-approve reads, writes & exec (guards still apply)
                 """ + "\n"
-                return (0, usage, "")
+                return ExternalCommandExecutionResult(exitCode: 0, stdout: usage, stderr: "", wantsPager: false)
 
             case "status":
                 let effectiveMode = extracted.modeOverride ?? effectiveApprovalMode()
@@ -8421,25 +8469,26 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
                 let ompVersion = "19.8.15"
                 let wasmLoaded = false
                 #endif
-                return (
-                    0,
-                    "ompVersion=\(ompVersion) ready=\(wasmLoaded) session=\(state.rawValue) mode=\(mode.rawValue) approvalMode=\(effectiveMode.rawValue) launchCommand=\"\(effectiveMode.launchCommandLine)\" messages=\(messageCount)\n",
-                    ""
+                return ExternalCommandExecutionResult(
+                    exitCode: 0,
+                    stdout: "ompVersion=\(ompVersion) ready=\(wasmLoaded) session=\(state.rawValue) mode=\(mode.rawValue) approvalMode=\(effectiveMode.rawValue) launchCommand=\"\(effectiveMode.launchCommandLine)\" messages=\(messageCount)\n",
+                    stderr: "",
+                    wantsPager: false
                 )
 
             case "-p", "--print", "ask":
                 guard await canExecute() else {
-                    return (1, "", RootIDEView.readOnlyExecuteMessage)
+                    return ExternalCommandExecutionResult(exitCode: 1, stdout: "", stderr: RootIDEView.readOnlyExecuteMessage, wantsPager: false)
                 }
                 let prompt = args.dropFirst()
                     .joined(separator: " ")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !prompt.isEmpty else {
-                    return (1, "", "Usage: omp \(sub) [--yolo | --approval-mode <mode>] \"<prompt>\"\n")
+                    return ExternalCommandExecutionResult(exitCode: 1, stdout: "", stderr: "Usage: omp \(sub) [--yolo | --approval-mode <mode>] \"<prompt>\"\n", wantsPager: false)
                 }
                 let (provider, _) = await providerResolver()
                 guard let provider else {
-                    return (1, "", "No LLM provider configured. Add one in Settings → LLM Providers.\n")
+                    return ExternalCommandExecutionResult(exitCode: 1, stdout: "", stderr: "No LLM provider configured. Add one in Settings → LLM Providers.\n", wantsPager: false)
                 }
                 #if os(iOS)
                 let resolvedActiveModelID = await activeModelResolver()
@@ -8453,7 +8502,7 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
                 if let modeOverride = extracted.modeOverride {
                     await setSessionOverride(modeOverride)
                 }
-                let result: (exitCode: Int32, stdout: String, stderr: String)
+                let result: ExternalCommandExecutionResult
                 do {
                     let reply = try await ompHost.sendPrompt(
                         prompt: prompt,
@@ -8463,33 +8512,39 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
                         systemPrompt: nil
                     )
                     let output = (reply?.isEmpty == false ? reply! : "No text response.") + "\n"
-                    result = (0, output, "")
+                    result = ExternalCommandExecutionResult(exitCode: 0, stdout: output, stderr: "", wantsPager: false)
                 } catch {
-                    result = (1, "", "omp error: \(error.localizedDescription)\n")
+                    result = ExternalCommandExecutionResult(exitCode: 1, stdout: "", stderr: "omp error: \(error.localizedDescription)\n", wantsPager: false)
                 }
                 if hasOverride {
                     await setSessionOverride(previousOverride)
                 }
                 return result
                 #else
-                return (1, "", "oh-my-pi runtime is only available on iOS/iPadOS.\n")
+                return ExternalCommandExecutionResult(exitCode: 1, stdout: "", stderr: "oh-my-pi runtime is only available on iOS/iPadOS.\n", wantsPager: false)
                 #endif
 
             case "", "tui":
                 let mode = extracted.modeOverride ?? configuredApprovalMode()
-                return (0, "Run '\(mode.launchCommandLine)' in Terminal or switch to Agent → Terminal TUI (oh-my-pi 19.8.15).\n", "")
+                return ExternalCommandExecutionResult(
+                    exitCode: 0,
+                    stdout: "Run '\(mode.launchCommandLine)' in Terminal or switch to Agent → Terminal TUI (oh-my-pi 19.8.15).\n",
+                    stderr: "",
+                    wantsPager: false
+                )
 
             default:
                 if sub.hasPrefix("-") {
-                    return (1, "", "Unknown option '\(sub)'. Run 'omp --help' for usage.\n")
+                    return ExternalCommandExecutionResult(exitCode: 1, stdout: "", stderr: "Unknown option '\(sub)'. Run 'omp --help' for usage.\n", wantsPager: false)
                 }
-                return (0, "Run 'omp tui' in Terminal or switch to Agent → Terminal TUI (oh-my-pi 19.8.15).\n", "")
+                return ExternalCommandExecutionResult(exitCode: 0, stdout: "Run 'omp tui' in Terminal or switch to Agent → Terminal TUI (oh-my-pi 19.8.15).\n", stderr: "", wantsPager: false)
             }
         }
         return await composite.executeExternalCommand(
             argv: argv,
             cwd: cwd,
             stdin: stdin,
+            context: context,
             onStreamOutput: onStreamOutput
         )
     }

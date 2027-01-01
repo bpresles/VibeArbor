@@ -1,6 +1,7 @@
 use crate::cli::{
     canonicalize_longest_existing_prefix, default_signature, normalize_pathspecs,
-    normalize_repo_pathspec, resolve_path, CliOutput,
+    normalize_repo_pathspec, parse_color_arg, resolve_color, resolve_path, CliOptions, CliOutput,
+    ColorWhen,
 };
 use crate::ops;
 use git2::{
@@ -272,19 +273,38 @@ fn format_git_time(time: git2::Time, style: DateStyle) -> String {
     }
 }
 
-pub(crate) fn build_decorate_map(repo: &Repository) -> HashMap<Oid, Vec<String>> {
-    let mut map: HashMap<Oid, Vec<String>> = HashMap::new();
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DecorateKind {
+    HeadAttached(String),
+    HeadDetached,
+    LocalBranch(String),
+    RemoteBranch(String),
+    Tag(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DecorateEntry {
+    pub kind: DecorateKind,
+    pub label: String,
+}
+
+pub(crate) fn build_decorate_map(repo: &Repository) -> HashMap<Oid, Vec<DecorateEntry>> {
+    let mut map: HashMap<Oid, Vec<DecorateEntry>> = HashMap::new();
     let mut head_branch_name: Option<String> = None;
 
     if let Ok(head) = repo.head() {
         if let Some(head_oid) = head.target().or_else(|| head.peel_to_commit().ok().map(|c| c.id())) {
             if repo.head_detached().unwrap_or(false) {
-                map.entry(head_oid).or_default().push("HEAD".to_string());
+                map.entry(head_oid).or_default().push(DecorateEntry {
+                    kind: DecorateKind::HeadDetached,
+                    label: "HEAD".to_string(),
+                });
             } else if let Ok(short) = head.shorthand() {
                 head_branch_name = Some(short.to_string());
-                map.entry(head_oid)
-                    .or_default()
-                    .push(format!("HEAD -> {}", short));
+                map.entry(head_oid).or_default().push(DecorateEntry {
+                    kind: DecorateKind::HeadAttached(short.to_string()),
+                    label: format!("HEAD -> {}", short),
+                });
             }
         }
     }
@@ -308,16 +328,78 @@ pub(crate) fn build_decorate_map(repo: &Repository) -> HashMap<Oid, Vec<String>>
                 if head_branch_name.as_deref() == Some(local) {
                     continue;
                 }
-                map.entry(oid).or_default().push(local.to_string());
+                map.entry(oid).or_default().push(DecorateEntry {
+                    kind: DecorateKind::LocalBranch(local.to_string()),
+                    label: local.to_string(),
+                });
             } else if let Some(remote) = name.strip_prefix("refs/remotes/") {
-                map.entry(oid).or_default().push(remote.to_string());
+                map.entry(oid).or_default().push(DecorateEntry {
+                    kind: DecorateKind::RemoteBranch(remote.to_string()),
+                    label: remote.to_string(),
+                });
             } else if let Some(tag) = name.strip_prefix("refs/tags/") {
-                map.entry(oid).or_default().push(format!("tag: {}", tag));
+                map.entry(oid).or_default().push(DecorateEntry {
+                    kind: DecorateKind::Tag(tag.to_string()),
+                    label: format!("tag: {}", tag),
+                });
             }
         }
     }
 
     map
+}
+
+fn format_decorations(entries: &[DecorateEntry], use_color: bool, with_parens: bool) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    if !use_color {
+        let joined: Vec<&str> = entries.iter().map(|e| e.label.as_str()).collect();
+        return if with_parens {
+            format!(" ({})", joined.join(", "))
+        } else {
+            joined.join(", ")
+        };
+    }
+
+    let mut out = String::new();
+    if with_parens {
+        out.push_str(" \x1b[33m(");
+    }
+    for (idx, entry) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("\x1b[33m, ");
+        }
+        match &entry.kind {
+            DecorateKind::HeadDetached => {
+                out.push_str("\x1b[1;36mHEAD\x1b[m");
+            }
+            DecorateKind::HeadAttached(branch) => {
+                out.push_str("\x1b[1;36mHEAD -> \x1b[1;32m");
+                out.push_str(branch);
+                out.push_str("\x1b[m");
+            }
+            DecorateKind::LocalBranch(branch) => {
+                out.push_str("\x1b[1;32m");
+                out.push_str(branch);
+                out.push_str("\x1b[m");
+            }
+            DecorateKind::RemoteBranch(remote) => {
+                out.push_str("\x1b[1;31m");
+                out.push_str(remote);
+                out.push_str("\x1b[m");
+            }
+            DecorateKind::Tag(tag) => {
+                out.push_str("\x1b[1;33mtag: ");
+                out.push_str(tag);
+                out.push_str("\x1b[m");
+            }
+        }
+    }
+    if with_parens {
+        out.push_str("\x1b[33m)\x1b[m");
+    }
+    out
 }
 
 fn split_subject_and_body(raw_msg: &str) -> (&str, &str) {
@@ -333,14 +415,74 @@ fn short_oid(oid: Oid) -> String {
     s[..s.len().min(7)].to_string()
 }
 
+fn parse_format_color_spec(spec: &str) -> Option<String> {
+    let trimmed = spec.trim();
+    if trimmed.eq_ignore_ascii_case("reset") {
+        return Some("\x1b[m".to_string());
+    }
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Some(String::new());
+    }
+    let cleaned = trimmed
+        .strip_prefix("auto,")
+        .or_else(|| trimmed.strip_prefix("always,"))
+        .unwrap_or(trimmed);
+    let mut params: Vec<&'static str> = Vec::new();
+
+    for tok in cleaned.split(|c: char| c.is_ascii_whitespace() || c == ',') {
+        let t = tok.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("always") {
+            continue;
+        }
+        if t.eq_ignore_ascii_case("reset") {
+            return Some("\x1b[m".to_string());
+        }
+        if t.eq_ignore_ascii_case("bold") {
+            params.push("1");
+        } else if t.eq_ignore_ascii_case("dim") {
+            params.push("2");
+        } else if t.eq_ignore_ascii_case("ul") || t.eq_ignore_ascii_case("underline") {
+            params.push("4");
+        } else if t.eq_ignore_ascii_case("reverse") {
+            params.push("7");
+        } else if t.eq_ignore_ascii_case("black") {
+            params.push("30");
+        } else if t.eq_ignore_ascii_case("red") {
+            params.push("31");
+        } else if t.eq_ignore_ascii_case("green") {
+            params.push("32");
+        } else if t.eq_ignore_ascii_case("yellow") {
+            params.push("33");
+        } else if t.eq_ignore_ascii_case("blue") {
+            params.push("34");
+        } else if t.eq_ignore_ascii_case("magenta") {
+            params.push("35");
+        } else if t.eq_ignore_ascii_case("cyan") {
+            params.push("36");
+        } else if t.eq_ignore_ascii_case("white") {
+            params.push("37");
+        } else {
+            return None;
+        }
+    }
+
+    if params.is_empty() {
+        None
+    } else {
+        Some(format!("\x1b[{}m", params.join(";")))
+    }
+}
+
 pub(crate) fn format_commit(
     commit: &Commit<'_>,
     format_str: &str,
-    decorate_map: Option<&HashMap<Oid, Vec<String>>>,
+    decorate_map: Option<&HashMap<Oid, Vec<DecorateEntry>>>,
+    use_color: bool,
 ) -> String {
     let mut out: Vec<u8> = Vec::with_capacity(format_str.len() + 64);
     let bytes = format_str.as_bytes();
     let mut i = 0;
+    let mut color_open = false;
 
     let raw_msg = commit.message().unwrap_or("");
     let (subject, body) = split_subject_and_body(raw_msg);
@@ -456,6 +598,87 @@ pub(crate) fn format_commit(
                     i += 3;
                 }
             },
+            b'C' => {
+                if i + 2 < bytes.len() && bytes[i + 2] == b'(' {
+                    if let Some(rel_end) = bytes[i + 3..].iter().position(|&b| b == b')') {
+                        let end = i + 3 + rel_end;
+                        let spec = std::str::from_utf8(&bytes[i + 3..end]).unwrap_or("");
+                        if let Some(ansi) = parse_format_color_spec(spec) {
+                            if use_color && !ansi.is_empty() {
+                                out.extend_from_slice(ansi.as_bytes());
+                                color_open = ansi != "\x1b[m";
+                            }
+                            i = end + 1;
+                            continue;
+                        }
+                    }
+                } else if bytes[i..].starts_with(b"%Cblack") {
+                    if use_color {
+                        out.extend_from_slice(b"\x1b[30m");
+                        color_open = true;
+                    }
+                    i += 7;
+                    continue;
+                } else if bytes[i..].starts_with(b"%Cred") {
+                    if use_color {
+                        out.extend_from_slice(b"\x1b[31m");
+                        color_open = true;
+                    }
+                    i += 5;
+                    continue;
+                } else if bytes[i..].starts_with(b"%Cgreen") {
+                    if use_color {
+                        out.extend_from_slice(b"\x1b[32m");
+                        color_open = true;
+                    }
+                    i += 7;
+                    continue;
+                } else if bytes[i..].starts_with(b"%Cyellow") {
+                    if use_color {
+                        out.extend_from_slice(b"\x1b[33m");
+                        color_open = true;
+                    }
+                    i += 8;
+                    continue;
+                } else if bytes[i..].starts_with(b"%Cblue") {
+                    if use_color {
+                        out.extend_from_slice(b"\x1b[34m");
+                        color_open = true;
+                    }
+                    i += 6;
+                    continue;
+                } else if bytes[i..].starts_with(b"%Cmagenta") {
+                    if use_color {
+                        out.extend_from_slice(b"\x1b[35m");
+                        color_open = true;
+                    }
+                    i += 9;
+                    continue;
+                } else if bytes[i..].starts_with(b"%Ccyan") {
+                    if use_color {
+                        out.extend_from_slice(b"\x1b[36m");
+                        color_open = true;
+                    }
+                    i += 6;
+                    continue;
+                } else if bytes[i..].starts_with(b"%Cwhite") {
+                    if use_color {
+                        out.extend_from_slice(b"\x1b[37m");
+                        color_open = true;
+                    }
+                    i += 7;
+                    continue;
+                } else if bytes[i..].starts_with(b"%Creset") {
+                    if use_color {
+                        out.extend_from_slice(b"\x1b[m");
+                        color_open = false;
+                    }
+                    i += 7;
+                    continue;
+                }
+                out.extend_from_slice(b"%C");
+                i += 2;
+            }
             b's' => {
                 out.extend_from_slice(subject.as_bytes());
                 i += 2;
@@ -471,7 +694,11 @@ pub(crate) fn format_commit(
             b'd' => {
                 if let Some(refs) = decorate_map.and_then(|m| m.get(&commit.id())) {
                     if !refs.is_empty() {
-                        out.extend_from_slice(format!(" ({})", refs.join(", ")).as_bytes());
+                        let rendered = format_decorations(refs, use_color, true);
+                        out.extend_from_slice(rendered.as_bytes());
+                        if use_color {
+                            color_open = false;
+                        }
                     }
                 }
                 i += 2;
@@ -479,12 +706,20 @@ pub(crate) fn format_commit(
             b'D' => {
                 if let Some(refs) = decorate_map.and_then(|m| m.get(&commit.id())) {
                     if !refs.is_empty() {
-                        out.extend_from_slice(refs.join(", ").as_bytes());
+                        let rendered = format_decorations(refs, use_color, false);
+                        out.extend_from_slice(rendered.as_bytes());
+                        if use_color {
+                            color_open = false;
+                        }
                     }
                 }
                 i += 2;
             }
             b'n' => {
+                if use_color && color_open {
+                    out.extend_from_slice(b"\x1b[m");
+                    color_open = false;
+                }
                 out.push(b'\n');
                 i += 2;
             }
@@ -510,6 +745,10 @@ pub(crate) fn format_commit(
                 i += 2;
             }
         }
+    }
+
+    if use_color && color_open {
+        out.extend_from_slice(b"\x1b[m");
     }
 
     String::from_utf8_lossy(&out).into_owned()
@@ -543,16 +782,174 @@ pub(crate) fn diff_commit_against_parent<'repo>(
         .map_err(|e| format!("failed to compute commit diff: {}", e))
 }
 
-pub(crate) fn format_diff_output(diff: &Diff<'_>, mode: DiffOutputFormat) -> Result<String, String> {
+fn split_line_eol(raw: &str) -> (&str, &str) {
+    if let Some(stripped) = raw.strip_suffix("\r\n") {
+        (stripped, "\r\n")
+    } else if let Some(stripped) = raw.strip_suffix('\n') {
+        (stripped, "\n")
+    } else {
+        (raw, "")
+    }
+}
+
+fn push_ansi_lines(out: &mut String, raw: &str, ansi_prefix: &str) {
+    for seg in raw.split_inclusive('\n') {
+        let (body, eol) = split_line_eol(seg);
+        if body.is_empty() {
+            out.push_str(eol);
+        } else {
+            out.push_str(ansi_prefix);
+            out.push_str(body);
+            out.push_str("\x1b[m");
+            out.push_str(eol);
+        }
+    }
+}
+
+fn push_ansi_single_line(
+    out: &mut String,
+    prefix_char: Option<char>,
+    raw: &str,
+    ansi_prefix: &str,
+) {
+    let (body, eol) = split_line_eol(raw);
+    out.push_str(ansi_prefix);
+    if let Some(ch) = prefix_char {
+        out.push(ch);
+    }
+    out.push_str(body);
+    out.push_str("\x1b[m");
+    out.push_str(eol);
+}
+
+fn push_hunk_header_line(out: &mut String, raw: &str) {
+    let (body, eol) = split_line_eol(raw);
+    if let Some(after_open) = body.strip_prefix("@@") {
+        if let Some(end_rel) = after_open.find("@@") {
+            let split_at = 2 + end_rel + 2;
+            let (hunk_range, trailing_ctx) = body.split_at(split_at);
+            out.push_str("\x1b[36m");
+            out.push_str(hunk_range);
+            out.push_str("\x1b[m");
+            out.push_str(trailing_ctx);
+            out.push_str(eol);
+            return;
+        }
+    }
+    out.push_str("\x1b[36m");
+    out.push_str(body);
+    out.push_str("\x1b[m");
+    out.push_str(eol);
+}
+
+fn colorize_diff_stat_output(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 64);
+    for seg in raw.split_inclusive('\n') {
+        let (body, eol) = split_line_eol(seg);
+        let Some((left, right)) = body.split_once('|') else {
+            out.push_str(seg);
+            continue;
+        };
+        out.push_str(left);
+        out.push('|');
+        let bytes = right.as_bytes();
+        let mut idx = 0;
+        while idx < bytes.len() {
+            if bytes[idx] == b'+' {
+                let start = idx;
+                while idx < bytes.len() && bytes[idx] == b'+' {
+                    idx += 1;
+                }
+                out.push_str("\x1b[32m");
+                out.push_str(&right[start..idx]);
+                out.push_str("\x1b[m");
+            } else if bytes[idx] == b'-' {
+                let start = idx;
+                while idx < bytes.len() && bytes[idx] == b'-' {
+                    idx += 1;
+                }
+                out.push_str("\x1b[31m");
+                out.push_str(&right[start..idx]);
+                out.push_str("\x1b[m");
+            } else {
+                let ch = right[idx..].chars().next().unwrap();
+                out.push(ch);
+                idx += ch.len_utf8();
+            }
+        }
+        out.push_str(eol);
+    }
+    out
+}
+
+fn colorize_no_index_patch(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 64);
+    for seg in raw.split_inclusive('\n') {
+        let (body, eol) = split_line_eol(seg);
+        if body.starts_with("diff --git ")
+            || body.starts_with("index ")
+            || body.starts_with("--- ")
+            || body.starts_with("+++ ")
+            || body.starts_with("new file mode ")
+            || body.starts_with("deleted file mode ")
+            || body.starts_with("old mode ")
+            || body.starts_with("new mode ")
+            || body.starts_with("rename ")
+            || body.starts_with("Binary files ")
+        {
+            out.push_str("\x1b[1m");
+            out.push_str(body);
+            out.push_str("\x1b[m");
+            out.push_str(eol);
+        } else if body.starts_with("@@") {
+            push_hunk_header_line(&mut out, seg);
+        } else if body.starts_with('+') {
+            out.push_str("\x1b[32m");
+            out.push_str(body);
+            out.push_str("\x1b[m");
+            out.push_str(eol);
+        } else if body.starts_with('-') {
+            out.push_str("\x1b[31m");
+            out.push_str(body);
+            out.push_str("\x1b[m");
+            out.push_str(eol);
+        } else {
+            out.push_str(seg);
+        }
+    }
+    out
+}
+
+pub(crate) fn format_diff_output(
+    diff: &Diff<'_>,
+    mode: DiffOutputFormat,
+    use_color: bool,
+    stat_width: usize,
+) -> Result<String, String> {
     match mode {
         DiffOutputFormat::Patch => {
             let mut out = String::new();
             diff.print(DiffFormat::Patch, |_delta, _hunk, line| {
                 let origin = line.origin();
-                if origin == '+' || origin == '-' || origin == ' ' {
-                    out.push(origin);
+                let content = String::from_utf8_lossy(line.content());
+                if !use_color {
+                    if origin == '+' || origin == '-' || origin == ' ' {
+                        out.push(origin);
+                    }
+                    out.push_str(&content);
+                    return true;
                 }
-                out.push_str(&String::from_utf8_lossy(line.content()));
+                match origin {
+                    'F' | 'B' => push_ansi_lines(&mut out, &content, "\x1b[1m"),
+                    'H' => push_hunk_header_line(&mut out, &content),
+                    '+' => push_ansi_single_line(&mut out, Some('+'), &content, "\x1b[32m"),
+                    '-' => push_ansi_single_line(&mut out, Some('-'), &content, "\x1b[31m"),
+                    ' ' => {
+                        out.push(' ');
+                        out.push_str(&content);
+                    }
+                    _ => out.push_str(&content),
+                }
                 true
             })
             .map_err(|e| format!("failed to format patch: {}", e))?;
@@ -572,16 +969,21 @@ pub(crate) fn format_diff_output(diff: &Diff<'_>, mode: DiffOutputFormat) -> Res
                 .stats()
                 .map_err(|e| format!("failed to compute diff stats: {}", e))?;
             let buf = stats
-                .to_buf(DiffStatsFormat::FULL, 80)
+                .to_buf(DiffStatsFormat::FULL, stat_width)
                 .map_err(|e| format!("failed to format diff stats: {}", e))?;
-            Ok(String::from_utf8_lossy(buf.as_ref()).into_owned())
+            let raw = String::from_utf8_lossy(buf.as_ref()).into_owned();
+            if use_color {
+                Ok(colorize_diff_stat_output(&raw))
+            } else {
+                Ok(raw)
+            }
         }
         DiffOutputFormat::ShortStat => {
             let stats = diff
                 .stats()
                 .map_err(|e| format!("failed to compute diff stats: {}", e))?;
             let buf = stats
-                .to_buf(DiffStatsFormat::SHORT, 80)
+                .to_buf(DiffStatsFormat::SHORT, stat_width)
                 .map_err(|e| format!("failed to format shortstat: {}", e))?;
             Ok(String::from_utf8_lossy(buf.as_ref()).into_owned())
         }
@@ -763,15 +1165,19 @@ fn can_resolve_range(repo: &Repository, range: &RevRangeSpec) -> bool {
 
 fn format_default_medium_commit(
     commit: &Commit<'_>,
-    decorate_map: Option<&HashMap<Oid, Vec<String>>>,
+    decorate_map: Option<&HashMap<Oid, Vec<DecorateEntry>>>,
+    use_color: bool,
 ) -> String {
     let mut out = String::new();
     let dec = decorate_map
         .and_then(|m| m.get(&commit.id()))
-        .filter(|v| !v.is_empty())
-        .map(|v| format!(" ({})", v.join(", ")))
+        .map(|v| format_decorations(v, use_color, true))
         .unwrap_or_default();
-    out.push_str(&format!("commit {}{}\n", commit.id(), dec));
+    if use_color {
+        out.push_str(&format!("\x1b[33mcommit {}\x1b[m{}\n", commit.id(), dec));
+    } else {
+        out.push_str(&format!("commit {}{}\n", commit.id(), dec));
+    }
     if commit.parent_count() > 1 {
         let parents: Vec<String> = commit.parent_ids().map(short_oid).collect();
         out.push_str(&format!("Merge: {}\n", parents.join(" ")));
@@ -824,7 +1230,12 @@ fn parse_pretty_format_arg(raw: &str) -> Result<Option<String>, String> {
     }
 }
 
-pub(crate) fn cmd_log(cwd: &Path, args: &[String]) -> Result<CliOutput, String> {
+pub(crate) fn cmd_log(
+    cwd: &Path,
+    args: &[String],
+    config_overrides: &HashMap<String, String>,
+    opts: CliOptions,
+) -> Result<CliOutput, String> {
     let mut limit: Option<usize> = None;
     let mut skip: usize = 0;
     let mut oneline = false;
@@ -832,6 +1243,7 @@ pub(crate) fn cmd_log(cwd: &Path, args: &[String]) -> Result<CliOutput, String> 
     let mut diff_format: Option<DiffOutputFormat> = None;
     let mut no_patch = false;
     let mut decorate: Option<bool> = None;
+    let mut color_flag: Option<ColorWhen> = None;
     let mut all_refs = false;
     let mut all_branches = false;
     let mut all_tags = false;
@@ -930,8 +1342,10 @@ pub(crate) fn cmd_log(cwd: &Path, args: &[String]) -> Result<CliOutput, String> 
                 decorate = Some(true);
             }
             "--no-decorate" | "--decorate=no" => decorate = Some(false),
-            "--graph" | "--no-color" | "--color" => {}
-            s if s.starts_with("--color=") => {}
+            "--graph" => {}
+            s if parse_color_arg(s)?.is_some() => {
+                color_flag = parse_color_arg(s)?;
+            }
             "--all" => all_refs = true,
             "--branches" => all_branches = true,
             "--tags" => all_tags = true,
@@ -1060,7 +1474,11 @@ pub(crate) fn cmd_log(cwd: &Path, args: &[String]) -> Result<CliOutput, String> 
         }
     }
 
-    let need_decorate = decorate.unwrap_or(false)
+    let effective_decorate = decorate.unwrap_or(opts.stdout_is_tty);
+    let use_color = resolve_color(Some(&repo), config_overrides, "log", color_flag, opts);
+    let stat_width = opts.term_cols.clamp(40, 200) as usize;
+
+    let need_decorate = effective_decorate
         || custom_format
             .as_deref()
             .is_some_and(|f| f.contains("%d") || f.contains("%D"));
@@ -1150,25 +1568,27 @@ pub(crate) fn cmd_log(cwd: &Path, args: &[String]) -> Result<CliOutput, String> 
         emitted += 1;
 
         if let Some(ref fmt) = custom_format {
-            out.push_str(&format_commit(&commit, fmt, decorate_map.as_ref()));
+            out.push_str(&format_commit(&commit, fmt, decorate_map.as_ref(), use_color));
             out.push('\n');
         } else if oneline {
-            let fmt = if decorate == Some(true) {
-                "%h%d %s"
-            } else {
-                "%h %s"
+            let fmt = match (use_color, effective_decorate) {
+                (true, true) => "%C(yellow)%h%C(reset)%d %s",
+                (true, false) => "%C(yellow)%h%C(reset) %s",
+                (false, true) => "%h%d %s",
+                (false, false) => "%h %s",
             };
-            out.push_str(&format_commit(&commit, fmt, decorate_map.as_ref()));
+            out.push_str(&format_commit(&commit, fmt, decorate_map.as_ref(), use_color));
             out.push('\n');
         } else {
             out.push_str(&format_default_medium_commit(
                 &commit,
                 decorate_map.as_ref(),
+                use_color,
             ));
         }
 
         if let (Some(mode), Some(diff)) = (effective_diff, cached_diff.as_ref()) {
-            let diff_txt = format_diff_output(diff, mode)?;
+            let diff_txt = format_diff_output(diff, mode, use_color, stat_width)?;
             if !diff_txt.is_empty() {
                 out.push_str(&diff_txt);
                 if !diff_txt.ends_with('\n') {
@@ -1184,12 +1604,18 @@ pub(crate) fn cmd_log(cwd: &Path, args: &[String]) -> Result<CliOutput, String> 
     Ok(CliOutput::ok(out))
 }
 
-pub(crate) fn cmd_show(cwd: &Path, args: &[String]) -> Result<CliOutput, String> {
+pub(crate) fn cmd_show(
+    cwd: &Path,
+    args: &[String],
+    config_overrides: &HashMap<String, String>,
+    opts: CliOptions,
+) -> Result<CliOutput, String> {
     let mut no_patch = false;
     let mut diff_format = DiffOutputFormat::Patch;
     let mut oneline = false;
     let mut custom_format: Option<String> = None;
     let mut context_lines: Option<u32> = None;
+    let mut color_flag: Option<ColorWhen> = None;
     let mut saw_dd = false;
     let mut targets: Vec<String> = Vec::new();
     let mut raw_paths: Vec<String> = Vec::new();
@@ -1248,8 +1674,9 @@ pub(crate) fn cmd_show(cwd: &Path, args: &[String]) -> Result<CliOutput, String>
                         .map_err(|_| format!("invalid unified context '{}'", val))?,
                 );
             }
-            "--no-color" | "--color" => {}
-            s if s.starts_with("--color=") => {}
+            s if parse_color_arg(s)?.is_some() => {
+                color_flag = parse_color_arg(s)?;
+            }
             s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
             t => targets.push(t.to_string()),
         }
@@ -1279,6 +1706,9 @@ pub(crate) fn cmd_show(cwd: &Path, args: &[String]) -> Result<CliOutput, String>
         None
     };
 
+    let use_color = resolve_color(Some(&repo), config_overrides, "show", color_flag, opts);
+    let stat_width = opts.term_cols.clamp(40, 200) as usize;
+
     let mut out = String::new();
     for target in &targets {
         let obj = resolve_rev_single(&repo, target)?;
@@ -1293,6 +1723,8 @@ pub(crate) fn cmd_show(cwd: &Path, args: &[String]) -> Result<CliOutput, String>
             context_lines,
             &pathspecs,
             decorate_map.as_ref(),
+            use_color,
+            stat_width,
             &mut out,
         )?;
     }
@@ -1311,7 +1743,9 @@ fn render_show_object(
     diff_format: DiffOutputFormat,
     context_lines: Option<u32>,
     pathspecs: &[String],
-    decorate_map: Option<&HashMap<Oid, Vec<String>>>,
+    decorate_map: Option<&HashMap<Oid, Vec<DecorateEntry>>>,
+    use_color: bool,
+    stat_width: usize,
     out: &mut String,
 ) -> Result<(), String> {
     match obj.kind() {
@@ -1322,7 +1756,11 @@ fn render_show_object(
         }
         Some(ObjectType::Tree) => {
             if let Some(tree) = obj.as_tree() {
-                out.push_str(&format!("tree {}\n\n", spec));
+                if use_color {
+                    out.push_str(&format!("\x1b[33mtree {}\x1b[m\n\n", spec));
+                } else {
+                    out.push_str(&format!("tree {}\n\n", spec));
+                }
                 for entry in tree.iter() {
                     let name = entry.name().unwrap_or("");
                     if entry.kind() == Some(ObjectType::Tree) {
@@ -1335,7 +1773,12 @@ fn render_show_object(
         }
         Some(ObjectType::Tag) => {
             if let Some(tag) = obj.as_tag() {
-                out.push_str(&format!("tag {}\n", tag.name().unwrap_or(spec)));
+                let tag_name = tag.name().unwrap_or(spec);
+                if use_color {
+                    out.push_str(&format!("\x1b[33mtag {}\x1b[m\n", tag_name));
+                } else {
+                    out.push_str(&format!("tag {}\n", tag_name));
+                }
                 if let Some(tagger) = tag.tagger() {
                     out.push_str(&format!(
                         "Tagger: {} <{}>\n",
@@ -1369,6 +1812,8 @@ fn render_show_object(
                     context_lines,
                     pathspecs,
                     decorate_map,
+                    use_color,
+                    stat_width,
                     out,
                 )?;
             }
@@ -1376,13 +1821,18 @@ fn render_show_object(
         Some(ObjectType::Commit) => {
             if let Some(commit) = obj.as_commit() {
                 if let Some(fmt) = custom_format {
-                    out.push_str(&format_commit(commit, fmt, decorate_map));
+                    out.push_str(&format_commit(commit, fmt, decorate_map, use_color));
                     out.push('\n');
                 } else if oneline {
-                    out.push_str(&format_commit(commit, "%h %s", decorate_map));
+                    let fmt = if use_color {
+                        "%C(yellow)%h%C(reset) %s"
+                    } else {
+                        "%h %s"
+                    };
+                    out.push_str(&format_commit(commit, fmt, decorate_map, use_color));
                     out.push('\n');
                 } else {
-                    out.push_str(&format_default_medium_commit(commit, decorate_map));
+                    out.push_str(&format_default_medium_commit(commit, decorate_map, use_color));
                 }
 
                 if !no_patch {
@@ -1391,7 +1841,7 @@ fn render_show_object(
                         diff_opts.context_lines(ctx);
                     }
                     let diff = diff_commit_against_parent(repo, commit, pathspecs, &mut diff_opts)?;
-                    let diff_txt = format_diff_output(&diff, diff_format)?;
+                    let diff_txt = format_diff_output(&diff, diff_format, use_color, stat_width)?;
                     out.push_str(&diff_txt);
                 }
             }
@@ -1403,7 +1853,12 @@ fn render_show_object(
     Ok(())
 }
 
-pub(crate) fn cmd_diff(cwd: &Path, args: &[String]) -> Result<CliOutput, String> {
+pub(crate) fn cmd_diff(
+    cwd: &Path,
+    args: &[String],
+    config_overrides: &HashMap<String, String>,
+    opts: CliOptions,
+) -> Result<CliOutput, String> {
     let mut cached = false;
     let mut diff_format = DiffOutputFormat::Patch;
     let mut context_lines: Option<u32> = None;
@@ -1412,6 +1867,7 @@ pub(crate) fn cmd_diff(cwd: &Path, args: &[String]) -> Result<CliOutput, String>
     let mut show_binary = false;
     let mut no_index = false;
     let mut find_renames = false;
+    let mut color_flag: Option<ColorWhen> = None;
     let mut saw_dd = false;
     let mut before_dd: Vec<String> = Vec::new();
     let mut after_dd: Vec<String> = Vec::new();
@@ -1463,8 +1919,9 @@ pub(crate) fn cmd_diff(cwd: &Path, args: &[String]) -> Result<CliOutput, String>
                         .map_err(|_| format!("invalid unified context '{}'", val))?,
                 );
             }
-            "--no-color" | "--color" => {}
-            s if s.starts_with("--color=") => {}
+            s if parse_color_arg(s)?.is_some() => {
+                color_flag = parse_color_arg(s)?;
+            }
             s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
             pos => before_dd.push(pos.to_string()),
         }
@@ -1542,6 +1999,9 @@ pub(crate) fn cmd_diff(cwd: &Path, args: &[String]) -> Result<CliOutput, String>
         )
         .map_err(|e| format!("failed to compute --no-index diff: {}", e))?;
 
+        let repo_opt = ops::open_repo(cwd).ok();
+        let use_color = resolve_color(repo_opt.as_ref(), config_overrides, "diff", color_flag, opts);
+
         let out = match diff_format {
             DiffOutputFormat::NameOnly => format!("{}\n", right_raw),
             DiffOutputFormat::NumStat => {
@@ -1563,13 +2023,19 @@ pub(crate) fn cmd_diff(cwd: &Path, args: &[String]) -> Result<CliOutput, String>
                 let buf = patch
                     .to_buf()
                     .map_err(|e| format!("failed to render patch: {}", e))?;
-                String::from_utf8_lossy(buf.as_ref()).into_owned()
+                let raw = String::from_utf8_lossy(buf.as_ref()).into_owned();
+                if use_color {
+                    colorize_no_index_patch(&raw)
+                } else {
+                    raw
+                }
             }
         };
         return Ok(CliOutput {
             exit_code: 1,
             stdout: out,
             stderr: String::new(),
+            wants_pager: false,
         });
     }
 
@@ -1708,17 +2174,25 @@ pub(crate) fn cmd_diff(cwd: &Path, args: &[String]) -> Result<CliOutput, String>
         let _ = diff.find_similar(Some(&mut find_opts));
     }
 
-    let out = format_diff_output(&diff, diff_format)?;
+    let use_color = resolve_color(Some(&repo), config_overrides, "diff", color_flag, opts);
+    let stat_width = opts.term_cols.clamp(40, 200) as usize;
+    let out = format_diff_output(&diff, diff_format, use_color, stat_width)?;
     Ok(CliOutput::ok(out))
 }
 
-pub(crate) fn cmd_diff_tree(cwd: &Path, args: &[String]) -> Result<CliOutput, String> {
+pub(crate) fn cmd_diff_tree(
+    cwd: &Path,
+    args: &[String],
+    config_overrides: &HashMap<String, String>,
+    opts: CliOptions,
+) -> Result<CliOutput, String> {
     let mut diff_format: Option<DiffOutputFormat> = None;
     let mut no_commit_id = false;
     let mut show_binary = false;
     let mut recursive = false;
     let mut root_flag = false;
     let mut find_renames = false;
+    let mut color_flag: Option<ColorWhen> = None;
     let mut saw_dd = false;
     let mut before_dd: Vec<String> = Vec::new();
     let mut after_dd: Vec<String> = Vec::new();
@@ -1741,7 +2215,9 @@ pub(crate) fn cmd_diff_tree(cwd: &Path, args: &[String]) -> Result<CliOutput, St
             "-r" => recursive = true,
             "--root" => root_flag = true,
             "-M" | "--find-renames" => find_renames = true,
-            "--no-color" | "--color" => {}
+            s if parse_color_arg(s)?.is_some() => {
+                color_flag = parse_color_arg(s)?;
+            }
             s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
             pos => before_dd.push(pos.to_string()),
         }
@@ -1789,6 +2265,8 @@ pub(crate) fn cmd_diff_tree(cwd: &Path, args: &[String]) -> Result<CliOutput, St
     }
 
     let format_mode = diff_format.unwrap_or(DiffOutputFormat::Raw);
+    let use_color = resolve_color(Some(&repo), config_overrides, "diff", color_flag, opts);
+    let stat_width = opts.term_cols.clamp(40, 200) as usize;
     let mut out = String::new();
 
     match revs.as_slice() {
@@ -1807,7 +2285,7 @@ pub(crate) fn cmd_diff_tree(cwd: &Path, args: &[String]) -> Result<CliOutput, St
                 find_opts.renames(true);
                 let _ = diff.find_similar(Some(&mut find_opts));
             }
-            out.push_str(&format_diff_output(&diff, format_mode)?);
+            out.push_str(&format_diff_output(&diff, format_mode, use_color, stat_width)?);
         }
         [rev1] => {
             let obj = resolve_rev_single(&repo, rev1)?;
@@ -1841,7 +2319,7 @@ pub(crate) fn cmd_diff_tree(cwd: &Path, args: &[String]) -> Result<CliOutput, St
                 find_opts.renames(true);
                 let _ = diff.find_similar(Some(&mut find_opts));
             }
-            out.push_str(&format_diff_output(&diff, format_mode)?);
+            out.push_str(&format_diff_output(&diff, format_mode, use_color, stat_width)?);
         }
         _ => return Err("usage: git diff-tree [<options>] <tree-ish> [<tree-ish>]".to_string()),
     }
@@ -2166,6 +2644,7 @@ pub(crate) fn cmd_merge_base(cwd: &Path, args: &[String]) -> Result<CliOutput, S
             exit_code: if ancestor { 0 } else { 1 },
             stdout: String::new(),
             stderr: String::new(),
+            wants_pager: false,
         });
     }
 
@@ -2175,6 +2654,7 @@ pub(crate) fn cmd_merge_base(cwd: &Path, args: &[String]) -> Result<CliOutput, S
             exit_code: 1,
             stdout: String::new(),
             stderr: String::new(),
+            wants_pager: false,
         }),
     }
 }
@@ -2211,6 +2691,7 @@ pub(crate) fn cmd_cat_file(cwd: &Path, args: &[String]) -> Result<CliOutput, Str
             exit_code: if exists { 0 } else { 1 },
             stdout: String::new(),
             stderr: String::new(),
+            wants_pager: false,
         });
     }
 
@@ -2635,6 +3116,7 @@ pub(crate) fn cmd_config(cwd: &Path, args: &[String]) -> Result<CliOutput, Strin
                 exit_code: 5,
                 stdout: String::new(),
                 stderr: String::new(),
+                wants_pager: false,
             });
         }
         return Ok(CliOutput::ok(String::new()));
@@ -2662,6 +3144,7 @@ pub(crate) fn cmd_config(cwd: &Path, args: &[String]) -> Result<CliOutput, Strin
                 exit_code: 1,
                 stdout: String::new(),
                 stderr: String::new(),
+                wants_pager: false,
             })
         };
     }
@@ -2711,6 +3194,7 @@ pub(crate) fn cmd_symbolic_ref(cwd: &Path, args: &[String]) -> Result<CliOutput,
                     exit_code: 1,
                     stdout: String::new(),
                     stderr: String::new(),
+                    wants_pager: false,
                 });
             }
             return Err(format!("fatal: ref {} is not a symbolic ref ({})", name, e));
@@ -2723,6 +3207,7 @@ pub(crate) fn cmd_symbolic_ref(cwd: &Path, args: &[String]) -> Result<CliOutput,
                 exit_code: 1,
                 stdout: String::new(),
                 stderr: String::new(),
+                wants_pager: false,
             });
         }
         return Err(format!("fatal: ref {} is not a symbolic ref", name));
