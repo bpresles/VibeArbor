@@ -73,6 +73,56 @@ final class SettingsAndReadOnlyUITests: VibeArborUITestCase {
         settings.closeSettings()
     }
 
+    func testCodeEditorDiscoveredModelsDisclosureStartsCollapsedAndExpandsCleanly() {
+        launchApp(extraArgs: ["--ui-testing-mock-copilot"])
+        let sidebar = SidebarRobot(testCase: self)
+        let settings = SettingsRobot(testCase: self)
+
+        sidebar.openSettings()
+        XCTAssertTrue(settings.doneButton.waitForExistence(timeout: 10))
+        settings.selectCategory("codeEditor")
+        XCTAssertTrue(settings.copilotEnabledToggle.waitForExistence(timeout: 8))
+
+        settings.scrollTo(settings.copilotAdvancedDisclosure)
+        XCTAssertTrue(settings.copilotAdvancedDisclosure.waitForExistence(timeout: 6), "Expected Advanced disclosure in Code Editor settings")
+        tapWhenReady(settings.copilotAdvancedDisclosure)
+        settings.scrollTo(settings.copilotCustomModelField)
+        if !settings.copilotCustomModelField.waitForExistence(timeout: 3) {
+            settings.copilotAdvancedDisclosure.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+            settings.scrollTo(settings.copilotCustomModelField)
+        }
+        XCTAssertTrue(settings.copilotCustomModelField.waitForExistence(timeout: 6), "Expected Model Override field")
+        XCTAssertFalse(settings.copilotClearModelOverrideButton.exists, "Clear override button should be hidden when override is empty")
+
+        settings.scrollTo(settings.copilotDiscoveredModelsDisclosure)
+        XCTAssertTrue(settings.copilotDiscoveredModelsDisclosure.waitForExistence(timeout: 6), "Expected Discovered Models disclosure")
+
+        let emptyCatalogCaption = app.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS 'No cached models discovered for Mock OpenAI yet'")
+        ).firstMatch
+        XCTAssertFalse(settings.copilotDiscoveredModelsSearchField.exists, "Discovered Models disclosure must start collapsed")
+        XCTAssertFalse(emptyCatalogCaption.exists, "Discovered Models disclosure must start collapsed")
+
+        tapWhenReady(settings.copilotDiscoveredModelsDisclosure)
+        settings.scrollTo(emptyCatalogCaption)
+        if !emptyCatalogCaption.waitForExistence(timeout: 3) {
+            settings.copilotDiscoveredModelsDisclosure.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+            settings.scrollTo(emptyCatalogCaption)
+        }
+        XCTAssertTrue(emptyCatalogCaption.waitForExistence(timeout: 6), "Expected empty catalog caption after expanding Discovered Models")
+
+        settings.scrollTo(settings.copilotCustomModelField)
+        clearAndType("gpt-4.1-mini", into: settings.copilotCustomModelField)
+        dismissKeyboardIfVisible()
+        XCTAssertTrue(settings.copilotClearModelOverrideButton.waitForExistence(timeout: 6), "Expected Clear Model Override button when override is non-empty")
+        tapWhenReady(settings.copilotClearModelOverrideButton)
+        XCTAssertTrue(waitUntil(timeout: 5) {
+            !settings.copilotClearModelOverrideButton.exists
+        }, "Expected Clear Model Override button to disappear after clearing override")
+
+        settings.closeSettings()
+    }
+
     func testSettingsOmpMcpAndRuntime() {
         launchApp()
         let sidebar = SidebarRobot(testCase: self)

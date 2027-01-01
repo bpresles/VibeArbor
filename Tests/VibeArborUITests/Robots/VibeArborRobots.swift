@@ -592,6 +592,10 @@ struct SettingsRobot {
     var copilotTestConnectionButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Copilot.testConnectionButton].firstMatch }
     var copilotSignOutButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Copilot.signOutButton].firstMatch }
     var copilotAdvancedDisclosure: XCUIElement { testCase.element(VibeArborAccessibilityID.Copilot.advancedDisclosure) }
+    var copilotCustomModelField: XCUIElement { app.textFields[VibeArborAccessibilityID.Copilot.customModelField].firstMatch }
+    var copilotClearModelOverrideButton: XCUIElement { app.buttons[VibeArborAccessibilityID.Copilot.clearModelOverrideButton].firstMatch }
+    var copilotDiscoveredModelsDisclosure: XCUIElement { testCase.element(VibeArborAccessibilityID.Copilot.discoveredModelsDisclosure) }
+    var copilotDiscoveredModelsSearchField: XCUIElement { app.textFields[VibeArborAccessibilityID.Copilot.discoveredModelsSearchField].firstMatch }
     var copilotStatusBanner: XCUIElement { testCase.element(VibeArborAccessibilityID.Copilot.statusBanner) }
     var copilotErrorBanner: XCUIElement { testCase.element(VibeArborAccessibilityID.Copilot.errorBanner) }
     var aiConsentSheet: XCUIElement { testCase.element(VibeArborAccessibilityID.AIConsent.sheet) }
@@ -645,24 +649,31 @@ struct SettingsRobot {
     }
 
     func scrollTo(_ element: XCUIElement, maxSwipes: Int = 5) {
-        if element.exists { return }
-        let detailContainer = app.collectionViews
-            .matching(NSPredicate(format: "identifier != 'Sidebar'"))
-            .firstMatch
+        if element.exists && element.isHittable { return }
+        let collectionViews = app.collectionViews.allElementsBoundByIndex
+        let detailContainer = collectionViews.first {
+            $0.label != "Sidebar" && $0.identifier != "Sidebar" && $0.frame.width > 400
+        } ?? collectionViews.first {
+            $0.label != "Sidebar" && $0.identifier != "Sidebar"
+        } ?? app.collectionViews.firstMatch
         for _ in 0..<maxSwipes {
-            if element.exists { return }
+            if element.exists && element.isHittable { return }
+            if !doneButton.exists { return }
             if detailContainer.exists {
                 detailContainer.swipeUp()
             } else {
                 app.swipeUp()
             }
         }
-        for _ in 0..<(maxSwipes * 2) {
-            if element.exists { return }
+        for _ in 0..<maxSwipes {
+            if element.exists && element.isHittable { return }
+            if !doneButton.exists { return }
             if detailContainer.exists {
-                detailContainer.swipeDown()
+                let start = detailContainer.coordinate(withNormalizedOffset: CGVector(dx: 0.65, dy: 0.35))
+                let end = detailContainer.coordinate(withNormalizedOffset: CGVector(dx: 0.65, dy: 0.70))
+                start.press(forDuration: 0.05, thenDragTo: end)
             } else {
-                app.swipeDown()
+                break
             }
         }
     }

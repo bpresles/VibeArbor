@@ -18,10 +18,13 @@ public struct CodeEditorSettingsSectionView: View {
     private let onCredentialsChanged: @Sendable () -> Void
 
     @State private var providers: [LLMProviderConfig] = []
+    @State private var cachedCatalogs: [UUID: CachedProviderModelCatalog] = [:]
     @State private var statusBanner: String?
     @State private var errorBanner: String?
     @State private var isTestingConnection: Bool = false
     @State private var isAdvancedExpanded: Bool = false
+    @State private var isDiscoveredModelsExpanded: Bool = false
+    @State private var discoveredModelSearchText: String = ""
     @State private var pendingConsentRequest: CloudAIConsentRequest?
     @State private var pendingConsentAction: ConsentFollowUp?
 
@@ -68,6 +71,10 @@ public struct CodeEditorSettingsSectionView: View {
         .navigationTitle("Code Editor")
         .onAppear {
             loadProviders()
+        }
+        .onChange(of: preferencesStore.editorInlineAIProviderID) { _, _ in
+            discoveredModelSearchText = ""
+            cachedCatalogs = modelCatalogService.allCachedCatalogs()
         }
         .sheet(item: $pendingConsentRequest, onDismiss: {
             pendingConsentAction = nil
@@ -246,14 +253,32 @@ public struct CodeEditorSettingsSectionView: View {
                 .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.testConnectionButton)
             }
 
-            DisclosureGroup("Advanced", isExpanded: $isAdvancedExpanded) {
-                TextField("Model Override (optional)", text: $preferencesStore.editorCopilotModel)
-                    .autocorrectionDisabled()
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    #endif
-                    .font(.subheadline.monospaced())
-                    .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.customModelField)
+            DisclosureGroup(isExpanded: $isAdvancedExpanded) {
+                HStack(spacing: 8) {
+                    TextField("Model Override (optional)", text: $preferencesStore.editorCopilotModel)
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .font(.subheadline.monospaced())
+                        .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.customModelField)
+
+                    if !preferencesStore.editorCopilotModel.isEmpty {
+                        Button {
+                            preferencesStore.editorCopilotModel = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear Model Override")
+                        .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.clearModelOverrideButton)
+                    }
+                }
+
+                if let provider = resolvedProvider {
+                    discoveredModelsDisclosure(for: provider)
+                }
 
                 Stepper(
                     value: $preferencesStore.editorCopilotDebounceMs,
@@ -272,8 +297,10 @@ public struct CodeEditorSettingsSectionView: View {
 
                 Toggle("Block Sensitive Files (.env, keys, secrets)", isOn: $preferencesStore.editorCopilotBlockSensitiveFiles)
                     .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.blockSensitiveFilesToggle)
+            } label: {
+                Text("Advanced")
+                    .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.advancedDisclosure)
             }
-            .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.advancedDisclosure)
         } header: {
             Text("AI Inline Autocomplete (BYOK / LAN)")
         } footer: {
@@ -333,6 +360,131 @@ public struct CodeEditorSettingsSectionView: View {
         return providers.first
     }
 
+    private var discoveredModelsForSelectedProvider: [DiscoveredModelMetadata] {
+        guard let provider = resolvedProvider,
+              let models = cachedCatalogs[provider.id]?.models
+        else {
+            return []
+        }
+        var seen = Set<String>()
+        return models.filter { seen.insert($0.id).inserted }
+    }
+
+    private var filteredDiscoveredModels: [DiscoveredModelMetadata] {
+        let query = discoveredModelSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            return discoveredModelsForSelectedProvider
+        }
+        return discoveredModelsForSelectedProvider.filter { model in
+            model.id.localizedCaseInsensitiveContains(query)
+                || model.name.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    @ViewBuilder
+    private func discoveredModelsDisclosure(for provider: LLMProviderConfig) -> some View {
+        let discoveredModels = discoveredModelsForSelectedProvider
+        DisclosureGroup(isExpanded: $isDiscoveredModelsExpanded) {
+            if discoveredModels.isEmpty {
+                Text("No cached models discovered for \(provider.displayName) yet. Refresh models under AI Providers or type a model ID above.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                let filteredModels = filteredDiscoveredModels
+                let trimmedOverride = preferencesStore.editorCopilotModel
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+
+                TextField("Filter catalog models…", text: $discoveredModelSearchText)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.discoveredModelsSearchField)
+
+                if !trimmedOverride.isEmpty {
+                    let trimmedDefault = provider.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Button {
+                        preferencesStore.editorCopilotModel = ""
+                    } label: {
+                        Text("Use Provider Default (\(trimmedDefault.isEmpty ? "none" : trimmedDefault))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if filteredModels.isEmpty {
+                    Text("No discovered models match \"\(discoveredModelSearchText)\".")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(filteredModels.enumerated()), id: \.element.id) { index, model in
+                                if index > 0 {
+                                    Divider()
+                                }
+                                discoveredModelRow(model, selectedModelID: trimmedOverride)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 240)
+                }
+            }
+        } label: {
+            Text("Discovered Models (\(discoveredModels.count))")
+                .accessibilityIdentifier(VibeArborAccessibilityID.Copilot.discoveredModelsDisclosure)
+        }
+    }
+
+    private func discoveredModelRow(
+        _ model: DiscoveredModelMetadata,
+        selectedModelID: String
+    ) -> some View {
+        Button {
+            preferencesStore.editorCopilotModel = model.id
+        } label: {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(model.id)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.leading)
+
+                    if let subtitle = discoveredModelSubtitle(for: model) {
+                        Text(subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.leading)
+                    }
+                }
+
+                Spacer()
+
+                if selectedModelID == model.id {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .padding(.vertical, 6)
+            .frame(minHeight: 44, alignment: .center)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func discoveredModelSubtitle(for model: DiscoveredModelMetadata) -> String? {
+        var parts: [String] = []
+        let trimmedName = model.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedName.isEmpty && trimmedName != model.id {
+            parts.append(trimmedName)
+        }
+        if let contextWindow = model.contextWindow, contextWindow > 0 {
+            parts.append("\(contextWindow / 1000)k ctx")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " • ")
+    }
+
     @ViewBuilder
     private func providerSummaryRow(for provider: LLMProviderConfig) -> some View {
         let host = AppPreferencesStore.normalizedConsentHost(from: provider.baseURL) ?? provider.baseURL
@@ -389,6 +541,7 @@ public struct CodeEditorSettingsSectionView: View {
 
     private func loadProviders() {
         providers = (try? llmProviderStore.listProviders()) ?? []
+        cachedCatalogs = modelCatalogService.allCachedCatalogs()
         if !preferencesStore.editorInlineAIProviderID.isEmpty,
            preferredProviderUUID.flatMap({ id in providers.first(where: { $0.id == id }) }) == nil
         {
