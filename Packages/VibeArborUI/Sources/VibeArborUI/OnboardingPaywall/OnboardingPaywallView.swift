@@ -3,6 +3,11 @@ import Foundation
 import StoreKit
 #endif
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 import VibeArborContracts
 import VibeArborCore
 
@@ -36,11 +41,12 @@ public struct OnboardingPaywallView: View {
     private let onUnlocked: () -> Void
 
     private static let capabilities: [(icon: String, title: String, detail: String)] = [
-        ("terminal", "Native Terminal & Rust Shell", "Interactive PTY sessions with persistent local workspaces."),
-        ("bolt.horizontal.circle", "Bun JS/TS Runtime", "Fast local JavaScript & TypeScript scripts with WASM shims."),
-        ("cpu", "Oh My Pi Agent (BYOK)", "Autonomous coding agent using your own API keys or LAN models."),
-        ("arrow.triangle.branch", "Git Worktrees", "Parallel isolated branches with zero cloud lock-in."),
-        ("chevron.left.forwardslash.chevron.right", "Editor & Mini-DevTools", "Code editing, diffs, previews, and local inspection."),
+        ("arrow.triangle.branch", "Native Git, Worktrees & History", "Parallel worktrees, multi-branch graph, rebase & pull --rebase, SSH/HTTPS, and unified diffs."),
+        ("chevron.left.forwardslash.chevron.right", "Code Editor & Symbol Outline", "File tree, collapsible Symbol Outline, syntax highlighting, find/replace, and live +N/−M Changes."),
+        ("terminal", "POSIX Terminal & Built-in Pagers", "Persistent split terminals, less/more pagers, package.json script runner, and hardware keyboard shortcuts."),
+        ("bolt.horizontal.circle", "Full Local JS/TS Toolchain", "Bun & Node.js 26 LTS, npm/pnpm, Rolldown builds, Vitest/Jest tests, Biome, ESLint & Prettier."),
+        ("globe", "Live Browser & Mini-DevTools", "Multi-project Vite/Tailwind previews with automatic ports, HMR, console, network & viewports."),
+        ("sparkles", "Optional AI Vibecoding (Oh My Pi, BYOK)", "Open anytime with your own API keys or LAN servers, approval modes, custom agents, web skills & /stats."),
     ]
 
     private static let fallbackAnnualSavingsPercent = 17
@@ -118,22 +124,100 @@ public struct OnboardingPaywallView: View {
     private var headerSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
-                Image(systemName: "tree.fill")
-                    .font(.system(size: 32, weight: .semibold))
-                    .foregroundStyle(.tint)
-                    .padding(10)
-                    .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                paywallAppIcon
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text("VibeArbor Pro")
                         .font(.largeTitle.bold())
-                    Text("Local-first IDE, terminal, Bun runtime & BYOK coding agent.")
+                    Text("Advanced local-first iPad IDE for JS/TS, Git, Terminal & optional BYOK AI.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
             }
         }
     }
+
+    @ViewBuilder
+    private var paywallAppIcon: some View {
+        #if canImport(UIKit)
+        if let iconImage = Self.loadUIKitAppIcon() {
+            styledAppIconImage(Image(uiImage: iconImage))
+        } else {
+            paywallFallbackIcon
+        }
+        #elseif canImport(AppKit)
+        if let iconImage = Self.loadAppKitAppIcon() {
+            styledAppIconImage(Image(nsImage: iconImage))
+        } else {
+            paywallFallbackIcon
+        }
+        #else
+        paywallFallbackIcon
+        #endif
+    }
+
+    private func styledAppIconImage(_ image: Image) -> some View {
+        image
+            .resizable()
+            .interpolation(.high)
+            .scaledToFill()
+            .frame(width: 56, height: 56)
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+            )
+            .accessibilityHidden(true)
+    }
+
+    private var paywallFallbackIcon: some View {
+        Image(systemName: "arrow.triangle.branch")
+            .font(.system(size: 26, weight: .semibold))
+            .foregroundStyle(.tint)
+            .frame(width: 56, height: 56)
+            .background(
+                Color.accentColor.opacity(0.12),
+                in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+            )
+            .accessibilityHidden(true)
+    }
+
+    #if canImport(UIKit)
+    private static func loadUIKitAppIcon() -> UIImage? {
+        if let namedIcon = UIImage(named: "VibeArborIcon", in: .main, compatibleWith: nil) {
+            return namedIcon
+        }
+        if let iconsDict = Bundle.main.infoDictionary?["CFBundleIcons"] as? [String: Any],
+           let primaryIcon = iconsDict["CFBundlePrimaryIcon"] as? [String: Any]
+        {
+            if let iconName = primaryIcon["CFBundleIconName"] as? String,
+               let icon = UIImage(named: iconName, in: .main, compatibleWith: nil)
+            {
+                return icon
+            }
+            if let iconFiles = primaryIcon["CFBundleIconFiles"] as? [String] {
+                for fileName in iconFiles.reversed() {
+                    if let icon = UIImage(named: fileName, in: .main, compatibleWith: nil) {
+                        return icon
+                    }
+                }
+            }
+        }
+        return nil
+    }
+    #elseif canImport(AppKit)
+    @MainActor
+    private static func loadAppKitAppIcon() -> NSImage? {
+        if let namedIcon = NSImage(named: "VibeArborIcon") {
+            return namedIcon
+        }
+        return NSApplication.shared.applicationIconImage
+    }
+    #endif
 
     private var capabilitiesSection: some View {
         VStack(alignment: .leading, spacing: 12) {
