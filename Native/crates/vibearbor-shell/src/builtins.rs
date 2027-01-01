@@ -80,6 +80,18 @@ pub const BUILTIN_CMDS: &[&str] = &[
     "rtk",
     "docker",
     "docker-compose",
+    "command",
+    "break",
+    "continue",
+    "xargs",
+    "timeout",
+    "sleep",
+    "tee",
+    "test",
+    "[",
+    "diff",
+    "sed",
+    "awk",
 ];
 
 pub fn is_builtin(cmd: &str) -> bool {
@@ -110,7 +122,7 @@ pub fn execute_builtin(
     match cmd {
         "pwd" => (0, format!("{}\n", ctx.cwd.display()), String::new()),
         "cd" => cmd_cd(args, ctx.cwd, ctx.sandbox, ctx.env),
-        "ls" => cmd_ls(args, ctx.cwd, ctx.sandbox),
+        "ls" => cmd_ls(args, ctx.cwd, ctx.sandbox, ctx.stdout_is_tty, ctx.interrupt_flag),
         "cat" => cmd_cat(args, ctx.stdin, ctx.cwd, ctx.sandbox),
         "head" => cmd_head(args, ctx.stdin, ctx.cwd, ctx.sandbox),
         "tail" => cmd_tail(args, ctx.stdin, ctx.cwd, ctx.sandbox),
@@ -143,6 +155,13 @@ pub fn execute_builtin(
         "jq" => jq::run_jq(args, ctx.stdin, ctx.cwd, ctx.sandbox),
         "rtk" => crate::rtk::cmd_rtk(args, None),
         "docker" | "docker-compose" => cmd_docker_stub(cmd),
+        "tee" => cmd_tee(args, ctx.stdin, ctx.cwd, ctx.sandbox),
+        "test" => cmd_test(args, false, ctx.cwd, ctx.sandbox),
+        "[" => cmd_test(args, true, ctx.cwd, ctx.sandbox),
+        "diff" => crate::diff::run_diff(args, ctx.stdin, ctx.cwd, ctx.sandbox, ctx.interrupt_flag),
+        "sed" => crate::sed::run_sed(args, ctx.stdin, ctx.cwd, ctx.sandbox, ctx.interrupt_flag),
+        "awk" => crate::awk::run_awk(args, ctx.stdin, ctx.cwd, ctx.sandbox, ctx.interrupt_flag),
+        "sleep" => cmd_sleep(args, ctx.interrupt_flag),
         _ => (127, String::new(), format!("{cmd}: command not found\n")),
     }
 }
@@ -206,10 +225,44 @@ fn cmd_cd(
     (0, out, String::new())
 }
 
-fn cmd_ls(args: &[String], cwd: &Path, sandbox: &SandboxPolicy) -> (i32, String, String) {
-    let mut long_fmt = false;
-    let mut show_all = false;
-    let mut one_per_line = false;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LsSortMode {
+    Name,
+    Mtime,
+    Size,
+}
+
+#[derive(Clone, Copy)]
+struct LsOpts {
+    long_fmt: bool,
+    show_all: bool,
+    one_per_line: bool,
+    recursive: bool,
+    human_readable: bool,
+    reverse: bool,
+    sort_mode: LsSortMode,
+    dir_itself: bool,
+    classify: bool,
+}
+
+fn cmd_ls(
+    args: &[String],
+    cwd: &Path,
+    sandbox: &SandboxPolicy,
+    stdout_is_tty: bool,
+    interrupt_flag: &AtomicBool,
+) -> (i32, String, String) {
+    let mut opts = LsOpts {
+        long_fmt: false,
+        show_all: false,
+        one_per_line: !stdout_is_tty,
+        recursive: false,
+        human_readable: false,
+        reverse: false,
+        sort_mode: LsSortMode::Name,
+        dir_itself: false,
+        classify: false,
+    };
     let mut targets = Vec::new();
     let mut end_of_opts = false;
 
@@ -221,9 +274,17 @@ fn cmd_ls(args: &[String], cwd: &Path, sandbox: &SandboxPolicy) -> (i32, String,
         if !end_of_opts && arg.starts_with('-') && arg.len() > 1 {
             for ch in arg[1..].chars() {
                 match ch {
-                    'l' => long_fmt = true,
-                    'a' => show_all = true,
-                    '1' => one_per_line = true,
+                    'l' => opts.long_fmt = true,
+                    'a' => opts.show_all = true,
+                    '1' => opts.one_per_line = true,
+                    'C' => opts.one_per_line = false,
+                    'R' => opts.recursive = true,
+                    'h' => opts.human_readable = true,
+                    'r' => opts.reverse = true,
+                    't' => opts.sort_mode = LsSortMode::Mtime,
+                    'S' => opts.sort_mode = LsSortMode::Size,
+                    'd' => opts.dir_itself = true,
+                    'F' => opts.classify = true,
                     _ => return (1, String::new(), format!("ls: invalid option -- '{ch}'\n")),
                 }
             }
@@ -241,7 +302,35 @@ fn cmd_ls(args: &[String], cwd: &Path, sandbox: &SandboxPolicy) -> (i32, String,
     let mut exit_code = 0;
     let multi = targets.len() > 1;
 
-    for (idx, raw) in targets.iter().enumerate() {
+    if opts.dir_itself {
+        let mut items: Vec<(String, Option<fs::Metadata>)> = Vec::new();
+        for raw in &targets {
+            let path = match sandbox.resolve_path(cwd, raw) {
+                Ok(p) => p,
+                Err(err) => {
+                    err_out.push_str(&format!("ls: {err}\n"));
+                    exit_code = 1;
+                    continue;
+                }
+            };
+            match fs::symlink_metadata(&path) {
+                Ok(meta) => items.push((raw.clone(), Some(meta))),
+                Err(_) => {
+                    err_out.push_str(&format!("ls: {raw}: No such file or directory\n"));
+                    exit_code = 1;
+                }
+            }
+        }
+        sort_ls_items(&mut items, opts);
+        emit_ls_items(&items, opts, &mut out);
+        return (exit_code, out, err_out);
+    }
+
+    let mut printed_section = false;
+    for raw in &targets {
+        if interrupt_flag.load(Ordering::SeqCst) {
+            return (130, out, "Interrupted\n".to_string());
+        }
         let path = match sandbox.resolve_path(cwd, raw) {
             Ok(p) => p,
             Err(err) => {
@@ -257,70 +346,210 @@ fn cmd_ls(args: &[String], cwd: &Path, sandbox: &SandboxPolicy) -> (i32, String,
         };
 
         if !meta.is_dir() {
-            out.push_str(&format_ls_entry(raw, &meta, long_fmt));
+            out.push_str(&format_ls_entry(raw, Some(&meta), opts));
             out.push('\n');
+            printed_section = true;
             continue;
         }
 
-        if multi {
-            if idx > 0 {
-                out.push('\n');
+        if let Err(interrupted) = ls_dir_visit(
+            &path,
+            raw,
+            multi || opts.recursive,
+            opts,
+            sandbox,
+            interrupt_flag,
+            &mut printed_section,
+            &mut out,
+            &mut err_out,
+            &mut exit_code,
+        ) {
+            if interrupted {
+                return (130, out, "Interrupted\n".to_string());
             }
-            out.push_str(&format!("{raw}:\n"));
-        }
-
-        let Ok(read_dir) = fs::read_dir(&path) else {
-            err_out.push_str(&format!("ls: {raw}: Permission denied\n"));
-            exit_code = 1;
-            continue;
-        };
-
-        let mut entries: Vec<(String, PathBuf)> = read_dir
-            .filter_map(Result::ok)
-            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
-            .filter(|(name, p)| {
-                (show_all || !name.starts_with('.')) && !sandbox.is_protected_db_path(p)
-            })
-            .collect();
-
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-        if show_all {
-            if let Ok(m) = fs::symlink_metadata(&path) {
-                out.push_str(&format_ls_entry(".", &m, long_fmt));
-                out.push('\n');
-            }
-            if let Some(parent) = path.parent().filter(|p| p.starts_with(&sandbox.root)) {
-                if let Ok(m) = fs::symlink_metadata(parent) {
-                    out.push_str(&format_ls_entry("..", &m, long_fmt));
-                    out.push('\n');
-                }
-            }
-        }
-
-        if long_fmt || one_per_line {
-            for (name, p) in entries {
-                if let Ok(m) = fs::symlink_metadata(&p) {
-                    out.push_str(&format_ls_entry(&name, &m, long_fmt));
-                } else {
-                    out.push_str(&name);
-                }
-                out.push('\n');
-            }
-        } else if !entries.is_empty() {
-            let names: Vec<String> = entries.into_iter().map(|(n, _)| n).collect();
-            out.push_str(&names.join("  "));
-            out.push('\n');
         }
     }
 
     (exit_code, out, err_out)
 }
 
-fn format_ls_entry(name: &str, meta: &fs::Metadata, long_fmt: bool) -> String {
-    if !long_fmt {
-        return name.to_string();
+#[allow(clippy::too_many_arguments)]
+fn ls_dir_visit(
+    path: &Path,
+    display: &str,
+    show_header: bool,
+    opts: LsOpts,
+    sandbox: &SandboxPolicy,
+    interrupt_flag: &AtomicBool,
+    printed_section: &mut bool,
+    out: &mut String,
+    err_out: &mut String,
+    exit_code: &mut i32,
+) -> Result<(), bool> {
+    if interrupt_flag.load(Ordering::SeqCst) {
+        return Err(true);
     }
+    if !path.starts_with(&sandbox.root) || sandbox.is_protected_db_path(path) {
+        return Ok(());
+    }
+
+    let Ok(read_dir) = fs::read_dir(path) else {
+        err_out.push_str(&format!("ls: {display}: Permission denied\n"));
+        *exit_code = 1;
+        return Ok(());
+    };
+
+    if *printed_section {
+        out.push('\n');
+    }
+    if show_header {
+        out.push_str(&format!("{display}:\n"));
+    }
+    *printed_section = true;
+
+    let mut entries: Vec<(String, PathBuf, Option<fs::Metadata>)> = read_dir
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let p = e.path();
+            if (!opts.show_all && name.starts_with('.')) || sandbox.is_protected_db_path(&p) {
+                return None;
+            }
+            let meta = fs::symlink_metadata(&p).ok();
+            Some((name, p, meta))
+        })
+        .collect();
+
+    let mut items: Vec<(String, Option<fs::Metadata>)> = Vec::new();
+    if opts.show_all {
+        items.push((".".to_string(), fs::symlink_metadata(path).ok()));
+        if let Some(parent) = path.parent().filter(|p| p.starts_with(&sandbox.root)) {
+            items.push(("..".to_string(), fs::symlink_metadata(parent).ok()));
+        }
+    }
+    for (name, _, meta) in &entries {
+        items.push((name.clone(), meta.clone()));
+    }
+
+    sort_ls_items(&mut items, opts);
+    emit_ls_items(&items, opts, out);
+
+    if opts.recursive {
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        if opts.reverse {
+            entries.reverse();
+        }
+        for (name, p, meta) in entries {
+            let Some(m) = meta else {
+                continue;
+            };
+            if !m.file_type().is_symlink() && m.is_dir() && p.starts_with(&sandbox.root) {
+                let child_disp = if display == "/" {
+                    format!("/{name}")
+                } else {
+                    format!("{}/{name}", display.trim_end_matches('/'))
+                };
+                ls_dir_visit(
+                    &p,
+                    &child_disp,
+                    true,
+                    opts,
+                    sandbox,
+                    interrupt_flag,
+                    printed_section,
+                    out,
+                    err_out,
+                    exit_code,
+                )?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn sort_ls_items(items: &mut [(String, Option<fs::Metadata>)], opts: LsOpts) {
+    items.sort_by(|(na, ma), (nb, mb)| {
+        let ord = match opts.sort_mode {
+            LsSortMode::Name => na.cmp(nb),
+            LsSortMode::Mtime => {
+                let ta = ma.as_ref().and_then(|m| m.modified().ok());
+                let tb = mb.as_ref().and_then(|m| m.modified().ok());
+                tb.cmp(&ta).then_with(|| na.cmp(nb))
+            }
+            LsSortMode::Size => {
+                let sa = ma.as_ref().map(|m| m.len()).unwrap_or(0);
+                let sb = mb.as_ref().map(|m| m.len()).unwrap_or(0);
+                sb.cmp(&sa).then_with(|| na.cmp(nb))
+            }
+        };
+        if opts.reverse {
+            ord.reverse()
+        } else {
+            ord
+        }
+    });
+}
+
+fn emit_ls_items(items: &[(String, Option<fs::Metadata>)], opts: LsOpts, out: &mut String) {
+    if opts.long_fmt || opts.one_per_line {
+        for (name, meta) in items {
+            out.push_str(&format_ls_entry(name, meta.as_ref(), opts));
+            out.push('\n');
+        }
+    } else if !items.is_empty() {
+        let names: Vec<String> = items
+            .iter()
+            .map(|(name, meta)| format_ls_entry(name, meta.as_ref(), opts))
+            .collect();
+        out.push_str(&names.join("  "));
+        out.push('\n');
+    }
+}
+
+fn format_human_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return bytes.to_string();
+    }
+    let units = ['K', 'M', 'G', 'T', 'P'];
+    let mut val = bytes as f64;
+    let mut unit = 'K';
+    for u in units {
+        val /= 1024.0;
+        unit = u;
+        if val < 1024.0 {
+            break;
+        }
+    }
+    if val < 10.0 {
+        format!("{val:.1}{unit}")
+    } else {
+        format!("{:.0}{unit}", val)
+    }
+}
+
+fn format_ls_entry(name: &str, meta_opt: Option<&fs::Metadata>, opts: LsOpts) -> String {
+    let suffix = if opts.classify {
+        if let Some(meta) = meta_opt {
+            if meta.file_type().is_symlink() {
+                "@"
+            } else if meta.is_dir() {
+                "/"
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
+    } else {
+        ""
+    };
+    if !opts.long_fmt {
+        return format!("{name}{suffix}");
+    }
+    let Some(meta) = meta_opt else {
+        return format!("{name}{suffix}");
+    };
     let kind = if meta.is_dir() {
         'd'
     } else if meta.file_type().is_symlink() {
@@ -329,7 +558,11 @@ fn format_ls_entry(name: &str, meta: &fs::Metadata, long_fmt: bool) -> String {
         '-'
     };
     let perms = format_unix_perms(meta);
-    let size = meta.len();
+    let size_str = if opts.human_readable {
+        format!("{:>6}", format_human_size(meta.len()))
+    } else {
+        format!("{:>8}", meta.len())
+    };
     let mtime = meta
         .modified()
         .ok()
@@ -338,7 +571,7 @@ fn format_ls_entry(name: &str, meta: &fs::Metadata, long_fmt: bool) -> String {
             dt.format("%b %e %H:%M").to_string()
         })
         .unwrap_or_else(|| "Jan  1 00:00".to_string());
-    format!("{kind}{perms} {size:>8} {mtime} {name}")
+    format!("{kind}{perms} {size_str} {mtime} {name}{suffix}")
 }
 
 #[cfg(unix)]
@@ -1031,6 +1264,7 @@ fn cmd_printf(args: &[String]) -> (i32, String, String) {
                         'n' => out.push('\n'),
                         't' => out.push('\t'),
                         'r' => out.push('\r'),
+                        '0' => out.push('\0'),
                         '\\' => out.push('\\'),
                         other => {
                             out.push('\\');
@@ -1778,4 +2012,383 @@ fn cmd_docker_stub(cmd: &str) -> (i32, String, String) {
          - Remote database: configure DATABASE_URL in your project's .env file\n"
     );
     (1, String::new(), msg)
+}
+
+fn cmd_tee(
+    args: &[String],
+    stdin: &str,
+    cwd: &Path,
+    sandbox: &SandboxPolicy,
+) -> (i32, String, String) {
+    let mut append = false;
+    let mut files = Vec::new();
+    let mut end_of_opts = false;
+
+    for arg in args {
+        if !end_of_opts && arg == "--" {
+            end_of_opts = true;
+            continue;
+        }
+        if !end_of_opts && arg.starts_with('-') && arg.len() > 1 {
+            for ch in arg[1..].chars() {
+                match ch {
+                    'a' => append = true,
+                    'i' => {}
+                    _ => return (1, String::new(), format!("tee: invalid option -- '{ch}'\n")),
+                }
+            }
+            continue;
+        }
+        files.push(arg.clone());
+    }
+
+    let mut err_out = String::new();
+    let mut code = 0;
+
+    for raw in files {
+        let path = match sandbox.resolve_path(cwd, &raw) {
+            Ok(p) => p,
+            Err(err) => {
+                err_out.push_str(&format!("tee: {err}\n"));
+                code = 1;
+                continue;
+            }
+        };
+        let open_res = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(append)
+            .truncate(!append)
+            .open(&path);
+        match open_res {
+            Ok(mut f) => {
+                if let Err(err) = f.write_all(stdin.as_bytes()) {
+                    err_out.push_str(&format!("tee: {raw}: {err}\n"));
+                    code = 1;
+                }
+            }
+            Err(err) => {
+                err_out.push_str(&format!("tee: {raw}: {err}\n"));
+                code = 1;
+            }
+        }
+    }
+
+    (code, stdin.to_string(), err_out)
+}
+
+fn cmd_sleep(args: &[String], interrupt_flag: &AtomicBool) -> (i32, String, String) {
+    let Some(raw) = args.first() else {
+        return (1, String::new(), "sleep: missing operand\n".to_string());
+    };
+    let Some(dur) = parse_duration_arg(raw) else {
+        return (
+            1,
+            String::new(),
+            format!("sleep: invalid time interval '{raw}'\n"),
+        );
+    };
+    let start = std::time::Instant::now();
+    while start.elapsed() < dur {
+        if interrupt_flag.load(Ordering::SeqCst) {
+            return (130, String::new(), "Interrupted\n".to_string());
+        }
+        let remaining = dur.saturating_sub(start.elapsed());
+        std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+    }
+    (0, String::new(), String::new())
+}
+
+pub fn parse_duration_arg(raw: &str) -> Option<std::time::Duration> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (num_str, mult) = if let Some(v) = s.strip_suffix("ms") {
+        (v, 0.001)
+    } else if let Some(v) = s.strip_suffix('s') {
+        (v, 1.0)
+    } else if let Some(v) = s.strip_suffix('m') {
+        (v, 60.0)
+    } else if let Some(v) = s.strip_suffix('h') {
+        (v, 3600.0)
+    } else if let Some(v) = s.strip_suffix('d') {
+        (v, 86400.0)
+    } else {
+        (s, 1.0)
+    };
+    let val: f64 = num_str.parse().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let secs = val * mult;
+    if !secs.is_finite() || secs > 365.0 * 86400.0 {
+        return None;
+    }
+    Some(std::time::Duration::from_secs_f64(secs))
+}
+
+fn cmd_test(
+    args: &[String],
+    bracket: bool,
+    cwd: &Path,
+    sandbox: &SandboxPolicy,
+) -> (i32, String, String) {
+    let expr_args = if bracket {
+        if args.last().map(String::as_str) != Some("]") {
+            return (2, String::new(), "[: missing `]'\n".to_string());
+        }
+        &args[..args.len() - 1]
+    } else {
+        args
+    };
+
+    if expr_args.is_empty() {
+        return (1, String::new(), String::new());
+    }
+
+    match eval_test_slice(expr_args, cwd, sandbox) {
+        Ok(true) => (0, String::new(), String::new()),
+        Ok(false) => (1, String::new(), String::new()),
+        Err(msg) => (
+            2,
+            String::new(),
+            format!("{}: {msg}\n", if bracket { "[" } else { "test" }),
+        ),
+    }
+}
+
+fn is_unary_test_op(op: &str) -> bool {
+    matches!(
+        op,
+        "-e" | "-f" | "-d" | "-s" | "-r" | "-w" | "-x" | "-L" | "-h" | "-z" | "-n"
+    )
+}
+
+fn is_binary_test_op(op: &str) -> bool {
+    matches!(
+        op,
+        "=" | "==" | "!=" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge"
+    )
+}
+
+fn eval_test_unary(
+    op: &str,
+    arg: &str,
+    cwd: &Path,
+    sandbox: &SandboxPolicy,
+) -> Result<bool, String> {
+    match op {
+        "-z" => Ok(arg.is_empty()),
+        "-n" => Ok(!arg.is_empty()),
+        "-e" => Ok(sandbox
+            .resolve_path(cwd, arg)
+            .is_ok_and(|p| fs::metadata(&p).is_ok())),
+        "-f" => Ok(sandbox
+            .resolve_path(cwd, arg)
+            .is_ok_and(|p| fs::metadata(&p).is_ok_and(|m| m.is_file()))),
+        "-d" => Ok(sandbox
+            .resolve_path(cwd, arg)
+            .is_ok_and(|p| fs::metadata(&p).is_ok_and(|m| m.is_dir()))),
+        "-s" => Ok(sandbox
+            .resolve_path(cwd, arg)
+            .is_ok_and(|p| fs::metadata(&p).is_ok_and(|m| m.len() > 0))),
+        "-r" => Ok(sandbox
+            .resolve_path(cwd, arg)
+            .is_ok_and(|p| {
+                if p.is_dir() {
+                    fs::read_dir(&p).is_ok()
+                } else {
+                    fs::File::open(&p).is_ok()
+                }
+            })),
+        "-w" => Ok(sandbox
+            .resolve_path(cwd, arg)
+            .is_ok_and(|p| fs::metadata(&p).is_ok_and(|m| !m.permissions().readonly()))),
+        "-x" => Ok(sandbox.resolve_path(cwd, arg).is_ok_and(|p| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::metadata(&p).is_ok_and(|m| (m.permissions().mode() & 0o111) != 0)
+            }
+            #[cfg(not(unix))]
+            {
+                fs::metadata(&p).is_ok()
+            }
+        })),
+        "-L" | "-h" => {
+            if sandbox.resolve_path(cwd, arg).is_err() {
+                return Ok(false);
+            }
+            let raw_path = Path::new(arg);
+            let Some(name) = raw_path.file_name() else {
+                return Ok(false);
+            };
+            let parent_str = raw_path
+                .parent()
+                .map(|p| {
+                    if p.as_os_str().is_empty() {
+                        "."
+                    } else {
+                        p.to_str().unwrap_or(".")
+                    }
+                })
+                .unwrap_or(".");
+            let Ok(parent_resolved) = sandbox.resolve_path(cwd, parent_str) else {
+                return Ok(false);
+            };
+            let link_path = parent_resolved.join(name);
+            Ok(fs::symlink_metadata(&link_path).is_ok_and(|m| m.file_type().is_symlink()))
+        }
+        _ => Err(format!("unknown unary operator '{op}'")),
+    }
+}
+
+fn eval_test_binary(lhs: &str, op: &str, rhs: &str) -> Result<bool, String> {
+    match op {
+        "=" | "==" => Ok(lhs == rhs),
+        "!=" => Ok(lhs != rhs),
+        "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
+            let a = lhs
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| format!("integer expression expected: '{lhs}'"))?;
+            let b = rhs
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| format!("integer expression expected: '{rhs}'"))?;
+            Ok(match op {
+                "-eq" => a == b,
+                "-ne" => a != b,
+                "-lt" => a < b,
+                "-le" => a <= b,
+                "-gt" => a > b,
+                "-ge" => a >= b,
+                _ => unreachable!(),
+            })
+        }
+        _ => Err(format!("unknown binary operator '{op}'")),
+    }
+}
+
+fn eval_test_slice(
+    args: &[String],
+    cwd: &Path,
+    sandbox: &SandboxPolicy,
+) -> Result<bool, String> {
+    match args.len() {
+        0 => return Ok(false),
+        1 => return Ok(!args[0].is_empty()),
+        2 => {
+            if args[0] == "!" {
+                return Ok(args[1].is_empty());
+            }
+            if is_unary_test_op(&args[0]) {
+                return eval_test_unary(&args[0], &args[1], cwd, sandbox);
+            }
+        }
+        3 => {
+            if is_binary_test_op(&args[1]) {
+                return eval_test_binary(&args[0], &args[1], &args[2]);
+            }
+            if args[0] == "!" {
+                return Ok(!eval_test_slice(&args[1..], cwd, sandbox)?);
+            }
+            if args[0] == "(" && args[2] == ")" {
+                return Ok(!args[1].is_empty());
+            }
+        }
+        4 => {
+            if args[0] == "!" {
+                return Ok(!eval_test_slice(&args[1..], cwd, sandbox)?);
+            }
+            if args[0] == "(" && args[3] == ")" {
+                return eval_test_slice(&args[1..3], cwd, sandbox);
+            }
+        }
+        _ => {}
+    }
+
+    let mut parser = TestParser {
+        args,
+        pos: 0,
+        cwd,
+        sandbox,
+    };
+    let res = parser.parse_or()?;
+    if parser.pos < parser.args.len() {
+        return Err(format!("unexpected argument '{}'", parser.args[parser.pos]));
+    }
+    Ok(res)
+}
+
+struct TestParser<'a> {
+    args: &'a [String],
+    pos: usize,
+    cwd: &'a Path,
+    sandbox: &'a SandboxPolicy,
+}
+
+impl<'a> TestParser<'a> {
+    fn peek(&self) -> Option<&str> {
+        self.args.get(self.pos).map(String::as_str)
+    }
+
+    fn parse_or(&mut self) -> Result<bool, String> {
+        let mut lhs = self.parse_and()?;
+        while self.peek() == Some("-o") {
+            self.pos += 1;
+            let rhs = self.parse_and()?;
+            lhs = lhs || rhs;
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self) -> Result<bool, String> {
+        let mut lhs = self.parse_not()?;
+        while self.peek() == Some("-a") {
+            self.pos += 1;
+            let rhs = self.parse_not()?;
+            lhs = lhs && rhs;
+        }
+        Ok(lhs)
+    }
+
+    fn parse_not(&mut self) -> Result<bool, String> {
+        if self.peek() == Some("!") {
+            self.pos += 1;
+            return Ok(!self.parse_not()?);
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Result<bool, String> {
+        let Some(tok) = self.peek().map(str::to_owned) else {
+            return Err("expected expression".to_string());
+        };
+        if tok == "(" {
+            self.pos += 1;
+            let val = self.parse_or()?;
+            if self.peek() != Some(")") {
+                return Err("missing ')'".to_string());
+            }
+            self.pos += 1;
+            return Ok(val);
+        }
+        if is_unary_test_op(&tok) && self.pos + 1 < self.args.len() {
+            self.pos += 1;
+            let operand = &self.args[self.pos];
+            self.pos += 1;
+            return eval_test_unary(&tok, operand, self.cwd, self.sandbox);
+        }
+        if self.pos + 2 < self.args.len() && is_binary_test_op(&self.args[self.pos + 1]) {
+            let lhs = &self.args[self.pos];
+            let op = &self.args[self.pos + 1];
+            let rhs = &self.args[self.pos + 2];
+            self.pos += 3;
+            return eval_test_binary(lhs, op, rhs);
+        }
+        self.pos += 1;
+        Ok(!tok.is_empty())
+    }
 }

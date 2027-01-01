@@ -135,6 +135,7 @@ struct RootIDEView: View {
     @State private var externalCommandRouter: (any ExternalCommandRouting)?
 
     @State private var shellBridge: (any ShellRuntimeBridge)?
+    @State private var mainShellSessionID: UUID?
     @State private var ompStatsServer: OmpStatsServer?
     @State private var ompStatsURL: URL?
     @State private var terminalBridgeRegistry = TerminalPaneBridgeRegistry()
@@ -1545,7 +1546,11 @@ struct RootIDEView: View {
     }
 
     @MainActor
-    private func makeTerminalPaneBridge(paneID: UUID, worktreePath: String) -> GatedShellRuntimeBridge? {
+    private func makeTerminalPaneBridge(
+        paneID: UUID,
+        worktreePath: String,
+        registerInSessionManager: Bool = true
+    ) -> GatedShellRuntimeBridge? {
         guard let router = externalCommandRouter else { return nil }
         let layout = try? appGroupContainer.prepareDirectoryLayout()
         let defaultRoot = layout?.repos.path ?? appGroupContainer.rootURL.path
@@ -1554,7 +1559,7 @@ struct RootIDEView: View {
         let activeGate = entitlementGate
         let activeRTKFilter = rtkFilter
 
-        return terminalBridgeRegistry.bridge(for: paneID, worktreePath: effectiveCwd) {
+        guard let bridge = terminalBridgeRegistry.bridge(for: paneID, worktreePath: effectiveCwd, factory: {
             let native = NativeShellRuntimeBridge(
                 initialCwd: effectiveCwd,
                 sandboxRoot: sandboxRoot,
@@ -1569,18 +1574,68 @@ struct RootIDEView: View {
                 },
                 rtkFilter: activeRTKFilter
             )
+        }) else {
+            return nil
         }
+
+        if registerInSessionManager {
+            let paneTitle = SplitPaneTreeEngine.findPane(in: workspaceLayout, paneID: paneID)?.title
+                ?? layoutsByWorkspacePath.values.lazy.compactMap {
+                    SplitPaneTreeEngine.findPane(in: $0, paneID: paneID)?.title
+                }.first
+                ?? "Terminal"
+            let sessionManager = shellSessionManager
+            Task { @MainActor in
+                let isStillPresent = SplitPaneTreeEngine.findPane(in: workspaceLayout, paneID: paneID) != nil
+                    || layoutsByWorkspacePath.values.contains {
+                        SplitPaneTreeEngine.findPane(in: $0, paneID: paneID) != nil
+                    }
+                    || mainShellSessionID == paneID
+                guard isStillPresent else { return }
+                _ = await sessionManager.registerSession(
+                    id: paneID,
+                    title: paneTitle,
+                    initialCwd: effectiveCwd,
+                    bridge: bridge
+                )
+            }
+        }
+
+        return bridge
+    }
+
+    @MainActor
+    private func registerTerminalPaneSession(paneID: UUID, title: String, worktreePath: String) async {
+        let layout = try? appGroupContainer.prepareDirectoryLayout()
+        let defaultRoot = layout?.repos.path ?? appGroupContainer.rootURL.path
+        let effectiveCwd = worktreePath.isEmpty ? defaultRoot : worktreePath
+        let bridge = makeTerminalPaneBridge(
+            paneID: paneID,
+            worktreePath: effectiveCwd,
+            registerInSessionManager: false
+        )
+        _ = await shellSessionManager.registerSession(
+            id: paneID,
+            title: title,
+            initialCwd: effectiveCwd,
+            bridge: bridge
+        )
     }
 
     @MainActor
     private func pruneClosedTerminalBridges() {
         let currentPanes = SplitPaneTreeEngine.allPanes(in: workspaceLayout)
         var activeIDs = Set(currentPanes.map(\.id))
+        var activeTerminalPaneIDs = Set<UUID>()
+        if let mainShellSessionID {
+            activeTerminalPaneIDs.insert(mainShellSessionID)
+        }
         var activeSessionKeys = Set<String>()
         var activeBrowserKeys = Set<BrowserPaneStateKey>()
         for pane in currentPanes {
             switch pane.kind {
             case .terminal:
+                activeTerminalPaneIDs.insert(pane.id)
                 activeSessionKeys.insert("terminal-\(pane.id.uuidString)")
             case .omp:
                 activeSessionKeys.insert("omp-\(pane.id.uuidString)-\(selectedWorkspacePath)")
@@ -1597,6 +1652,7 @@ struct RootIDEView: View {
             for pane in savedPanes {
                 switch pane.kind {
                 case .terminal:
+                    activeTerminalPaneIDs.insert(pane.id)
                     activeSessionKeys.insert("terminal-\(pane.id.uuidString)")
                 case .browser:
                     activeBrowserKeys.insert(BrowserPaneStateKey(paneID: pane.id, workspaceID: savedWorkspaceID))
@@ -1612,6 +1668,12 @@ struct RootIDEView: View {
         gitHistoryPaneStateStore.prune(keeping: activeIDs)
         browserPaneStateStore.prune(keeping: activeBrowserKeys)
         pendingInitialCommandByPaneID = pendingInitialCommandByPaneID.filter { activeIDs.contains($0.key) }
+
+        let keepTerminalSessionIDs = activeTerminalPaneIDs
+        let sessionManager = shellSessionManager
+        Task {
+            await sessionManager.pruneSessions(keeping: keepTerminalSessionIDs)
+        }
     }
 
     @MainActor
@@ -2349,7 +2411,7 @@ struct RootIDEView: View {
         }
     }
 
-    private static func canonicalPath(_ path: String) -> String {
+    private nonisolated static func canonicalPath(_ path: String) -> String {
         URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
     }
 
@@ -3234,7 +3296,8 @@ struct RootIDEView: View {
             canExecute: canExecute,
             rtkFilter: activeRTKFilter
         )
-        _ = await shellSessionManager.createSession(title: "Main", initialCwd: resolvedShellCwd, bridge: gatedBridge)
+        let mainSession = await shellSessionManager.createSession(title: "Main", initialCwd: resolvedShellCwd, bridge: gatedBridge)
+        mainShellSessionID = mainSession.id
         shellBridge = gatedBridge
 
         #if os(iOS)
@@ -5368,246 +5431,709 @@ struct RootIDEView: View {
         )
     }
 
+    // MARK: - InternalCLIRouter Shared Helpers
+
+    private nonisolated static func encodeCLIJSON(_ value: [String: Any]) -> String {
+        guard JSONSerialization.isValidJSONObject(value),
+              let data = try? JSONSerialization.data(
+                  withJSONObject: value,
+                  options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+              ),
+              let json = String(data: data, encoding: .utf8)
+        else {
+            return "{}\n"
+        }
+        return json + "\n"
+    }
+
+    private nonisolated static func encodeCLIJSON<T: Encodable>(_ value: T) -> String {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        guard let data = try? encoder.encode(value),
+              let json = String(data: data, encoding: .utf8)
+        else {
+            return "{}\n"
+        }
+        return json + "\n"
+    }
+
+    private enum CLIParseOutcome<Value> {
+        case value(Value)
+        case error(ShellExecutionResult)
+    }
+
+    private nonisolated static func parseJSONOnlyFlags(
+        _ args: [String],
+        usage: String,
+        cwd: String
+    ) -> CLIParseOutcome<Bool> {
+        var asJSON = false
+        for arg in args {
+            if arg == "--json" {
+                asJSON = true
+            } else if arg.hasPrefix("-") {
+                return .error(ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unknown option '\(arg)'. \(usage)\n",
+                    updatedCwd: cwd
+                ))
+            } else {
+                return .error(ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unexpected argument '\(arg)'. \(usage)\n",
+                    updatedCwd: cwd
+                ))
+            }
+        }
+        return .value(asJSON)
+    }
+
+    private nonisolated static func parsePositiveLineCount(
+        _ raw: String,
+        cwd: String
+    ) -> CLIParseOutcome<Int> {
+        guard let parsed = Int(raw), parsed > 0 else {
+            return .error(ShellExecutionResult(
+                exitCode: 2,
+                stdout: "",
+                stderr: "Invalid line count '\(raw)': expected a positive integer.\n",
+                updatedCwd: cwd
+            ))
+        }
+        return .value(parsed)
+    }
+
+    /// Attempts to consume `--lines`/`-n`/`--tail` (and `=` / `-nN` variants) starting at `index`.
+    /// Returns `nil` when `args[index]` is not a line-count flag.
+    private nonisolated static func consumeLineCountFlag(
+        in args: [String],
+        at index: Int,
+        cwd: String
+    ) -> (outcome: CLIParseOutcome<Int>, nextIndex: Int)? {
+        let arg = args[index]
+        if arg == "--lines" || arg == "-n" || arg == "--tail" {
+            guard index + 1 < args.count else {
+                return (
+                    .error(ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Missing value for '\(arg)'.\n",
+                        updatedCwd: cwd
+                    )),
+                    index + 1
+                )
+            }
+            return (parsePositiveLineCount(args[index + 1], cwd: cwd), index + 2)
+        }
+        if arg.hasPrefix("--lines=") {
+            let raw = String(arg.dropFirst("--lines=".count))
+            return (parsePositiveLineCount(raw, cwd: cwd), index + 1)
+        }
+        if arg.hasPrefix("--tail=") {
+            let raw = String(arg.dropFirst("--tail=".count))
+            return (parsePositiveLineCount(raw, cwd: cwd), index + 1)
+        }
+        if arg.hasPrefix("-n"), arg.count > 2 {
+            let raw = String(arg.dropFirst(2))
+            return (parsePositiveLineCount(raw, cwd: cwd), index + 1)
+        }
+        return nil
+    }
+
+    private nonisolated static func parseOrchestratedAgentStatus(_ raw: String) -> OrchestratedAgentStatus? {
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalized {
+        case "queued": return .queued
+        case "running": return .running
+        case "waitingpermission", "waiting_permission", "waiting-permission": return .waitingPermission
+        case "idle": return .idle
+        case "completed": return .completed
+        case "blocked": return .blocked
+        case "failed": return .failed
+        case "cancelled", "canceled": return .cancelled
+        default: return nil
+        }
+    }
+
     // MARK: - InternalCLIRouter M3 Handlers
 
     private func handlePanesCLI(args: [String], cwd: String) async -> ShellExecutionResult {
         let action = args.first?.lowercased() ?? "list"
         let rest = Array(args.dropFirst())
 
-        return await MainActor.run {
-            switch action {
-            case "list":
-                let panes = SplitPaneTreeEngine.allPanes(in: workspaceLayout)
-                var lines = [
-                    "Panes (\(panes.count)) sidebarOpen=\(workspaceLayout.sidebar.open) sidebarFullScreen=\(workspaceLayout.sidebar.fullScreen):",
+        switch action {
+        case "list":
+            var focusedOnly = false
+            var asJSON = false
+            for arg in rest {
+                if arg == "--focused" {
+                    focusedOnly = true
+                } else if arg == "--json" {
+                    asJSON = true
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: panes list [--focused] [--json]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unexpected argument '\(arg)'. Usage: panes list [--focused] [--json]\n",
+                        updatedCwd: cwd
+                    )
+                }
+            }
+            var panes = SplitPaneTreeEngine.allPanes(in: workspaceLayout)
+            if focusedOnly {
+                panes = panes.filter { $0.id == focusedPaneID }
+            }
+            let sidebarPaneIDs = Set(workspaceLayout.sidebar.tabs.flatMap { $0.panes.map(\.id) })
+            if asJSON {
+                let panePayloads: [[String: Any]] = panes.map { pane in
+                    [
+                        "id": pane.id.uuidString,
+                        "kind": pane.kind.rawValue,
+                        "title": pane.title,
+                        "focused": pane.id == focusedPaneID,
+                        "location": sidebarPaneIDs.contains(pane.id) ? "sidebar" : "main",
+                    ]
+                }
+                let payload: [String: Any] = [
+                    "sidebarOpen": workspaceLayout.sidebar.open,
+                    "sidebarFullScreen": workspaceLayout.sidebar.fullScreen,
+                    "focusedPaneID": focusedPaneID?.uuidString ?? NSNull(),
+                    "panes": panePayloads,
                 ]
-                for pane in panes {
-                    let marker = pane.id == focusedPaneID ? "*" : "-"
-                    lines.append("\(marker) \(pane.id.uuidString) | \(pane.kind.rawValue) | \(pane.title)")
-                }
                 return ShellExecutionResult(
                     exitCode: 0,
-                    stdout: lines.joined(separator: "\n") + "\n",
+                    stdout: Self.encodeCLIJSON(payload),
                     stderr: "",
                     updatedCwd: cwd
                 )
+            }
+            var lines = [
+                "Panes (\(panes.count)) sidebarOpen=\(workspaceLayout.sidebar.open) sidebarFullScreen=\(workspaceLayout.sidebar.fullScreen):",
+            ]
+            for pane in panes {
+                let marker = pane.id == focusedPaneID ? "*" : "-"
+                let location = sidebarPaneIDs.contains(pane.id) ? "sidebar" : "main"
+                lines.append("\(marker) \(pane.id.uuidString) | \(pane.kind.rawValue) | \(pane.title) [\(location)]")
+            }
+            return ShellExecutionResult(
+                exitCode: 0,
+                stdout: lines.joined(separator: "\n") + "\n",
+                stderr: "",
+                updatedCwd: cwd
+            )
 
-            case "equalize":
-                workspaceLayout = SplitPaneTreeEngine.equalize(in: workspaceLayout)
-                return ShellExecutionResult(exitCode: 0, stdout: "Equalized splits.\n", stderr: "", updatedCwd: cwd)
-
-            case "sidebar":
-                let sub = rest.first?.lowercased() ?? "toggle"
-                switch sub {
-                case "show", "open":
-                    workspaceLayout = SplitPaneTreeEngine.setSidebar(in: workspaceLayout, open: true)
-                case "hide", "close":
-                    workspaceLayout = SplitPaneTreeEngine.setSidebar(in: workspaceLayout, open: false, fullScreen: false)
-                case "fullscreen":
-                    workspaceLayout = SplitPaneTreeEngine.setSidebar(in: workspaceLayout, open: true, fullScreen: true)
-                case "normal", "exit-fullscreen":
-                    workspaceLayout = SplitPaneTreeEngine.setSidebar(in: workspaceLayout, open: true, fullScreen: false)
-                case "toggle":
-                    workspaceLayout = SplitPaneTreeEngine.setSidebar(in: workspaceLayout, open: !workspaceLayout.sidebar.open)
-                default:
-                    return ShellExecutionResult(
-                        exitCode: 2,
-                        stdout: "",
-                        stderr: "Usage: panes sidebar <show|hide|fullscreen|normal|toggle>\n",
-                        updatedCwd: cwd
-                    )
-                }
+        case "equalize":
+            if let bad = rest.first {
                 return ShellExecutionResult(
-                    exitCode: 0,
-                    stdout: "Sidebar open=\(workspaceLayout.sidebar.open) fullScreen=\(workspaceLayout.sidebar.fullScreen)\n",
-                    stderr: "",
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unexpected argument '\(bad)'. Usage: panes equalize\n",
                     updatedCwd: cwd
                 )
+            }
+            workspaceLayout = SplitPaneTreeEngine.equalize(in: workspaceLayout)
+            return ShellExecutionResult(exitCode: 0, stdout: "Equalized splits.\n", stderr: "", updatedCwd: cwd)
 
-            case "open":
-                let rawKind = rest.first?.lowercased() ?? "changes"
-                guard let kind = Self.parsePaneKind(rawKind) else {
-                    return ShellExecutionResult(
-                        exitCode: 2,
-                        stdout: "",
-                        stderr: "Unknown pane kind '\(rawKind)'. Expected: changes|editor|browser|terminal|agent\n",
-                        updatedCwd: cwd
-                    )
-                }
-                let targetArg = rest.dropFirst().first
-                let validatedURL: String? = if kind == .browser, let targetArg {
-                    (try? BrowserURLPolicy.validateAndNormalize(targetArg))?.absoluteString
-                } else {
-                    nil
-                }
-                if kind == .browser, targetArg != nil, validatedURL == nil {
-                    return ShellExecutionResult(
-                        exitCode: 1,
-                        stdout: "",
-                        stderr: "Disallowed or invalid browser URL.\n",
-                        updatedCwd: cwd
-                    )
-                }
-
-                let descriptor = makePaneDescriptor(for: kind)
-                let result = SplitPaneTreeEngine.openSidebarPane(
-                    in: workspaceLayout,
-                    kind: kind,
-                    title: descriptor.title,
-                    filePath: kind == .editor ? targetArg : nil,
-                    urlString: kind == .browser ? (validatedURL ?? descriptor.urlString) : nil,
-                    allowLAN: descriptor.allowLAN
-                )
-                workspaceLayout = result.state
-                focusedPaneID = result.paneID
+        case "sidebar":
+            if rest.count > 1 {
                 return ShellExecutionResult(
-                    exitCode: 0,
-                    stdout: "Opened \(kind.rawValue) pane \(result.paneID.uuidString)\n",
-                    stderr: "",
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unexpected argument '\(rest[1])'. Usage: panes sidebar <show|hide|fullscreen|normal|toggle>\n",
                     updatedCwd: cwd
                 )
-
-            case "split":
-                let dirRaw = rest.first?.lowercased() ?? "right"
-                let direction: SplitInsertionDirection
-                let kindIndex: Int
-                if let parsed = Self.parseSplitDirection(dirRaw) {
-                    direction = parsed
-                    kindIndex = 1
-                } else {
-                    direction = .right
-                    kindIndex = 0
-                }
-                let kindRaw = rest.dropFirst(kindIndex).first?.lowercased() ?? "terminal"
-                guard let kind = Self.parsePaneKind(kindRaw) else {
-                    return ShellExecutionResult(
-                        exitCode: 2,
-                        stdout: "",
-                        stderr: "Unknown pane kind '\(kindRaw)'\n",
-                        updatedCwd: cwd
-                    )
-                }
-                let newPane = makePaneDescriptor(for: kind)
-                if let targetID = focusedPaneID ?? workspaceLayout.tabs.first?.panes.first?.id {
-                    workspaceLayout = SplitPaneTreeEngine.split(
-                        in: workspaceLayout,
-                        paneID: targetID,
-                        direction: direction,
-                        newPane: newPane
-                    )
-                } else {
-                    let result = SplitPaneTreeEngine.newTab(in: workspaceLayout, pane: newPane)
-                    workspaceLayout = result.state
-                }
-                focusedPaneID = newPane.id
-                return ShellExecutionResult(
-                    exitCode: 0,
-                    stdout: "Split \(direction.rawValue) with \(kind.rawValue) pane \(newPane.id.uuidString)\n",
-                    stderr: "",
-                    updatedCwd: cwd
-                )
-
-            case "new-tab":
-                let inSidebar = rest.contains("--sidebar")
-                let nonFlags = rest.filter { !$0.hasPrefix("--") }
-                let kindRaw = nonFlags.first?.lowercased() ?? "terminal"
-                guard let kind = Self.parsePaneKind(kindRaw) else {
-                    return ShellExecutionResult(
-                        exitCode: 2,
-                        stdout: "",
-                        stderr: "Unknown pane kind '\(kindRaw)'\n",
-                        updatedCwd: cwd
-                    )
-                }
-                let pane = makePaneDescriptor(for: kind)
-                let result = SplitPaneTreeEngine.newTab(in: workspaceLayout, pane: pane, inSidebar: inSidebar)
-                workspaceLayout = result.state
-                focusedPaneID = pane.id
-                return ShellExecutionResult(
-                    exitCode: 0,
-                    stdout: "Created tab \(result.tabID.uuidString) with pane \(pane.id.uuidString)\n",
-                    stderr: "",
-                    updatedCwd: cwd
-                )
-
-            case "close":
-                let explicitID = rest.first.flatMap(UUID.init(uuidString:))
-                guard let targetID = explicitID ?? focusedPaneID else {
-                    return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "No pane to close.\n", updatedCwd: cwd)
-                }
-                workspaceLayout = SplitPaneTreeEngine.close(in: workspaceLayout, paneID: targetID)
-                if focusedPaneID == targetID {
-                    focusedPaneID = SplitPaneTreeEngine.allPanes(in: workspaceLayout).first?.id
-                }
-                return ShellExecutionResult(
-                    exitCode: 0,
-                    stdout: "Closed pane \(targetID.uuidString)\n",
-                    stderr: "",
-                    updatedCwd: cwd
-                )
-
-            case "resize":
-                guard let first = rest.first else {
-                    return ShellExecutionResult(
-                        exitCode: 2,
-                        stdout: "",
-                        stderr: "Usage: panes resize [paneID] <ratio>\n",
-                        updatedCwd: cwd
-                    )
-                }
-                let targetID: UUID?
-                let ratioVal: Double?
-                if let parsedID = UUID(uuidString: first), rest.count >= 2 {
-                    targetID = parsedID
-                    ratioVal = Double(rest[1])
-                } else {
-                    targetID = focusedPaneID ?? workspaceLayout.tabs.first?.panes.first?.id
-                    ratioVal = Double(first)
-                }
-                guard let paneID = targetID, let ratio = ratioVal else {
-                    return ShellExecutionResult(
-                        exitCode: 2,
-                        stdout: "",
-                        stderr: "Usage: panes resize [paneID] <ratio>\n",
-                        updatedCwd: cwd
-                    )
-                }
-                workspaceLayout = SplitPaneTreeEngine.resize(in: workspaceLayout, paneID: paneID, ratio: ratio)
-                return ShellExecutionResult(
-                    exitCode: 0,
-                    stdout: "Resized pane \(paneID.uuidString) to \(ratio)\n",
-                    stderr: "",
-                    updatedCwd: cwd
-                )
-
-            case "swap":
-                guard rest.count >= 2,
-                      let paneA = UUID(uuidString: rest[0]),
-                      let paneB = UUID(uuidString: rest[1])
-                else {
-                    return ShellExecutionResult(
-                        exitCode: 2,
-                        stdout: "",
-                        stderr: "Usage: panes swap <paneA-uuid> <paneB-uuid>\n",
-                        updatedCwd: cwd
-                    )
-                }
-                workspaceLayout = SplitPaneTreeEngine.swap(in: workspaceLayout, paneA: paneA, paneB: paneB)
-                return ShellExecutionResult(
-                    exitCode: 0,
-                    stdout: "Swapped panes \(paneA.uuidString) and \(paneB.uuidString)\n",
-                    stderr: "",
-                    updatedCwd: cwd
-                )
-
+            }
+            let sub = rest.first?.lowercased() ?? "toggle"
+            switch sub {
+            case "show", "open":
+                workspaceLayout = SplitPaneTreeEngine.setSidebar(in: workspaceLayout, open: true)
+            case "hide", "close":
+                workspaceLayout = SplitPaneTreeEngine.setSidebar(in: workspaceLayout, open: false, fullScreen: false)
+            case "fullscreen":
+                workspaceLayout = SplitPaneTreeEngine.setSidebar(in: workspaceLayout, open: true, fullScreen: true)
+            case "normal", "exit-fullscreen":
+                workspaceLayout = SplitPaneTreeEngine.setSidebar(in: workspaceLayout, open: true, fullScreen: false)
+            case "toggle":
+                workspaceLayout = SplitPaneTreeEngine.setSidebar(in: workspaceLayout, open: !workspaceLayout.sidebar.open)
             default:
                 return ShellExecutionResult(
                     exitCode: 2,
                     stdout: "",
-                    stderr: "Unknown panes action '\(action)'\n",
+                    stderr: "Usage: panes sidebar <show|hide|fullscreen|normal|toggle>\n",
                     updatedCwd: cwd
                 )
             }
+            return ShellExecutionResult(
+                exitCode: 0,
+                stdout: "Sidebar open=\(workspaceLayout.sidebar.open) fullScreen=\(workspaceLayout.sidebar.fullScreen)\n",
+                stderr: "",
+                updatedCwd: cwd
+            )
+
+        case "open":
+            if let badFlag = rest.first(where: { $0.hasPrefix("-") }) {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unknown option '\(badFlag)'. Usage: panes open <kind> [target]\n",
+                    updatedCwd: cwd
+                )
+            }
+            if rest.count > 2 {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unexpected argument '\(rest[2])'. Usage: panes open <kind> [target]\n",
+                    updatedCwd: cwd
+                )
+            }
+            let rawKind = rest.first?.lowercased() ?? "changes"
+            guard let kind = Self.parsePaneKind(rawKind) else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unknown pane kind '\(rawKind)'. Expected: changes|editor|browser|terminal|agent|git-history\n",
+                    updatedCwd: cwd
+                )
+            }
+            let targetArg = rest.dropFirst().first
+            let validatedURL: String? = if kind == .browser, let targetArg {
+                (try? BrowserURLPolicy.validateAndNormalize(targetArg))?.absoluteString
+            } else {
+                nil
+            }
+            if kind == .browser, targetArg != nil, validatedURL == nil {
+                return ShellExecutionResult(
+                    exitCode: 1,
+                    stdout: "",
+                    stderr: "Disallowed or invalid browser URL.\n",
+                    updatedCwd: cwd
+                )
+            }
+
+            let descriptor = makePaneDescriptor(for: kind)
+            let result = SplitPaneTreeEngine.openSidebarPane(
+                in: workspaceLayout,
+                kind: kind,
+                title: descriptor.title,
+                filePath: kind == .editor ? targetArg : nil,
+                urlString: kind == .browser ? (validatedURL ?? descriptor.urlString) : nil,
+                allowLAN: descriptor.allowLAN
+            )
+            workspaceLayout = result.state
+            focusedPaneID = result.paneID
+            if kind == .terminal {
+                let paneTitle = SplitPaneTreeEngine.findPane(in: workspaceLayout, paneID: result.paneID)?.title ?? descriptor.title
+                await registerTerminalPaneSession(
+                    paneID: result.paneID,
+                    title: paneTitle,
+                    worktreePath: selectedWorkspacePath
+                )
+            }
+            return ShellExecutionResult(
+                exitCode: 0,
+                stdout: "Opened \(kind.rawValue) pane \(result.paneID.uuidString)\n",
+                stderr: "",
+                updatedCwd: cwd
+            )
+
+        case "split":
+            var positional: [String] = []
+            for arg in rest {
+                if arg == "--focused" {
+                    continue
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: panes split [left|right|up|down|top|bottom] [kind] [--focused]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    positional.append(arg)
+                }
+            }
+            if positional.count > 2 {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unexpected argument '\(positional[2])'. Usage: panes split [left|right|up|down|top|bottom] [kind] [--focused]\n",
+                    updatedCwd: cwd
+                )
+            }
+            let direction: SplitInsertionDirection
+            let kindRaw: String
+            if let first = positional.first {
+                if let parsed = Self.parseSplitDirection(first) {
+                    direction = parsed
+                    kindRaw = positional.dropFirst().first?.lowercased() ?? "terminal"
+                } else if positional.count == 1, Self.parsePaneKind(first) != nil {
+                    direction = .right
+                    kindRaw = first.lowercased()
+                } else if positional.count == 2 {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown split direction '\(first)'. Expected: left|right|up|down|top|bottom\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown pane kind '\(first)'. Expected: changes|editor|browser|terminal|agent|git-history\n",
+                        updatedCwd: cwd
+                    )
+                }
+            } else {
+                direction = .right
+                kindRaw = "terminal"
+            }
+            guard let kind = Self.parsePaneKind(kindRaw) else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unknown pane kind '\(kindRaw)'. Expected: changes|editor|browser|terminal|agent|git-history\n",
+                    updatedCwd: cwd
+                )
+            }
+            let newPane = makePaneDescriptor(for: kind)
+            if let targetID = focusedPaneID ?? workspaceLayout.tabs.first?.panes.first?.id {
+                workspaceLayout = SplitPaneTreeEngine.split(
+                    in: workspaceLayout,
+                    paneID: targetID,
+                    direction: direction,
+                    newPane: newPane
+                )
+            } else {
+                let result = SplitPaneTreeEngine.newTab(in: workspaceLayout, pane: newPane)
+                workspaceLayout = result.state
+            }
+            focusedPaneID = newPane.id
+            if kind == .terminal {
+                await registerTerminalPaneSession(
+                    paneID: newPane.id,
+                    title: newPane.title,
+                    worktreePath: selectedWorkspacePath
+                )
+            }
+            return ShellExecutionResult(
+                exitCode: 0,
+                stdout: "Split \(direction.rawValue) with \(kind.rawValue) pane \(newPane.id.uuidString)\n",
+                stderr: "",
+                updatedCwd: cwd
+            )
+
+        case "new-tab":
+            var inSidebar = false
+            var nonFlags: [String] = []
+            for arg in rest {
+                if arg == "--sidebar" {
+                    inSidebar = true
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: panes new-tab [kind] [--sidebar]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    nonFlags.append(arg)
+                }
+            }
+            if nonFlags.count > 1 {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unexpected argument '\(nonFlags[1])'. Usage: panes new-tab [kind] [--sidebar]\n",
+                    updatedCwd: cwd
+                )
+            }
+            let kindRaw = nonFlags.first?.lowercased() ?? "terminal"
+            guard let kind = Self.parsePaneKind(kindRaw) else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unknown pane kind '\(kindRaw)'. Expected: changes|editor|browser|terminal|agent|git-history\n",
+                    updatedCwd: cwd
+                )
+            }
+            let pane = makePaneDescriptor(for: kind)
+            let result = SplitPaneTreeEngine.newTab(in: workspaceLayout, pane: pane, inSidebar: inSidebar)
+            workspaceLayout = result.state
+            focusedPaneID = pane.id
+            if kind == .terminal {
+                await registerTerminalPaneSession(
+                    paneID: pane.id,
+                    title: pane.title,
+                    worktreePath: selectedWorkspacePath
+                )
+            }
+            return ShellExecutionResult(
+                exitCode: 0,
+                stdout: "Created tab \(result.tabID.uuidString) with pane \(pane.id.uuidString)\n",
+                stderr: "",
+                updatedCwd: cwd
+            )
+
+        case "close":
+            var useFocused = false
+            var positional: [String] = []
+            for arg in rest {
+                if arg == "--focused" || arg == "--active" {
+                    useFocused = true
+                } else if arg == "--force" || arg == "-f" {
+                    continue
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: panes close <paneID|--focused> [--force]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    positional.append(arg)
+                }
+            }
+            if positional.count > 1 {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unexpected argument '\(positional[1])'. Usage: panes close <paneID|--focused> [--force]\n",
+                    updatedCwd: cwd
+                )
+            }
+            if useFocused, !positional.isEmpty {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Cannot combine explicit paneID with '--focused'. Usage: panes close <paneID|--focused> [--force]\n",
+                    updatedCwd: cwd
+                )
+            }
+            let targetID: UUID
+            if let closeArg = positional.first {
+                guard let parsed = UUID(uuidString: closeArg) else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Invalid pane ID '\(closeArg)': expected a UUID.\n",
+                        updatedCwd: cwd
+                    )
+                }
+                targetID = parsed
+            } else if useFocused {
+                guard let focusedPaneID else {
+                    return ShellExecutionResult(
+                        exitCode: 1,
+                        stdout: "",
+                        stderr: "No focused pane to close.\n",
+                        updatedCwd: cwd
+                    )
+                }
+                targetID = focusedPaneID
+            } else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Usage: panes close <paneID|--focused> [--force]\n",
+                    updatedCwd: cwd
+                )
+            }
+            guard let existingPane = SplitPaneTreeEngine.allPanes(in: workspaceLayout).first(where: { $0.id == targetID }) else {
+                return ShellExecutionResult(
+                    exitCode: 1,
+                    stdout: "",
+                    stderr: "Pane '\(targetID.uuidString)' not found.\n",
+                    updatedCwd: cwd
+                )
+            }
+            let wasTerminal = existingPane.kind == .terminal
+            workspaceLayout = SplitPaneTreeEngine.close(in: workspaceLayout, paneID: targetID)
+            if focusedPaneID == targetID {
+                focusedPaneID = SplitPaneTreeEngine.allPanes(in: workspaceLayout).first?.id
+            }
+            pruneClosedTerminalBridges()
+            if wasTerminal {
+                await shellSessionManager.closeSession(id: targetID)
+            }
+            return ShellExecutionResult(
+                exitCode: 0,
+                stdout: "Closed pane \(targetID.uuidString)\n",
+                stderr: "",
+                updatedCwd: cwd
+            )
+
+        case "resize":
+            var useFocused = false
+            var positional: [String] = []
+            for arg in rest {
+                if arg == "--focused" {
+                    useFocused = true
+                } else if arg.hasPrefix("-") && Double(arg) == nil {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: panes resize [paneID] <ratio> [--focused]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    positional.append(arg)
+                }
+            }
+            guard !positional.isEmpty, positional.count <= 2 else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Usage: panes resize [paneID] <ratio> [--focused]\n",
+                    updatedCwd: cwd
+                )
+            }
+            if useFocused, positional.count > 1 {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Cannot combine explicit paneID with '--focused'. Usage: panes resize [paneID] <ratio> [--focused]\n",
+                    updatedCwd: cwd
+                )
+            }
+            let targetID: UUID
+            let rawRatio: String
+            if positional.count == 2 {
+                guard let parsedID = UUID(uuidString: positional[0]) else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Invalid pane ID '\(positional[0])': expected a UUID.\n",
+                        updatedCwd: cwd
+                    )
+                }
+                targetID = parsedID
+                rawRatio = positional[1]
+            } else {
+                guard let resolved = focusedPaneID
+                    ?? (useFocused ? nil : workspaceLayout.tabs.first?.panes.first?.id)
+                    ?? (useFocused ? nil : SplitPaneTreeEngine.allPanes(in: workspaceLayout).first?.id)
+                else {
+                    return ShellExecutionResult(
+                        exitCode: 1,
+                        stdout: "",
+                        stderr: "No pane available to resize.\n",
+                        updatedCwd: cwd
+                    )
+                }
+                targetID = resolved
+                rawRatio = positional[0]
+            }
+            guard let ratio = Double(rawRatio),
+                  ratio.isFinite,
+                  (SplitPaneTreeEngine.minimumSplitRatio...SplitPaneTreeEngine.maximumSplitRatio).contains(ratio)
+            else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Invalid ratio '\(rawRatio)': expected a number between 0.05 and 0.95.\n",
+                    updatedCwd: cwd
+                )
+            }
+            guard SplitPaneTreeEngine.findPane(in: workspaceLayout, paneID: targetID) != nil else {
+                return ShellExecutionResult(
+                    exitCode: 1,
+                    stdout: "",
+                    stderr: "Pane '\(targetID.uuidString)' not found.\n",
+                    updatedCwd: cwd
+                )
+            }
+            workspaceLayout = SplitPaneTreeEngine.resize(in: workspaceLayout, paneID: targetID, ratio: ratio)
+            return ShellExecutionResult(
+                exitCode: 0,
+                stdout: "Resized pane \(targetID.uuidString) to \(ratio)\n",
+                stderr: "",
+                updatedCwd: cwd
+            )
+
+        case "swap":
+            if let badFlag = rest.first(where: { $0.hasPrefix("-") }) {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unknown option '\(badFlag)'. Usage: panes swap <paneA-uuid> <paneB-uuid>\n",
+                    updatedCwd: cwd
+                )
+            }
+            guard rest.count == 2 else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Usage: panes swap <paneA-uuid> <paneB-uuid>\n",
+                    updatedCwd: cwd
+                )
+            }
+            guard let paneA = UUID(uuidString: rest[0]) else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Invalid pane ID '\(rest[0])': expected a UUID.\n",
+                    updatedCwd: cwd
+                )
+            }
+            guard let paneB = UUID(uuidString: rest[1]) else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Invalid pane ID '\(rest[1])': expected a UUID.\n",
+                    updatedCwd: cwd
+                )
+            }
+            guard paneA != paneB else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Cannot swap a pane with itself.\n",
+                    updatedCwd: cwd
+                )
+            }
+            guard SplitPaneTreeEngine.findPane(in: workspaceLayout, paneID: paneA) != nil else {
+                return ShellExecutionResult(
+                    exitCode: 1,
+                    stdout: "",
+                    stderr: "Pane '\(paneA.uuidString)' not found.\n",
+                    updatedCwd: cwd
+                )
+            }
+            guard SplitPaneTreeEngine.findPane(in: workspaceLayout, paneID: paneB) != nil else {
+                return ShellExecutionResult(
+                    exitCode: 1,
+                    stdout: "",
+                    stderr: "Pane '\(paneB.uuidString)' not found.\n",
+                    updatedCwd: cwd
+                )
+            }
+            workspaceLayout = SplitPaneTreeEngine.swap(in: workspaceLayout, paneA: paneA, paneB: paneB)
+            return ShellExecutionResult(
+                exitCode: 0,
+                stdout: "Swapped panes \(paneA.uuidString) and \(paneB.uuidString)\n",
+                stderr: "",
+                updatedCwd: cwd
+            )
+
+        default:
+            return ShellExecutionResult(
+                exitCode: 2,
+                stdout: "",
+                stderr: "Unknown panes action '\(action)'\n",
+                updatedCwd: cwd
+            )
         }
     }
 
@@ -5629,20 +6155,56 @@ struct RootIDEView: View {
 
         switch action {
         case "list":
-            let output: String = await MainActor.run {
-                let panes = browserBridge.listPanes(workspaceID: activeWorkspaceID)
-                if panes.isEmpty {
-                    return "Browser panes: 0\n"
-                }
-                let lines = panes.map { pane in
-                    "- \(pane.paneID.uuidString) | \(pane.title) | \(pane.currentURL ?? "<none>") | lan=\(pane.allowLAN)"
-                }
-                return "Browser panes (\(panes.count)):\n" + lines.joined(separator: "\n") + "\n"
+            let asJSON: Bool
+            switch Self.parseJSONOnlyFlags(rest, usage: "Usage: browser list [--json]", cwd: cwd) {
+            case .value(let flag):
+                asJSON = flag
+            case .error(let errorResult):
+                return errorResult
             }
-            return ShellExecutionResult(exitCode: 0, stdout: output, stderr: "", updatedCwd: cwd)
+            let panes = browserBridge.listPanes(workspaceID: activeWorkspaceID)
+            if asJSON {
+                struct BrowserListPayload: Encodable {
+                    let panes: [BrowserPaneSummary]
+                }
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: Self.encodeCLIJSON(BrowserListPayload(panes: panes)),
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            }
+            if panes.isEmpty {
+                return ShellExecutionResult(exitCode: 0, stdout: "Browser panes: 0\n", stderr: "", updatedCwd: cwd)
+            }
+            let lines = panes.map { pane in
+                "- \(pane.paneID.uuidString) | \(pane.title) | \(pane.currentURL ?? "<none>") | lan=\(pane.allowLAN)"
+            }
+            return ShellExecutionResult(
+                exitCode: 0,
+                stdout: "Browser panes (\(panes.count)):\n" + lines.joined(separator: "\n") + "\n",
+                stderr: "",
+                updatedCwd: cwd
+            )
 
         case "open":
-            guard let urlArg = rest.first else {
+            var allowLAN = false
+            var positional: [String] = []
+            for arg in rest {
+                if arg == "--lan" {
+                    allowLAN = true
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: browser open <url> [--lan]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    positional.append(arg)
+                }
+            }
+            guard positional.count == 1 else {
                 return ShellExecutionResult(
                     exitCode: 2,
                     stdout: "",
@@ -5650,68 +6212,127 @@ struct RootIDEView: View {
                     updatedCwd: cwd
                 )
             }
-            let allowLAN = rest.contains("--lan")
-            return await MainActor.run {
-                do {
-                    let summary = try browserBridge.open(
-                        workspaceID: activeWorkspaceID,
-                        urlString: urlArg,
-                        allowLAN: allowLAN
-                    )
-                    let mounted = SplitPaneTreeEngine.openSidebarPane(
-                        in: workspaceLayout,
-                        kind: .browser,
-                        title: summary.title,
-                        urlString: summary.currentURL,
-                        paneID: summary.paneID,
-                        allowLAN: allowLAN,
-                        background: false
-                    )
-                    workspaceLayout = mounted.state
-                    focusedPaneID = mounted.paneID
-                    return ShellExecutionResult(
-                        exitCode: 0,
-                        stdout: "Opened browser pane \(mounted.paneID.uuidString) -> \(summary.currentURL ?? urlArg)\n",
-                        stderr: "",
-                        updatedCwd: cwd
-                    )
-                } catch {
-                    return ShellExecutionResult(
-                        exitCode: 1,
-                        stdout: "",
-                        stderr: "\(error.localizedDescription)\n",
-                        updatedCwd: cwd
-                    )
-                }
-            }
-
-        case "navigate":
-            guard !rest.isEmpty else {
+            let urlArg = positional[0]
+            do {
+                let summary = try browserBridge.open(
+                    workspaceID: activeWorkspaceID,
+                    urlString: urlArg,
+                    allowLAN: allowLAN
+                )
+                let mounted = SplitPaneTreeEngine.openSidebarPane(
+                    in: workspaceLayout,
+                    kind: .browser,
+                    title: summary.title,
+                    urlString: summary.currentURL,
+                    paneID: summary.paneID,
+                    allowLAN: allowLAN,
+                    background: false
+                )
+                workspaceLayout = mounted.state
+                focusedPaneID = mounted.paneID
                 return ShellExecutionResult(
-                    exitCode: 2,
+                    exitCode: 0,
+                    stdout: "Opened browser pane \(mounted.paneID.uuidString) -> \(summary.currentURL ?? urlArg)\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            } catch {
+                return ShellExecutionResult(
+                    exitCode: 1,
                     stdout: "",
-                    stderr: "Usage: browser navigate [paneID] <url>\n",
+                    stderr: "\(error.localizedDescription)\n",
                     updatedCwd: cwd
                 )
             }
-            return await MainActor.run {
-                do {
-                    let targetPaneID: UUID
-                    let urlString: String
-                    if rest.count >= 2, let parsed = UUID(uuidString: rest[0]) {
-                        targetPaneID = parsed
-                        urlString = rest[1]
-                    } else if let firstPane = browserBridge.listPanes(workspaceID: activeWorkspaceID).first {
-                        targetPaneID = firstPane.paneID
-                        urlString = rest[0]
-                    } else {
+
+        case "navigate":
+            var shouldWait = true
+            var timeoutSeconds: TimeInterval = 10.0
+            var positional: [String] = []
+            var idx = 0
+            while idx < rest.count {
+                let arg = rest[idx]
+                if arg == "--no-wait" {
+                    shouldWait = false
+                    idx += 1
+                } else if arg == "--timeout" {
+                    guard idx + 1 < rest.count else {
                         return ShellExecutionResult(
-                            exitCode: 1,
+                            exitCode: 2,
                             stdout: "",
-                            stderr: "No browser pane open in active workspace.\n",
+                            stderr: "Missing value for '--timeout'. Usage: browser navigate [paneID] <url> [--no-wait] [--timeout <seconds>]\n",
                             updatedCwd: cwd
                         )
                     }
+                    let raw = rest[idx + 1]
+                    guard let parsed = TimeInterval(raw), parsed.isFinite, (0.1...60).contains(parsed) else {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Invalid timeout '\(raw)': expected a number between 0.1 and 60.\n",
+                            updatedCwd: cwd
+                        )
+                    }
+                    timeoutSeconds = parsed
+                    idx += 2
+                } else if arg.hasPrefix("--timeout=") {
+                    let raw = String(arg.dropFirst("--timeout=".count))
+                    guard let parsed = TimeInterval(raw), parsed.isFinite, (0.1...60).contains(parsed) else {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Invalid timeout '\(raw)': expected a number between 0.1 and 60.\n",
+                            updatedCwd: cwd
+                        )
+                    }
+                    timeoutSeconds = parsed
+                    idx += 1
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: browser navigate [paneID] <url> [--no-wait] [--timeout <seconds>]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    positional.append(arg)
+                    idx += 1
+                }
+            }
+            guard !positional.isEmpty, positional.count <= 2 else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Usage: browser navigate [paneID] <url> [--no-wait] [--timeout <seconds>]\n",
+                    updatedCwd: cwd
+                )
+            }
+            let targetPaneID: UUID
+            let urlString: String
+            if positional.count == 2 {
+                guard let parsed = UUID(uuidString: positional[0]) else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Invalid pane ID '\(positional[0])': expected a UUID.\n",
+                        updatedCwd: cwd
+                    )
+                }
+                targetPaneID = parsed
+                urlString = positional[1]
+            } else if let firstPane = browserBridge.listPanes(workspaceID: activeWorkspaceID).first {
+                targetPaneID = firstPane.paneID
+                urlString = positional[0]
+            } else {
+                return ShellExecutionResult(
+                    exitCode: 1,
+                    stdout: "",
+                    stderr: "No browser pane open in active workspace.\n",
+                    updatedCwd: cwd
+                )
+            }
+            do {
+                if !shouldWait {
                     try browserBridge.navigate(workspaceID: activeWorkspaceID, paneID: targetPaneID, urlString: urlString)
                     return ShellExecutionResult(
                         exitCode: 0,
@@ -5719,68 +6340,389 @@ struct RootIDEView: View {
                         stderr: "",
                         updatedCwd: cwd
                     )
-                } catch {
+                }
+                let finalURL = try await browserBridge.navigateAndWait(
+                    workspaceID: activeWorkspaceID,
+                    paneID: targetPaneID,
+                    urlString: urlString,
+                    timeoutSeconds: timeoutSeconds
+                )
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "Navigated pane \(targetPaneID.uuidString) to \(finalURL)\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            } catch {
+                return ShellExecutionResult(
+                    exitCode: 1,
+                    stdout: "",
+                    stderr: "\(error.localizedDescription)\n",
+                    updatedCwd: cwd
+                )
+            }
+
+        case "console":
+            var clearLogs = false
+            var asJSON = false
+            var maxLines = 100
+            var levelFilter: BrowserConsoleLevel?
+            var positional: [String] = []
+            var idx = 0
+            while idx < rest.count {
+                let arg = rest[idx]
+                if arg == "--clear" {
+                    clearLogs = true
+                    idx += 1
+                } else if arg == "--json" {
+                    asJSON = true
+                    idx += 1
+                } else if let lineFlag = Self.consumeLineCountFlag(in: rest, at: idx, cwd: cwd) {
+                    switch lineFlag.outcome {
+                    case .value(let count): maxLines = count
+                    case .error(let err): return err
+                    }
+                    idx = lineFlag.nextIndex
+                } else if arg == "--level" {
+                    guard idx + 1 < rest.count else {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Missing value for '--level'. Expected: log|info|warn|error|exception.\n",
+                            updatedCwd: cwd
+                        )
+                    }
+                    let raw = rest[idx + 1].lowercased()
+                    guard let parsed = BrowserConsoleLevel(rawValue: raw) else {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Invalid console level '\(rest[idx + 1])': expected log|info|warn|error|exception.\n",
+                            updatedCwd: cwd
+                        )
+                    }
+                    levelFilter = parsed
+                    idx += 2
+                } else if arg.hasPrefix("--level=") {
+                    let raw = String(arg.dropFirst("--level=".count)).lowercased()
+                    guard let parsed = BrowserConsoleLevel(rawValue: raw) else {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Invalid console level '\(raw)': expected log|info|warn|error|exception.\n",
+                            updatedCwd: cwd
+                        )
+                    }
+                    levelFilter = parsed
+                    idx += 1
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: browser console [paneID] [--clear] [--lines N] [--tail N] [--level <log|info|warn|error|exception>] [--json]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    positional.append(arg)
+                    idx += 1
+                }
+            }
+            guard positional.count <= 1 else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unexpected argument '\(positional[1])'. Usage: browser console [paneID] [--clear] [--lines N] [--level <log|info|warn|error|exception>] [--json]\n",
+                    updatedCwd: cwd
+                )
+            }
+            let activePanes = browserBridge.listPanes(workspaceID: activeWorkspaceID)
+            let paneID: UUID
+            if let explicitArg = positional.first {
+                guard let parsed = UUID(uuidString: explicitArg) else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Invalid pane ID '\(explicitArg)': expected a UUID.\n",
+                        updatedCwd: cwd
+                    )
+                }
+                guard activePanes.contains(where: { $0.paneID == parsed }) else {
                     return ShellExecutionResult(
                         exitCode: 1,
                         stdout: "",
-                        stderr: "\(error.localizedDescription)\n",
+                        stderr: "Browser pane '\(parsed.uuidString)' not found.\n",
+                        updatedCwd: cwd
+                    )
+                }
+                paneID = parsed
+            } else if let firstPane = activePanes.first {
+                paneID = firstPane.paneID
+            } else {
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "No browser pane available.\n", updatedCwd: cwd)
+            }
+
+            if clearLogs {
+                browserBridge.clearConsoleLogs(paneID: paneID)
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "Cleared console logs for pane \(paneID.uuidString).\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            }
+
+            var logs = browserBridge.consoleLogs(workspaceID: activeWorkspaceID, paneID: paneID, maxLines: nil)
+            if let levelFilter {
+                logs = logs.filter { $0.level == levelFilter }
+            }
+            logs = Array(logs.suffix(maxLines))
+            if asJSON {
+                struct ConsoleLogsPayload: Encodable {
+                    let paneID: UUID
+                    let logs: [BrowserConsoleEntry]
+                }
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: Self.encodeCLIJSON(ConsoleLogsPayload(paneID: paneID, logs: logs)),
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            }
+            if logs.isEmpty {
+                return ShellExecutionResult(exitCode: 0, stdout: "Console logs: 0\n", stderr: "", updatedCwd: cwd)
+            }
+            let formatted = logs.map { "[\($0.level.badgeText)] \($0.message)" }.joined(separator: "\n")
+            return ShellExecutionResult(exitCode: 0, stdout: formatted + "\n", stderr: "", updatedCwd: cwd)
+
+        case "network":
+            var clearLogs = false
+            var asJSON = false
+            var maxLines = 100
+            var kindFilter: BrowserNetworkKind?
+            var statusFilterRaw: String?
+            var statusExactCode: Int?
+            var statusClassPrefix: Int?
+            var positional: [String] = []
+            var idx = 0
+            while idx < rest.count {
+                let arg = rest[idx]
+                if arg == "--clear" {
+                    clearLogs = true
+                    idx += 1
+                } else if arg == "--json" {
+                    asJSON = true
+                    idx += 1
+                } else if let lineFlag = Self.consumeLineCountFlag(in: rest, at: idx, cwd: cwd) {
+                    switch lineFlag.outcome {
+                    case .value(let count): maxLines = count
+                    case .error(let err): return err
+                    }
+                    idx = lineFlag.nextIndex
+                } else if arg == "--kind" {
+                    guard idx + 1 < rest.count else {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Missing value for '--kind'. Expected: fetch|xhr|websocket.\n",
+                            updatedCwd: cwd
+                        )
+                    }
+                    let raw = rest[idx + 1].lowercased()
+                    guard let parsed = BrowserNetworkKind(rawValue: raw) else {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Invalid network kind '\(rest[idx + 1])': expected fetch|xhr|websocket.\n",
+                            updatedCwd: cwd
+                        )
+                    }
+                    kindFilter = parsed
+                    idx += 2
+                } else if arg.hasPrefix("--kind=") {
+                    let raw = String(arg.dropFirst("--kind=".count)).lowercased()
+                    guard let parsed = BrowserNetworkKind(rawValue: raw) else {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Invalid network kind '\(raw)': expected fetch|xhr|websocket.\n",
+                            updatedCwd: cwd
+                        )
+                    }
+                    kindFilter = parsed
+                    idx += 1
+                } else if arg == "--status" {
+                    guard idx + 1 < rest.count else {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Missing value for '--status'. Expected a status code or class (e.g. 200, 2xx, 4xx, 5xx).\n",
+                            updatedCwd: cwd
+                        )
+                    }
+                    statusFilterRaw = rest[idx + 1].lowercased()
+                    idx += 2
+                } else if arg.hasPrefix("--status=") {
+                    statusFilterRaw = String(arg.dropFirst("--status=".count)).lowercased()
+                    idx += 1
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: browser network [paneID] [--clear] [--lines N] [--tail N] [--kind <fetch|xhr|websocket>] [--status <code|2xx|3xx|4xx|5xx>] [--json]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    positional.append(arg)
+                    idx += 1
+                }
+            }
+            if let statusFilterRaw {
+                if statusFilterRaw.count == 3,
+                   statusFilterRaw.hasSuffix("xx"),
+                   let firstDigit = statusFilterRaw.first?.wholeNumberValue,
+                   (1...5).contains(firstDigit)
+                {
+                    statusClassPrefix = firstDigit
+                } else if let code = Int(statusFilterRaw), (100...599).contains(code) {
+                    statusExactCode = code
+                } else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Invalid status filter '\(statusFilterRaw)': expected an HTTP code (100-599) or class (1xx-5xx).\n",
                         updatedCwd: cwd
                     )
                 }
             }
-
-        case "console":
-            let output: ShellExecutionResult = await MainActor.run {
-                let explicitID = rest.first.flatMap(UUID.init(uuidString:))
-                guard let paneID = explicitID ?? browserBridge.listPanes(workspaceID: activeWorkspaceID).first?.paneID else {
-                    return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "No browser pane available.\n", updatedCwd: cwd)
-                }
-                let logs = browserBridge.consoleLogs(workspaceID: activeWorkspaceID, paneID: paneID, maxLines: 100)
-                if logs.isEmpty {
-                    return ShellExecutionResult(exitCode: 0, stdout: "Console logs: 0\n", stderr: "", updatedCwd: cwd)
-                }
-                let formatted = logs.map { "[\($0.level.badgeText)] \($0.message)" }.joined(separator: "\n")
-                return ShellExecutionResult(exitCode: 0, stdout: formatted + "\n", stderr: "", updatedCwd: cwd)
+            guard positional.count <= 1 else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unexpected argument '\(positional[1])'. Usage: browser network [paneID] [--clear] [--lines N] [--kind <fetch|xhr|websocket>] [--status <code|2xx|3xx|4xx|5xx>] [--json]\n",
+                    updatedCwd: cwd
+                )
             }
-            return output
-
-        case "network":
-            let output: ShellExecutionResult = await MainActor.run {
-                let explicitID = rest.first.flatMap(UUID.init(uuidString:))
-                guard let paneID = explicitID ?? browserBridge.listPanes(workspaceID: activeWorkspaceID).first?.paneID else {
-                    return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "No browser pane available.\n", updatedCwd: cwd)
+            let activePanes = browserBridge.listPanes(workspaceID: activeWorkspaceID)
+            let paneID: UUID
+            if let explicitArg = positional.first {
+                guard let parsed = UUID(uuidString: explicitArg) else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Invalid pane ID '\(explicitArg)': expected a UUID.\n",
+                        updatedCwd: cwd
+                    )
                 }
-                let logs = browserBridge.networkLogs(workspaceID: activeWorkspaceID, paneID: paneID, maxLines: 100)
-                if logs.isEmpty {
-                    return ShellExecutionResult(exitCode: 0, stdout: "Network logs: 0\n", stderr: "", updatedCwd: cwd)
+                guard activePanes.contains(where: { $0.paneID == parsed }) else {
+                    return ShellExecutionResult(
+                        exitCode: 1,
+                        stdout: "",
+                        stderr: "Browser pane '\(parsed.uuidString)' not found.\n",
+                        updatedCwd: cwd
+                    )
                 }
-                let formatted = logs.map { entry in
-                    "\(entry.kind.rawValue.uppercased()) \(entry.method) \(entry.statusCode.map(String.init) ?? "-") \(entry.url)"
-                }.joined(separator: "\n")
-                return ShellExecutionResult(exitCode: 0, stdout: formatted + "\n", stderr: "", updatedCwd: cwd)
+                paneID = parsed
+            } else if let firstPane = activePanes.first {
+                paneID = firstPane.paneID
+            } else {
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "No browser pane available.\n", updatedCwd: cwd)
             }
-            return output
+
+            if clearLogs {
+                browserBridge.clearNetworkLogs(paneID: paneID)
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "Cleared network logs for pane \(paneID.uuidString).\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            }
+
+            var logs = browserBridge.networkLogs(workspaceID: activeWorkspaceID, paneID: paneID, maxLines: nil)
+            if let kindFilter {
+                logs = logs.filter { $0.kind == kindFilter }
+            }
+            if let statusExactCode {
+                logs = logs.filter { $0.statusCode == statusExactCode }
+            } else if let statusClassPrefix {
+                logs = logs.filter { entry in
+                    guard let code = entry.statusCode else { return false }
+                    return code / 100 == statusClassPrefix
+                }
+            }
+            logs = Array(logs.suffix(maxLines))
+            if asJSON {
+                struct NetworkLogsPayload: Encodable {
+                    let paneID: UUID
+                    let logs: [BrowserNetworkEntry]
+                }
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: Self.encodeCLIJSON(NetworkLogsPayload(paneID: paneID, logs: logs)),
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            }
+            if logs.isEmpty {
+                return ShellExecutionResult(exitCode: 0, stdout: "Network logs: 0\n", stderr: "", updatedCwd: cwd)
+            }
+            let formatted = logs.map { entry in
+                "\(entry.kind.rawValue.uppercased()) \(entry.method) \(entry.statusCode.map(String.init) ?? "-") \(entry.url)"
+            }.joined(separator: "\n")
+            return ShellExecutionResult(exitCode: 0, stdout: formatted + "\n", stderr: "", updatedCwd: cwd)
 
         case "eval":
             guard !rest.isEmpty else {
                 return ShellExecutionResult(
                     exitCode: 2,
                     stdout: "",
-                    stderr: "Usage: browser eval [paneID] <js-code>\n",
+                    stderr: "Usage: browser eval [paneID] [--] <js-code>\n",
                     updatedCwd: cwd
                 )
             }
-            let resolved: (UUID, String, UUID)? = await MainActor.run {
-                let wsID = activeWorkspaceID
-                if rest.count >= 2, let parsed = UUID(uuidString: rest[0]) {
-                    return (wsID, rest.dropFirst().joined(separator: " "), parsed)
-                }
-                if let first = browserBridge.listPanes(workspaceID: wsID).first {
-                    return (wsID, rest.joined(separator: " "), first.paneID)
-                }
-                return nil
+            let explicitPaneID: UUID?
+            var exprTokens: [String]
+            if rest.count >= 2, let parsed = UUID(uuidString: rest[0]) {
+                explicitPaneID = parsed
+                exprTokens = Array(rest.dropFirst())
+            } else {
+                explicitPaneID = nil
+                exprTokens = rest
             }
-            guard let (wsID, code, paneID) = resolved else {
+            if exprTokens.first == "--" {
+                exprTokens = Array(exprTokens.dropFirst())
+            } else if let firstTok = exprTokens.first, firstTok.hasPrefix("--") {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unknown option '\(firstTok)'. Use '--' before expressions starting with '-'.\n",
+                    updatedCwd: cwd
+                )
+            }
+            let code = exprTokens.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !code.isEmpty else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Usage: browser eval [paneID] [--] <js-code>\n",
+                    updatedCwd: cwd
+                )
+            }
+            let wsID = activeWorkspaceID
+            let paneID: UUID
+            if let explicitPaneID {
+                guard browserBridge.listPanes(workspaceID: wsID).contains(where: { $0.paneID == explicitPaneID }) else {
+                    return ShellExecutionResult(
+                        exitCode: 1,
+                        stdout: "",
+                        stderr: "Browser pane '\(explicitPaneID.uuidString)' not found.\n",
+                        updatedCwd: cwd
+                    )
+                }
+                paneID = explicitPaneID
+            } else if let first = browserBridge.listPanes(workspaceID: wsID).first {
+                paneID = first.paneID
+            } else {
                 return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "No browser pane available.\n", updatedCwd: cwd)
             }
             guard BrowserURLPolicy.isAllowedReadOnlyAutomatedEval(code) else {
@@ -5804,21 +6746,74 @@ struct RootIDEView: View {
             }
 
         case "screenshot":
-            let resolved: (UUID, UUID)? = await MainActor.run {
-                let explicitID = rest.first.flatMap(UUID.init(uuidString:))
-                guard let paneID = explicitID ?? browserBridge.listPanes(workspaceID: activeWorkspaceID).first?.paneID else {
-                    return nil
+            var asJSON = false
+            var positional: [String] = []
+            for arg in rest {
+                if arg == "--json" {
+                    asJSON = true
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: browser screenshot [paneID] [--json]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    positional.append(arg)
                 }
-                return (activeWorkspaceID, paneID)
             }
-            guard let (wsID, paneID) = resolved else {
+            if positional.count > 1 {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unexpected argument '\(positional[1])'. Usage: browser screenshot [paneID] [--json]\n",
+                    updatedCwd: cwd
+                )
+            }
+            let activePanes = browserBridge.listPanes(workspaceID: activeWorkspaceID)
+            let paneID: UUID
+            if let explicitArg = positional.first {
+                guard let parsed = UUID(uuidString: explicitArg) else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Invalid pane ID '\(explicitArg)': expected a UUID.\n",
+                        updatedCwd: cwd
+                    )
+                }
+                guard activePanes.contains(where: { $0.paneID == parsed }) else {
+                    return ShellExecutionResult(
+                        exitCode: 1,
+                        stdout: "",
+                        stderr: "Browser pane '\(parsed.uuidString)' not found.\n",
+                        updatedCwd: cwd
+                    )
+                }
+                paneID = parsed
+            } else if let firstPane = activePanes.first {
+                paneID = firstPane.paneID
+            } else {
                 return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "No browser pane available.\n", updatedCwd: cwd)
             }
+            let wsID = activeWorkspaceID
             do {
                 let png = try await browserBridge.captureScreenshotPNG(workspaceID: wsID, paneID: paneID)
                 let layout = try appGroupContainer.prepareDirectoryLayout()
                 let outURL = layout.run.appendingPathComponent("browser-screenshot-\(Int(Date().timeIntervalSince1970)).png")
                 try png.write(to: outURL, options: .atomic)
+                if asJSON {
+                    let payload: [String: Any] = [
+                        "paneID": paneID.uuidString,
+                        "path": outURL.path,
+                        "bytes": png.count,
+                    ]
+                    return ShellExecutionResult(
+                        exitCode: 0,
+                        stdout: Self.encodeCLIJSON(payload),
+                        stderr: "",
+                        updatedCwd: cwd
+                    )
+                }
                 return ShellExecutionResult(
                     exitCode: 0,
                     stdout: "Saved screenshot (\(png.count) bytes) to \(outURL.path)\n",
@@ -5851,7 +6846,76 @@ struct RootIDEView: View {
         do {
             switch action {
             case "list":
-                let tasks = try await db.listAllTasks()
+                var statusFilter: TaskStatus?
+                var asJSON = false
+                var idx = 0
+                while idx < rest.count {
+                    let arg = rest[idx]
+                    if arg == "--json" {
+                        asJSON = true
+                        idx += 1
+                    } else if arg == "--status" {
+                        guard idx + 1 < rest.count else {
+                            return ShellExecutionResult(
+                                exitCode: 2,
+                                stdout: "",
+                                stderr: "Missing value for '--status'. Expected: todo|inProgress|done|blocked.\n",
+                                updatedCwd: cwd
+                            )
+                        }
+                        guard let parsed = Self.parseTaskStatus(rest[idx + 1]) else {
+                            return ShellExecutionResult(
+                                exitCode: 2,
+                                stdout: "",
+                                stderr: "Invalid status '\(rest[idx + 1])': expected todo|inProgress|done|blocked.\n",
+                                updatedCwd: cwd
+                            )
+                        }
+                        statusFilter = parsed
+                        idx += 2
+                    } else if arg.hasPrefix("--status=") {
+                        let raw = String(arg.dropFirst("--status=".count))
+                        guard let parsed = Self.parseTaskStatus(raw) else {
+                            return ShellExecutionResult(
+                                exitCode: 2,
+                                stdout: "",
+                                stderr: "Invalid status '\(raw)': expected todo|inProgress|done|blocked.\n",
+                                updatedCwd: cwd
+                            )
+                        }
+                        statusFilter = parsed
+                        idx += 1
+                    } else if arg.hasPrefix("-") {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Unknown option '\(arg)'. Usage: tasks list [--status <todo|inProgress|done|blocked>] [--json]\n",
+                            updatedCwd: cwd
+                        )
+                    } else {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Unexpected argument '\(arg)'. Usage: tasks list [--status <todo|inProgress|done|blocked>] [--json]\n",
+                            updatedCwd: cwd
+                        )
+                    }
+                }
+                var tasks = try await db.listAllTasks()
+                if let statusFilter {
+                    tasks = tasks.filter { $0.status == statusFilter }
+                }
+                if asJSON {
+                    struct TasksListPayload: Encodable {
+                        let tasks: [TaskRecord]
+                    }
+                    return ShellExecutionResult(
+                        exitCode: 0,
+                        stdout: Self.encodeCLIJSON(TasksListPayload(tasks: tasks)),
+                        stderr: "",
+                        updatedCwd: cwd
+                    )
+                }
                 if tasks.isEmpty {
                     return ShellExecutionResult(exitCode: 0, stdout: "Tasks: 0\n", stderr: "", updatedCwd: cwd)
                 }
@@ -5873,12 +6937,71 @@ struct RootIDEView: View {
                         updatedCwd: cwd
                     )
                 }
-                let title = rest.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                var status: TaskStatus = .todo
+                var asJSON = false
+                var titleParts: [String] = []
+                var afterDoubleDash = false
+                var idx = 0
+                while idx < rest.count {
+                    let arg = rest[idx]
+                    if afterDoubleDash {
+                        titleParts.append(arg)
+                        idx += 1
+                    } else if arg == "--" {
+                        afterDoubleDash = true
+                        idx += 1
+                    } else if arg == "--json" {
+                        asJSON = true
+                        idx += 1
+                    } else if arg == "--status" {
+                        guard idx + 1 < rest.count else {
+                            return ShellExecutionResult(
+                                exitCode: 2,
+                                stdout: "",
+                                stderr: "Missing value for '--status'. Expected: todo|inProgress|done|blocked.\n",
+                                updatedCwd: cwd
+                            )
+                        }
+                        guard let parsed = Self.parseTaskStatus(rest[idx + 1]) else {
+                            return ShellExecutionResult(
+                                exitCode: 2,
+                                stdout: "",
+                                stderr: "Invalid status '\(rest[idx + 1])': expected todo|inProgress|done|blocked.\n",
+                                updatedCwd: cwd
+                            )
+                        }
+                        status = parsed
+                        idx += 2
+                    } else if arg.hasPrefix("--status=") {
+                        let raw = String(arg.dropFirst("--status=".count))
+                        guard let parsed = Self.parseTaskStatus(raw) else {
+                            return ShellExecutionResult(
+                                exitCode: 2,
+                                stdout: "",
+                                stderr: "Invalid status '\(raw)': expected todo|inProgress|done|blocked.\n",
+                                updatedCwd: cwd
+                            )
+                        }
+                        status = parsed
+                        idx += 1
+                    } else if arg.hasPrefix("-") {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Unknown option '\(arg)'. Usage: tasks create <title> [--status S] [--json]\n",
+                            updatedCwd: cwd
+                        )
+                    } else {
+                        titleParts.append(arg)
+                        idx += 1
+                    }
+                }
+                let title = titleParts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !title.isEmpty else {
                     return ShellExecutionResult(
                         exitCode: 2,
                         stdout: "",
-                        stderr: "Usage: tasks create <title>\n",
+                        stderr: "Usage: tasks create <title> [--status S] [--json]\n",
                         updatedCwd: cwd
                     )
                 }
@@ -5898,8 +7021,16 @@ struct RootIDEView: View {
                     project = created
                 }
 
-                let task = TaskRecord(projectID: project.id, title: title)
+                let task = TaskRecord(projectID: project.id, title: title, status: status)
                 try await db.upsertTask(task)
+                if asJSON {
+                    return ShellExecutionResult(
+                        exitCode: 0,
+                        stdout: Self.encodeCLIJSON(task),
+                        stderr: "",
+                        updatedCwd: cwd
+                    )
+                }
                 return ShellExecutionResult(
                     exitCode: 0,
                     stdout: "Created task \(task.id.uuidString) [\(task.status.rawValue)] \(task.title)\n",
@@ -5917,14 +7048,74 @@ struct RootIDEView: View {
                         updatedCwd: cwd
                     )
                 }
-                guard rest.count >= 2,
-                      let taskID = UUID(uuidString: rest[0]),
-                      let status = Self.parseTaskStatus(rest[1])
-                else {
+                var explicitStatus: TaskStatus?
+                var positional: [String] = []
+                var afterDoubleDash = false
+                var idx = 0
+                while idx < rest.count {
+                    let arg = rest[idx]
+                    if afterDoubleDash {
+                        positional.append(arg)
+                        idx += 1
+                    } else if arg == "--" {
+                        afterDoubleDash = true
+                        idx += 1
+                    } else if arg == "--status" {
+                        guard idx + 1 < rest.count else {
+                            return ShellExecutionResult(
+                                exitCode: 2,
+                                stdout: "",
+                                stderr: "Missing value for '--status'. Expected: todo|inProgress|done|blocked.\n",
+                                updatedCwd: cwd
+                            )
+                        }
+                        guard let parsed = Self.parseTaskStatus(rest[idx + 1]) else {
+                            return ShellExecutionResult(
+                                exitCode: 2,
+                                stdout: "",
+                                stderr: "Invalid task status '\(rest[idx + 1])': expected todo|inProgress|done|blocked.\n",
+                                updatedCwd: cwd
+                            )
+                        }
+                        explicitStatus = parsed
+                        idx += 2
+                    } else if arg.hasPrefix("--status=") {
+                        let raw = String(arg.dropFirst("--status=".count))
+                        guard let parsed = Self.parseTaskStatus(raw) else {
+                            return ShellExecutionResult(
+                                exitCode: 2,
+                                stdout: "",
+                                stderr: "Invalid task status '\(raw)': expected todo|inProgress|done|blocked.\n",
+                                updatedCwd: cwd
+                            )
+                        }
+                        explicitStatus = parsed
+                        idx += 1
+                    } else if arg.hasPrefix("-") {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Unknown option '\(arg)'. Usage: tasks update <taskID> <status|title> [--status S]\n",
+                            updatedCwd: cwd
+                        )
+                    } else {
+                        positional.append(arg)
+                        idx += 1
+                    }
+                }
+                guard let rawTaskID = positional.first else {
                     return ShellExecutionResult(
                         exitCode: 2,
                         stdout: "",
-                        stderr: "Usage: tasks update <taskID> <todo|inProgress|done|blocked> [title...]\n",
+                        stderr: "Usage: tasks update <taskID> <status|title> [--status S]\n",
+                        updatedCwd: cwd
+                    )
+                }
+                guard let taskID = UUID(uuidString: rawTaskID) else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Invalid task ID '\(rawTaskID)': expected a UUID.\n",
                         updatedCwd: cwd
                     )
                 }
@@ -5936,14 +7127,40 @@ struct RootIDEView: View {
                         updatedCwd: cwd
                     )
                 }
-                let updatedTitle = rest.count >= 3 ? rest.dropFirst(2).joined(separator: " ") : existing.title
+                let resolvedStatus: TaskStatus
+                let updatedTitle: String
+                if let explicitStatus {
+                    resolvedStatus = explicitStatus
+                    let titleCandidate = positional.dropFirst().joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                    updatedTitle = titleCandidate.isEmpty ? existing.title : titleCandidate
+                } else {
+                    guard positional.count >= 2 else {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Usage: tasks update <taskID> <todo|inProgress|done|blocked> [title...]\n",
+                            updatedCwd: cwd
+                        )
+                    }
+                    guard let parsed = Self.parseTaskStatus(positional[1]) else {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Invalid task status '\(positional[1])': expected todo|inProgress|done|blocked.\n",
+                            updatedCwd: cwd
+                        )
+                    }
+                    resolvedStatus = parsed
+                    let titleCandidate = positional.dropFirst(2).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                    updatedTitle = titleCandidate.isEmpty ? existing.title : titleCandidate
+                }
                 let updated = TaskRecord(
                     id: existing.id,
                     projectID: existing.projectID,
                     workspaceID: existing.workspaceID,
                     title: updatedTitle,
                     description: existing.description,
-                    status: status,
+                    status: resolvedStatus,
                     dependenciesJSON: existing.dependenciesJSON,
                     updatedAt: Date()
                 )
@@ -5951,6 +7168,63 @@ struct RootIDEView: View {
                 return ShellExecutionResult(
                     exitCode: 0,
                     stdout: "Updated task \(updated.id.uuidString) -> [\(updated.status.rawValue)] \(updated.title)\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+
+            case "delete":
+                let canMutate = await MainActor.run { entitlementGate.canMutate }
+                guard canMutate else {
+                    return ShellExecutionResult(
+                        exitCode: 1,
+                        stdout: "",
+                        stderr: "\(Self.readOnlyMutationMessage)\n",
+                        updatedCwd: cwd
+                    )
+                }
+                var positional: [String] = []
+                for arg in rest {
+                    if arg == "--force" || arg == "-f" {
+                        continue
+                    } else if arg.hasPrefix("-") {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Unknown option '\(arg)'. Usage: tasks delete <taskID> [--force]\n",
+                            updatedCwd: cwd
+                        )
+                    } else {
+                        positional.append(arg)
+                    }
+                }
+                guard positional.count == 1 else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Usage: tasks delete <taskID> [--force]\n",
+                        updatedCwd: cwd
+                    )
+                }
+                guard let taskID = UUID(uuidString: positional[0]) else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Invalid task ID '\(positional[0])': expected a UUID.\n",
+                        updatedCwd: cwd
+                    )
+                }
+                guard try await db.fetchTask(id: taskID) != nil else {
+                    return ShellExecutionResult(
+                        exitCode: 1,
+                        stdout: "",
+                        stderr: "Task \(taskID.uuidString) not found.\n",
+                        updatedCwd: cwd
+                    )
+                }
+                try await db.deleteTask(id: taskID)
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "Deleted task \(taskID.uuidString)\n",
                     stderr: "",
                     updatedCwd: cwd
                 )
@@ -6006,8 +7280,8 @@ struct RootIDEView: View {
         switch raw.lowercased() {
         case "left": return .left
         case "right": return .right
-        case "up": return .up
-        case "down": return .down
+        case "up", "top": return .up
+        case "down", "bottom": return .down
         default: return nil
         }
     }
@@ -6239,73 +7513,708 @@ struct RootIDEView: View {
 
     // MARK: - InternalCLIRouter M4 Handlers
 
+    private struct ResolvedWorkspaceRecord {
+        var id: UUID?
+        var name: String
+        var kind: String
+        var path: String
+        var repoPath: String?
+        var branch: String?
+        var status: String?
+    }
+
+    private nonisolated static func resolveGitWorktreeParentRepoPath(worktreePath: String) -> String? {
+        let dotGitPath = (worktreePath as NSString).appendingPathComponent(".git")
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: dotGitPath, isDirectory: &isDir),
+              !isDir.boolValue,
+              let contents = try? String(contentsOfFile: dotGitPath, encoding: .utf8)
+        else {
+            return nil
+        }
+        for line in contents.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.lowercased().hasPrefix("gitdir:") else { continue }
+            let rawGitDir = String(trimmed.dropFirst("gitdir:".count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawGitDir.isEmpty else { continue }
+            let resolvedURL: URL = if (rawGitDir as NSString).isAbsolutePath {
+                URL(fileURLWithPath: rawGitDir)
+            } else {
+                URL(fileURLWithPath: worktreePath).appendingPathComponent(rawGitDir)
+            }
+            let standardized = resolvedURL.resolvingSymlinksInPath().standardizedFileURL.path
+            if let range = standardized.range(of: "/.git/worktrees/", options: .backwards) {
+                return String(standardized[..<range.lowerBound])
+            }
+        }
+        return nil
+    }
+
+    private func enumerateWorkspaces(cwd: String) async -> [ResolvedWorkspaceRecord] {
+        _ = cwd
+        let layout = appGroupContainer.layoutURLs()
+        let fm = FileManager.default
+        let canonReposRoot = Self.canonicalPath(layout.repos.path)
+
+        var recordsByCanonPath: [String: ResolvedWorkspaceRecord] = [:]
+        var orderedKeys: [String] = []
+
+        func upsertRecord(_ record: ResolvedWorkspaceRecord) {
+            let key = Self.canonicalPath(record.path)
+            if var existing = recordsByCanonPath[key] {
+                if existing.id == nil { existing.id = record.id }
+                if existing.repoPath == nil { existing.repoPath = record.repoPath }
+                if existing.branch == nil || existing.branch?.isEmpty == true { existing.branch = record.branch }
+                if existing.status == nil || existing.status?.isEmpty == true { existing.status = record.status }
+                recordsByCanonPath[key] = existing
+            } else {
+                recordsByCanonPath[key] = record
+                orderedKeys.append(key)
+            }
+        }
+
+        if let repoEntries = try? fm.contentsOfDirectory(
+            at: layout.repos,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for entry in repoEntries.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) {
+                let name = entry.lastPathComponent
+                guard WorkspacesSidebarView.shouldIncludeRepositoryDirectory(named: name) else { continue }
+                let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                guard isDir else { continue }
+                upsertRecord(ResolvedWorkspaceRecord(
+                    id: nil,
+                    name: name,
+                    kind: "repo",
+                    path: entry.path,
+                    repoPath: nil,
+                    branch: nil,
+                    status: nil
+                ))
+            }
+        }
+
+        if let wtEntries = try? fm.contentsOfDirectory(
+            at: layout.worktrees,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for entry in wtEntries.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) {
+                let name = entry.lastPathComponent
+                guard WorkspacesSidebarView.shouldIncludeRepositoryDirectory(named: name) else { continue }
+                let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                guard isDir else { continue }
+
+                let dotGitPath = entry.appendingPathComponent(".git").path
+                if fm.fileExists(atPath: dotGitPath) {
+                    upsertRecord(ResolvedWorkspaceRecord(
+                        id: nil,
+                        name: name,
+                        kind: "worktree",
+                        path: entry.path,
+                        repoPath: Self.resolveGitWorktreeParentRepoPath(worktreePath: entry.path),
+                        branch: nil,
+                        status: nil
+                    ))
+                    continue
+                }
+
+                let repoCandidate = layout.repos.appendingPathComponent(name, isDirectory: true)
+                let repoExists = fm.fileExists(atPath: repoCandidate.path)
+                let childEntries = ((try? fm.contentsOfDirectory(
+                    at: entry,
+                    includingPropertiesForKeys: [.isDirectoryKey],
+                    options: [.skipsHiddenFiles]
+                )) ?? []).filter { child in
+                    guard WorkspacesSidebarView.shouldIncludeRepositoryDirectory(named: child.lastPathComponent) else {
+                        return false
+                    }
+                    return (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                }.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending })
+
+                if repoExists || !childEntries.isEmpty {
+                    for child in childEntries {
+                        let parentRepoPath = repoExists
+                            ? repoCandidate.path
+                            : Self.resolveGitWorktreeParentRepoPath(worktreePath: child.path)
+                        upsertRecord(ResolvedWorkspaceRecord(
+                            id: nil,
+                            name: child.lastPathComponent,
+                            kind: "worktree",
+                            path: child.path,
+                            repoPath: parentRepoPath,
+                            branch: nil,
+                            status: nil
+                        ))
+                    }
+                } else {
+                    upsertRecord(ResolvedWorkspaceRecord(
+                        id: nil,
+                        name: name,
+                        kind: "worktree",
+                        path: entry.path,
+                        repoPath: nil,
+                        branch: nil,
+                        status: nil
+                    ))
+                }
+            }
+        }
+
+        if let db = database {
+            let projects = (try? await db.listProjects()) ?? []
+            var projectRootByID: [UUID: String] = [:]
+            for project in projects {
+                projectRootByID[project.id] = project.rootPath
+            }
+            for project in projects {
+                let workspaces = (try? await db.listWorkspaces(projectID: project.id)) ?? []
+                for ws in workspaces {
+                    let canonPath = Self.canonicalPath(ws.worktreePath)
+                    let kind = canonPath.hasPrefix(canonReposRoot + "/") ? "repo" : "worktree"
+                    upsertRecord(ResolvedWorkspaceRecord(
+                        id: ws.id,
+                        name: ws.name,
+                        kind: kind,
+                        path: ws.worktreePath,
+                        repoPath: projectRootByID[ws.projectID],
+                        branch: ws.branch,
+                        status: ws.setupStatus
+                    ))
+                }
+            }
+        }
+
+        let sessions = await orchestrationCoordinator?.listSessions() ?? []
+        for session in sessions {
+            if let matchedKey = orderedKeys.first(where: { key in
+                guard let existing = recordsByCanonPath[key] else { return false }
+                return existing.id == session.workspaceID || existing.name == session.workspaceName
+            }), var existing = recordsByCanonPath[matchedKey] {
+                if existing.id == nil { existing.id = session.workspaceID }
+                if existing.branch == nil || existing.branch?.isEmpty == true { existing.branch = session.branch }
+                existing.status = session.status.rawValue
+                recordsByCanonPath[matchedKey] = existing
+            } else {
+                let inferredPath = layout.worktrees.appendingPathComponent(session.workspaceName, isDirectory: true).path
+                upsertRecord(ResolvedWorkspaceRecord(
+                    id: session.workspaceID,
+                    name: session.workspaceName,
+                    kind: "worktree",
+                    path: inferredPath,
+                    repoPath: nil,
+                    branch: session.branch,
+                    status: session.status.rawValue
+                ))
+            }
+        }
+
+        return orderedKeys.compactMap { recordsByCanonPath[$0] }
+    }
+
+    private nonisolated static func relativeWorktreeIdentifier(
+        for record: ResolvedWorkspaceRecord,
+        worktreesRootPath: String
+    ) -> String? {
+        let canonWorktrees = canonicalPath(worktreesRootPath)
+        let canonRecord = canonicalPath(record.path)
+        if canonRecord.hasPrefix(canonWorktrees + "/") {
+            return String(canonRecord.dropFirst((canonWorktrees + "/").count))
+        }
+        if let repoPath = record.repoPath {
+            let repoName = URL(fileURLWithPath: repoPath).lastPathComponent
+            if !repoName.isEmpty {
+                return "\(repoName)/\(record.name)"
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func resolveWorkspaceTarget(
+        _ target: String,
+        in records: [ResolvedWorkspaceRecord],
+        worktreesRootPath: String,
+        activePath: String,
+        cwd: String
+    ) -> ResolvedWorkspaceRecord? {
+        if target == "." || target.lowercased() == "active" {
+            let canonActive = canonicalPath(activePath)
+            if let match = records.first(where: { canonicalPath($0.path) == canonActive }) {
+                return match
+            }
+        }
+        if let uuid = UUID(uuidString: target),
+           let match = records.first(where: { $0.id == uuid })
+        {
+            return match
+        }
+        if let match = records.first(where: {
+            relativeWorktreeIdentifier(for: $0, worktreesRootPath: worktreesRootPath) == target
+        }) {
+            return match
+        }
+        if let match = records.first(where: { $0.name == target }) {
+            return match
+        }
+        if let match = records.first(where: {
+            relativeWorktreeIdentifier(for: $0, worktreesRootPath: worktreesRootPath)?
+                .caseInsensitiveCompare(target) == .orderedSame
+        }) {
+            return match
+        }
+        if let match = records.first(where: { $0.name.caseInsensitiveCompare(target) == .orderedSame }) {
+            return match
+        }
+        let expandedTargetPath = (target as NSString).isAbsolutePath
+            ? target
+            : (cwd as NSString).appendingPathComponent(target)
+        let canonTargetPath = canonicalPath(expandedTargetPath)
+        return records.first(where: { canonicalPath($0.path) == canonTargetPath })
+    }
+
     private func handleWorkspacesCLI(args: [String], cwd: String) async -> ShellExecutionResult {
         let action = args.first?.lowercased() ?? "list"
         let rest = Array(args.dropFirst())
 
-        if ["create", "sleep"].contains(action) {
+        if ["create", "delete", "sleep"].contains(action) {
             let allowed = await MainActor.run { entitlementGate.canMutate && entitlementGate.canExecute }
             guard allowed else {
                 return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "\(Self.readOnlyMutationMessage)\n", updatedCwd: cwd)
             }
         }
 
+        let layout = appGroupContainer.layoutURLs()
+        let activePath = selectedWorkspacePath.isEmpty ? cwd : selectedWorkspacePath
+        let activeCanon = Self.canonicalPath(activePath)
+
         switch action {
         case "list":
-            let layout = appGroupContainer.layoutURLs()
-            let repos = (try? FileManager.default.contentsOfDirectory(atPath: layout.repos.path))?.sorted() ?? []
-            let worktrees = (try? FileManager.default.contentsOfDirectory(atPath: layout.worktrees.path))?.sorted() ?? []
+            let asJSON: Bool
+            switch Self.parseJSONOnlyFlags(rest, usage: "Usage: workspaces list [--json]", cwd: cwd) {
+            case .value(let flag):
+                asJSON = flag
+            case .error(let err):
+                return err
+            }
+            let records = await enumerateWorkspaces(cwd: cwd)
+            let repos = records.filter { $0.kind == "repo" }
+            let worktrees = records.filter { $0.kind != "repo" }
+            if asJSON {
+                func serialize(_ record: ResolvedWorkspaceRecord) -> [String: Any] {
+                    [
+                        "id": record.id?.uuidString ?? NSNull(),
+                        "name": record.name,
+                        "kind": record.kind,
+                        "path": record.path,
+                        "repoPath": record.repoPath ?? NSNull(),
+                        "branch": record.branch ?? NSNull(),
+                        "status": record.status ?? NSNull(),
+                        "active": Self.canonicalPath(record.path) == activeCanon,
+                    ]
+                }
+                let payload: [String: Any] = [
+                    "activePath": activePath,
+                    "repositories": repos.map(serialize),
+                    "worktrees": worktrees.map(serialize),
+                    "workspaces": records.map(serialize),
+                ]
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: Self.encodeCLIJSON(payload),
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            }
             var lines = [
-                "Workspaces | active=\(selectedWorkspacePath.isEmpty ? cwd : selectedWorkspacePath)",
+                "Workspaces | active=\(activePath)",
                 "Repositories (\(repos.count)):",
             ]
-            lines.append(contentsOf: repos.isEmpty ? ["  (none)"] : repos.map { "  - \($0)" })
+            if repos.isEmpty {
+                lines.append("  (none)")
+            } else {
+                for repo in repos {
+                    let marker = Self.canonicalPath(repo.path) == activeCanon ? "*" : "-"
+                    lines.append("  \(marker) \(repo.name)")
+                }
+            }
             lines.append("Worktrees (\(worktrees.count)):")
-            lines.append(contentsOf: worktrees.isEmpty ? ["  (none)"] : worktrees.map { "  - \($0)" })
+            if worktrees.isEmpty {
+                lines.append("  (none)")
+            } else {
+                for wt in worktrees {
+                    let marker = Self.canonicalPath(wt.path) == activeCanon ? "*" : "-"
+                    let displayName = Self.relativeWorktreeIdentifier(for: wt, worktreesRootPath: layout.worktrees.path) ?? wt.name
+                    var suffixParts: [String] = []
+                    if let branch = wt.branch, !branch.isEmpty { suffixParts.append("branch=\(branch)") }
+                    if let status = wt.status, !status.isEmpty { suffixParts.append("status=\(status)") }
+                    let suffix = suffixParts.isEmpty ? "" : " | " + suffixParts.joined(separator: " ")
+                    lines.append("  \(marker) \(displayName)\(suffix)")
+                }
+            }
             return ShellExecutionResult(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n", stderr: "", updatedCwd: cwd)
 
         case "get":
-            guard let target = rest.first, !target.isEmpty else {
-                return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: workspaces get <id|name>\n", updatedCwd: cwd)
+            var asJSON = false
+            var positional: [String] = []
+            for arg in rest {
+                if arg == "--json" {
+                    asJSON = true
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: workspaces get <id|name|path> [--json]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    positional.append(arg)
+                }
             }
-            let sessions = await orchestrationCoordinator?.listSessions() ?? []
-            if let match = sessions.first(where: { $0.workspaceID.uuidString.caseInsensitiveCompare(target) == .orderedSame || $0.workspaceName == target }) {
+            guard positional.count == 1, let target = positional.first, !target.isEmpty else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Usage: workspaces get <id|name|path> [--json]\n",
+                    updatedCwd: cwd
+                )
+            }
+            let records = await enumerateWorkspaces(cwd: cwd)
+            guard let resolved = Self.resolveWorkspaceTarget(
+                target,
+                in: records,
+                worktreesRootPath: layout.worktrees.path,
+                activePath: activePath,
+                cwd: cwd
+            ) else {
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "Workspace '\(target)' not found.\n", updatedCwd: cwd)
+            }
+            let gitBranch: String? = {
+                if case let .success(status) = nativeGit.status(repoPath: resolved.path) {
+                    return status.branch
+                }
+                return resolved.branch
+            }()
+            let canonResolved = Self.canonicalPath(resolved.path)
+            let isActive = canonResolved == activeCanon
+            let devServer: DevServerStatus? = {
+                if let hostStatus = hostBunRuntime.devServerStatus(forRootPath: resolved.path), hostStatus.running {
+                    return hostStatus
+                }
+                if let workerStatus = bunWorkerHost.devServerStatus,
+                   workerStatus.running,
+                   !workerStatus.rootPath.isEmpty,
+                   Self.canonicalPath(workerStatus.rootPath) == canonResolved
+                {
+                    return workerStatus
+                }
+                return nil
+            }()
+
+            if asJSON {
+                let devServerPayload: [String: Any] = [
+                    "running": devServer?.running ?? false,
+                    "port": devServer?.port ?? NSNull(),
+                    "url": devServer?.urlString ?? NSNull(),
+                ]
+                let payload: [String: Any] = [
+                    "id": resolved.id?.uuidString ?? NSNull(),
+                    "name": resolved.name,
+                    "kind": resolved.kind,
+                    "branch": gitBranch ?? NSNull(),
+                    "path": resolved.path,
+                    "repoPath": resolved.repoPath ?? NSNull(),
+                    "status": resolved.status ?? NSNull(),
+                    "active": isActive,
+                    "devServer": devServerPayload,
+                ]
                 return ShellExecutionResult(
                     exitCode: 0,
-                    stdout: "\(match.workspaceID.uuidString) | \(match.workspaceName) | branch=\(match.branch) | status=\(match.status.rawValue)\n",
+                    stdout: Self.encodeCLIJSON(payload),
                     stderr: "",
                     updatedCwd: cwd
                 )
             }
-            if let db = database, let uuid = UUID(uuidString: target), let ws = try? await db.fetchWorkspace(id: uuid) {
-                return ShellExecutionResult(
-                    exitCode: 0,
-                    stdout: "\(ws.id.uuidString) | \(ws.name) | branch=\(ws.branch) | path=\(ws.worktreePath)\n",
-                    stderr: "",
-                    updatedCwd: cwd
-                )
+
+            var parts: [String] = []
+            if let id = resolved.id { parts.append(id.uuidString) }
+            parts.append(resolved.name)
+            parts.append("kind=\(resolved.kind)")
+            if let gitBranch, !gitBranch.isEmpty { parts.append("branch=\(gitBranch)") }
+            if let status = resolved.status, !status.isEmpty { parts.append("status=\(status)") }
+            parts.append("active=\(isActive)")
+            parts.append("path=\(resolved.path)")
+            if let devServer, devServer.running {
+                parts.append("devServer=running:\(devServer.port)")
+            } else {
+                parts.append("devServer=stopped")
             }
-            return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "Workspace '\(target)' not found.\n", updatedCwd: cwd)
+            return ShellExecutionResult(
+                exitCode: 0,
+                stdout: parts.joined(separator: " | ") + "\n",
+                stderr: "",
+                updatedCwd: cwd
+            )
 
         case "create":
-            guard let name = rest.first, !name.isEmpty else {
-                return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: workspaces create <name> [branch]\n", updatedCwd: cwd)
+            var asJSON = false
+            var positional: [String] = []
+            for arg in rest {
+                if arg == "--json" {
+                    asJSON = true
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: workspaces create <name> [branch] [--json]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    positional.append(arg)
+                }
             }
-            let branch = rest.dropFirst().first ?? "feat/\(name)"
+            guard !positional.isEmpty, positional.count <= 2, let name = positional.first, !name.isEmpty else {
+                return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: workspaces create <name> [branch] [--json]\n", updatedCwd: cwd)
+            }
+            let branch = positional.dropFirst().first ?? "feat/\(name)"
             do {
                 let path = try await createOrchestratedWorktree(name: name, branch: branch)
+                if asJSON {
+                    let payload: [String: Any] = [
+                        "name": name,
+                        "branch": branch,
+                        "path": path,
+                    ]
+                    return ShellExecutionResult(
+                        exitCode: 0,
+                        stdout: Self.encodeCLIJSON(payload),
+                        stderr: "",
+                        updatedCwd: cwd
+                    )
+                }
                 return ShellExecutionResult(exitCode: 0, stdout: "Created workspace '\(name)' (\(branch)) at \(path)\n", stderr: "", updatedCwd: cwd)
             } catch {
                 return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "\(error.localizedDescription)\n", updatedCwd: cwd)
             }
 
+        case "delete":
+            var force = false
+            var deleteBranch = false
+            var positional: [String] = []
+            for arg in rest {
+                if arg == "--force" || arg == "-f" {
+                    force = true
+                } else if arg == "--delete-branch" {
+                    deleteBranch = true
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: workspaces delete <id|name> [--force|-f] [--delete-branch]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    positional.append(arg)
+                }
+            }
+            guard positional.count == 1, let target = positional.first, !target.isEmpty else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Usage: workspaces delete <id|name> [--force|-f] [--delete-branch]\n",
+                    updatedCwd: cwd
+                )
+            }
+
+            let records = await enumerateWorkspaces(cwd: cwd)
+            guard let resolved = Self.resolveWorkspaceTarget(
+                target,
+                in: records,
+                worktreesRootPath: layout.worktrees.path,
+                activePath: activePath,
+                cwd: cwd
+            ) else {
+                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "Workspace '\(target)' not found.\n", updatedCwd: cwd)
+            }
+
+            let canonTarget = Self.canonicalPath(resolved.path)
+            let canonRepos = Self.canonicalPath(layout.repos.path)
+            let canonWorktrees = Self.canonicalPath(layout.worktrees.path)
+            if resolved.kind == "repo"
+                || ((canonTarget == canonRepos || canonTarget.hasPrefix(canonRepos + "/"))
+                    && !canonTarget.hasPrefix(canonWorktrees + "/"))
+            {
+                return ShellExecutionResult(
+                    exitCode: 1,
+                    stdout: "",
+                    stderr: "Refusing to delete primary repository '\(resolved.name)'; only worktrees can be deleted via CLI.\n",
+                    updatedCwd: cwd
+                )
+            }
+
+            let inferredParentRepo = resolved.repoPath ?? Self.resolveGitWorktreeParentRepoPath(worktreePath: resolved.path)
+            let branchBeforeDelete: String? = {
+                if case let .success(status) = nativeGit.status(repoPath: resolved.path) {
+                    return status.branch
+                }
+                return resolved.branch
+            }()
+
+            await stopWorkspaceDevServer(for: resolved.path)
+
+            let hasDotGit = FileManager.default.fileExists(atPath: (resolved.path as NSString).appendingPathComponent(".git"))
+            let isGitRepoParent: Bool = {
+                guard let inferredParentRepo else { return false }
+                if case .success = nativeGit.status(repoPath: inferredParentRepo) {
+                    return true
+                }
+                return false
+            }()
+
+            var stderrWarning = ""
+            if hasDotGit, isGitRepoParent, let parentRepo = inferredParentRepo {
+                guard canonTarget.hasPrefix(canonWorktrees + "/") else {
+                    return ShellExecutionResult(
+                        exitCode: 1,
+                        stdout: "",
+                        stderr: "Refusing to delete workspace outside the worktrees directory: '\(resolved.path)'.\n",
+                        updatedCwd: cwd
+                    )
+                }
+                let gitResult = nativeGit.worktreeRemove(repoPath: parentRepo, name: resolved.path, force: force)
+                guard gitResult.exitCode == 0 else {
+                    let msg = gitResult.stderr.isEmpty ? gitResult.stdout : gitResult.stderr
+                    let trimmed = msg.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return ShellExecutionResult(
+                        exitCode: 1,
+                        stdout: "",
+                        stderr: (trimmed.isEmpty ? "Failed to delete worktree '\(resolved.name)'." : trimmed) + "\n",
+                        updatedCwd: cwd
+                    )
+                }
+
+                if deleteBranch,
+                   let branch = branchBeforeDelete?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !branch.isEmpty,
+                   branch != "HEAD",
+                   branch != "main",
+                   branch != "master"
+                {
+                    let branchOut = nativeGit.runCLI(argv: ["branch", force ? "-D" : "-d", branch], cwd: parentRepo)
+                    if branchOut.exitCode != 0 {
+                        let msg = (branchOut.stderr.isEmpty ? branchOut.stdout : branchOut.stderr)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !msg.isEmpty {
+                            stderrWarning = "Warning: deleted workspace, but failed to delete branch '\(branch)': \(msg)\n"
+                        }
+                    }
+                }
+            } else if FileManager.default.fileExists(atPath: resolved.path) {
+                guard canonTarget.hasPrefix(canonWorktrees + "/") else {
+                    return ShellExecutionResult(
+                        exitCode: 1,
+                        stdout: "",
+                        stderr: "Refusing to delete workspace outside the worktrees directory: '\(resolved.path)'.\n",
+                        updatedCwd: cwd
+                    )
+                }
+                do {
+                    try FileManager.default.removeItem(atPath: resolved.path)
+                } catch {
+                    return ShellExecutionResult(
+                        exitCode: 1,
+                        stdout: "",
+                        stderr: "\(error.localizedDescription)\n",
+                        updatedCwd: cwd
+                    )
+                }
+            }
+
+            if !selectedWorkspacePath.isEmpty, Self.canonicalPath(selectedWorkspacePath) == canonTarget {
+                activateWorkspace(path: inferredParentRepo ?? layout.repos.path, forceRefresh: true)
+            }
+            if let db = database, let wsID = resolved.id {
+                try? await db.deleteWorkspace(id: wsID)
+            }
+            layoutsByWorkspacePath.removeValue(forKey: resolved.path)
+            workspaceIDsByPath.removeValue(forKey: resolved.path)
+            pruneClosedTerminalBridges()
+            gitHistoryRefreshToken &+= 1
+            await fileProviderSyncNotifier.scheduleWorkingSetSignal()
+            return ShellExecutionResult(
+                exitCode: 0,
+                stdout: "Deleted workspace '\(resolved.name)'\n",
+                stderr: stderrWarning,
+                updatedCwd: cwd
+            )
+
         case "sleep":
+            if let badFlag = rest.first(where: { $0.hasPrefix("-") }) {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unknown option '\(badFlag)'. Usage: workspaces sleep [workspace]\n",
+                    updatedCwd: cwd
+                )
+            }
+            if rest.count > 1 {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unexpected argument '\(rest[1])'. Usage: workspaces sleep [workspace]\n",
+                    updatedCwd: cwd
+                )
+            }
+            if let target = rest.first {
+                let records = await enumerateWorkspaces(cwd: cwd)
+                guard let resolved = Self.resolveWorkspaceTarget(
+                    target,
+                    in: records,
+                    worktreesRootPath: layout.worktrees.path,
+                    activePath: activePath,
+                    cwd: cwd
+                ) else {
+                    return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "Workspace '\(target)' not found.\n", updatedCwd: cwd)
+                }
+                let canonTarget = Self.canonicalPath(resolved.path)
+                var matchingRoots = Set(
+                    hostBunRuntime.runningDevServers()
+                        .map { Self.canonicalPath($0.rootPath) }
+                        .filter { $0 == canonTarget }
+                )
+                if let ws = bunWorkerHost.devServerStatus,
+                   (ws.running || bunWorkerHost.boundServerPort != nil),
+                   !ws.rootPath.isEmpty,
+                   Self.canonicalPath(ws.rootPath) == canonTarget
+                {
+                    matchingRoots.insert(Self.canonicalPath(ws.rootPath))
+                }
+                let count = matchingRoots.count
+                await stopWorkspaceDevServer(for: resolved.path)
+                await refreshOrchestrationState()
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "Suspended \(count) dev server(s) for '\(resolved.name)'.\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            }
+
+            var activeRoots = Set(hostBunRuntime.runningDevServers().map { Self.canonicalPath($0.rootPath) })
+            if let ws = bunWorkerHost.devServerStatus,
+               (ws.running || bunWorkerHost.boundServerPort != nil)
+            {
+                let key = ws.rootPath.isEmpty ? "__bun_worker__" : Self.canonicalPath(ws.rootPath)
+                activeRoots.insert(key)
+            }
             let suspended = await memoryGovernor.suspendIdleDevServers(idleThresholdSeconds: 0)
+            let totalStopped = max(activeRoots.count, suspended.count)
             await stopAllDevServers()
             await refreshOrchestrationState()
             return ShellExecutionResult(
                 exitCode: 0,
-                stdout: "Suspended \(suspended.count) dev server(s).\n",
+                stdout: "Suspended \(totalStopped) dev server(s).\n",
                 stderr: "",
                 updatedCwd: cwd
             )
@@ -6328,7 +8237,29 @@ struct RootIDEView: View {
 
         switch action {
         case "list":
+            let asJSON: Bool
+            switch Self.parseJSONOnlyFlags(rest, usage: "Usage: terminals list [--json]", cwd: cwd) {
+            case .value(let flag):
+                asJSON = flag
+            case .error(let err):
+                return err
+            }
             let sessions = await shellSessionManager.listSessions()
+            if asJSON {
+                let items: [[String: Any]] = sessions.map { session in
+                    [
+                        "id": session.id.uuidString,
+                        "title": session.title,
+                        "cwd": session.cwd,
+                    ]
+                }
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: Self.encodeCLIJSON(["sessions": items]),
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            }
             if sessions.isEmpty {
                 return ShellExecutionResult(exitCode: 0, stdout: "Active terminals: 0\n", stderr: "", updatedCwd: cwd)
             }
@@ -6336,43 +8267,232 @@ struct RootIDEView: View {
             return ShellExecutionResult(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n", stderr: "", updatedCwd: cwd)
 
         case "read":
-            let sessions = await shellSessionManager.listSessions()
-            let targetID = rest.first.flatMap(UUID.init(uuidString:)) ?? sessions.first?.id
-            guard let targetID, let state = await shellSessionManager.session(for: targetID) else {
-                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "Terminal session not found.\n", updatedCwd: cwd)
+            var linesCount = 20
+            var asJSON = false
+            var positional: [String] = []
+            var idx = 0
+            while idx < rest.count {
+                let arg = rest[idx]
+                if arg == "--json" {
+                    asJSON = true
+                    idx += 1
+                } else if arg == "--lines" || arg == "-n" || arg == "--tail" {
+                    guard idx + 1 < rest.count else {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Missing value for '\(arg)'.\n",
+                            updatedCwd: cwd
+                        )
+                    }
+                    switch Self.parsePositiveLineCount(rest[idx + 1], cwd: cwd) {
+                    case .value(let count): linesCount = count
+                    case .error(let err): return err
+                    }
+                    idx += 2
+                } else if arg.hasPrefix("--lines=") {
+                    let raw = String(arg.dropFirst("--lines=".count))
+                    switch Self.parsePositiveLineCount(raw, cwd: cwd) {
+                    case .value(let count): linesCount = count
+                    case .error(let err): return err
+                    }
+                    idx += 1
+                } else if arg.hasPrefix("--tail=") {
+                    let raw = String(arg.dropFirst("--tail=".count))
+                    switch Self.parsePositiveLineCount(raw, cwd: cwd) {
+                    case .value(let count): linesCount = count
+                    case .error(let err): return err
+                    }
+                    idx += 1
+                } else if arg.hasPrefix("-n"), arg.count > 2 {
+                    let raw = String(arg.dropFirst(2))
+                    switch Self.parsePositiveLineCount(raw, cwd: cwd) {
+                    case .value(let count): linesCount = count
+                    case .error(let err): return err
+                    }
+                    idx += 1
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: terminals read [sessionID] [--lines N] [--json]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    positional.append(arg)
+                    idx += 1
+                }
             }
-            let recent = state.history.suffix(20).joined(separator: "\n")
+            guard positional.count <= 1 else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unexpected argument '\(positional[1])'. Usage: terminals read [sessionID] [--lines N] [--json]\n",
+                    updatedCwd: cwd
+                )
+            }
+
+            let targetID: UUID
+            if let rawID = positional.first {
+                guard let parsed = UUID(uuidString: rawID) else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Invalid terminal session ID '\(rawID)': expected a UUID.\n",
+                        updatedCwd: cwd
+                    )
+                }
+                targetID = parsed
+            } else {
+                let sessions = await shellSessionManager.listSessions()
+                guard let fallbackID = sessions.first?.id ?? mainShellSessionID else {
+                    return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "No active terminal session.\n", updatedCwd: cwd)
+                }
+                targetID = fallbackID
+            }
+
+            guard let state = await shellSessionManager.session(for: targetID) else {
+                return ShellExecutionResult(
+                    exitCode: 1,
+                    stdout: "",
+                    stderr: "Terminal session '\(targetID.uuidString)' not found.\n",
+                    updatedCwd: cwd
+                )
+            }
+            let sourceLines = state.outputLines.isEmpty ? state.history : state.outputLines
+            let recentLines = Array(sourceLines.suffix(linesCount))
+            if asJSON {
+                let payload: [String: Any] = [
+                    "id": state.id.uuidString,
+                    "title": state.title,
+                    "cwd": state.cwd,
+                    "lines": recentLines,
+                ]
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: Self.encodeCLIJSON(payload),
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            }
+            let header = "Terminal \(state.id.uuidString) (\(state.title)) cwd=\(state.cwd)"
+            let recent = recentLines.joined(separator: "\n")
             return ShellExecutionResult(
                 exitCode: 0,
-                stdout: "Terminal \(state.id.uuidString) (\(state.title)) cwd=\(state.cwd)\n\(recent)\n",
+                stdout: recent.isEmpty ? "\(header)\n" : "\(header)\n\(recent)\n",
                 stderr: "",
                 updatedCwd: cwd
             )
 
         case "send":
             guard !rest.isEmpty else {
-                return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: terminals send [sessionID] <command...>\n", updatedCwd: cwd)
+                return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: terminals send [sessionID] [--] <command...>\n", updatedCwd: cwd)
             }
-            let sessions = await shellSessionManager.listSessions()
-            let targetID: UUID?
-            let command: String
-            if rest.count >= 2, let parsed = UUID(uuidString: rest[0]) {
-                targetID = parsed
-                command = rest.dropFirst().joined(separator: " ")
+            let explicitID: UUID?
+            var commandTokens: [String]
+            if let parsed = UUID(uuidString: rest[0]) {
+                explicitID = parsed
+                commandTokens = Array(rest.dropFirst())
             } else {
-                targetID = sessions.first?.id
-                command = rest.joined(separator: " ")
+                explicitID = nil
+                commandTokens = rest
             }
-            guard let targetID else {
-                return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "No active terminal session.\n", updatedCwd: cwd)
+
+            if commandTokens.first == "--" {
+                commandTokens = Array(commandTokens.dropFirst())
+            } else if let firstTok = commandTokens.first, firstTok.hasPrefix("-") {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unknown option '\(firstTok)'. Use '--' before commands starting with '-'.\n",
+                    updatedCwd: cwd
+                )
+            }
+
+            let command = commandTokens.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !command.isEmpty else {
+                return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: terminals send [sessionID] [--] <command...>\n", updatedCwd: cwd)
+            }
+
+            let targetID: UUID
+            if let explicitID {
+                guard await shellSessionManager.session(for: explicitID) != nil else {
+                    return ShellExecutionResult(
+                        exitCode: 1,
+                        stdout: "",
+                        stderr: "Terminal session '\(explicitID.uuidString)' not found.\n",
+                        updatedCwd: cwd
+                    )
+                }
+                targetID = explicitID
+            } else {
+                let sessions = await shellSessionManager.listSessions()
+                guard let firstID = sessions.first?.id ?? mainShellSessionID,
+                      await shellSessionManager.session(for: firstID) != nil
+                else {
+                    return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "No active terminal session.\n", updatedCwd: cwd)
+                }
+                targetID = firstID
             }
             return await shellSessionManager.evaluate(commandLine: command, in: targetID)
 
         case "close":
-            guard let idArg = rest.first, let targetID = UUID(uuidString: idArg) else {
-                return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: terminals close <sessionID>\n", updatedCwd: cwd)
+            var positional: [String] = []
+            for arg in rest {
+                if arg == "--force" || arg == "-f" {
+                    continue
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: terminals close <sessionID> [--force]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    positional.append(arg)
+                }
             }
-            await shellSessionManager.closeSession(id: targetID)
+            guard positional.count == 1, let idArg = positional.first else {
+                return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: terminals close <sessionID> [--force]\n", updatedCwd: cwd)
+            }
+            guard let targetID = UUID(uuidString: idArg) else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Invalid terminal session ID '\(idArg)': expected a UUID.\n",
+                    updatedCwd: cwd
+                )
+            }
+            let existed = await shellSessionManager.closeSession(id: targetID)
+            guard existed else {
+                return ShellExecutionResult(
+                    exitCode: 1,
+                    stdout: "",
+                    stderr: "Terminal session '\(targetID.uuidString)' not found.\n",
+                    updatedCwd: cwd
+                )
+            }
+            var closedLayoutPane = false
+            if mainShellSessionID == targetID {
+                mainShellSessionID = nil
+                closedLayoutPane = true
+            }
+            if SplitPaneTreeEngine.findPane(in: workspaceLayout, paneID: targetID)?.kind == .terminal {
+                workspaceLayout = SplitPaneTreeEngine.close(in: workspaceLayout, paneID: targetID)
+                if focusedPaneID == targetID {
+                    focusedPaneID = SplitPaneTreeEngine.allPanes(in: workspaceLayout).first?.id
+                }
+                closedLayoutPane = true
+            }
+            for (path, savedLayout) in layoutsByWorkspacePath {
+                if SplitPaneTreeEngine.findPane(in: savedLayout, paneID: targetID)?.kind == .terminal {
+                    layoutsByWorkspacePath[path] = SplitPaneTreeEngine.close(in: savedLayout, paneID: targetID)
+                    closedLayoutPane = true
+                }
+            }
+            if closedLayoutPane {
+                pruneClosedTerminalBridges()
+            }
             return ShellExecutionResult(exitCode: 0, stdout: "Closed terminal \(targetID.uuidString)\n", stderr: "", updatedCwd: cwd)
 
         default:
@@ -6397,32 +8517,148 @@ struct RootIDEView: View {
 
         switch action {
         case "list":
-            let sessions = await coordinator.listSessions()
-            if sessions.isEmpty {
-                return ShellExecutionResult(exitCode: 0, stdout: "Orchestrated agents: 0\n", stderr: "", updatedCwd: cwd)
+            var statusFilter: OrchestratedAgentStatus?
+            var asJSON = false
+            var idx = 0
+            while idx < rest.count {
+                let arg = rest[idx]
+                if arg == "--json" {
+                    asJSON = true
+                    idx += 1
+                } else if arg == "--status" {
+                    guard idx + 1 < rest.count else {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Missing value for '--status'.\n",
+                            updatedCwd: cwd
+                        )
+                    }
+                    guard let parsed = Self.parseOrchestratedAgentStatus(rest[idx + 1]) else {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Invalid status '\(rest[idx + 1])': expected queued|running|waitingPermission|idle|completed|blocked|failed|cancelled.\n",
+                            updatedCwd: cwd
+                        )
+                    }
+                    statusFilter = parsed
+                    idx += 2
+                } else if arg.hasPrefix("--status=") {
+                    let raw = String(arg.dropFirst("--status=".count))
+                    guard let parsed = Self.parseOrchestratedAgentStatus(raw) else {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Invalid status '\(raw)': expected queued|running|waitingPermission|idle|completed|blocked|failed|cancelled.\n",
+                            updatedCwd: cwd
+                        )
+                    }
+                    statusFilter = parsed
+                    idx += 1
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: agents list [--status S] [--json]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unexpected argument '\(arg)'. Usage: agents list [--status S] [--json]\n",
+                        updatedCwd: cwd
+                    )
+                }
             }
-            let lines = sessions.map { session in
-                "- \(session.id.uuidString) | \(session.workspaceName) (\(session.branch)) | \(session.agentPresetID) | \(session.status.rawValue)"
+            var sessions = await coordinator.listSessions()
+            if let statusFilter {
+                sessions = sessions.filter { $0.status == statusFilter }
+            }
+            let interactivePanes = SplitPaneTreeEngine.allPanes(in: workspaceLayout).filter { $0.kind == .omp }
+            let acpStateRaw = acpOrchestrator.state.rawValue
+            if asJSON {
+                struct InteractiveAgentPanePayload: Encodable {
+                    let id: UUID
+                    let title: String
+                    let state: String
+                }
+                struct AgentsListPayload: Encodable {
+                    let orchestrated: [OrchestratedSessionSummary]
+                    let interactivePanes: [InteractiveAgentPanePayload]
+                }
+                let payload = AgentsListPayload(
+                    orchestrated: sessions,
+                    interactivePanes: interactivePanes.map {
+                        InteractiveAgentPanePayload(id: $0.id, title: $0.title, state: acpStateRaw)
+                    }
+                )
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: Self.encodeCLIJSON(payload),
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            }
+            var lines: [String] = ["Orchestrated agents (\(sessions.count)):"]
+            if sessions.isEmpty {
+                lines.append("  (none)")
+            } else {
+                for session in sessions {
+                    lines.append("  - \(session.id.uuidString) | \(session.workspaceName) (\(session.branch)) | \(session.agentPresetID) | \(session.status.rawValue)")
+                }
+            }
+            lines.append("Interactive agent panes (\(interactivePanes.count)):")
+            if interactivePanes.isEmpty {
+                lines.append("  (none)")
+            } else {
+                for pane in interactivePanes {
+                    lines.append("  - \(pane.id.uuidString) | \(pane.title) | state=\(acpStateRaw)")
+                }
             }
             return ShellExecutionResult(
                 exitCode: 0,
-                stdout: "Orchestrated agents (\(sessions.count)):\n" + lines.joined(separator: "\n") + "\n",
+                stdout: lines.joined(separator: "\n") + "\n",
                 stderr: "",
                 updatedCwd: cwd
             )
 
         case "create":
-            guard let name = rest.first, !name.isEmpty else {
+            var asJSON = false
+            var positional: [String] = []
+            var afterDoubleDash = false
+            for arg in rest {
+                if afterDoubleDash {
+                    positional.append(arg)
+                } else if arg == "--" {
+                    afterDoubleDash = true
+                } else if arg == "--no-wait" {
+                    continue
+                } else if arg == "--json" {
+                    asJSON = true
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: agents create <workspaceName> [branch] [preset] [prompt...] [--no-wait] [--json]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    positional.append(arg)
+                }
+            }
+            guard let name = positional.first, !name.isEmpty else {
                 return ShellExecutionResult(
                     exitCode: 2,
                     stdout: "",
-                    stderr: "Usage: agents create <workspaceName> [branch] [preset] [prompt...]\n",
+                    stderr: "Usage: agents create <workspaceName> [branch] [preset] [prompt...] [--no-wait] [--json]\n",
                     updatedCwd: cwd
                 )
             }
-            let branch = rest.count >= 2 ? rest[1] : "feat/\(name)"
-            let preset = rest.count >= 3 ? rest[2] : "omp"
-            let prompt = rest.count >= 4 ? rest.dropFirst(3).joined(separator: " ") : "Run orchestrated agent in \(name)"
+            let branch = positional.count >= 2 ? positional[1] : "feat/\(name)"
+            let preset = positional.count >= 3 ? positional[2] : "omp"
+            let prompt = positional.count >= 4 ? positional.dropFirst(3).joined(separator: " ") : "Run orchestrated agent in \(name)"
 
             do {
                 let projectID: UUID
@@ -6452,6 +8688,14 @@ struct RootIDEView: View {
                     kind: .chat,
                     prompt: prompt
                 )
+                if asJSON {
+                    return ShellExecutionResult(
+                        exitCode: 0,
+                        stdout: Self.encodeCLIJSON(summary),
+                        stderr: "",
+                        updatedCwd: cwd
+                    )
+                }
                 return ShellExecutionResult(
                     exitCode: 0,
                     stdout: "Created orchestrated agent \(summary.id.uuidString) [\(summary.status.rawValue)] in \(summary.workspaceName)\n",
@@ -6463,16 +8707,68 @@ struct RootIDEView: View {
             }
 
         case "wait":
-            guard let idArg = rest.first, let sessionID = UUID(uuidString: idArg) else {
-                return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: agents wait <sessionID> [timeoutSeconds]\n", updatedCwd: cwd)
+            var asJSON = false
+            var flagTimeoutRaw: String?
+            var positional: [String] = []
+            var idx = 0
+            while idx < rest.count {
+                let arg = rest[idx]
+                if arg == "--json" {
+                    asJSON = true
+                    idx += 1
+                } else if arg == "--timeout" {
+                    guard idx + 1 < rest.count else {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Missing value for '--timeout'. Usage: agents wait <sessionID> [--timeout seconds] [--json]\n",
+                            updatedCwd: cwd
+                        )
+                    }
+                    flagTimeoutRaw = rest[idx + 1]
+                    idx += 2
+                } else if arg.hasPrefix("--timeout=") {
+                    flagTimeoutRaw = String(arg.dropFirst("--timeout=".count))
+                    idx += 1
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: agents wait <sessionID> [--timeout seconds] [--json]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    positional.append(arg)
+                    idx += 1
+                }
             }
+            guard let idArg = positional.first, let sessionID = UUID(uuidString: idArg) else {
+                return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: agents wait <sessionID> [--timeout seconds] [--json]\n", updatedCwd: cwd)
+            }
+            if flagTimeoutRaw != nil, positional.count > 1 {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unexpected argument '\(positional[1])': cannot specify timeout both positionally and via '--timeout'.\n",
+                    updatedCwd: cwd
+                )
+            }
+            if positional.count > 2 {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unexpected argument '\(positional[2])'. Usage: agents wait <sessionID> [--timeout seconds] [--json]\n",
+                    updatedCwd: cwd
+                )
+            }
+            let rawTimeout = flagTimeoutRaw ?? (positional.count == 2 ? positional[1] : nil)
             let timeout: TimeInterval
-            if let rawTimeout = rest.dropFirst().first {
+            if let rawTimeout {
                 guard let parsed = TimeInterval(rawTimeout), parsed.isFinite else {
                     return ShellExecutionResult(
                         exitCode: 2,
                         stdout: "",
-                        stderr: "Invalid timeoutSeconds '\(rawTimeout)': must be a finite number (0...86400).\n",
+                        stderr: "Invalid timeout '\(rawTimeout)': must be a finite number (0...86400).\n",
                         updatedCwd: cwd
                     )
                 }
@@ -6482,6 +8778,14 @@ struct RootIDEView: View {
             }
             do {
                 let settled = try await coordinator.waitForSession(id: sessionID, timeoutSeconds: timeout)
+                if asJSON {
+                    return ShellExecutionResult(
+                        exitCode: 0,
+                        stdout: Self.encodeCLIJSON(settled),
+                        stderr: "",
+                        updatedCwd: cwd
+                    )
+                }
                 return ShellExecutionResult(
                     exitCode: 0,
                     stdout: "Session \(settled.id.uuidString) settled with status=\(settled.status.rawValue): \(settled.lastOutputSummary)\n",
@@ -6493,10 +8797,42 @@ struct RootIDEView: View {
             }
 
         case "explain":
-            guard let idArg = rest.first, let sessionID = UUID(uuidString: idArg) else {
-                return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: agents explain <sessionID>\n", updatedCwd: cwd)
+            var asJSON = false
+            var positional: [String] = []
+            for arg in rest {
+                if arg == "--json" {
+                    asJSON = true
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: agents explain <sessionID> [--json]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    positional.append(arg)
+                }
+            }
+            guard positional.count == 1, let idArg = positional.first, let sessionID = UUID(uuidString: idArg) else {
+                return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: agents explain <sessionID> [--json]\n", updatedCwd: cwd)
             }
             let explanation = await coordinator.explainSession(id: sessionID)
+            if asJSON {
+                struct AgentExplainPayload: Encodable {
+                    let sessionID: UUID
+                    let session: OrchestratedSessionSummary?
+                    let explanation: String
+                }
+                let summary = await coordinator.readSession(id: sessionID)
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: Self.encodeCLIJSON(
+                        AgentExplainPayload(sessionID: sessionID, session: summary, explanation: explanation)
+                    ),
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            }
             return ShellExecutionResult(exitCode: 0, stdout: explanation + "\n", stderr: "", updatedCwd: cwd)
 
         default:
@@ -6505,9 +8841,7 @@ struct RootIDEView: View {
     }
 
     private func handleSessionsCLI(args: [String], cwd: String) async -> ShellExecutionResult {
-        guard let action = args.first?.lowercased() else {
-            return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: sessions <read|send|close> <sessionID> [...]\n", updatedCwd: cwd)
-        }
+        let action = args.first?.lowercased() ?? "list"
         let rest = Array(args.dropFirst())
 
         if ["send", "close"].contains(action) {
@@ -6521,26 +8855,221 @@ struct RootIDEView: View {
             return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "AgentOrchestrationCoordinator is not initialized.\n", updatedCwd: cwd)
         }
 
-        guard let idArg = rest.first, let sessionID = UUID(uuidString: idArg) else {
-            return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: sessions \(action) <sessionID> [...]\n", updatedCwd: cwd)
+        if action == "list" {
+            var statusFilter: OrchestratedAgentStatus?
+            var asJSON = false
+            var idx = 0
+            while idx < rest.count {
+                let arg = rest[idx]
+                if arg == "--json" {
+                    asJSON = true
+                    idx += 1
+                } else if arg == "--status" {
+                    guard idx + 1 < rest.count else {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Missing value for '--status'.\n",
+                            updatedCwd: cwd
+                        )
+                    }
+                    guard let parsed = Self.parseOrchestratedAgentStatus(rest[idx + 1]) else {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Invalid status '\(rest[idx + 1])': expected queued|running|waitingPermission|idle|completed|blocked|failed|cancelled.\n",
+                            updatedCwd: cwd
+                        )
+                    }
+                    statusFilter = parsed
+                    idx += 2
+                } else if arg.hasPrefix("--status=") {
+                    let raw = String(arg.dropFirst("--status=".count))
+                    guard let parsed = Self.parseOrchestratedAgentStatus(raw) else {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Invalid status '\(raw)': expected queued|running|waitingPermission|idle|completed|blocked|failed|cancelled.\n",
+                            updatedCwd: cwd
+                        )
+                    }
+                    statusFilter = parsed
+                    idx += 1
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: sessions list [--status S] [--json]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unexpected argument '\(arg)'. Usage: sessions list [--status S] [--json]\n",
+                        updatedCwd: cwd
+                    )
+                }
+            }
+            var sessions = await coordinator.listSessions()
+            if let statusFilter {
+                sessions = sessions.filter { $0.status == statusFilter }
+            }
+            if asJSON {
+                struct SessionsListPayload: Encodable {
+                    let sessions: [OrchestratedSessionSummary]
+                }
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: Self.encodeCLIJSON(SessionsListPayload(sessions: sessions)),
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            }
+            if sessions.isEmpty {
+                return ShellExecutionResult(exitCode: 0, stdout: "Sessions: 0\n", stderr: "", updatedCwd: cwd)
+            }
+            let lines = sessions.map { session in
+                "- \(session.id.uuidString) | \(session.workspaceName) (\(session.branch)) | \(session.agentPresetID) | \(session.status.rawValue)"
+            }
+            return ShellExecutionResult(
+                exitCode: 0,
+                stdout: "Sessions (\(sessions.count)):\n" + lines.joined(separator: "\n") + "\n",
+                stderr: "",
+                updatedCwd: cwd
+            )
         }
 
         switch action {
         case "read":
+            var maxLines: Int?
+            var asJSON = false
+            var positional: [String] = []
+            var idx = 0
+            while idx < rest.count {
+                let arg = rest[idx]
+                if arg == "--json" {
+                    asJSON = true
+                    idx += 1
+                } else if let lineFlag = Self.consumeLineCountFlag(in: rest, at: idx, cwd: cwd) {
+                    switch lineFlag.outcome {
+                    case .value(let count): maxLines = count
+                    case .error(let err): return err
+                    }
+                    idx = lineFlag.nextIndex
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: sessions read <sessionID> [--lines N] [--tail N] [--json]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    positional.append(arg)
+                    idx += 1
+                }
+            }
+            guard positional.count == 1, let idArg = positional.first else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Usage: sessions read <sessionID> [--lines N] [--tail N] [--json]\n",
+                    updatedCwd: cwd
+                )
+            }
+            guard let sessionID = UUID(uuidString: idArg) else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Invalid session ID '\(idArg)': expected a UUID.\n",
+                    updatedCwd: cwd
+                )
+            }
             guard let summary = await coordinator.readSession(id: sessionID) else {
                 return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "Session \(sessionID.uuidString) not found.\n", updatedCwd: cwd)
             }
+            let outputLines = summary.lastOutputSummary.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            let slicedLines: [String] = if let maxLines {
+                Array(outputLines.suffix(maxLines))
+            } else {
+                outputLines
+            }
+            let slicedSummary = slicedLines.joined(separator: "\n")
+            if asJSON {
+                struct SessionReadPayload: Encodable {
+                    let id: UUID
+                    let workspaceID: UUID
+                    let workspaceName: String
+                    let branch: String
+                    let agentPresetID: String
+                    let kind: OrchestrationWorkerKind
+                    let status: OrchestratedAgentStatus
+                    let lastOutputSummary: String
+                    let outputLines: [String]
+                    let queuePosition: Int?
+                }
+                let payload = SessionReadPayload(
+                    id: summary.id,
+                    workspaceID: summary.workspaceID,
+                    workspaceName: summary.workspaceName,
+                    branch: summary.branch,
+                    agentPresetID: summary.agentPresetID,
+                    kind: summary.kind,
+                    status: summary.status,
+                    lastOutputSummary: slicedSummary,
+                    outputLines: slicedLines,
+                    queuePosition: summary.queuePosition
+                )
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: Self.encodeCLIJSON(payload),
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            }
             return ShellExecutionResult(
                 exitCode: 0,
-                stdout: "\(summary.id.uuidString) | \(summary.workspaceName) | \(summary.status.rawValue) | \(summary.lastOutputSummary)\n",
+                stdout: "\(summary.id.uuidString) | \(summary.workspaceName) | \(summary.status.rawValue) | \(slicedSummary)\n",
                 stderr: "",
                 updatedCwd: cwd
             )
 
         case "send":
-            let mode: OrchestrationSendMode = rest.contains("--queue") ? .queue : .steer
-            let messageParts = rest.dropFirst().filter { $0 != "--queue" && $0 != "--steer" }
-            let message = messageParts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            var mode: OrchestrationSendMode = .steer
+            var positional: [String] = []
+            var afterDoubleDash = false
+            for arg in rest {
+                if afterDoubleDash {
+                    positional.append(arg)
+                } else if arg == "--" {
+                    afterDoubleDash = true
+                } else if arg == "--queue" {
+                    mode = .queue
+                } else if arg == "--steer" {
+                    mode = .steer
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Use '--' before messages starting with '-'.\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    positional.append(arg)
+                }
+            }
+            guard let idArg = positional.first else {
+                return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: sessions send <sessionID> <message...> [--queue|--steer]\n", updatedCwd: cwd)
+            }
+            guard let sessionID = UUID(uuidString: idArg) else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Invalid session ID '\(idArg)': expected a UUID.\n",
+                    updatedCwd: cwd
+                )
+            }
+            let message = positional.dropFirst().joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !message.isEmpty else {
                 return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: sessions send <sessionID> <message...> [--queue|--steer]\n", updatedCwd: cwd)
             }
@@ -6557,6 +9086,32 @@ struct RootIDEView: View {
             }
 
         case "close":
+            var positional: [String] = []
+            for arg in rest {
+                if arg == "--force" || arg == "-f" {
+                    continue
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: sessions close <sessionID> [--force]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    positional.append(arg)
+                }
+            }
+            guard positional.count == 1, let idArg = positional.first else {
+                return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: sessions close <sessionID> [--force]\n", updatedCwd: cwd)
+            }
+            guard let sessionID = UUID(uuidString: idArg) else {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Invalid session ID '\(idArg)': expected a UUID.\n",
+                    updatedCwd: cwd
+                )
+            }
             guard let cancelled = await coordinator.closeSession(id: sessionID) else {
                 return ShellExecutionResult(exitCode: 1, stdout: "", stderr: "Session \(sessionID.uuidString) not found.\n", updatedCwd: cwd)
             }
@@ -6573,12 +9128,40 @@ struct RootIDEView: View {
     }
 
     private func handleSnapshotCLI(args: [String], cwd: String) async -> ShellExecutionResult {
-        _ = args
+        let asJSON: Bool
+        switch Self.parseJSONOnlyFlags(args, usage: "Usage: snapshot [--json]", cwd: cwd) {
+        case .value(let flag):
+            asJSON = flag
+        case .error(let err):
+            return err
+        }
         await refreshOrchestrationState()
         let memSnap = await memoryGovernor.currentSnapshot()
         let terminals = await shellSessionManager.listSessions()
         let browserPanes = await MainActor.run { browserBridge.listPanes(workspaceID: activeWorkspaceID) }
         let jetsamCount = await telemetryStore.totalJetsamExits()
+
+        if asJSON {
+            let payload: [String: Any] = [
+                "memoryTier": memSnap.tier.rawValue,
+                "activeHeavyWorkers": orchestrationSnapshot.activeHeavyWorkers,
+                "maxHeavyWorkers": orchestrationSnapshot.maxHeavyWorkers,
+                "queuedCount": orchestrationSnapshot.queuedCount,
+                "suspendedDevServerCount": orchestrationSnapshot.suspendedDevServerCount,
+                "jetsamExits": jetsamCount,
+                "sessionsCount": orchestrationSnapshot.sessions.count,
+                "terminalsCount": terminals.count,
+                "browserPanesCount": browserPanes.count,
+                "sceneID": multiSceneSyncCoordinator.sceneID,
+                "syncEvents": multiSceneSyncCoordinator.receivedEventCount,
+            ]
+            return ShellExecutionResult(
+                exitCode: 0,
+                stdout: Self.encodeCLIJSON(payload),
+                stderr: "",
+                updatedCwd: cwd
+            )
+        }
 
         let lines = [
             "VibeArbor Snapshot:",
@@ -6590,19 +9173,95 @@ struct RootIDEView: View {
     }
 
     private func handleNotificationsCLI(args: [String], cwd: String) async -> ShellExecutionResult {
-        let action = args.first?.lowercased() ?? "show"
-        guard action == "show" else {
-            return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: notifications show [title] [body...]\n", updatedCwd: cwd)
+        let action = args.first?.lowercased() ?? "send"
+        guard action == "send" || action == "show" else {
+            return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Usage: notifications <send|show> [title] [body...] [--level info|warn|error] [--kind K]\n", updatedCwd: cwd)
         }
         let allowed = await MainActor.run { entitlementGate.canExecute && entitlementGate.canMutate }
         guard allowed else {
             return ShellExecutionResult(exitCode: 1, stdout: "", stderr: Self.readOnlyExecuteMessage, updatedCwd: cwd)
         }
         let rest = Array(args.dropFirst())
-        let title = rest.first ?? selectedWorkspaceTitle
-        let body = rest.count >= 2 ? rest.dropFirst().joined(separator: " ") : "VibeArbor notification"
-        await backgroundRunGuardian.notifyAgentCompleted(workspaceName: title, summary: body)
-        return ShellExecutionResult(exitCode: 0, stdout: "Scheduled notification for '\(title)': \(body)\n", stderr: "", updatedCwd: cwd)
+        var level = "info"
+        var kind: String?
+        var positional: [String] = []
+        var afterDoubleDash = false
+        var idx = 0
+        while idx < rest.count {
+            let arg = rest[idx]
+            if afterDoubleDash {
+                positional.append(arg)
+                idx += 1
+            } else if arg == "--" {
+                afterDoubleDash = true
+                idx += 1
+            } else if arg == "--level" {
+                guard idx + 1 < rest.count else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Missing value for '--level'. Expected: info|warn|error.\n",
+                        updatedCwd: cwd
+                    )
+                }
+                let raw = rest[idx + 1].lowercased()
+                guard ["info", "warn", "error"].contains(raw) else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Invalid notification level '\(rest[idx + 1])': expected info|warn|error.\n",
+                        updatedCwd: cwd
+                    )
+                }
+                level = raw
+                idx += 2
+            } else if arg.hasPrefix("--level=") {
+                let raw = String(arg.dropFirst("--level=".count)).lowercased()
+                guard ["info", "warn", "error"].contains(raw) else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Invalid notification level '\(raw)': expected info|warn|error.\n",
+                        updatedCwd: cwd
+                    )
+                }
+                level = raw
+                idx += 1
+            } else if arg == "--kind" {
+                guard idx + 1 < rest.count else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Missing value for '--kind'.\n",
+                        updatedCwd: cwd
+                    )
+                }
+                kind = rest[idx + 1]
+                idx += 2
+            } else if arg.hasPrefix("--kind=") {
+                kind = String(arg.dropFirst("--kind=".count))
+                idx += 1
+            } else if arg.hasPrefix("-") {
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unknown option '\(arg)'. Use '--' before messages starting with '-'.\n",
+                    updatedCwd: cwd
+                )
+            } else {
+                positional.append(arg)
+                idx += 1
+            }
+        }
+        let title = positional.first ?? selectedWorkspaceTitle
+        let body = positional.count >= 2 ? positional.dropFirst().joined(separator: " ") : "VibeArbor notification"
+        let prefixTags = [
+            level != "info" ? "[\(level.uppercased())]" : nil,
+            kind.flatMap { $0.isEmpty ? nil : "[\($0)]" },
+        ].compactMap { $0 }.joined(separator: " ")
+        let formattedSummary = prefixTags.isEmpty ? body : "\(prefixTags) \(body)"
+        await backgroundRunGuardian.notifyAgentCompleted(workspaceName: title, summary: formattedSummary)
+        return ShellExecutionResult(exitCode: 0, stdout: "Sent notification for '\(title)': \(formattedSummary)\n", stderr: "", updatedCwd: cwd)
     }
 
     private func handleDevServerCLI(args: [String], cwd: String) async -> ShellExecutionResult {
@@ -6611,6 +9270,29 @@ struct RootIDEView: View {
 
         switch action {
         case "status":
+            var showAll = false
+            var asJSON = false
+            for arg in rest {
+                if arg == "--all" || arg == "-a" {
+                    showAll = true
+                } else if arg == "--json" {
+                    asJSON = true
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: dev-server status [--all] [--json]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unexpected argument '\(arg)'. Usage: dev-server status [--all] [--json]\n",
+                        updatedCwd: cwd
+                    )
+                }
+            }
             let (targetRoot, currentStatus, allRunning) = await MainActor.run {
                 _ = hostBunRuntime.refreshDevServerStatus()
                 let root = !selectedWorkspacePath.isEmpty ? selectedWorkspacePath : cwd
@@ -6624,33 +9306,88 @@ struct RootIDEView: View {
                     }
                     return ws
                 }()
-                return (root, hostStatus ?? workerStatus, hostBunRuntime.runningDevServers())
+                var running = hostBunRuntime.runningDevServers()
+                if let worker = bunWorkerHost.devServerStatus,
+                   worker.running,
+                   !worker.rootPath.isEmpty,
+                   !running.contains(where: { Self.canonicalPath($0.rootPath) == Self.canonicalPath(worker.rootPath) })
+                {
+                    running.append(worker)
+                }
+                return (root, hostStatus ?? workerStatus, running)
             }
             let canonTarget = Self.canonicalPath(targetRoot)
             let otherRunning = allRunning.filter { Self.canonicalPath($0.rootPath) != canonTarget }
 
+            if asJSON {
+                func serverPayload(_ server: DevServerStatus) -> [String: Any] {
+                    [
+                        "port": server.port,
+                        "url": server.urlString ?? "http://127.0.0.1:\(server.port)",
+                        "allowLAN": server.allowLAN,
+                        "hmrClients": server.hmrClientCount,
+                        "root": server.rootPath,
+                        "lanURL": server.lanURLString ?? NSNull(),
+                    ]
+                }
+                var payload: [String: Any] = [
+                    "running": currentStatus?.running ?? false,
+                    "port": currentStatus?.port ?? NSNull(),
+                    "url": currentStatus.map { $0.urlString ?? "http://127.0.0.1:\($0.port)" } ?? NSNull(),
+                    "allowLAN": currentStatus?.allowLAN ?? false,
+                    "hmrClients": currentStatus?.hmrClientCount ?? 0,
+                    "root": currentStatus?.rootPath ?? targetRoot,
+                    "lanURL": currentStatus?.lanURLString ?? NSNull(),
+                    "lastError": currentStatus?.lastError ?? NSNull(),
+                    "otherRunning": otherRunning.map(serverPayload),
+                ]
+                if showAll {
+                    payload["runningServers"] = allRunning.map(serverPayload)
+                }
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: Self.encodeCLIJSON(payload),
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            }
+
             var lines: [String] = []
-            if let status = currentStatus, status.running {
-                lines.append("Dev server: running")
-                lines.append("  port: \(status.port)")
-                lines.append("  local: \(status.urlString ?? "http://127.0.0.1:\(status.port)")")
-                lines.append("  allowLAN: \(status.allowLAN)")
-                lines.append("  hmrClients: \(status.hmrClientCount)")
-                lines.append("  root: \(status.rootPath)")
-                if let lan = status.lanURLString {
-                    lines.append("  network: \(lan)")
+            if showAll {
+                lines.append("Running dev servers (\(allRunning.count)):")
+                if allRunning.isEmpty {
+                    lines.append("  (none)")
+                } else {
+                    for server in allRunning {
+                        let name = URL(fileURLWithPath: server.rootPath).lastPathComponent
+                        let displayName = name.isEmpty ? server.rootPath : name
+                        let url = server.urlString ?? "http://127.0.0.1:\(server.port)"
+                        lines.append("  - \(displayName): port \(server.port) · \(url) · allowLAN=\(server.allowLAN)")
+                    }
                 }
             } else {
-                let errDetail = currentStatus?.lastError.map { " | lastError=\($0)" } ?? ""
-                lines.append("Dev server: stopped\(errDetail)")
-            }
-            if !otherRunning.isEmpty {
-                lines.append("Other running workspace dev servers (\(otherRunning.count)):")
-                for other in otherRunning {
-                    let name = URL(fileURLWithPath: other.rootPath).lastPathComponent
-                    let displayName = name.isEmpty ? other.rootPath : name
-                    let url = other.urlString ?? "http://127.0.0.1:\(other.port)"
-                    lines.append("  - \(displayName): port \(other.port) · \(url)")
+                if let status = currentStatus, status.running {
+                    lines.append("Dev server: running")
+                    lines.append("  port: \(status.port)")
+                    lines.append("  local: \(status.urlString ?? "http://127.0.0.1:\(status.port)")")
+                    lines.append("  allowLAN: \(status.allowLAN)")
+                    lines.append("  hmrClients: \(status.hmrClientCount)")
+                    lines.append("  root: \(status.rootPath)")
+                    if let lan = status.lanURLString {
+                        lines.append("  network: \(lan)")
+                    }
+                } else {
+                    let errDetail = currentStatus?.lastError.map { " | lastError=\($0)" } ?? ""
+                    lines.append("Dev server: stopped\(errDetail)")
+                }
+                if !otherRunning.isEmpty {
+                    lines.append("Other running workspace dev servers (\(otherRunning.count)):")
+                    for other in otherRunning {
+                        let name = URL(fileURLWithPath: other.rootPath).lastPathComponent
+                        let displayName = name.isEmpty ? other.rootPath : name
+                        let url = other.urlString ?? "http://127.0.0.1:\(other.port)"
+                        lines.append("  - \(displayName): port \(other.port) · \(url)")
+                    }
                 }
             }
             return ShellExecutionResult(
@@ -6668,16 +9405,27 @@ struct RootIDEView: View {
 
             var requestedPort: UInt16 = 5173
             var allowLAN = await MainActor.run { preferencesStore.defaultDevServerAllowLAN }
+            var didSpecifyPort = false
+            var didSpecifyLAN = false
+            var forceRestart = false
             var requestedRoot: String?
             var idx = 0
             while idx < rest.count {
                 let arg = rest[idx]
-                if (arg == "--port" || arg == "-p"), idx + 1 < rest.count {
-                    if let parsed = UInt16(rest[idx + 1]) {
-                        requestedPort = parsed
-                    } else {
+                if arg == "--restart" || arg == "--force" {
+                    forceRestart = true
+                    idx += 1
+                    continue
+                }
+                if arg == "--port" || arg == "-p" {
+                    guard idx + 1 < rest.count else {
+                        return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Missing value for '\(arg)'.\n", updatedCwd: cwd)
+                    }
+                    guard let parsed = UInt16(rest[idx + 1]) else {
                         return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Invalid port '\(rest[idx + 1])'\n", updatedCwd: cwd)
                     }
+                    requestedPort = parsed
+                    didSpecifyPort = true
                     idx += 2
                     continue
                 }
@@ -6687,11 +9435,13 @@ struct RootIDEView: View {
                         return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Invalid port '\(raw)'\n", updatedCwd: cwd)
                     }
                     requestedPort = parsed
+                    didSpecifyPort = true
                     idx += 1
                     continue
                 }
                 if arg == "--local" {
                     allowLAN = false
+                    didSpecifyLAN = true
                     idx += 1
                     continue
                 }
@@ -6699,20 +9449,26 @@ struct RootIDEView: View {
                     if arg == "--host", idx + 1 < rest.count, !rest[idx + 1].hasPrefix("-") {
                         let val = rest[idx + 1].lowercased()
                         allowLAN = (val == "0.0.0.0" || val == "true" || val == "::")
+                        didSpecifyLAN = true
                         idx += 2
                         continue
                     }
                     allowLAN = true
+                    didSpecifyLAN = true
                     idx += 1
                     continue
                 }
                 if arg.hasPrefix("--host=") {
                     let val = String(arg.dropFirst("--host=".count)).lowercased()
                     allowLAN = (val.isEmpty || val == "0.0.0.0" || val == "true" || val == "::")
+                    didSpecifyLAN = true
                     idx += 1
                     continue
                 }
-                if (arg == "--root" || arg == "--cwd"), idx + 1 < rest.count {
+                if arg == "--root" || arg == "--cwd" {
+                    guard idx + 1 < rest.count else {
+                        return ShellExecutionResult(exitCode: 2, stdout: "", stderr: "Missing value for '\(arg)'.\n", updatedCwd: cwd)
+                    }
                     requestedRoot = rest[idx + 1]
                     idx += 2
                     continue
@@ -6727,7 +9483,20 @@ struct RootIDEView: View {
                     idx += 1
                     continue
                 }
-                idx += 1
+                if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: dev-server start [--port N] [--local|--lan] [--root PATH] [--restart|--force]\n",
+                        updatedCwd: cwd
+                    )
+                }
+                return ShellExecutionResult(
+                    exitCode: 2,
+                    stdout: "",
+                    stderr: "Unexpected argument '\(arg)'. Usage: dev-server start [--port N] [--local|--lan] [--root PATH] [--restart|--force]\n",
+                    updatedCwd: cwd
+                )
             }
 
             let rawRoot = await MainActor.run { () -> String in
@@ -6753,6 +9522,24 @@ struct RootIDEView: View {
                 )
             }
 
+            let existingStatus = await MainActor.run { () -> DevServerStatus? in
+                _ = hostBunRuntime.refreshDevServerStatus()
+                return hostBunRuntime.devServerStatus(forRootPath: resolvedURL.path)
+            }
+            if let existing = existingStatus,
+               existing.running,
+               !forceRestart,
+               (!didSpecifyPort || existing.port == requestedPort),
+               (!didSpecifyLAN || existing.allowLAN == allowLAN)
+            {
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: "Dev server is already running at \(existing.urlString ?? "http://127.0.0.1:\(existing.port)") (use --restart to restart).\n",
+                    stderr: "",
+                    updatedCwd: cwd
+                )
+            }
+
             let config = await MainActor.run {
                 makeDevServerConfig(rootPath: resolvedURL.path, port: requestedPort, allowLAN: allowLAN)
             }
@@ -6772,7 +9559,28 @@ struct RootIDEView: View {
             guard canExecute else {
                 return ShellExecutionResult(exitCode: 1, stdout: "", stderr: Self.readOnlyExecuteMessage, updatedCwd: cwd)
             }
-            let stopAll = rest.contains("--all") || rest.contains("-a")
+            var stopAll = false
+            for arg in rest {
+                if arg == "--all" || arg == "-a" {
+                    stopAll = true
+                } else if arg == "--force" || arg == "-f" {
+                    continue
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: dev-server stop [--all|-a] [--force]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unexpected argument '\(arg)'. Usage: dev-server stop [--all|-a] [--force]\n",
+                        updatedCwd: cwd
+                    )
+                }
+            }
             if stopAll {
                 await stopAllDevServers()
                 return ShellExecutionResult(exitCode: 0, stdout: "All dev servers stopped.\n", stderr: "", updatedCwd: cwd)
@@ -6794,8 +9602,97 @@ struct RootIDEView: View {
             return ShellExecutionResult(exitCode: 0, stdout: "Dev server stopped.\n", stderr: "", updatedCwd: cwd)
 
         case "logs":
+            var maxLines = 80
+            var clearLogs = false
+            var asJSON = false
+            var idx = 0
+            while idx < rest.count {
+                let arg = rest[idx]
+                if arg == "--follow" || arg == "-f" {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Option '\(arg)' is not supported because non-interactive CLI commands cannot stream indefinitely; use '--lines N' instead.\n",
+                        updatedCwd: cwd
+                    )
+                } else if arg == "--clear" {
+                    clearLogs = true
+                    idx += 1
+                } else if arg == "--json" {
+                    asJSON = true
+                    idx += 1
+                } else if arg == "--lines" || arg == "-n" || arg == "--tail" {
+                    guard idx + 1 < rest.count else {
+                        return ShellExecutionResult(
+                            exitCode: 2,
+                            stdout: "",
+                            stderr: "Missing value for '\(arg)'.\n",
+                            updatedCwd: cwd
+                        )
+                    }
+                    switch Self.parsePositiveLineCount(rest[idx + 1], cwd: cwd) {
+                    case .value(let count): maxLines = count
+                    case .error(let err): return err
+                    }
+                    idx += 2
+                } else if arg.hasPrefix("--lines=") {
+                    let raw = String(arg.dropFirst("--lines=".count))
+                    switch Self.parsePositiveLineCount(raw, cwd: cwd) {
+                    case .value(let count): maxLines = count
+                    case .error(let err): return err
+                    }
+                    idx += 1
+                } else if arg.hasPrefix("--tail=") {
+                    let raw = String(arg.dropFirst("--tail=".count))
+                    switch Self.parsePositiveLineCount(raw, cwd: cwd) {
+                    case .value(let count): maxLines = count
+                    case .error(let err): return err
+                    }
+                    idx += 1
+                } else if arg.hasPrefix("-n"), arg.count > 2 {
+                    let raw = String(arg.dropFirst(2))
+                    switch Self.parsePositiveLineCount(raw, cwd: cwd) {
+                    case .value(let count): maxLines = count
+                    case .error(let err): return err
+                    }
+                    idx += 1
+                } else if arg.hasPrefix("-") {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unknown option '\(arg)'. Usage: dev-server logs [--lines N] [--clear] [--json]\n",
+                        updatedCwd: cwd
+                    )
+                } else {
+                    return ShellExecutionResult(
+                        exitCode: 2,
+                        stdout: "",
+                        stderr: "Unexpected argument '\(arg)'. Usage: dev-server logs [--lines N] [--clear] [--json]\n",
+                        updatedCwd: cwd
+                    )
+                }
+            }
+
+            if clearLogs {
+                await MainActor.run { hostBunRuntime.clearLogs() }
+                return ShellExecutionResult(exitCode: 0, stdout: "Cleared dev server logs.\n", stderr: "", updatedCwd: cwd)
+            }
+
             let (status, logs) = await MainActor.run {
-                (hostBunRuntime.devServerStatus, Array(hostBunRuntime.eventLogs.suffix(80)))
+                (hostBunRuntime.devServerStatus, Array(hostBunRuntime.eventLogs.suffix(maxLines)))
+            }
+            if asJSON {
+                let payload: [String: Any] = [
+                    "running": status?.running ?? false,
+                    "port": status?.port ?? NSNull(),
+                    "logs": logs,
+                ]
+                return ShellExecutionResult(
+                    exitCode: 0,
+                    stdout: Self.encodeCLIJSON(payload),
+                    stderr: "",
+                    updatedCwd: cwd
+                )
             }
             var lines: [String] = []
             if let status {

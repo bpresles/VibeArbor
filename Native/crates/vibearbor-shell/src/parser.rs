@@ -4,9 +4,10 @@ use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WordPart {
-    Literal(String),
-    Var(String),
-    BracedVar(String),
+    Literal { text: String, quoted: bool },
+    Var { name: String, quoted: bool },
+    BracedVar { expr: String, quoted: bool },
+    CommandSubst { script: String, quoted: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +54,27 @@ pub struct SimpleCommand {
 pub enum Command {
     Simple(SimpleCommand),
     Subshell {
+        body: Vec<ListNode>,
+        redirections: Vec<Redirection>,
+    },
+    BraceGroup {
+        body: Vec<ListNode>,
+        redirections: Vec<Redirection>,
+    },
+    For {
+        var: String,
+        items: Option<Vec<Word>>,
+        body: Vec<ListNode>,
+        redirections: Vec<Redirection>,
+    },
+    If {
+        branches: Vec<(Vec<ListNode>, Vec<ListNode>)>,
+        else_body: Option<Vec<ListNode>>,
+        redirections: Vec<Redirection>,
+    },
+    While {
+        until: bool,
+        cond: Vec<ListNode>,
         body: Vec<ListNode>,
         redirections: Vec<Redirection>,
     },
@@ -302,53 +324,306 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
     Ok(tokens)
 }
 
-fn push_literal(parts: &mut Vec<WordPart>, ch: char) {
-    if let Some(WordPart::Literal(s)) = parts.last_mut() {
-        s.push(ch);
-    } else {
-        parts.push(WordPart::Literal(ch.to_string()));
+fn push_literal(parts: &mut Vec<WordPart>, ch: char, quoted: bool) {
+    if let Some(WordPart::Literal {
+        text: s,
+        quoted: prev_q,
+    }) = parts.last_mut()
+    {
+        if *prev_q == quoted {
+            s.push(ch);
+            return;
+        }
     }
+    parts.push(WordPart::Literal {
+        text: ch.to_string(),
+        quoted,
+    });
 }
 
-fn push_literal_str(parts: &mut Vec<WordPart>, text: &str) {
+fn push_literal_str(parts: &mut Vec<WordPart>, text: &str, quoted: bool) {
     if text.is_empty() {
         return;
     }
-    if let Some(WordPart::Literal(s)) = parts.last_mut() {
-        s.push_str(text);
-    } else {
-        parts.push(WordPart::Literal(text.to_string()));
+    if let Some(WordPart::Literal {
+        text: s,
+        quoted: prev_q,
+    }) = parts.last_mut()
+    {
+        if *prev_q == quoted {
+            s.push_str(text);
+            return;
+        }
     }
+    parts.push(WordPart::Literal {
+        text: text.to_string(),
+        quoted,
+    });
 }
 
-fn parse_dollar(input: &str, start: usize, parts: &mut Vec<WordPart>) -> Result<usize, ParseError> {
+fn scan_command_subst(input: &str, open_paren_idx: usize) -> Result<(String, usize), ParseError> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = open_paren_idx + 1;
+    let mut depth = 1usize;
+
+    while i < len {
+        let b = bytes[i];
+        match b {
+            b'\\' => {
+                if i + 1 >= len {
+                    return Err(ParseError::new("unterminated $(...) command substitution"));
+                }
+                let ch = input[i + 1..].chars().next().ok_or_else(|| {
+                    ParseError::new("invalid UTF-8 inside $(...) command substitution")
+                })?;
+                i += 1 + ch.len_utf8();
+            }
+            b'\'' => {
+                i += 1;
+                while i < len && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                if i >= len {
+                    return Err(ParseError::new(
+                        "unterminated single-quoted string inside $(...)",
+                    ));
+                }
+                i += 1;
+            }
+            b'"' => {
+                i += 1;
+                while i < len && bytes[i] != b'"' {
+                    match bytes[i] {
+                        b'\\' => {
+                            if i + 1 >= len {
+                                return Err(ParseError::new(
+                                    "unterminated double-quoted string inside $(...)",
+                                ));
+                            }
+                            let ch = input[i + 1..].chars().next().ok_or_else(|| {
+                                ParseError::new("invalid UTF-8 inside $(...) double quote")
+                            })?;
+                            i += 1 + ch.len_utf8();
+                        }
+                        b'$' if i + 1 < len && bytes[i + 1] == b'(' => {
+                            let (_, next_i) = scan_command_subst(input, i + 1)?;
+                            i = next_i;
+                        }
+                        b'`' => {
+                            let (_, next_i) = scan_backtick(input, i, true)?;
+                            i = next_i;
+                        }
+                        _ => {
+                            let ch = input[i..].chars().next().ok_or_else(|| {
+                                ParseError::new("invalid UTF-8 inside $(...) double quote")
+                            })?;
+                            i += ch.len_utf8();
+                        }
+                    }
+                }
+                if i >= len {
+                    return Err(ParseError::new(
+                        "unterminated double-quoted string inside $(...)",
+                    ));
+                }
+                i += 1;
+            }
+            b'`' => {
+                let (_, next_i) = scan_backtick(input, i, false)?;
+                i = next_i;
+            }
+            b'#' if i == open_paren_idx + 1
+                || matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b';' | b'(' | b'|' | b'&') =>
+            {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok((input[open_paren_idx + 1..i].to_string(), i + 1));
+                }
+                i += 1;
+            }
+            _ => {
+                let ch = input[i..].chars().next().ok_or_else(|| {
+                    ParseError::new("invalid UTF-8 inside $(...) command substitution")
+                })?;
+                i += ch.len_utf8();
+            }
+        }
+    }
+
+    Err(ParseError::new("unterminated $(...) command substitution"))
+}
+
+fn scan_backtick(
+    input: &str,
+    tick_idx: usize,
+    in_double_quotes: bool,
+) -> Result<(String, usize), ParseError> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = tick_idx + 1;
+    let mut script = String::new();
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'`' {
+            return Ok((script, i + 1));
+        }
+        if b == b'\\' {
+            if i + 1 >= len {
+                return Err(ParseError::new("unterminated backtick command substitution"));
+            }
+            let next = bytes[i + 1];
+            if matches!(next, b'$' | b'`' | b'\\') || (in_double_quotes && next == b'"') {
+                script.push(next as char);
+                i += 2;
+                continue;
+            }
+            if next == b'\n' {
+                i += 2;
+                continue;
+            }
+            script.push('\\');
+            i += 1;
+            continue;
+        }
+        let ch = input[i..].chars().next().ok_or_else(|| {
+            ParseError::new("invalid UTF-8 inside backtick command substitution")
+        })?;
+        script.push(ch);
+        i += ch.len_utf8();
+    }
+
+    Err(ParseError::new("unterminated backtick command substitution"))
+}
+
+fn parse_dollar(
+    input: &str,
+    start: usize,
+    parts: &mut Vec<WordPart>,
+    quoted: bool,
+) -> Result<usize, ParseError> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     // `start` points at `$`.
     if start + 1 >= len {
-        push_literal(parts, '$');
+        push_literal(parts, '$', quoted);
         return Ok(start + 1);
     }
 
     let next = bytes[start + 1];
+    if next == b'(' {
+        let (script, next_i) = scan_command_subst(input, start + 1)?;
+        parts.push(WordPart::CommandSubst { script, quoted });
+        return Ok(next_i);
+    }
+
     if next == b'{' {
         let mut j = start + 2;
-        while j < len && bytes[j] != b'}' {
-            j += 1;
+        let mut brace_depth = 1usize;
+        while j < len && brace_depth > 0 {
+            match bytes[j] {
+                b'\\' => {
+                    if j + 1 >= len {
+                        return Err(ParseError::new("unterminated ${...} variable expansion"));
+                    }
+                    let ch = input[j + 1..].chars().next().ok_or_else(|| {
+                        ParseError::new("invalid UTF-8 inside ${...} variable expansion")
+                    })?;
+                    j += 1 + ch.len_utf8();
+                }
+                b'\'' if !quoted => {
+                    j += 1;
+                    while j < len && bytes[j] != b'\'' {
+                        let ch = input[j..].chars().next().ok_or_else(|| {
+                            ParseError::new("invalid UTF-8 inside ${...} single quote")
+                        })?;
+                        j += ch.len_utf8();
+                    }
+                    if j >= len {
+                        return Err(ParseError::new(
+                            "unterminated single-quoted string inside ${...}",
+                        ));
+                    }
+                    j += 1;
+                }
+                b'"' => {
+                    j += 1;
+                    while j < len && bytes[j] != b'"' {
+                        match bytes[j] {
+                            b'\\' => {
+                                if j + 1 >= len {
+                                    return Err(ParseError::new(
+                                        "unterminated double-quoted string inside ${...}",
+                                    ));
+                                }
+                                let ch = input[j + 1..].chars().next().ok_or_else(|| {
+                                    ParseError::new("invalid UTF-8 inside ${...} double quote")
+                                })?;
+                                j += 1 + ch.len_utf8();
+                            }
+                            _ => {
+                                let ch = input[j..].chars().next().ok_or_else(|| {
+                                    ParseError::new("invalid UTF-8 inside ${...} double quote")
+                                })?;
+                                j += ch.len_utf8();
+                            }
+                        }
+                    }
+                    if j >= len {
+                        return Err(ParseError::new(
+                            "unterminated double-quoted string inside ${...}",
+                        ));
+                    }
+                    j += 1;
+                }
+                b'{' => {
+                    brace_depth += 1;
+                    j += 1;
+                }
+                b'}' => {
+                    brace_depth -= 1;
+                    if brace_depth == 0 {
+                        break;
+                    }
+                    j += 1;
+                }
+                _ => {
+                    let ch = input[j..].chars().next().ok_or_else(|| {
+                        ParseError::new("invalid UTF-8 inside ${...} variable expansion")
+                    })?;
+                    j += ch.len_utf8();
+                }
+            }
         }
-        if j >= len {
+        if j >= len || brace_depth != 0 {
             return Err(ParseError::new("unterminated ${...} variable expansion"));
         }
         let expr = &input[start + 2..j];
         if expr.is_empty() {
             return Err(ParseError::new("empty ${} variable expansion"));
         }
-        parts.push(WordPart::BracedVar(expr.to_string()));
+        parts.push(WordPart::BracedVar {
+            expr: expr.to_string(),
+            quoted,
+        });
         return Ok(j + 1);
     }
 
     if is_special_var_char(next) {
-        parts.push(WordPart::Var((next as char).to_string()));
+        parts.push(WordPart::Var {
+            name: (next as char).to_string(),
+            quoted,
+        });
         return Ok(start + 2);
     }
 
@@ -357,11 +632,14 @@ fn parse_dollar(input: &str, start: usize, parts: &mut Vec<WordPart>) -> Result<
         while j < len && is_var_char(bytes[j]) {
             j += 1;
         }
-        parts.push(WordPart::Var(input[start + 1..j].to_string()));
+        parts.push(WordPart::Var {
+            name: input[start + 1..j].to_string(),
+            quoted,
+        });
         return Ok(j);
     }
 
-    push_literal(parts, '$');
+    push_literal(parts, '$', quoted);
     Ok(start + 1)
 }
 
@@ -393,7 +671,7 @@ fn parse_word(input: &str, start: usize) -> Result<(Word, usize), ParseError> {
                 if i >= len {
                     return Err(ParseError::new("unterminated single-quoted string"));
                 }
-                push_literal_str(&mut parts, &input[quote_start..i]);
+                push_literal_str(&mut parts, &input[quote_start..i], true);
                 i += 1;
             }
             b'"' => {
@@ -418,23 +696,32 @@ fn parse_word(input: &str, start: usize) -> Result<(Word, usize), ParseError> {
                             continue;
                         }
                         if matches!(esc, b'"' | b'\\' | b'$' | b'`') {
-                            push_literal(&mut parts, esc as char);
+                            push_literal(&mut parts, esc as char, true);
                             i += 2;
                             continue;
                         }
                         // POSIX preserves literal backslash before non-special chars in double quotes.
-                        push_literal(&mut parts, '\\');
+                        push_literal(&mut parts, '\\', true);
                         i += 1;
                         continue;
                     }
                     if db == b'$' {
-                        i = parse_dollar(input, i, &mut parts)?;
+                        i = parse_dollar(input, i, &mut parts, true)?;
+                        continue;
+                    }
+                    if db == b'`' {
+                        let (script, next_i) = scan_backtick(input, i, true)?;
+                        parts.push(WordPart::CommandSubst {
+                            script,
+                            quoted: true,
+                        });
+                        i = next_i;
                         continue;
                     }
                     let ch = input[i..].chars().next().ok_or_else(|| {
                         ParseError::new("invalid UTF-8 inside double-quoted string")
                     })?;
-                    push_literal(&mut parts, ch);
+                    push_literal(&mut parts, ch, true);
                     i += ch.len_utf8();
                 }
             }
@@ -451,18 +738,26 @@ fn parse_word(input: &str, start: usize) -> Result<(Word, usize), ParseError> {
                     .chars()
                     .next()
                     .ok_or_else(|| ParseError::new("invalid UTF-8 after backslash"))?;
-                push_literal(&mut parts, ch);
+                push_literal(&mut parts, ch, true);
                 i += 1 + ch.len_utf8();
             }
             b'$' => {
-                i = parse_dollar(input, i, &mut parts)?;
+                i = parse_dollar(input, i, &mut parts, false)?;
+            }
+            b'`' => {
+                let (script, next_i) = scan_backtick(input, i, false)?;
+                parts.push(WordPart::CommandSubst {
+                    script,
+                    quoted: false,
+                });
+                i = next_i;
             }
             _ => {
                 let ch = input[i..]
                     .chars()
                     .next()
                     .ok_or_else(|| ParseError::new("invalid UTF-8 in word"))?;
-                push_literal(&mut parts, ch);
+                push_literal(&mut parts, ch, false);
                 i += ch.len_utf8();
             }
         }
@@ -476,6 +771,22 @@ fn parse_word(input: &str, start: usize) -> Result<(Word, usize), ParseError> {
         },
         i,
     ))
+}
+
+fn as_unquoted_keyword(tok: &Token) -> Option<&str> {
+    let Token::Word(w) = tok else {
+        return None;
+    };
+    if w.quoted || w.parts.len() != 1 {
+        return None;
+    }
+    match &w.parts[0] {
+        WordPart::Literal {
+            text,
+            quoted: false,
+        } => Some(text.as_str()),
+        _ => None,
+    }
 }
 
 struct Parser {
@@ -508,7 +819,24 @@ impl Parser {
         }
     }
 
-    fn parse_program(&mut self, stop_on_rparen: bool) -> Result<Vec<ListNode>, ParseError> {
+    fn peek_keyword(&self) -> Option<&str> {
+        self.peek().and_then(as_unquoted_keyword)
+    }
+
+    fn consume_keyword(&mut self, expected: &str) -> bool {
+        if self.peek_keyword() == Some(expected) {
+            self.next();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_program_until(
+        &mut self,
+        stop_keywords: &[&str],
+        stop_on_rparen: bool,
+    ) -> Result<Vec<ListNode>, ParseError> {
         let mut lists = Vec::new();
         self.skip_separators();
 
@@ -519,8 +847,13 @@ impl Parser {
             if matches!(tok, Token::RParen) {
                 return Err(ParseError::new("unexpected ')'"));
             }
+            if let Some(kw) = as_unquoted_keyword(tok) {
+                if stop_keywords.contains(&kw) {
+                    break;
+                }
+            }
 
-            let list = self.parse_list(stop_on_rparen)?;
+            let list = self.parse_list_until(stop_keywords, stop_on_rparen)?;
             lists.push(list);
             self.skip_separators();
         }
@@ -528,7 +861,11 @@ impl Parser {
         Ok(lists)
     }
 
-    fn parse_list(&mut self, stop_on_rparen: bool) -> Result<ListNode, ParseError> {
+    fn parse_list_until(
+        &mut self,
+        stop_keywords: &[&str],
+        stop_on_rparen: bool,
+    ) -> Result<ListNode, ParseError> {
         let first = self.parse_pipeline()?;
         let mut rest = Vec::new();
 
@@ -539,7 +876,7 @@ impl Parser {
                 Some(Token::Semi) => {
                     self.next();
                     self.skip_newlines();
-                    if self.at_list_end(stop_on_rparen) {
+                    if self.at_list_end_until(stop_keywords, stop_on_rparen) {
                         break;
                     }
                     ListOp::Seq
@@ -559,11 +896,11 @@ impl Parser {
         Ok(ListNode { first, rest })
     }
 
-    fn at_list_end(&self, stop_on_rparen: bool) -> bool {
+    fn at_list_end_until(&self, stop_keywords: &[&str], stop_on_rparen: bool) -> bool {
         match self.peek() {
             None | Some(Token::Newline | Token::Semi) => true,
             Some(Token::RParen) => stop_on_rparen,
-            _ => false,
+            Some(tok) => as_unquoted_keyword(tok).is_some_and(|kw| stop_keywords.contains(&kw)),
         }
     }
 
@@ -579,21 +916,40 @@ impl Parser {
         Ok(Pipeline { commands })
     }
 
+    fn parse_trailing_redirections(&mut self) -> Result<Vec<Redirection>, ParseError> {
+        let mut redirections = Vec::new();
+        while self.is_redir_token() {
+            redirections.push(self.parse_redirection()?);
+        }
+        Ok(redirections)
+    }
+
     fn parse_command(&mut self) -> Result<Command, ParseError> {
         if matches!(self.peek(), Some(Token::LParen)) {
             self.next();
-            let body = self.parse_program(true)?;
+            let body = self.parse_program_until(&[], true)?;
             if !matches!(self.next(), Some(Token::RParen)) {
                 return Err(ParseError::new("expected ')' to close subshell"));
             }
             if body.is_empty() {
                 return Err(ParseError::new("empty subshell '( )' is invalid"));
             }
-            let mut redirections = Vec::new();
-            while self.is_redir_token() {
-                redirections.push(self.parse_redirection()?);
-            }
+            let redirections = self.parse_trailing_redirections()?;
             return Ok(Command::Subshell { body, redirections });
+        }
+
+        if let Some(kw) = self.peek_keyword().map(str::to_owned) {
+            match kw.as_str() {
+                "{" => return self.parse_brace_group(),
+                "for" => return self.parse_for(),
+                "if" => return self.parse_if(),
+                "while" => return self.parse_while(false),
+                "until" => return self.parse_while(true),
+                "done" | "fi" | "then" | "elif" | "else" | "}" | "do" => {
+                    return Err(ParseError::new(format!("unexpected keyword '{kw}'")));
+                }
+                _ => {}
+            }
         }
 
         let mut assignments = Vec::new();
@@ -633,6 +989,145 @@ impl Parser {
         }))
     }
 
+    fn parse_brace_group(&mut self) -> Result<Command, ParseError> {
+        self.next(); // consume '{'
+        let body = self.parse_program_until(&["}"], false)?;
+        if !self.consume_keyword("}") {
+            return Err(ParseError::new("expected '}' to close brace group"));
+        }
+        if body.is_empty() {
+            return Err(ParseError::new("empty brace group '{ }' is invalid"));
+        }
+        let redirections = self.parse_trailing_redirections()?;
+        Ok(Command::BraceGroup { body, redirections })
+    }
+
+    fn parse_for(&mut self) -> Result<Command, ParseError> {
+        self.next(); // consume 'for'
+        let var_word = match self.next() {
+            Some(Token::Word(w)) => w,
+            _ => return Err(ParseError::new("expected loop variable name after 'for'")),
+        };
+        if var_word.quoted || var_word.parts.len() != 1 {
+            return Err(ParseError::new("invalid loop variable name after 'for'"));
+        }
+        let var = match &var_word.parts[0] {
+            WordPart::Literal {
+                text,
+                quoted: false,
+            } if is_valid_assignment_name(text) => text.clone(),
+            _ => return Err(ParseError::new("invalid loop variable name after 'for'")),
+        };
+
+        self.skip_newlines();
+        let items = if self.consume_keyword("in") {
+            let mut list = Vec::new();
+            while let Some(tok) = self.peek() {
+                if matches!(tok, Token::Semi | Token::Newline) {
+                    break;
+                }
+                match self.next() {
+                    Some(Token::Word(w)) => list.push(w),
+                    _ => return Err(ParseError::new("unexpected token in 'for ... in' list")),
+                }
+            }
+            if !matches!(self.peek(), Some(Token::Semi | Token::Newline)) {
+                return Err(ParseError::new("expected ';' or newline after 'for' items"));
+            }
+            Some(list)
+        } else {
+            None
+        };
+
+        self.skip_separators();
+        if !self.consume_keyword("do") {
+            return Err(ParseError::new("expected 'do' in 'for' loop"));
+        }
+        let body = self.parse_program_until(&["done"], false)?;
+        if !self.consume_keyword("done") {
+            return Err(ParseError::new("expected 'done' to close 'for' loop"));
+        }
+        if body.is_empty() {
+            return Err(ParseError::new("empty body in 'for' loop"));
+        }
+        let redirections = self.parse_trailing_redirections()?;
+        Ok(Command::For {
+            var,
+            items,
+            body,
+            redirections,
+        })
+    }
+
+    fn parse_if(&mut self) -> Result<Command, ParseError> {
+        self.next(); // consume 'if'
+        let mut branches = Vec::new();
+
+        loop {
+            let cond = self.parse_program_until(&["then"], false)?;
+            if cond.is_empty() {
+                return Err(ParseError::new("expected condition in 'if'/'elif'"));
+            }
+            if !self.consume_keyword("then") {
+                return Err(ParseError::new("expected 'then' in 'if' statement"));
+            }
+            let body = self.parse_program_until(&["elif", "else", "fi"], false)?;
+            if body.is_empty() {
+                return Err(ParseError::new("expected body after 'then'"));
+            }
+            branches.push((cond, body));
+
+            if !self.consume_keyword("elif") {
+                break;
+            }
+        }
+
+        let else_body = if self.consume_keyword("else") {
+            let eb = self.parse_program_until(&["fi"], false)?;
+            if eb.is_empty() {
+                return Err(ParseError::new("expected body after 'else'"));
+            }
+            Some(eb)
+        } else {
+            None
+        };
+
+        if !self.consume_keyword("fi") {
+            return Err(ParseError::new("expected 'fi' to close 'if' statement"));
+        }
+        let redirections = self.parse_trailing_redirections()?;
+        Ok(Command::If {
+            branches,
+            else_body,
+            redirections,
+        })
+    }
+
+    fn parse_while(&mut self, until: bool) -> Result<Command, ParseError> {
+        self.next(); // consume 'while' or 'until'
+        let cond = self.parse_program_until(&["do"], false)?;
+        if cond.is_empty() {
+            return Err(ParseError::new("expected condition in loop"));
+        }
+        if !self.consume_keyword("do") {
+            return Err(ParseError::new("expected 'do' in loop"));
+        }
+        let body = self.parse_program_until(&["done"], false)?;
+        if !self.consume_keyword("done") {
+            return Err(ParseError::new("expected 'done' to close loop"));
+        }
+        if body.is_empty() {
+            return Err(ParseError::new("empty body in loop"));
+        }
+        let redirections = self.parse_trailing_redirections()?;
+        Ok(Command::While {
+            until,
+            cond,
+            body,
+            redirections,
+        })
+    }
+
     fn is_redir_token(&self) -> bool {
         matches!(
             self.peek(),
@@ -662,8 +1157,13 @@ impl Parser {
                 };
                 let target = if !target_word.quoted
                     && target_word.parts.len() == 1
-                    && matches!(&target_word.parts[0], WordPart::Literal(s) if s == "/dev/null")
-                {
+                    && matches!(
+                        &target_word.parts[0],
+                        WordPart::Literal {
+                            text: s,
+                            quoted: false
+                        } if s == "/dev/null"
+                    ) {
                     RedirTarget::DevNull
                 } else {
                     RedirTarget::File(target_word)
@@ -689,7 +1189,11 @@ impl Parser {
 
 fn try_split_assignment(word: &Word) -> Option<(String, Word)> {
     let first = word.parts.first()?;
-    let WordPart::Literal(lit) = first else {
+    let WordPart::Literal {
+        text: lit,
+        quoted: false,
+    } = first
+    else {
         return None;
     };
     let eq_pos = lit.find('=')?;
@@ -701,7 +1205,10 @@ fn try_split_assignment(word: &Word) -> Option<(String, Word)> {
     let mut val_parts = Vec::new();
     let rest_of_first = &lit[eq_pos + 1..];
     if !rest_of_first.is_empty() {
-        val_parts.push(WordPart::Literal(rest_of_first.to_string()));
+        val_parts.push(WordPart::Literal {
+            text: rest_of_first.to_string(),
+            quoted: false,
+        });
     }
     val_parts.extend(word.parts.iter().skip(1).cloned());
 
@@ -719,5 +1226,5 @@ fn try_split_assignment(word: &Word) -> Option<(String, Word)> {
 pub fn parse(input: &str) -> Result<Vec<ListNode>, ParseError> {
     let tokens = tokenize(input)?;
     let mut parser = Parser { tokens, pos: 0 };
-    parser.parse_program(false)
+    parser.parse_program_until(&[], false)
 }

@@ -28,6 +28,12 @@ struct VibeArborCoreM3BrowserAndCLITests {
         let upgradedDomain = try BrowserURLPolicy.validateAndNormalize("example.com")
         #expect(upgradedDomain.absoluteString == "http://example.com")
 
+        let bareIPv6 = try BrowserURLPolicy.validateAndNormalize("[::1]:3000")
+        #expect(bareIPv6.absoluteString == "http://[::1]:3000")
+
+        let explicitIPv6 = try BrowserURLPolicy.validateAndNormalize("http://[::1]:8080/path")
+        #expect(explicitIPv6.absoluteString == "http://[::1]:8080/path")
+
         let disallowedInputs: [(String, String)] = [
             ("file:///etc/passwd", "file"),
             ("chrome://settings", "chrome"),
@@ -46,6 +52,22 @@ struct VibeArborCoreM3BrowserAndCLITests {
 
         #expect(throws: BrowserBridgeError.invalidURL("   ")) {
             _ = try BrowserURLPolicy.validateAndNormalize("   ")
+        }
+
+        for invalid in [
+            "notaurl",
+            "foo bar",
+            "http://foo bar",
+            "example..com",
+            "localhost:99999",
+            "localhost:0",
+            "http://localhost:99999",
+            "http://localhost:0",
+            "http://[::1]:99999",
+        ] {
+            #expect(throws: BrowserBridgeError.invalidURL(invalid)) {
+                _ = try BrowserURLPolicy.validateAndNormalize(invalid)
+            }
         }
     }
 
@@ -68,13 +90,29 @@ struct VibeArborCoreM3BrowserAndCLITests {
         let allowed = [
             "document.title",
             "window.document.title",
+            "document.title.length",
             "location.href",
             "location.pathname",
             "document.readyState",
+            "document.body.innerText",
+            "document.body.innerText.length",
+            "document.body.textContent",
+            "document.body.childElementCount",
+            "document.links.length",
+            "document.images.length",
+            "document.forms.length",
+            "document.scripts.length",
             "document.querySelector('h1').textContent",
             "document.querySelector(\"#app .title\")?.textContent",
+            "document.querySelector('h1')?.textContent.length",
+            "document.querySelector('a')?.href",
+            "document.querySelectorAll('a').length",
+            "document.querySelectorAll('h1, h2').length",
+            "document.querySelectorAll('li')[0]?.textContent",
+            "document.querySelectorAll('li')[1].innerText.length",
             "JSON.stringify([innerWidth, innerHeight])",
             "JSON.stringify([window.innerWidth, window.innerHeight])",
+            "JSON.stringify([document.title, document.querySelectorAll('a').length])",
             "1 + 1",
             "(10 + 5) * 2",
             "'hello'",
@@ -104,6 +142,8 @@ struct VibeArborCoreM3BrowserAndCLITests {
             "location.href = 'https://evil.example'",
             "document.querySelector('button').click()",
             "document.querySelector('input').value",
+            "document.querySelector('input').disabled.length",
+            "innerWidth.length",
             "document.title; fetch('/')",
             "JSON.stringify([eval('1')])",
             "JSON.stringify([window['innerWidth']])",
@@ -273,6 +313,165 @@ struct VibeArborCoreM3BrowserAndCLITests {
         #expect(bridge.listPanes(workspaceID: workspaceID).isEmpty)
     }
 
+    @Test("BrowserBridge.navigateAndWait resolves on finish, fails on error/timeout, and respects registration tokens")
+    @MainActor
+    func browserBridgeNavigateAndWait() async throws {
+        let workspaceID = UUID()
+        let bridge = BrowserBridge()
+        let pane = try bridge.open(workspaceID: workspaceID, urlString: "http://127.0.0.1:3000", title: "Preview")
+
+        let token1 = UUID()
+        let host = MockNavigationWaitHost()
+        bridge.registerPane(
+            paneID: pane.paneID,
+            workspaceID: workspaceID,
+            title: "Preview",
+            hostDelegate: host,
+            registrationToken: token1
+        )
+
+        // 1. Succeeds when notifyNavigationFinished fires
+        host.onLoad = { url in
+            Task { @MainActor in
+                bridge.notifyNavigationFinished(paneID: pane.paneID, urlString: url.absoluteString)
+            }
+        }
+        let finishedURL = try await bridge.navigateAndWait(
+            workspaceID: workspaceID,
+            paneID: pane.paneID,
+            urlString: "localhost:5173/ready",
+            timeoutSeconds: 2
+        )
+        #expect(finishedURL == "http://localhost:5173/ready")
+
+        // 2. Throws when notifyNavigationFailed fires
+        host.onLoad = { _ in
+            Task { @MainActor in
+                bridge.notifyNavigationFailed(paneID: pane.paneID, errorMessage: "Connection refused")
+            }
+        }
+        await #expect(throws: BrowserBridgeError.evaluationFailed("Navigation failed: Connection refused")) {
+            _ = try await bridge.navigateAndWait(
+                workspaceID: workspaceID,
+                paneID: pane.paneID,
+                urlString: "http://127.0.0.1:5999",
+                timeoutSeconds: 2
+            )
+        }
+
+        // 3. Throws on timeout when delegate never finishes
+        host.onLoad = nil
+        do {
+            _ = try await bridge.navigateAndWait(
+                workspaceID: workspaceID,
+                paneID: pane.paneID,
+                urlString: "http://127.0.0.1:3000/slow",
+                timeoutSeconds: 0.15
+            )
+            Issue.record("Expected timeout error")
+        } catch let error as BrowserBridgeError {
+            if case let .evaluationFailed(message) = error {
+                #expect(message.contains("Timed out waiting for navigation"))
+            } else {
+                Issue.record("Unexpected BrowserBridgeError: \(error)")
+            }
+        }
+
+        // 4. Stale token unregister does NOT cancel live waiter; matching token DOES unblock with webViewUnavailable
+        let token2 = UUID()
+        bridge.registerPane(
+            paneID: pane.paneID,
+            workspaceID: workspaceID,
+            title: "Preview",
+            hostDelegate: host,
+            registrationToken: token2
+        )
+        let waitTask = Task { @MainActor in
+            try await bridge.navigateAndWait(
+                workspaceID: workspaceID,
+                paneID: pane.paneID,
+                urlString: "http://127.0.0.1:3000/unreg",
+                timeoutSeconds: 5
+            )
+        }
+        await Task.yield()
+        bridge.unregisterPane(paneID: pane.paneID, registrationToken: token1) // stale!
+        bridge.unregisterPane(paneID: pane.paneID, registrationToken: token2) // live!
+        await #expect(throws: BrowserBridgeError.webViewUnavailable(pane.paneID)) {
+            _ = try await waitTask.value
+        }
+
+        // 5. Task cancellation cancels navigateAndWait with CancellationError
+        let cancelHost = MockNavigationWaitHost()
+        let cancelPane = try bridge.open(workspaceID: workspaceID, urlString: "http://127.0.0.1:3000", title: "Cancel")
+        bridge.registerPane(
+            paneID: cancelPane.paneID,
+            workspaceID: workspaceID,
+            title: "Cancel",
+            hostDelegate: cancelHost
+        )
+        let cancellableTask = Task { @MainActor in
+            try await bridge.navigateAndWait(
+                workspaceID: workspaceID,
+                paneID: cancelPane.paneID,
+                urlString: "http://127.0.0.1:3000/slow-cancel",
+                timeoutSeconds: 10
+            )
+        }
+        await Task.yield()
+        cancellableTask.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await cancellableTask.value
+        }
+
+        // 6. navigateAndWait before hostDelegate is mounted waits for host readiness
+        let deferredPane = try bridge.open(workspaceID: workspaceID, urlString: "http://127.0.0.1:3000", title: "Deferred")
+        let deferredHost = MockNavigationWaitHost()
+        deferredHost.onLoad = { url in
+            Task { @MainActor in
+                bridge.notifyNavigationFinished(paneID: deferredPane.paneID, urlString: url.absoluteString)
+            }
+        }
+        let mountTask = Task { @MainActor in
+            try await Task.sleep(nanoseconds: 25_000_000)
+            bridge.registerPane(
+                paneID: deferredPane.paneID,
+                workspaceID: workspaceID,
+                title: "Deferred",
+                hostDelegate: deferredHost
+            )
+        }
+        let deferredFinalURL = try await bridge.navigateAndWait(
+            workspaceID: workspaceID,
+            paneID: deferredPane.paneID,
+            urlString: "http://127.0.0.1:5173/mounted",
+            timeoutSeconds: 2
+        )
+        try await mountTask.value
+        #expect(deferredFinalURL == "http://127.0.0.1:5173/mounted")
+
+        // 7. Re-registering same paneID under a different workspace drains prior navigationWaiters with paneNotFound
+        let otherWorkspaceID = UUID()
+        let reassignTask = Task { @MainActor in
+            try await bridge.navigateAndWait(
+                workspaceID: workspaceID,
+                paneID: deferredPane.paneID,
+                urlString: "http://127.0.0.1:3000/reassign",
+                timeoutSeconds: 5
+            )
+        }
+        await Task.yield()
+        bridge.registerPane(
+            paneID: deferredPane.paneID,
+            workspaceID: otherWorkspaceID,
+            title: "Reassigned",
+            hostDelegate: MockNavigationWaitHost()
+        )
+        await #expect(throws: BrowserBridgeError.paneNotFound(deferredPane.paneID)) {
+            _ = try await reassignTask.value
+        }
+    }
+
     // MARK: - LocalNetworkAddressResolver
 
     @Test("LocalNetworkAddressResolver builds loopback and LAN preview URLs")
@@ -353,6 +552,35 @@ struct VibeArborCoreM3BrowserAndCLITests {
         #expect(helpResult.exitCode == 0)
         #expect(helpResult.stdout.contains("panes <list|split|new-tab|resize|equalize|swap|close|open|sidebar>"))
     }
+
+    @Test("InternalCLIRouter ssh list supports --json and rejects unknown flags")
+    func internalCLIRouterSSHListFlags() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibearbor-ssh-cli-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let container = AppGroupContainer(rootURL: tempRoot, isUsingFallback: true)
+        _ = try container.prepareDirectoryLayout()
+        let keychain = InMemoryKeychainStore()
+        let sshManager = SSHKeyManager(keychain: keychain, appGroupContainer: container)
+        let keyMeta = try sshManager.generateKey(label: "Test SSH", algorithm: .ed25519)
+
+        let router = InternalCLIRouter(appGroupContainer: container, sshKeyManager: sshManager)
+
+        let jsonRes = await router.execute(argv: ["varbor", "ssh", "list", "--json"], cwd: tempRoot.path)
+        #expect(jsonRes.exitCode == 0)
+        let data = try #require(jsonRes.stdout.data(using: .utf8))
+        let decoded = try #require(try JSONSerialization.jsonObject(with: data) as? [[String: Any]])
+        #expect(decoded.count == 1)
+        #expect(decoded.first?["label"] as? String == "Test SSH")
+        #expect(decoded.first?["algorithm"] as? String == "ed25519")
+        #expect(decoded.first?["fingerprintSHA256"] as? String == keyMeta.fingerprintSHA256)
+        #expect(decoded.first?["publicKeyOpenSSH"] as? String == keyMeta.publicKeyOpenSSH)
+
+        let bogusRes = await router.execute(argv: ["varbor", "ssh", "list", "--bogus"], cwd: tempRoot.path)
+        #expect(bogusRes.exitCode == 2)
+    }
 }
 
 // MARK: - Test Doubles
@@ -379,6 +607,21 @@ private final class MockBrowserPaneHost: BrowserPaneHostDelegate {
     func captureSnapshotPNG() async throws -> Data {
         pngData
     }
+}
+
+@MainActor
+private final class MockNavigationWaitHost: BrowserPaneHostDelegate {
+    var supportsNavigationWait: Bool { true }
+    var loadedURLs: [URL] = []
+    var onLoad: ((URL) -> Void)?
+
+    func load(url: URL) {
+        loadedURLs.append(url)
+        onLoad?(url)
+    }
+
+    func evaluateJavaScriptString(_ code: String) async throws -> String { "" }
+    func captureSnapshotPNG() async throws -> Data { Data() }
 }
 
 private actor LockedCommands {

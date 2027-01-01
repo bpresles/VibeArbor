@@ -418,7 +418,7 @@ struct VibeArborCoreM1Tests {
         #expect(routed.exitCode == 0)
         #expect(routed.stdout.contains("Repositories"))
 
-        // Verify ShellSessionManager updates cwd + history from attached bridge
+        // Verify ShellSessionManager updates cwd + history from attached bridge without duplicating history/prompt
         let mockBridge = MockShellBridge(nextCwd: container.layoutURLs().repos.path)
         await manager.attachBridge(mockBridge, for: session.id)
         let evalResult = await manager.evaluate(commandLine: "cd repos", in: session.id)
@@ -426,6 +426,56 @@ struct VibeArborCoreM1Tests {
         let updatedSession = await manager.session(for: session.id)
         #expect(updatedSession?.cwd == container.layoutURLs().repos.path)
         #expect(updatedSession?.history == ["cd repos"])
+        #expect(updatedSession?.outputLines == ["$ cd repos", "ok: cd repos"])
+    }
+
+    @Test("ShellSessionManager registerSession, outputLines 500-line cap, closeSession, and pruneSessions")
+    func shellSessionManagerRegisterOutputCapAndClose() async {
+        let manager = ShellSessionManager()
+        let fixedID = UUID()
+
+        // registerSession inserts and updates without duplicating in listSessions()
+        let first = await manager.registerSession(id: fixedID, title: "Tab 1", initialCwd: "/tmp/a")
+        #expect(first.id == fixedID)
+        #expect(await manager.listSessions().count == 1)
+
+        let updated = await manager.registerSession(id: fixedID, title: "Tab 1 Renamed", initialCwd: "/tmp/b")
+        #expect(updated.title == "Tab 1 Renamed")
+        #expect(updated.cwd == "/tmp/b")
+        #expect(await manager.listSessions().count == 1)
+        #expect(await manager.listSessions().first?.title == "Tab 1 Renamed")
+
+        // outputLines capped at ShellSessionState.maxOutputLines (500)
+        for index in 0..<550 {
+            await manager.recordOutput(
+                command: nil,
+                stdout: "line-\(index)\n",
+                stderr: "",
+                cwd: nil,
+                for: fixedID
+            )
+        }
+        let state = await manager.session(for: fixedID)
+        #expect(state?.outputLines.count == ShellSessionState.maxOutputLines)
+        #expect(state?.outputLines.first == "line-50")
+        #expect(state?.outputLines.last == "line-549")
+
+        // pruneSessions atomically removes sessions not in activeIDs while keeping active ones
+        let keepID = UUID()
+        let staleID = UUID()
+        await manager.registerSession(id: keepID, title: "Keep", initialCwd: "/tmp/keep")
+        await manager.registerSession(id: staleID, title: "Stale", initialCwd: "/tmp/stale")
+        await manager.pruneSessions(keeping: [fixedID, keepID])
+        #expect(await manager.session(for: fixedID) != nil)
+        #expect(await manager.session(for: keepID) != nil)
+        #expect(await manager.session(for: staleID) == nil)
+        #expect(await manager.listSessions().map(\.id) == [fixedID, keepID])
+
+        // closeSession returns true on existing session, false on missing session
+        #expect(await manager.closeSession(id: keepID) == true)
+        #expect(await manager.closeSession(id: fixedID) == true)
+        #expect(await manager.closeSession(id: fixedID) == false)
+        #expect(await manager.session(for: fixedID) == nil)
     }
 
     @Test("GitHubForgeClient Device Flow handles RFC 8628 HTTP 400 authorization_pending and slow_down")

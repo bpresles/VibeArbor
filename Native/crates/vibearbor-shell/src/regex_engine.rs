@@ -1,4 +1,4 @@
-//! Pure-Rust Thompson NFA regular expression engine and glob matcher.
+//! Pure-Rust Thompson NFA regular expression engine, capture matcher, and glob matcher.
 
 use std::collections::VecDeque;
 
@@ -115,12 +115,41 @@ enum State {
 }
 
 #[derive(Debug, Clone)]
+enum CaptureNode {
+    Empty,
+    Seq(Vec<CaptureNode>),
+    Alt(Vec<CaptureNode>),
+    Group {
+        index: usize,
+        inner: Box<CaptureNode>,
+    },
+    Repeat {
+        inner: Box<CaptureNode>,
+        min: usize,
+        max: Option<usize>,
+        greedy: bool,
+    },
+    Atom(Atom),
+    Anchor(Anchor),
+    Backref(usize),
+}
+
+#[derive(Debug, Clone)]
+struct CaptureProgram {
+    root: CaptureNode,
+    num_groups: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct RegexPattern {
     states: Vec<State>,
     start: usize,
     case_insensitive: bool,
     fixed: Option<String>,
+    capture: Option<CaptureProgram>,
 }
+
+const BACKTRACK_STEP_LIMIT: usize = 100_000;
 
 impl RegexPattern {
     pub fn compile(
@@ -134,6 +163,7 @@ impl RegexPattern {
                 start: 0,
                 case_insensitive,
                 fixed: Some(pattern.to_string()),
+                capture: None,
             });
         }
 
@@ -158,10 +188,43 @@ impl RegexPattern {
             start: frag.start,
             case_insensitive,
             fixed: None,
+            capture: None,
+        })
+    }
+
+    pub fn compile_with_captures(
+        pattern: &str,
+        case_insensitive: bool,
+    ) -> Result<Self, String> {
+        let chars: Vec<char> = pattern.chars().collect();
+        let mut compiler = CaptureCompiler {
+            chars,
+            pos: 0,
+            num_groups: 0,
+        };
+        let root = compiler.parse_alternation()?;
+        if compiler.pos < compiler.chars.len() {
+            return Err(format!(
+                "unexpected trailing character '{}' in regex",
+                compiler.chars[compiler.pos]
+            ));
+        }
+        Ok(Self {
+            states: Vec::new(),
+            start: 0,
+            case_insensitive,
+            fixed: None,
+            capture: Some(CaptureProgram {
+                root,
+                num_groups: compiler.num_groups,
+            }),
         })
     }
 
     pub fn is_match(&self, text: &str) -> bool {
+        if self.capture.is_some() {
+            return self.find_captures(text).is_some();
+        }
         if let Some(fixed) = &self.fixed {
             if fixed.is_empty() {
                 return true;
@@ -183,10 +246,181 @@ impl RegexPattern {
         false
     }
 
+    /// Returns non-overlapping byte-offset ranges `(start, end)` for all matches in `text`.
+    pub fn find_all_matches(&self, text: &str) -> Vec<(usize, usize)> {
+        let (chars, byte_offsets) = chars_with_byte_offsets(text);
+        let mut results = Vec::new();
+
+        if let Some(fixed) = &self.fixed {
+            let needle: Vec<char> = fixed.chars().collect();
+            if needle.is_empty() {
+                for idx in 0..=chars.len() {
+                    let b = byte_offsets[idx];
+                    results.push((b, b));
+                }
+                return results;
+            }
+            let mut idx = 0;
+            while idx + needle.len() <= chars.len() {
+                let matched = chars[idx..idx + needle.len()]
+                    .iter()
+                    .zip(needle.iter())
+                    .all(|(&a, &b)| {
+                        if self.case_insensitive {
+                            eq_ignore_ascii_or_unicode(a, b)
+                        } else {
+                            a == b
+                        }
+                    });
+                if matched {
+                    results.push((byte_offsets[idx], byte_offsets[idx + needle.len()]));
+                    idx += needle.len();
+                } else {
+                    idx += 1;
+                }
+            }
+            return results;
+        }
+
+        if self.capture.is_some() {
+            let mut idx = 0;
+            while idx <= chars.len() {
+                if let Some(caps) = self.find_captures_in_chars(&chars, &byte_offsets, idx) {
+                    if let Some((sb, eb)) = caps[0] {
+                        results.push((sb, eb));
+                        if eb > sb {
+                            while idx < chars.len() && byte_offsets[idx] < eb {
+                                idx += 1;
+                            }
+                        } else {
+                            while idx < chars.len() && byte_offsets[idx] < sb {
+                                idx += 1;
+                            }
+                            idx += 1;
+                        }
+                        continue;
+                    }
+                }
+                break;
+            }
+            return results;
+        }
+
+        let mut idx = 0;
+        while idx <= chars.len() {
+            if let Some(end_idx) = self.longest_match_at(&chars, idx) {
+                results.push((byte_offsets[idx], byte_offsets[end_idx]));
+                if end_idx > idx {
+                    idx = end_idx;
+                } else {
+                    idx += 1;
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        results
+    }
+
+    pub fn find_captures(&self, text: &str) -> Option<Vec<Option<(usize, usize)>>> {
+        self.find_captures_from(text, 0)
+    }
+
+    pub fn find_captures_from(
+        &self,
+        text: &str,
+        start_byte: usize,
+    ) -> Option<Vec<Option<(usize, usize)>>> {
+        let (chars, byte_offsets) = chars_with_byte_offsets(text);
+        let start_char = byte_offsets
+            .iter()
+            .position(|&b| b >= start_byte)
+            .unwrap_or(chars.len());
+        self.find_captures_in_chars(&chars, &byte_offsets, start_char)
+    }
+
+    fn find_captures_in_chars(
+        &self,
+        chars: &[char],
+        byte_offsets: &[usize],
+        min_start_char: usize,
+    ) -> Option<Vec<Option<(usize, usize)>>> {
+        if let Some(prog) = self.capture.as_ref() {
+            let mut steps = 0usize;
+            for start_idx in min_start_char..=chars.len() {
+                let mut caps = vec![None; prog.num_groups + 1];
+                match eval_capture_iterative(
+                    &prog.root,
+                    chars,
+                    start_idx,
+                    self.case_insensitive,
+                    &mut caps,
+                    &mut steps,
+                ) {
+                    Ok(Some(end_idx)) => {
+                        let mut byte_caps = Vec::with_capacity(caps.len());
+                        byte_caps.push(Some((byte_offsets[start_idx], byte_offsets[end_idx])));
+                        for c in caps.into_iter().skip(1) {
+                            byte_caps.push(c.map(|(s, e)| (byte_offsets[s], byte_offsets[e])));
+                        }
+                        return Some(byte_caps);
+                    }
+                    Ok(None) => {}
+                    Err(()) => return None,
+                }
+            }
+            return None;
+        }
+
+        if let Some(fixed) = &self.fixed {
+            let needle: Vec<char> = fixed.chars().collect();
+            if needle.is_empty() {
+                let b = byte_offsets[min_start_char];
+                return Some(vec![Some((b, b))]);
+            }
+            let mut idx = min_start_char;
+            while idx + needle.len() <= chars.len() {
+                let matched = chars[idx..idx + needle.len()]
+                    .iter()
+                    .zip(needle.iter())
+                    .all(|(&a, &b)| {
+                        if self.case_insensitive {
+                            eq_ignore_ascii_or_unicode(a, b)
+                        } else {
+                            a == b
+                        }
+                    });
+                if matched {
+                    return Some(vec![Some((
+                        byte_offsets[idx],
+                        byte_offsets[idx + needle.len()],
+                    ))]);
+                }
+                idx += 1;
+            }
+            return None;
+        }
+
+        for start_idx in min_start_char..=chars.len() {
+            if let Some(end_idx) = self.longest_match_at(chars, start_idx) {
+                return Some(vec![Some((
+                    byte_offsets[start_idx],
+                    byte_offsets[end_idx],
+                ))]);
+            }
+        }
+        None
+    }
+
     fn matches_at(&self, chars: &[char], start_idx: usize) -> bool {
+        self.longest_match_at(chars, start_idx).is_some()
+    }
+
+    fn longest_match_at(&self, chars: &[char], start_idx: usize) -> Option<usize> {
         let mut current = Vec::new();
         let mut seen = vec![0usize; self.states.len()];
         let mut gen = 1usize;
+        let mut last_match = None;
 
         self.add_state(self.start, chars, start_idx, &mut current, &mut seen, gen);
 
@@ -195,7 +429,7 @@ impl RegexPattern {
                 .iter()
                 .any(|&s| matches!(self.states[s], State::Match))
             {
-                return true;
+                last_match = Some(idx);
             }
             if idx == chars.len() || current.is_empty() {
                 break;
@@ -216,7 +450,7 @@ impl RegexPattern {
             current = next_states;
         }
 
-        false
+        last_match
     }
 
     fn add_state(
@@ -256,7 +490,318 @@ impl RegexPattern {
     }
 }
 
-fn is_word_char(ch: char) -> bool {
+fn chars_with_byte_offsets(text: &str) -> (Vec<char>, Vec<usize>) {
+    let mut chars = Vec::new();
+    let mut offsets = Vec::new();
+    for (byte_idx, ch) in text.char_indices() {
+        chars.push(ch);
+        offsets.push(byte_idx);
+    }
+    offsets.push(text.len());
+    (chars, offsets)
+}
+
+#[derive(Clone)]
+enum ContFrame<'a> {
+    Seq {
+        nodes: &'a [CaptureNode],
+        idx: usize,
+    },
+    CloseGroup {
+        index: usize,
+        start: usize,
+    },
+    RepeatAfter {
+        inner: &'a CaptureNode,
+        min: usize,
+        max: Option<usize>,
+        count: usize,
+        prev_pos: usize,
+        greedy: bool,
+    },
+}
+
+enum ChoiceAction<'a> {
+    Alt {
+        branches: &'a [CaptureNode],
+        next_idx: usize,
+    },
+    RunCont,
+    RepeatIter {
+        inner: &'a CaptureNode,
+        min: usize,
+        max: Option<usize>,
+        count: usize,
+        prev_pos: usize,
+        greedy: bool,
+    },
+}
+
+struct Choice<'a> {
+    pos: usize,
+    caps: Vec<Option<(usize, usize)>>,
+    conts: Vec<ContFrame<'a>>,
+    action: ChoiceAction<'a>,
+}
+
+enum Work<'a> {
+    Node(&'a CaptureNode),
+    NextCont,
+}
+
+fn backtrack<'a>(
+    pos: &mut usize,
+    caps: &mut Vec<Option<(usize, usize)>>,
+    conts: &mut Vec<ContFrame<'a>>,
+    choices: &mut Vec<Choice<'a>>,
+    work: &mut Work<'a>,
+) -> bool {
+    let Some(choice) = choices.pop() else {
+        return false;
+    };
+    *pos = choice.pos;
+    *caps = choice.caps;
+    *conts = choice.conts;
+    match choice.action {
+        ChoiceAction::Alt { branches, next_idx } => {
+            if next_idx + 1 < branches.len() {
+                choices.push(Choice {
+                    pos: *pos,
+                    caps: caps.clone(),
+                    conts: conts.clone(),
+                    action: ChoiceAction::Alt {
+                        branches,
+                        next_idx: next_idx + 1,
+                    },
+                });
+            }
+            *work = Work::Node(&branches[next_idx]);
+        }
+        ChoiceAction::RunCont => {
+            *work = Work::NextCont;
+        }
+        ChoiceAction::RepeatIter {
+            inner,
+            min,
+            max,
+            count,
+            prev_pos,
+            greedy,
+        } => {
+            conts.push(ContFrame::RepeatAfter {
+                inner,
+                min,
+                max,
+                count,
+                prev_pos,
+                greedy,
+            });
+            *work = Work::Node(inner);
+        }
+    }
+    true
+}
+
+/// Iterative heap-allocated trampoline for capture/backref regex matching (zero stack recursion).
+fn eval_capture_iterative<'a>(
+    root: &'a CaptureNode,
+    chars: &[char],
+    start_pos: usize,
+    case_insensitive: bool,
+    caps: &mut Vec<Option<(usize, usize)>>,
+    steps: &mut usize,
+) -> Result<Option<usize>, ()> {
+    let mut pos = start_pos;
+    let mut conts: Vec<ContFrame<'a>> = Vec::new();
+    let mut choices: Vec<Choice<'a>> = Vec::new();
+    let mut work = Work::Node(root);
+
+    loop {
+        *steps += 1;
+        if *steps > BACKTRACK_STEP_LIMIT {
+            return Err(());
+        }
+
+        match work {
+            Work::Node(node) => match node {
+                CaptureNode::Empty => {
+                    work = Work::NextCont;
+                }
+                CaptureNode::Seq(nodes) => {
+                    if nodes.is_empty() {
+                        work = Work::NextCont;
+                    } else {
+                        if nodes.len() > 1 {
+                            conts.push(ContFrame::Seq { nodes, idx: 1 });
+                        }
+                        work = Work::Node(&nodes[0]);
+                    }
+                }
+                CaptureNode::Alt(branches) => {
+                    if branches.is_empty() {
+                        if !backtrack(&mut pos, caps, &mut conts, &mut choices, &mut work) {
+                            return Ok(None);
+                        }
+                    } else {
+                        if branches.len() > 1 {
+                            choices.push(Choice {
+                                pos,
+                                caps: caps.clone(),
+                                conts: conts.clone(),
+                                action: ChoiceAction::Alt {
+                                    branches,
+                                    next_idx: 1,
+                                },
+                            });
+                        }
+                        work = Work::Node(&branches[0]);
+                    }
+                }
+                CaptureNode::Group { index, inner } => {
+                    conts.push(ContFrame::CloseGroup {
+                        index: *index,
+                        start: pos,
+                    });
+                    work = Work::Node(inner);
+                }
+                CaptureNode::Repeat {
+                    inner,
+                    min,
+                    max,
+                    greedy,
+                } => {
+                    conts.push(ContFrame::RepeatAfter {
+                        inner,
+                        min: *min,
+                        max: *max,
+                        count: 0,
+                        prev_pos: usize::MAX,
+                        greedy: *greedy,
+                    });
+                    work = Work::NextCont;
+                }
+                CaptureNode::Atom(atom) => {
+                    if pos < chars.len() && atom.matches(chars[pos], case_insensitive) {
+                        pos += 1;
+                        work = Work::NextCont;
+                    } else if !backtrack(&mut pos, caps, &mut conts, &mut choices, &mut work) {
+                        return Ok(None);
+                    }
+                }
+                CaptureNode::Anchor(anchor) => {
+                    if check_anchor(*anchor, chars, pos) {
+                        work = Work::NextCont;
+                    } else if !backtrack(&mut pos, caps, &mut conts, &mut choices, &mut work) {
+                        return Ok(None);
+                    }
+                }
+                CaptureNode::Backref(idx) => {
+                    let matched_len = if let Some((s, e)) = caps.get(*idx).copied().flatten() {
+                        let len = e.saturating_sub(s);
+                        if pos + len <= chars.len()
+                            && (0..len).all(|offset| {
+                                let a = chars[s + offset];
+                                let b = chars[pos + offset];
+                                if case_insensitive {
+                                    eq_ignore_ascii_or_unicode(a, b)
+                                } else {
+                                    a == b
+                                }
+                            })
+                        {
+                            Some(len)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(len) = matched_len {
+                        pos += len;
+                        work = Work::NextCont;
+                    } else if !backtrack(&mut pos, caps, &mut conts, &mut choices, &mut work) {
+                        return Ok(None);
+                    }
+                }
+            },
+            Work::NextCont => match conts.pop() {
+                None => return Ok(Some(pos)),
+                Some(ContFrame::Seq { nodes, idx }) => {
+                    if idx < nodes.len() {
+                        if idx + 1 < nodes.len() {
+                            conts.push(ContFrame::Seq {
+                                nodes,
+                                idx: idx + 1,
+                            });
+                        }
+                        work = Work::Node(&nodes[idx]);
+                    } else {
+                        work = Work::NextCont;
+                    }
+                }
+                Some(ContFrame::CloseGroup { index, start }) => {
+                    caps[index] = Some((start, pos));
+                    work = Work::NextCont;
+                }
+                Some(ContFrame::RepeatAfter {
+                    inner,
+                    min,
+                    max,
+                    count,
+                    prev_pos,
+                    greedy,
+                }) => {
+                    if count < min {
+                        conts.push(ContFrame::RepeatAfter {
+                            inner,
+                            min,
+                            max,
+                            count: count + 1,
+                            prev_pos: pos,
+                            greedy,
+                        });
+                        work = Work::Node(inner);
+                    } else if max.is_some_and(|m| count >= m) || (count > min && pos == prev_pos) {
+                        work = Work::NextCont;
+                    } else if greedy {
+                        choices.push(Choice {
+                            pos,
+                            caps: caps.clone(),
+                            conts: conts.clone(),
+                            action: ChoiceAction::RunCont,
+                        });
+                        conts.push(ContFrame::RepeatAfter {
+                            inner,
+                            min,
+                            max,
+                            count: count + 1,
+                            prev_pos: pos,
+                            greedy,
+                        });
+                        work = Work::Node(inner);
+                    } else {
+                        choices.push(Choice {
+                            pos,
+                            caps: caps.clone(),
+                            conts: conts.clone(),
+                            action: ChoiceAction::RepeatIter {
+                                inner,
+                                min,
+                                max,
+                                count: count + 1,
+                                prev_pos: pos,
+                                greedy,
+                            },
+                        });
+                        work = Work::NextCont;
+                    }
+                }
+            },
+        }
+    }
+}
+
+pub fn is_word_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
 
@@ -456,7 +1001,10 @@ impl Compiler {
                 self.pos += 1;
                 Ok(inner)
             }
-            '[' => self.parse_class(),
+            '[' => {
+                let atom = parse_char_class(&self.chars, &mut self.pos)?;
+                self.emit_atom(atom)
+            }
             '\\' => {
                 self.pos += 1;
                 let Some(esc) = self.peek() else {
@@ -500,102 +1048,337 @@ impl Compiler {
             out: vec![s],
         })
     }
+}
 
-    fn parse_class(&mut self) -> Result<Frag, String> {
-        self.pos += 1; // skip '['
-        let negated = if self.peek() == Some('^') {
+struct CaptureCompiler {
+    chars: Vec<char>,
+    pos: usize,
+    num_groups: usize,
+}
+
+impl CaptureCompiler {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn parse_alternation(&mut self) -> Result<CaptureNode, String> {
+        let mut branches = vec![self.parse_concat()?];
+        while self.peek() == Some('|') {
             self.pos += 1;
-            true
+            branches.push(self.parse_concat()?);
+        }
+        if branches.len() == 1 {
+            Ok(branches.into_iter().next().unwrap())
         } else {
-            false
+            Ok(CaptureNode::Alt(branches))
+        }
+    }
+
+    fn parse_concat(&mut self) -> Result<CaptureNode, String> {
+        let mut seq = Vec::new();
+        while let Some(ch) = self.peek() {
+            if ch == ')' || ch == '|' {
+                break;
+            }
+            seq.push(self.parse_quantified()?);
+        }
+        if seq.is_empty() {
+            Ok(CaptureNode::Empty)
+        } else if seq.len() == 1 {
+            Ok(seq.into_iter().next().unwrap())
+        } else {
+            Ok(CaptureNode::Seq(seq))
+        }
+    }
+
+    fn parse_quantified(&mut self) -> Result<CaptureNode, String> {
+        let node = self.parse_atom()?;
+        match self.peek() {
+            Some('*') => {
+                self.pos += 1;
+                let greedy = if self.peek() == Some('?') {
+                    self.pos += 1;
+                    false
+                } else {
+                    true
+                };
+                Ok(CaptureNode::Repeat {
+                    inner: Box::new(node),
+                    min: 0,
+                    max: None,
+                    greedy,
+                })
+            }
+            Some('+') => {
+                self.pos += 1;
+                let greedy = if self.peek() == Some('?') {
+                    self.pos += 1;
+                    false
+                } else {
+                    true
+                };
+                Ok(CaptureNode::Repeat {
+                    inner: Box::new(node),
+                    min: 1,
+                    max: None,
+                    greedy,
+                })
+            }
+            Some('?') => {
+                self.pos += 1;
+                let greedy = if self.peek() == Some('?') {
+                    self.pos += 1;
+                    false
+                } else {
+                    true
+                };
+                Ok(CaptureNode::Repeat {
+                    inner: Box::new(node),
+                    min: 0,
+                    max: Some(1),
+                    greedy,
+                })
+            }
+            Some('{') => {
+                if let Some((min, max, next_pos)) = try_parse_brace_quant(&self.chars, self.pos) {
+                    self.pos = next_pos;
+                    let greedy = if self.peek() == Some('?') {
+                        self.pos += 1;
+                        false
+                    } else {
+                        true
+                    };
+                    Ok(CaptureNode::Repeat {
+                        inner: Box::new(node),
+                        min,
+                        max,
+                        greedy,
+                    })
+                } else {
+                    Ok(node)
+                }
+            }
+            _ => Ok(node),
+        }
+    }
+
+    fn parse_atom(&mut self) -> Result<CaptureNode, String> {
+        let Some(ch) = self.peek() else {
+            return Err("unexpected end of regex".to_string());
         };
 
-        let mut singles = Vec::new();
-        let mut ranges = Vec::new();
-        let mut shorthands = Vec::new();
-        let mut first = true;
-
-        while let Some(ch) = self.peek() {
-            if ch == ']' && !first {
+        match ch {
+            '*' | '+' | '?' => Err(format!("dangling quantifier '{ch}' in regex")),
+            '^' => {
                 self.pos += 1;
-                return self.emit_atom(Atom::Class {
-                    negated,
-                    ranges,
-                    singles,
-                    shorthands,
-                });
+                Ok(CaptureNode::Anchor(Anchor::Start))
             }
-            first = false;
-
-            let item_char = if ch == '\\' {
+            '$' => {
+                self.pos += 1;
+                Ok(CaptureNode::Anchor(Anchor::End))
+            }
+            '.' => {
+                self.pos += 1;
+                Ok(CaptureNode::Atom(Atom::Any))
+            }
+            '(' => {
+                self.pos += 1;
+                let capturing = if self.peek() == Some('?') && self.chars.get(self.pos + 1) == Some(&':') {
+                    self.pos += 2;
+                    false
+                } else {
+                    true
+                };
+                let group_idx = if capturing {
+                    self.num_groups += 1;
+                    Some(self.num_groups)
+                } else {
+                    None
+                };
+                let inner = self.parse_alternation()?;
+                if self.peek() != Some(')') {
+                    return Err("unclosed '(' in regex".to_string());
+                }
+                self.pos += 1;
+                if let Some(index) = group_idx {
+                    Ok(CaptureNode::Group {
+                        index,
+                        inner: Box::new(inner),
+                    })
+                } else {
+                    Ok(inner)
+                }
+            }
+            '[' => {
+                let atom = parse_char_class(&self.chars, &mut self.pos)?;
+                Ok(CaptureNode::Atom(atom))
+            }
+            '\\' => {
                 self.pos += 1;
                 let Some(esc) = self.peek() else {
-                    return Err("unclosed character class".to_string());
+                    return Err("trailing '\\' in regex".to_string());
                 };
                 self.pos += 1;
                 match esc {
-                    'd' => {
-                        shorthands.push(Shorthand::Digit);
-                        continue;
+                    'b' => Ok(CaptureNode::Anchor(Anchor::WordBoundary)),
+                    'd' => Ok(CaptureNode::Atom(Atom::Shorthand(Shorthand::Digit))),
+                    'D' => Ok(CaptureNode::Atom(Atom::Shorthand(Shorthand::NotDigit))),
+                    'w' => Ok(CaptureNode::Atom(Atom::Shorthand(Shorthand::Word))),
+                    'W' => Ok(CaptureNode::Atom(Atom::Shorthand(Shorthand::NotWord))),
+                    's' => Ok(CaptureNode::Atom(Atom::Shorthand(Shorthand::Space))),
+                    'S' => Ok(CaptureNode::Atom(Atom::Shorthand(Shorthand::NotSpace))),
+                    'n' => Ok(CaptureNode::Atom(Atom::Char('\n'))),
+                    't' => Ok(CaptureNode::Atom(Atom::Char('\t'))),
+                    'r' => Ok(CaptureNode::Atom(Atom::Char('\r'))),
+                    d if d.is_ascii_digit() && d != '0' => {
+                        let idx = (d as u8 - b'0') as usize;
+                        Ok(CaptureNode::Backref(idx))
                     }
-                    'D' => {
-                        shorthands.push(Shorthand::NotDigit);
-                        continue;
-                    }
-                    'w' => {
-                        shorthands.push(Shorthand::Word);
-                        continue;
-                    }
-                    'W' => {
-                        shorthands.push(Shorthand::NotWord);
-                        continue;
-                    }
-                    's' => {
-                        shorthands.push(Shorthand::Space);
-                        continue;
-                    }
-                    'S' => {
-                        shorthands.push(Shorthand::NotSpace);
-                        continue;
-                    }
-                    'n' => '\n',
-                    't' => '\t',
-                    'r' => '\r',
-                    other => other,
+                    other => Ok(CaptureNode::Atom(Atom::Char(other))),
                 }
-            } else {
+            }
+            other => {
                 self.pos += 1;
-                ch
-            };
-
-            if self.peek() == Some('-') && !matches!(self.chars.get(self.pos + 1), None | Some(']'))
-            {
-                self.pos += 1; // skip '-'
-                let end_ch = if self.peek() == Some('\\') {
-                    self.pos += 1;
-                    let Some(esc) = self.peek() else {
-                        return Err("unclosed character class range".to_string());
-                    };
-                    self.pos += 1;
-                    esc
-                } else {
-                    let Some(c) = self.peek() else {
-                        return Err("unclosed character class range".to_string());
-                    };
-                    self.pos += 1;
-                    c
-                };
-                if item_char > end_ch {
-                    return Err("invalid range in character class".to_string());
-                }
-                ranges.push((item_char, end_ch));
-            } else {
-                singles.push(item_char);
+                Ok(CaptureNode::Atom(Atom::Char(other)))
             }
         }
-
-        Err("unclosed '[' in regex".to_string())
     }
+}
+
+fn try_parse_brace_quant(chars: &[char], start: usize) -> Option<(usize, Option<usize>, usize)> {
+    let mut i = start + 1;
+    let mut min_str = String::new();
+    while i < chars.len() && chars[i].is_ascii_digit() {
+        min_str.push(chars[i]);
+        i += 1;
+    }
+    if min_str.is_empty() {
+        return None;
+    }
+    let min = min_str.parse::<usize>().ok()?;
+    if i >= chars.len() {
+        return None;
+    }
+    if chars[i] == '}' {
+        return Some((min, Some(min), i + 1));
+    }
+    if chars[i] != ',' {
+        return None;
+    }
+    i += 1;
+    let mut max_str = String::new();
+    while i < chars.len() && chars[i].is_ascii_digit() {
+        max_str.push(chars[i]);
+        i += 1;
+    }
+    if i >= chars.len() || chars[i] != '}' {
+        return None;
+    }
+    let max = if max_str.is_empty() {
+        None
+    } else {
+        let m = max_str.parse::<usize>().ok()?;
+        if m < min {
+            return None;
+        }
+        Some(m)
+    };
+    Some((min, max, i + 1))
+}
+
+fn parse_char_class(chars: &[char], pos: &mut usize) -> Result<Atom, String> {
+    *pos += 1; // skip '['
+    let negated = if chars.get(*pos) == Some(&'^') {
+        *pos += 1;
+        true
+    } else {
+        false
+    };
+
+    let mut singles = Vec::new();
+    let mut ranges = Vec::new();
+    let mut shorthands = Vec::new();
+    let mut first = true;
+
+    while let Some(&ch) = chars.get(*pos) {
+        if ch == ']' && !first {
+            *pos += 1;
+            return Ok(Atom::Class {
+                negated,
+                ranges,
+                singles,
+                shorthands,
+            });
+        }
+        first = false;
+
+        let item_char = if ch == '\\' {
+            *pos += 1;
+            let Some(&esc) = chars.get(*pos) else {
+                return Err("unclosed character class".to_string());
+            };
+            *pos += 1;
+            match esc {
+                'd' => {
+                    shorthands.push(Shorthand::Digit);
+                    continue;
+                }
+                'D' => {
+                    shorthands.push(Shorthand::NotDigit);
+                    continue;
+                }
+                'w' => {
+                    shorthands.push(Shorthand::Word);
+                    continue;
+                }
+                'W' => {
+                    shorthands.push(Shorthand::NotWord);
+                    continue;
+                }
+                's' => {
+                    shorthands.push(Shorthand::Space);
+                    continue;
+                }
+                'S' => {
+                    shorthands.push(Shorthand::NotSpace);
+                    continue;
+                }
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                other => other,
+            }
+        } else {
+            *pos += 1;
+            ch
+        };
+
+        if chars.get(*pos) == Some(&'-') && !matches!(chars.get(*pos + 1), None | Some(&']')) {
+            *pos += 1; // skip '-'
+            let end_ch = if chars.get(*pos) == Some(&'\\') {
+                *pos += 1;
+                let Some(&esc) = chars.get(*pos) else {
+                    return Err("unclosed character class range".to_string());
+                };
+                *pos += 1;
+                esc
+            } else {
+                let Some(&c) = chars.get(*pos) else {
+                    return Err("unclosed character class range".to_string());
+                };
+                *pos += 1;
+                c
+            };
+            if item_char > end_ch {
+                return Err("invalid range in character class".to_string());
+            }
+            ranges.push((item_char, end_ch));
+        } else {
+            singles.push(item_char);
+        }
+    }
+
+    Err("unclosed '[' in regex".to_string())
 }
 
 /// Glob matching supporting `*`, `?`, `[...]`, and `**` across path separators.

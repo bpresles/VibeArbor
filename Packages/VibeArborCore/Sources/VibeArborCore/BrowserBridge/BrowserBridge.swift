@@ -67,6 +67,9 @@ public enum BrowserURLPolicy: Sendable {
         guard !trimmed.isEmpty else {
             throw BrowserBridgeError.invalidURL(raw)
         }
+        guard !trimmed.contains(where: \.isWhitespace) else {
+            throw BrowserBridgeError.invalidURL(raw)
+        }
         guard !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
             throw BrowserBridgeError.invalidURL(raw)
         }
@@ -97,14 +100,24 @@ public enum BrowserURLPolicy: Sendable {
                 throw BrowserBridgeError.disallowedScheme(lowerPrefix)
             } else if isValidPortSuffix(afterColon) && isValidBareHostPrefix(prefix) {
                 normalizedString = "http://\(trimmed)"
+            } else if isNumericPortSuffix(afterColon) && isValidBareHostPrefix(prefix) {
+                throw BrowserBridgeError.invalidURL(raw)
             } else if isRFC3986SchemeName(prefix) {
                 throw BrowserBridgeError.disallowedScheme(lowerPrefix)
             } else {
                 throw BrowserBridgeError.invalidURL(raw)
             }
         } else {
-            // Bare hostname or path like `example.com` or `localhost/app`.
+            let hostEnd = trimmed.firstIndex { $0 == "/" || $0 == "?" || $0 == "#" } ?? trimmed.endIndex
+            let bareHost = String(trimmed[..<hostEnd])
+            guard isValidBareHostWithoutScheme(bareHost) else {
+                throw BrowserBridgeError.invalidURL(raw)
+            }
             normalizedString = "http://\(trimmed)"
+        }
+
+        guard Self.hasValidOptionalPortInAuthority(normalizedString) else {
+            throw BrowserBridgeError.invalidURL(raw)
         }
 
         guard let url = URL(string: normalizedString) else {
@@ -116,7 +129,10 @@ public enum BrowserURLPolicy: Sendable {
         guard allowedSchemes.contains(scheme) else {
             throw BrowserBridgeError.disallowedScheme(scheme)
         }
-        guard let host = url.host, !host.isEmpty else {
+        if let port = url.port, !(1...65535).contains(port) {
+            throw BrowserBridgeError.invalidURL(raw)
+        }
+        guard let host = url.host, !host.isEmpty, isValidURLHost(host) else {
             throw BrowserBridgeError.invalidURL(raw)
         }
         return url
@@ -167,6 +183,21 @@ public enum BrowserURLPolicy: Sendable {
         "window.document.characterSet",
         "document.contentType",
         "window.document.contentType",
+        "document.body.innerText",
+        "window.document.body.innerText",
+        "document.body.textContent",
+        "window.document.body.textContent",
+        "document.body.childElementCount",
+        "window.document.body.childElementCount",
+        "document.head.childElementCount",
+        "document.links.length",
+        "window.document.links.length",
+        "document.images.length",
+        "window.document.images.length",
+        "document.forms.length",
+        "window.document.forms.length",
+        "document.scripts.length",
+        "window.document.scripts.length",
         "location.href",
         "window.location.href",
         "document.location.href",
@@ -199,12 +230,74 @@ public enum BrowserURLPolicy: Sendable {
         "document.documentElement.clientHeight",
     ]
 
+    private static let stringValuedReadOnlyProperties: Set<String> = [
+        "document.title",
+        "window.document.title",
+        "document.readyState",
+        "window.document.readyState",
+        "document.URL",
+        "window.document.URL",
+        "document.referrer",
+        "window.document.referrer",
+        "document.characterSet",
+        "window.document.characterSet",
+        "document.contentType",
+        "window.document.contentType",
+        "document.body.innerText",
+        "window.document.body.innerText",
+        "document.body.textContent",
+        "window.document.body.textContent",
+        "location.href",
+        "window.location.href",
+        "document.location.href",
+        "location.pathname",
+        "window.location.pathname",
+        "document.location.pathname",
+        "location.origin",
+        "window.location.origin",
+        "location.protocol",
+        "window.location.protocol",
+        "location.host",
+        "window.location.host",
+        "location.hostname",
+        "window.location.hostname",
+        "location.port",
+        "window.location.port",
+        "location.search",
+        "window.location.search",
+        "location.hash",
+        "window.location.hash",
+    ]
+
     private static let allowedQuerySelectorProperties: Set<String> = [
         "textContent",
         "innerText",
         "tagName",
         "id",
         "className",
+        "href",
+        "src",
+        "alt",
+        "title",
+        "role",
+        "ariaLabel",
+        "childElementCount",
+        "disabled",
+        "checked",
+    ]
+
+    private static let stringValuedQuerySelectorProperties: Set<String> = [
+        "textContent",
+        "innerText",
+        "tagName",
+        "id",
+        "className",
+        "href",
+        "src",
+        "alt",
+        "title",
+        "role",
+        "ariaLabel",
     ]
 
     /// Blocks obvious attempts by automated CLI evaluation to exfiltrate cookies or Web Storage.
@@ -225,8 +318,9 @@ public enum BrowserURLPolicy: Sendable {
     }
 
     /// Strict allowlist for automated read-only CLI evaluation (`browser eval`).
-    /// Permits only explicit read-only DOM/viewport property lookups, simple `document.querySelector('...').textContent`
-    /// reads, `JSON.stringify([...])` of safe read-only properties, and pure arithmetic/string/number literals.
+    /// Permits only explicit read-only DOM/viewport property lookups, simple `document.querySelector('...')`
+    /// and `document.querySelectorAll('...')` reads, `JSON.stringify([...])` of safe read-only items,
+    /// and pure arithmetic/string/number literals.
     public static func isAllowedReadOnlyAutomatedEval(_ code: String) -> Bool {
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 512 else {
@@ -248,10 +342,13 @@ public enum BrowserURLPolicy: Sendable {
             return false
         }
 
-        if allowedReadOnlyProperties.contains(trimmed) {
+        if isAllowedReadOnlyPropertyExpression(trimmed) {
             return true
         }
         if isSimpleQuerySelectorRead(trimmed) {
+            return true
+        }
+        if isSimpleQuerySelectorAllRead(trimmed) {
             return true
         }
         if isSafeJSONStringifyArray(trimmed) {
@@ -266,38 +363,72 @@ public enum BrowserURLPolicy: Sendable {
         return false
     }
 
-    private static func isSimpleQuerySelectorRead(_ expr: String) -> Bool {
-        var rest = expr
+    private static func isAllowedReadOnlyPropertyExpression(_ expr: String) -> Bool {
+        if allowedReadOnlyProperties.contains(expr) {
+            return true
+        }
+        if expr.hasSuffix(".length") {
+            let base = String(expr.dropLast(".length".count))
+            return stringValuedReadOnlyProperties.contains(base)
+        }
+        return false
+    }
+
+    private static func isAllowedElementPropertyAccess(_ propExpr: String) -> Bool {
+        if allowedQuerySelectorProperties.contains(propExpr) {
+            return true
+        }
+        if propExpr.hasSuffix(".length") {
+            let base = String(propExpr.dropLast(".length".count))
+            return stringValuedQuerySelectorProperties.contains(base)
+        }
+        return false
+    }
+
+    private static func parseQuotedSelectorPrefix(
+        in input: String,
+        methodPrefix: String
+    ) -> (selector: String, remainder: String)? {
+        var rest = input
         if rest.hasPrefix("window.") {
             rest.removeFirst("window.".count)
         }
-        let prefix = "document.querySelector("
-        guard rest.hasPrefix(prefix) else {
-            return false
+        guard rest.hasPrefix(methodPrefix) else {
+            return nil
         }
-        rest.removeFirst(prefix.count)
+        rest.removeFirst(methodPrefix.count)
         rest = rest.trimmingCharacters(in: .whitespaces)
 
         guard let quote = rest.first, quote == "'" || quote == "\"" else {
-            return false
+            return nil
         }
         rest.removeFirst()
 
         guard let closingQuoteIndex = rest.firstIndex(of: quote) else {
-            return false
+            return nil
         }
         let selector = String(rest[..<closingQuoteIndex])
-        guard !selector.isEmpty, !selector.contains("\\") else {
-            return false
+        guard !selector.isEmpty,
+              !selector.contains("\\"),
+              !selector.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+        else {
+            return nil
         }
 
         rest = String(rest[rest.index(after: closingQuoteIndex)...]).trimmingCharacters(in: .whitespaces)
         guard rest.hasPrefix(")") else {
-            return false
+            return nil
         }
         rest.removeFirst()
         rest = rest.trimmingCharacters(in: .whitespaces)
+        return (selector, rest)
+    }
 
+    private static func isSimpleQuerySelectorRead(_ expr: String) -> Bool {
+        guard let parsed = parseQuotedSelectorPrefix(in: expr, methodPrefix: "document.querySelector(") else {
+            return false
+        }
+        var rest = parsed.remainder
         if rest.hasPrefix("?.") {
             rest.removeFirst(2)
         } else if rest.hasPrefix(".") {
@@ -306,7 +437,45 @@ public enum BrowserURLPolicy: Sendable {
             return false
         }
 
-        return allowedQuerySelectorProperties.contains(rest)
+        return isAllowedElementPropertyAccess(rest)
+    }
+
+    private static func isSimpleQuerySelectorAllRead(_ expr: String) -> Bool {
+        guard let parsed = parseQuotedSelectorPrefix(in: expr, methodPrefix: "document.querySelectorAll(") else {
+            return false
+        }
+        var rest = parsed.remainder
+        if rest == ".length" {
+            return true
+        }
+        guard rest.hasPrefix("[") else {
+            return false
+        }
+        rest.removeFirst()
+        guard let closeBracket = rest.firstIndex(of: "]") else {
+            return false
+        }
+        let indexStr = String(rest[..<closeBracket])
+        guard !indexStr.isEmpty,
+              indexStr.count <= 4,
+              indexStr.allSatisfy(\.isASCII),
+              indexStr.allSatisfy(\.isNumber),
+              let indexVal = Int(indexStr),
+              (0...9999).contains(indexVal)
+        else {
+            return false
+        }
+
+        rest = String(rest[rest.index(after: closeBracket)...]).trimmingCharacters(in: .whitespaces)
+        if rest.hasPrefix("?.") {
+            rest.removeFirst(2)
+        } else if rest.hasPrefix(".") {
+            rest.removeFirst()
+        } else {
+            return false
+        }
+
+        return isAllowedElementPropertyAccess(rest)
     }
 
     private static func isSafeJSONStringifyArray(_ expr: String) -> Bool {
@@ -331,7 +500,10 @@ public enum BrowserURLPolicy: Sendable {
         return items.allSatisfy { item in
             let cleaned = item.trimmingCharacters(in: .whitespaces)
             return !cleaned.isEmpty
-                && (allowedReadOnlyProperties.contains(cleaned) || isPureLiteral(cleaned))
+                && (isAllowedReadOnlyPropertyExpression(cleaned)
+                    || isSimpleQuerySelectorRead(cleaned)
+                    || isSimpleQuerySelectorAllRead(cleaned)
+                    || isPureLiteral(cleaned))
         }
     }
 
@@ -445,6 +617,58 @@ public enum BrowserURLPolicy: Sendable {
         return nil
     }
 
+    private static func isNumericPortSuffix(_ suffix: String) -> Bool {
+        let portEnd = suffix.firstIndex { $0 == "/" || $0 == "?" || $0 == "#" } ?? suffix.endIndex
+        let portSlice = suffix[..<portEnd]
+        return !portSlice.isEmpty && portSlice.allSatisfy(\.isASCII) && portSlice.allSatisfy(\.isNumber)
+    }
+
+    private static func hasValidOptionalPortInAuthority(_ urlString: String) -> Bool {
+        guard let schemeRange = urlString.range(of: "://") else {
+            return true
+        }
+        let afterScheme = urlString[schemeRange.upperBound...]
+        let authorityEnd = afterScheme.firstIndex { $0 == "/" || $0 == "?" || $0 == "#" } ?? afterScheme.endIndex
+        let authority = afterScheme[..<authorityEnd]
+        let hostAndPort: Substring
+        if let atIndex = authority.lastIndex(of: "@") {
+            hostAndPort = authority[authority.index(after: atIndex)...]
+        } else {
+            hostAndPort = authority
+        }
+        let portPart: Substring?
+        if hostAndPort.hasPrefix("[") {
+            guard let closeBracket = hostAndPort.firstIndex(of: "]") else {
+                return false
+            }
+            let afterBracket = hostAndPort[hostAndPort.index(after: closeBracket)...]
+            if afterBracket.isEmpty {
+                portPart = nil
+            } else if afterBracket.hasPrefix(":") {
+                portPart = afterBracket.dropFirst()
+            } else {
+                return false
+            }
+        } else if let colonIndex = hostAndPort.firstIndex(of: ":") {
+            portPart = hostAndPort[hostAndPort.index(after: colonIndex)...]
+        } else {
+            portPart = nil
+        }
+
+        guard let portPart else {
+            return true
+        }
+        guard !portPart.isEmpty,
+              portPart.allSatisfy(\.isASCII),
+              portPart.allSatisfy(\.isNumber),
+              let port = Int(portPart),
+              (1...65535).contains(port)
+        else {
+            return false
+        }
+        return true
+    }
+
     private static func isValidPortSuffix(_ suffix: String) -> Bool {
         let portEnd = suffix.firstIndex { $0 == "/" || $0 == "?" || $0 == "#" } ?? suffix.endIndex
         let portSlice = suffix[..<portEnd]
@@ -464,6 +688,68 @@ public enum BrowserURLPolicy: Sendable {
         }
     }
 
+    private static func isValidBareHostWithoutScheme(_ host: String) -> Bool {
+        guard !host.isEmpty else { return false }
+        if host.lowercased() == "localhost" {
+            return true
+        }
+        if isValidIPv4(host) {
+            return true
+        }
+        return isValidMultiLabelDomain(host)
+    }
+
+    private static func isValidIPv4(_ host: String) -> Bool {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        return parts.allSatisfy { part in
+            !part.isEmpty
+                && part.allSatisfy(\.isASCII)
+                && part.allSatisfy(\.isNumber)
+                && (0...255).contains(Int(part) ?? -1)
+        }
+    }
+
+    private static func isValidMultiLabelDomain(_ host: String) -> Bool {
+        guard !host.hasPrefix("."), !host.hasSuffix("."), !host.contains("..") else {
+            return false
+        }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2 else { return false }
+        return labels.allSatisfy { label in
+            !label.isEmpty
+                && !label.hasPrefix("-")
+                && !label.hasSuffix("-")
+                && label.allSatisfy { char in
+                    char.isASCII && (char.isLetter || char.isNumber || char == "-")
+                }
+        }
+    }
+
+    private static func isValidURLHost(_ host: String) -> Bool {
+        guard !host.isEmpty, !host.contains(where: \.isWhitespace) else {
+            return false
+        }
+        if host.contains(":") {
+            // IPv6 host (e.g. `::1` or `fe80::1%en0`).
+            return host.allSatisfy { char in
+                char.isASCII && (char.isHexDigit || char == ":" || char == "." || char == "%" || char.isLetter || char.isNumber)
+            }
+        }
+        guard !host.hasPrefix("."), !host.hasSuffix("."), !host.contains("..") else {
+            return false
+        }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        return labels.allSatisfy { label in
+            !label.isEmpty
+                && !label.hasPrefix("-")
+                && !label.hasSuffix("-")
+                && label.allSatisfy { char in
+                    char.isASCII && (char.isLetter || char.isNumber || char == "-")
+                }
+        }
+    }
+
     private static func isRFC3986SchemeName(_ prefix: String) -> Bool {
         guard let first = prefix.first, first.isASCII, first.isLetter else {
             return false
@@ -477,15 +763,22 @@ public enum BrowserURLPolicy: Sendable {
 /// Bridges `BrowserBridge` commands to a live mounted `WKWebView` (or test double).
 @MainActor
 public protocol BrowserPaneHostDelegate: AnyObject {
+    var supportsNavigationWait: Bool { get }
     func load(url: URL)
     func evaluateJavaScriptString(_ code: String) async throws -> String
     func captureSnapshotPNG() async throws -> Data
+}
+
+public extension BrowserPaneHostDelegate {
+    var supportsNavigationWait: Bool { false }
 }
 
 /// Default `BrowserPaneHostDelegate` backed by a weakly-held `WKWebView`.
 @MainActor
 public final class BrowserPaneController: BrowserPaneHostDelegate {
     public weak var webView: WKWebView?
+
+    public var supportsNavigationWait: Bool { webView != nil }
 
     public init(webView: WKWebView? = nil) {
         self.webView = webView
@@ -580,6 +873,8 @@ public final class BrowserBridge {
 
     private var panes: [UUID: RegisteredPane] = [:]
     private var nextOrder: Int = 0
+    private var navigationWaiters: [UUID: [(waiterID: UUID, continuation: CheckedContinuation<String?, Error>)]] = [:]
+    private var hostReadyWaiters: [UUID: [(waiterID: UUID, continuation: CheckedContinuation<Void, Never>)]] = [:]
 
     public init() {}
 
@@ -608,7 +903,19 @@ public final class BrowserBridge {
                 existing.hostDelegate = resolvedDelegate
             }
             panes[paneID] = existing
+            if resolvedDelegate != nil {
+                resumeHostReadyWaiters(for: paneID)
+            }
             return
+        }
+
+        if panes[paneID] != nil {
+            if let waiters = navigationWaiters.removeValue(forKey: paneID) {
+                for waiter in waiters {
+                    waiter.continuation.resume(throwing: BrowserBridgeError.paneNotFound(paneID))
+                }
+            }
+            resumeHostReadyWaiters(for: paneID)
         }
 
         let order = nextOrder
@@ -625,6 +932,9 @@ public final class BrowserBridge {
             networkLogs: [],
             hostDelegate: resolvedDelegate
         )
+        if resolvedDelegate != nil {
+            resumeHostReadyWaiters(for: paneID)
+        }
     }
 
     public func unregisterPane(paneID: UUID, registrationToken: UUID? = nil) {
@@ -634,6 +944,35 @@ public final class BrowserBridge {
             }
         }
         panes.removeValue(forKey: paneID)
+        if let waiters = navigationWaiters.removeValue(forKey: paneID) {
+            for waiter in waiters {
+                waiter.continuation.resume(throwing: BrowserBridgeError.webViewUnavailable(paneID))
+            }
+        }
+        resumeHostReadyWaiters(for: paneID)
+    }
+
+    public func notifyNavigationFinished(paneID: UUID, urlString: String?) {
+        if var pane = panes[paneID] {
+            pane.currentURL = urlString ?? pane.currentURL
+            panes[paneID] = pane
+        }
+        let resolvedURL = urlString ?? panes[paneID]?.currentURL
+        if let waiters = navigationWaiters.removeValue(forKey: paneID) {
+            for waiter in waiters {
+                waiter.continuation.resume(returning: resolvedURL)
+            }
+        }
+    }
+
+    public func notifyNavigationFailed(paneID: UUID, errorMessage: String) {
+        if let waiters = navigationWaiters.removeValue(forKey: paneID) {
+            for waiter in waiters {
+                waiter.continuation.resume(
+                    throwing: BrowserBridgeError.evaluationFailed("Navigation failed: \(errorMessage)")
+                )
+            }
+        }
     }
 
     public func recordConsoleEntry(paneID: UUID, entry: BrowserConsoleEntry) {
@@ -733,6 +1072,66 @@ public final class BrowserBridge {
         pane.hostDelegate?.load(url: validatedURL)
     }
 
+    public func navigateAndWait(
+        workspaceID: UUID,
+        paneID: UUID,
+        urlString: String,
+        timeoutSeconds: TimeInterval = 10
+    ) async throws -> String {
+        var pane = try ownedPane(workspaceID: workspaceID, paneID: paneID)
+        let validatedURL = try BrowserURLPolicy.validateAndNormalize(urlString)
+
+        if pane.hostDelegate == nil && timeoutSeconds > 0 {
+            await waitForHostReady(paneID: paneID, timeoutSeconds: min(timeoutSeconds, 1.5))
+            try Task.checkCancellation()
+        }
+
+        pane = try ownedPane(workspaceID: workspaceID, paneID: paneID)
+        pane.currentURL = validatedURL.absoluteString
+        panes[paneID] = pane
+
+        guard let hostDelegate = pane.hostDelegate,
+              hostDelegate.supportsNavigationWait,
+              timeoutSeconds > 0
+        else {
+            pane.hostDelegate?.load(url: validatedURL)
+            return validatedURL.absoluteString
+        }
+
+        try Task.checkCancellation()
+        let safeTimeout = min(max(timeoutSeconds, 0.1), 60)
+        let waiterID = UUID()
+        let timeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(safeTimeout * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.failNavigationWaiter(
+                paneID: paneID,
+                waiterID: waiterID,
+                error: BrowserBridgeError.evaluationFailed(
+                    "Timed out waiting for navigation to '\(validatedURL.absoluteString)' after \(Int(safeTimeout.rounded()))s."
+                )
+            )
+        }
+        defer { timeoutTask.cancel() }
+
+        let finalURL: String? = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                navigationWaiters[paneID, default: []].append((waiterID: waiterID, continuation: continuation))
+                hostDelegate.load(url: validatedURL)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.failNavigationWaiter(paneID: paneID, waiterID: waiterID, error: CancellationError())
+            }
+        }
+
+        return finalURL ?? validatedURL.absoluteString
+    }
+
     public func consoleLogs(
         workspaceID: UUID,
         paneID: UUID,
@@ -807,5 +1206,67 @@ public final class BrowserBridge {
             throw BrowserBridgeError.paneNotFound(paneID)
         }
         return pane
+    }
+
+    private func waitForHostReady(paneID: UUID, timeoutSeconds: TimeInterval) async {
+        let waiterID = UUID()
+        let timeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(timeoutSeconds, 0.05) * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.resumeHostReadyWaiter(paneID: paneID, waiterID: waiterID)
+        }
+        defer { timeoutTask.cancel() }
+
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled || panes[paneID]?.hostDelegate != nil {
+                    continuation.resume()
+                    return
+                }
+                hostReadyWaiters[paneID, default: []].append((waiterID: waiterID, continuation: continuation))
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.resumeHostReadyWaiter(paneID: paneID, waiterID: waiterID)
+            }
+        }
+    }
+
+    private func resumeHostReadyWaiters(for paneID: UUID) {
+        if let waiters = hostReadyWaiters.removeValue(forKey: paneID) {
+            for waiter in waiters {
+                waiter.continuation.resume()
+            }
+        }
+    }
+
+    private func resumeHostReadyWaiter(paneID: UUID, waiterID: UUID) {
+        guard var waiters = hostReadyWaiters[paneID],
+              let idx = waiters.firstIndex(where: { $0.waiterID == waiterID })
+        else {
+            return
+        }
+        let entry = waiters.remove(at: idx)
+        if waiters.isEmpty {
+            hostReadyWaiters.removeValue(forKey: paneID)
+        } else {
+            hostReadyWaiters[paneID] = waiters
+        }
+        entry.continuation.resume()
+    }
+
+    private func failNavigationWaiter(paneID: UUID, waiterID: UUID, error: Error) {
+        guard var waiters = navigationWaiters[paneID],
+              let idx = waiters.firstIndex(where: { $0.waiterID == waiterID })
+        else {
+            return
+        }
+        let entry = waiters.remove(at: idx)
+        if waiters.isEmpty {
+            navigationWaiters.removeValue(forKey: paneID)
+        } else {
+            navigationWaiters[paneID] = waiters
+        }
+        entry.continuation.resume(throwing: error)
     }
 }

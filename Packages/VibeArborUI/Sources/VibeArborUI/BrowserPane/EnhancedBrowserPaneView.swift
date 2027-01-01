@@ -1509,6 +1509,7 @@ fileprivate final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, W
         decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
     ) {
         guard let rawURL = navigationAction.request.url?.absoluteString else {
+            browserBridge.notifyNavigationFailed(paneID: paneID, errorMessage: "Blocked navigation to empty URL.")
             decisionHandler(.cancel)
             return
         }
@@ -1516,7 +1517,9 @@ fileprivate final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, W
             _ = try BrowserURLPolicy.validateAndNormalize(rawURL)
             decisionHandler(.allow)
         } catch {
-            onNavigationError("Blocked navigation to '\(rawURL)': \(error.localizedDescription)")
+            let message = "Blocked navigation to '\(rawURL)': \(error.localizedDescription)"
+            browserBridge.notifyNavigationFailed(paneID: paneID, errorMessage: message)
+            onNavigationError(message)
             decisionHandler(.cancel)
         }
     }
@@ -1529,11 +1532,12 @@ fileprivate final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, W
         if let finishedURL = webView.url {
             lastLoadedURL = finishedURL
         }
-        browserBridge.updateCurrentURL(paneID: paneID, urlString: webView.url?.absoluteString)
+        browserBridge.notifyNavigationFinished(paneID: paneID, urlString: webView.url?.absoluteString)
         onNavigationStateChanged(webView.canGoBack, webView.canGoForward, false, webView.url)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        browserBridge.notifyNavigationFailed(paneID: paneID, errorMessage: error.localizedDescription)
         onNavigationStateChanged(webView.canGoBack, webView.canGoForward, false, webView.url)
         onNavigationError(error.localizedDescription)
     }
@@ -1549,6 +1553,7 @@ fileprivate final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, W
             || (nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled) {
             return
         }
+        browserBridge.notifyNavigationFailed(paneID: paneID, errorMessage: error.localizedDescription)
         onNavigationError(error.localizedDescription)
     }
 

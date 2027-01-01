@@ -149,6 +149,69 @@ struct VibeArborCoreM2AgentTests {
         #expect(policy.evaluate(fetchAction, worktreeRoot: worktreeDir.path).decision == .autoApprove)
     }
 
+    @Test("ACPPermissionPolicy gates varbor workspaces delete/remove as destructive except in yolo or --help")
+    func acpPermissionPolicyWorkspacesDeleteConfirmation() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibearbor-acp-wsdel-\(UUID().uuidString)", isDirectory: true)
+        let worktreeDir = tempRoot.appendingPathComponent("worktrees/app", isDirectory: true)
+        try FileManager.default.createDirectory(at: worktreeDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let policy = ACPPermissionPolicy(protectedDBURL: tempRoot.appendingPathComponent("db"))
+
+        for mode in [OmpApprovalMode.write, OmpApprovalMode.alwaysAsk, OmpApprovalMode.alwaysAskCached] {
+            policy.setApprovalMode(mode)
+            for cmd in [
+                "varbor workspaces delete test-ws",
+                "varbor workspaces remove test-ws",
+                "paradev workspaces delete test-ws",
+                "superset workspaces delete test-ws",
+                "./varbor workspaces delete test-ws",
+                "varbor workspaces delete ws -- --help",
+                "varbor workspaces delete -- --help",
+            ] {
+                let eval = policy.evaluate(
+                    ACPActionDescriptor(toolKind: .runShell, commandLine: cmd),
+                    worktreeRoot: worktreeDir.path
+                )
+                #expect(eval.isDestructive == true)
+                if case .requireUserConfirmation = eval.decision {
+                    // expected
+                } else {
+                    Issue.record("Expected destructive confirmation for `\(cmd)` in mode \(mode.rawValue), got \(eval.decision)")
+                }
+            }
+
+            let absPathEval = policy.evaluate(
+                ACPActionDescriptor(toolKind: .runShell, commandLine: "/usr/local/bin/varbor workspaces delete test-ws"),
+                worktreeRoot: worktreeDir.path
+            )
+            if case .deny = absPathEval.decision {
+                // Absolute path outside worktree is blocked by path-escape guard
+            } else {
+                Issue.record("Expected .deny for absolute path /usr/local/bin/varbor in mode \(mode.rawValue), got \(absPathEval.decision)")
+            }
+        }
+
+        // --help does NOT require destructive confirmation
+        policy.setApprovalMode(.write)
+        let helpEval = policy.evaluate(
+            ACPActionDescriptor(toolKind: .runShell, commandLine: "varbor workspaces delete --help"),
+            worktreeRoot: worktreeDir.path
+        )
+        #expect(helpEval.isDestructive == false)
+        #expect(helpEval.decision == .autoApprove)
+
+        // .yolo auto-approves
+        policy.setApprovalMode(.yolo)
+        let yoloEval = policy.evaluate(
+            ACPActionDescriptor(toolKind: .runShell, commandLine: "varbor workspaces delete test-ws"),
+            worktreeRoot: worktreeDir.path
+        )
+        #expect(yoloEval.isDestructive == false)
+        #expect(yoloEval.decision == .autoApprove)
+    }
+
     // MARK: - LLMProviderStore
 
     @Test("LLMProviderStore enforces HTTPS for cloud & Tailscale and permits local LAN HTTP only with opt-in")

@@ -1,6 +1,8 @@
 //! Embedded zero-fork POSIX shell C ABI implementation matching `vibearbor_shell_ffi.h`.
 
+mod awk;
 mod builtins;
+mod diff;
 mod eval;
 mod gitignore;
 mod jq;
@@ -10,6 +12,7 @@ mod regex_engine;
 mod rtk;
 mod sandbox;
 mod search;
+mod sed;
 
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -203,6 +206,8 @@ pub unsafe extern "C" fn vibearbor_shell_create(
                 ext_term_cols,
                 ext_pager_policy,
                 ext_pager_requested,
+                subst_depth: 0,
+                loop_depth: 0,
             }),
         };
 
@@ -1975,6 +1980,792 @@ mod tests {
         assert_eq!(r_p_override.exit_code, 0);
         assert_eq!(state.observed_policy.last().copied(), Some(3));
         assert!(r_p_override.pager_json.is_some());
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn phase3_ls_pipe_flags_and_tty_vs_piped() {
+        let tmp = TempDir::new("p3-ls");
+        fs::write(tmp.path.join("a.txt"), "hello\n").unwrap();
+        fs::write(tmp.path.join("b.txt"), "hello world 12345\n").unwrap();
+        fs::create_dir_all(tmp.path.join("sub")).unwrap();
+        fs::write(tmp.path.join("sub/inner.txt"), "x").unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // Piped `ls | wc -l` gives exact count (not 1)
+        let r_pipe = eval_ex_c(h, "ls | wc -l", true, 80, 24);
+        assert_eq!(r_pipe.exit_code, 0);
+        assert_eq!(r_pipe.stdout.trim(), "3");
+
+        // TTY `ls` joins with "  ", -1 forces one per line, -C forces multi-column
+        let r_tty = eval_ex_c(h, "ls", true, 80, 24);
+        assert_eq!(r_tty.exit_code, 0);
+        assert_eq!(r_tty.stdout, "a.txt  b.txt  sub\n");
+
+        let r_c = eval_ex_c(h, "ls -C", false, 80, 24);
+        assert_eq!(r_c.stdout, "a.txt  b.txt  sub\n");
+
+        let r_1 = eval_ex_c(h, "ls -1", true, 80, 24);
+        assert_eq!(r_1.stdout, "a.txt\nb.txt\nsub\n");
+
+        // ls -R recursive with headers
+        let r_rec = eval_c(h, "ls -R");
+        assert_eq!(r_rec.exit_code, 0);
+        assert!(r_rec.stdout.contains(".:\n"));
+        assert!(r_rec.stdout.contains("./sub:\ninner.txt\n"));
+
+        // ls -F classifies directories with /
+        let r_f = eval_c(h, "ls -F");
+        assert_eq!(r_f.stdout, "a.txt\nb.txt\nsub/\n");
+
+        // ls -d lists directory itself without contents
+        let r_d = eval_c(h, "ls -d sub");
+        assert_eq!(r_d.stdout, "sub\n");
+
+        // ls -lh human-readable sizes and -S size sort
+        let r_lh = eval_c(h, "ls -lhS");
+        assert_eq!(r_lh.exit_code, 0);
+        assert!(r_lh.stdout.contains("b.txt"));
+
+        // ls -r reverse
+        let r_rev = eval_c(h, "ls -1r");
+        assert_eq!(r_rev.stdout, "sub\nb.txt\na.txt\n");
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn phase3_globbing_and_sandbox_protection() {
+        let tmp = TempDir::new("p3-glob");
+        let internal = tmp.path.join("VibeArborInternal.noindex");
+        let db = internal.join("db");
+        let work = internal.join("repos").join("app");
+        fs::create_dir_all(&db).unwrap();
+        fs::create_dir_all(work.join("src")).unwrap();
+        fs::write(db.join("secret.json"), "{}").unwrap();
+        fs::write(work.join("a.json"), "{}").unwrap();
+        fs::write(work.join("b.json"), "{}").unwrap();
+        fs::write(work.join(".dot.json"), "{}").unwrap();
+        fs::write(work.join("src/one.txt"), "one\n").unwrap();
+        fs::write(work.join("src/two.txt"), "two\n").unwrap();
+
+        let h = create_shell(&work, None, None, ptr::null_mut());
+
+        // Unquoted *.json expands sorted, skipping dotfiles
+        let r1 = eval_c(h, "echo *.json");
+        assert_eq!(r1.stdout, "a.json b.json\n");
+
+        // Dotfile explicit pattern
+        let r_dot = eval_c(h, "echo .*.json");
+        assert_eq!(r_dot.stdout, ".dot.json\n");
+
+        // Quoted or escaped globs do NOT expand
+        let r_q1 = eval_c(h, r#"echo "*.json" '*.json' \*.json"#);
+        assert_eq!(r_q1.stdout, "*.json *.json *.json\n");
+
+        // Nested path glob
+        let r_dir = eval_c(h, "cat src/*.txt");
+        assert_eq!(r_dir.exit_code, 0);
+        assert_eq!(r_dir.stdout, "one\ntwo\n");
+
+        // Zero match stays literal
+        let r_zero = eval_c(h, "echo *.missing");
+        assert_eq!(r_zero.stdout, "*.missing\n");
+
+        // Protected DB directory cannot be globbed
+        let r_db = eval_c(h, "echo ../../db/*");
+        assert_eq!(r_db.stdout, "../../db/*\n");
+        assert!(!r_db.stdout.contains("secret.json"));
+
+        // Globbing parent internal dir skips db
+        let r_parent = eval_c(h, "echo ../../*");
+        assert!(!r_parent.stdout.contains("db"));
+        assert!(r_parent.stdout.contains("repos"));
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn phase3_command_substitution_and_backticks() {
+        let tmp = TempDir::new("p3-subst");
+        fs::write(tmp.path.join("f.txt"), "world\n\n").unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        let r1 = eval_c(h, r#"echo "x: $(cat f.txt)""#);
+        assert_eq!(r1.exit_code, 0);
+        assert_eq!(r1.stdout, "x: world\n");
+
+        let r2 = eval_c(h, "echo $(echo $(printf hi))");
+        assert_eq!(r2.exit_code, 0);
+        assert_eq!(r2.stdout, "hi\n");
+
+        let r3 = eval_c(h, r#"echo `printf backtick` "q: `printf ok`""#);
+        assert_eq!(r3.exit_code, 0);
+        assert_eq!(r3.stdout, "backtick q: ok\n");
+
+        let r4 = eval_c(h, "echo '$(cat f.txt)'");
+        assert_eq!(r4.stdout, "$(cat f.txt)\n");
+
+        let r5 = eval_c(h, "X=$(echo ok); echo $X");
+        assert_eq!(r5.stdout, "ok\n");
+
+        // Word splitting on unquoted vs quoted command subst
+        let r6 = eval_c(h, r#"printf "%s|" $(printf "a  b\nc\n")"#);
+        assert_eq!(r6.stdout, "a|b|c|");
+
+        let r7 = eval_c(h, r#"printf "%s|" "$(printf "a  b\n")""#);
+        assert_eq!(r7.stdout, "a  b|");
+
+        // Syntax error on unterminated $(...)
+        let r_err = eval_c(h, "echo $(unterminated");
+        assert_eq!(r_err.exit_code, 2);
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn phase3_compound_commands_and_keywords_in_args() {
+        let tmp = TempDir::new("p3-ctrl");
+        fs::write(tmp.path.join("a.txt"), "alpha\n").unwrap();
+        fs::write(tmp.path.join("b.txt"), "beta\n").unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // for loop over glob
+        let r_for = eval_c(h, r#"for f in *.txt; do echo "[$f]"; done"#);
+        assert_eq!(r_for.exit_code, 0);
+        assert_eq!(r_for.stdout, "[a.txt]\n[b.txt]\n");
+
+        // if/elif/else/fi with test/[
+        let r_if = eval_c(
+            h,
+            "if [ -f a.txt ]; then echo yes; else echo no; fi; if [ -f missing ]; then echo no; elif [ -d . ]; then echo dir; fi",
+        );
+        assert_eq!(r_if.exit_code, 0);
+        assert_eq!(r_if.stdout, "yes\ndir\n");
+
+        // while loop with break & continue
+        let r_while = eval_c(
+            h,
+            r#"X=0; while [ "$X" != "5" ]; do
+                if [ "$X" = "0" ]; then X=1; continue; fi
+                if [ "$X" = "1" ]; then echo one; X=2; continue; fi
+                if [ "$X" = "2" ]; then echo two; break; fi
+            done; echo "done:$X""#,
+        );
+        assert_eq!(r_while.exit_code, 0);
+        assert_eq!(r_while.stdout, "one\ntwo\ndone:2\n");
+
+        // Brace group piped and mutating session env
+        let r_brace = eval_c(h, "{ echo a; echo b; } | wc -l");
+        assert_eq!(r_brace.exit_code, 0);
+        assert_eq!(r_brace.stdout.trim(), "2");
+
+        let r_brace_mut = eval_c(h, "{ BRACE_VAR=kept; }; echo $BRACE_VAR");
+        assert_eq!(r_brace_mut.stdout, "kept\n");
+
+        // Keywords in non-command position must remain ordinary arguments
+        let r_args = eval_c(h, "echo for done if { } '{a:1}'");
+        assert_eq!(r_args.exit_code, 0);
+        assert_eq!(r_args.stdout, "for done if { } {a:1}\n");
+
+        let r_grep_kw = eval_c(h, "grep alpha a.txt");
+        assert_eq!(r_grep_kw.exit_code, 0);
+        assert_eq!(r_grep_kw.stdout, "alpha\n");
+
+        let r_jq = eval_c(h, r#"echo '{"a":1}' | jq -c '.'"#);
+        assert_eq!(r_jq.exit_code, 0);
+        assert_eq!(r_jq.stdout, "{\"a\":1}\n");
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn phase3_grep_and_rg_enhancements() {
+        let tmp = TempDir::new("p3-search");
+        fs::write(
+            tmp.path.join("notes.txt"),
+            "line1\nmatch_alpha\nline3\nline4\nline5\nmatch_beta word\nfoobar\n",
+        )
+        .unwrap();
+        fs::write(tmp.path.join("pats.txt"), "alpha\nbeta\n").unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // -A, -B, -C with -- separator
+        let r_ctx = eval_c(h, "grep -n -B 1 -A 1 match_ notes.txt");
+        assert_eq!(r_ctx.exit_code, 0);
+        assert_eq!(
+            r_ctx.stdout,
+            "1-line1\n2:match_alpha\n3-line3\n--\n5-line5\n6:match_beta word\n7-foobar\n"
+        );
+
+        let r_c = eval_c(h, "grep -C1 match_alpha notes.txt");
+        assert_eq!(r_c.stdout, "line1\nmatch_alpha\nline3\n");
+
+        // Multiple -e and -f
+        let r_e = eval_c(h, "grep -e alpha -e foobar notes.txt");
+        assert_eq!(r_e.stdout, "match_alpha\nfoobar\n");
+
+        let r_f = eval_c(h, "grep -f pats.txt notes.txt");
+        assert_eq!(r_f.stdout, "match_alpha\nmatch_beta word\n");
+
+        // -o only-matching
+        let r_o = eval_c(h, "grep -o 'match_[a-z]+' notes.txt");
+        assert_eq!(r_o.stdout, "match_alpha\nmatch_beta\n");
+
+        // -q quiet
+        let r_q = eval_c(h, "grep -q alpha notes.txt");
+        assert_eq!(r_q.exit_code, 0);
+        assert_eq!(r_q.stdout, "");
+
+        // -w whole word
+        let r_w = eval_c(h, "grep -w foo notes.txt");
+        assert_eq!(r_w.exit_code, 1);
+        let r_w2 = eval_c(h, "grep -w word notes.txt");
+        assert_eq!(r_w2.exit_code, 0);
+        assert_eq!(r_w2.stdout, "match_beta word\n");
+
+        // -m max count, -H / -h
+        let r_mh = eval_c(h, "grep -H -m 1 match_ notes.txt");
+        assert_eq!(r_mh.stdout, "notes.txt:match_alpha\n");
+
+        let r_noh = eval_c(h, "grep -h match_ notes.txt pats.txt");
+        assert_eq!(r_noh.stdout, "match_alpha\nmatch_beta word\n");
+
+        // rg -A/-B/-C/-o/-q/-c/-w
+        let rg_o = eval_c(h, "rg -N -o 'match_[a-z]+' notes.txt");
+        assert_eq!(rg_o.exit_code, 0);
+        assert_eq!(rg_o.stdout, "match_alpha\nmatch_beta\n");
+
+        let rg_c = eval_c(h, "rg -c match_ notes.txt");
+        assert_eq!(rg_c.stdout, "2\n");
+
+        let rg_c_dir = eval_c(h, "rg -c match_");
+        assert!(rg_c_dir.stdout.contains("notes.txt:2\n"));
+
+        let rg_q = eval_c(h, "rg -q word notes.txt");
+        assert_eq!(rg_q.exit_code, 0);
+        assert_eq!(rg_q.stdout, "");
+
+        let rg_w = eval_c(h, "rg -N -w foo notes.txt");
+        assert_eq!(rg_w.exit_code, 1);
+
+        let rg_ctx = eval_c(h, "rg -C 1 match_alpha notes.txt");
+        assert_eq!(rg_ctx.exit_code, 0);
+        assert!(rg_ctx.stdout.contains("1-line1"));
+        assert!(rg_ctx.stdout.contains("2:match_alpha"));
+        assert!(rg_ctx.stdout.contains("3-line3"));
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn phase3_command_tee_test_diff_xargs_timeout() {
+        let tmp = TempDir::new("p3-utils");
+        fs::write(tmp.path.join("left.txt"), "one\ntwo\nthree\n").unwrap();
+        fs::write(tmp.path.join("right.txt"), "one\nTWO\nthree\nfour\n").unwrap();
+        fs::create_dir_all(tmp.path.join("dir_a")).unwrap();
+        fs::create_dir_all(tmp.path.join("dir_b")).unwrap();
+        fs::write(tmp.path.join("dir_a/x.txt"), "same\n").unwrap();
+        fs::write(tmp.path.join("dir_b/x.txt"), "same\n").unwrap();
+        fs::write(tmp.path.join("dir_b/only_b.txt"), "extra\n").unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // command -v / -V / exec
+        let r_cmd = eval_c(h, "command -v echo git missing_cmd");
+        assert_eq!(r_cmd.exit_code, 1);
+        assert_eq!(r_cmd.stdout, "echo\n/usr/local/bin/git\n");
+
+        let r_cmd_v = eval_c(h, "command -V ls git");
+        assert_eq!(r_cmd_v.exit_code, 0);
+        assert!(r_cmd_v.stdout.contains("ls is a shell builtin"));
+        assert!(r_cmd_v.stdout.contains("git is /usr/local/bin/git"));
+
+        let r_cmd_run = eval_c(h, "command echo hello");
+        assert_eq!(r_cmd_run.stdout, "hello\n");
+
+        // tee / tee -a + sandbox escape
+        let r_tee = eval_c(h, "echo line1 | tee t.txt | wc -l; echo line2 | tee -a t.txt");
+        assert_eq!(r_tee.exit_code, 0);
+        assert_eq!(r_tee.stdout.lines().next().unwrap().trim(), "1");
+        assert_eq!(fs::read_to_string(tmp.path.join("t.txt")).unwrap(), "line1\nline2\n");
+
+        let r_tee_esc = eval_c(h, "echo bad | tee ../../escape.txt");
+        assert_eq!(r_tee_esc.exit_code, 1);
+        assert!(r_tee_esc.stderr.contains("Access denied"));
+
+        // test / [
+        let r_test = eval_c(
+            h,
+            "[ -f left.txt -a -s left.txt ] && test 10 -gt 2 && [ ! -d left.txt ] && echo ok",
+        );
+        assert_eq!(r_test.exit_code, 0);
+        assert_eq!(r_test.stdout, "ok\n");
+
+        // diff -u / -q / -i / -r
+        let r_diff_u = eval_c(h, "diff -u left.txt right.txt");
+        assert_eq!(r_diff_u.exit_code, 1);
+        assert!(r_diff_u.stdout.contains("--- left.txt\n+++ right.txt\n"));
+        assert!(r_diff_u.stdout.contains("-two\n+TWO\n"));
+        assert!(r_diff_u.stdout.contains("+four\n"));
+
+        let r_diff_q = eval_c(h, "diff -q left.txt right.txt");
+        assert_eq!(r_diff_q.exit_code, 1);
+        assert_eq!(r_diff_q.stdout, "Files left.txt and right.txt differ\n");
+
+        let r_diff_i2 = eval_c(h, "printf 'ONE\nTWO\nTHREE\n' | diff -i - left.txt");
+        assert_eq!(r_diff_i2.exit_code, 0);
+
+        let r_diff_r = eval_c(h, "diff -r dir_a dir_b");
+        assert_eq!(r_diff_r.exit_code, 1);
+        assert!(r_diff_r.stdout.contains("Only in dir_b: only_b.txt"));
+
+        // xargs
+        let r_x1 = eval_c(h, "printf 'a b c\n' | xargs -n 2 echo item:");
+        assert_eq!(r_x1.exit_code, 0);
+        assert_eq!(r_x1.stdout, "item: a b\nitem: c\n");
+
+        let r_x2 = eval_c(h, "printf 'alpha\nbeta\n' | xargs -I {} echo [{}]");
+        assert_eq!(r_x2.exit_code, 0);
+        assert_eq!(r_x2.stdout, "[alpha]\n[beta]\n");
+
+        let r_x0 = eval_c(h, r#"printf 'one\0two words\0' | xargs -0 -n 1 printf '<%s>'"#);
+        assert_eq!(r_x0.exit_code, 0);
+        assert_eq!(r_x0.stdout, "<one><two words>");
+
+        let r_xr = eval_c(h, "printf '' | xargs -r echo should_not_run");
+        assert_eq!(r_xr.exit_code, 0);
+        assert_eq!(r_xr.stdout, "");
+
+        let r_xdef = eval_c(h, "printf 'x y' | xargs");
+        assert_eq!(r_xdef.stdout, "x y\n");
+
+        // timeout
+        let r_to_fast = eval_c(h, "timeout 1 echo fast");
+        assert_eq!(r_to_fast.exit_code, 0);
+        assert_eq!(r_to_fast.stdout, "fast\n");
+
+        let r_to_slow = eval_c(h, "timeout 0.03 sleep 1");
+        assert_eq!(r_to_slow.exit_code, 124);
+
+        let r_to_bad = eval_c(h, "timeout nope echo hi");
+        assert_eq!(r_to_bad.exit_code, 125);
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn phase3_sed_and_awk() {
+        let tmp = TempDir::new("p3-sed-awk");
+        fs::write(tmp.path.join("edit.txt"), "foo 1\nbar 2\nfoo 3\n").unwrap();
+        fs::write(
+            tmp.path.join("data.csv"),
+            "name:dept:score\nalice:eng:10\nbob:ops:20\ncarol:eng:15\n",
+        )
+        .unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // sed -n '2,3p', s/a/b/g, s|a|b|, \1 capture groups, /pat/d, -i + sandbox escape
+        let r_s1 = eval_c(h, "printf 'a\nb\nc\nd\n' | sed -n '2,3p'");
+        assert_eq!(r_s1.exit_code, 0);
+        assert_eq!(r_s1.stdout, "b\nc\n");
+
+        let r_s2 = eval_c(h, "echo 'a a a' | sed 's/a/b/g; s|b|c|'");
+        assert_eq!(r_s2.stdout, "c b b\n");
+
+        let r_s3 = eval_c(h, r#"echo 'hello world' | sed 's/\([a-z]*\) \([a-z]*\)/\2-\1/'"#);
+        assert_eq!(r_s3.exit_code, 0);
+        assert_eq!(r_s3.stdout, "world-hello\n");
+
+        let r_s4 = eval_c(h, "sed '/bar/d' edit.txt");
+        assert_eq!(r_s4.stdout, "foo 1\nfoo 3\n");
+
+        let r_si = eval_c(h, "sed -i 's/foo/baz/g' edit.txt && cat edit.txt");
+        assert_eq!(r_si.exit_code, 0);
+        assert_eq!(r_si.stdout, "baz 1\nbar 2\nbaz 3\n");
+
+        let r_s_esc = eval_c(h, "sed -i 's/a/b/' ../../outside.txt");
+        assert_eq!(r_s_esc.exit_code, 1);
+        assert!(r_s_esc.stderr.contains("Access denied"));
+
+        // awk: {print $1, $2}, -F:, NR>1, /pat/, BEGIN/END aggregation, arrays, builtins, -v
+        let r_a1 = eval_c(h, "printf 'one two three\n' | awk '{print $1, $3}'");
+        assert_eq!(r_a1.exit_code, 0);
+        assert_eq!(r_a1.stdout, "one three\n");
+
+        let r_a2 = eval_c(
+            h,
+            r#"awk -F: -v tag=ok 'NR>1 { sum += $3; cnt[$2]++ } END { print tag, sum, cnt["eng"] }' data.csv"#,
+        );
+        assert_eq!(r_a2.exit_code, 0);
+        assert_eq!(r_a2.stdout, "ok 45 2\n");
+
+        let r_a3 = eval_c(h, "awk -F: '/eng/ { print $1 }' data.csv");
+        assert_eq!(r_a3.stdout, "alice\ncarol\n");
+
+        let r_a4 = eval_c(
+            h,
+            r#"echo 'Hello World' | awk '{ gsub(/l/, "x"); print length($0), substr(tolower($0), 1, 5) }'"#,
+        );
+        assert_eq!(r_a4.exit_code, 0);
+        assert_eq!(r_a4.stdout, "11 hexxo\n");
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn phase3_nested_loops_which_and_advanced_sed_awk() {
+        let tmp = TempDir::new("p3-edge");
+        fs::write(tmp.path.join("s.sed"), "y/abc/ABC/\n").unwrap();
+
+        let h = create_shell(&tmp.path, None, Some(mock_external_cb), ptr::null_mut());
+
+        // `until` loop and `break 2` / `continue 2`
+        let r_nested = eval_c(
+            h,
+            r#"for i in 1 2; do
+                for j in a b c; do
+                    if [ "$j" = "b" ]; then continue 2; fi
+                    echo "$i:$j"
+                done
+                echo "after:$i"
+            done"#,
+        );
+        assert_eq!(r_nested.exit_code, 0);
+        assert_eq!(r_nested.stdout, "1:a\n2:a\n");
+
+        let r_break2 = eval_c(
+            h,
+            r#"for i in 1 2; do
+                for j in x y; do
+                    echo "$i:$j"
+                    break 2
+                done
+            done"#,
+        );
+        assert_eq!(r_break2.stdout, "1:x\n");
+
+        let r_until = eval_c(
+            h,
+            r#"N=0; until [ "$N" -eq 3 ]; do echo "$N"; N=$(printf '%s' "$N" | tr 012 123); done"#,
+        );
+        assert_eq!(r_until.exit_code, 0);
+        assert_eq!(r_until.stdout, "0\n1\n2\n");
+
+        // `test` with parentheses and `-o`
+        let r_paren = eval_c(h, "[ \\( -f s.sed -o -f nope \\) -a -s s.sed ] && echo hit");
+        assert_eq!(r_paren.stdout, "hit\n");
+
+        // `which` reports all new Phase 3 builtins
+        let r_which = eval_c(h, "which command xargs timeout tee test [ diff sed awk break continue");
+        assert_eq!(r_which.exit_code, 0);
+
+        // `xargs` delegating to external command (`git`)
+        let r_xargs_git = eval_c(h, "printf 'status\n' | xargs git");
+        assert_eq!(r_xargs_git.exit_code, 0);
+        assert!(r_xargs_git.stdout.contains("args=git,status"));
+
+        // `sed -f` + `-E` + `y///`
+        let r_sed_f = eval_c(h, "echo 'abc xyz' | sed -f s.sed");
+        assert_eq!(r_sed_f.stdout, "ABC xyz\n");
+
+        let r_sed_e = eval_c(h, "echo '123-abc' | sed -E 's/([0-9]+)-([a-z]+)/\\2:\\1/'");
+        assert_eq!(r_sed_e.stdout, "abc:123\n");
+
+        // `awk` split, printf, for-in
+        let r_awk_more = eval_c(
+            h,
+            r#"echo 'x,y,z' | awk '{ n=split($0, a, ","); for (i=1; i<=n; i++) printf "%d:%s ", i, a[i] }'"#,
+        );
+        assert_eq!(r_awk_more.exit_code, 0);
+        assert_eq!(r_awk_more.stdout, "1:x 2:y 3:z ");
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn code_review_sed_regex_and_grep_fixes() {
+        let tmp = TempDir::new("cr-sed-grep");
+        fs::write(tmp.path.join("orig.txt"), "hello world\nHello World\n").unwrap();
+        fs::write(tmp.path.join("utf8.txt"), "café αβγ café\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(tmp.path.join("orig.txt"), tmp.path.join("link.txt")).unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // 10,000-char line through `sed 's/.*//'` and `sed -E 's/(a+)+/x/'` and capture `sed -E 's/(.*)/\1/'` (no stack overflow!)
+        let long_a = "a".repeat(10_000);
+        let cmd_nfa = format!("printf '%s\\n' '{long_a}' | sed 's/.*//'");
+        let r_nfa = eval_c(h, &cmd_nfa);
+        assert_eq!(r_nfa.exit_code, 0);
+        assert_eq!(r_nfa.stdout, "\n");
+
+        let cmd_nested = format!("printf '%s\\n' '{long_a}' | sed -E 's/(a+)+/x/'");
+        let r_nested = eval_c(h, &cmd_nested);
+        assert_eq!(r_nested.exit_code, 0);
+        assert_eq!(r_nested.stdout, "x\n");
+
+        let cmd_cap = format!("printf '%s\\n' '{long_a}' | sed -E 's/(.*)/\\1/'");
+        let r_cap = eval_c(h, &cmd_cap);
+        assert_eq!(r_cap.exit_code, 0);
+        assert_eq!(r_cap.stdout, format!("{long_a}\n"));
+
+        // sed -i.bak backup creation
+        let r_bak = eval_c(h, "sed -i.bak 's/hello/hi/' orig.txt");
+        assert_eq!(r_bak.exit_code, 0);
+        assert_eq!(
+            fs::read_to_string(tmp.path.join("orig.txt.bak")).unwrap(),
+            "hello world\nHello World\n"
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path.join("orig.txt")).unwrap(),
+            "hi world\nHello World\n"
+        );
+
+        // sed -i stdin refusal
+        let r_stdin = eval_c(h, "echo hi | sed -i 's/h/H/'");
+        assert_eq!(r_stdin.exit_code, 1);
+        assert!(r_stdin.stderr.contains("-i may not be used with stdin"));
+
+        // sed -i symlink refusal
+        #[cfg(unix)]
+        {
+            let r_sym = eval_c(h, "sed -i 's/hi/yo/' link.txt");
+            assert_eq!(r_sym.exit_code, 1);
+            assert!(r_sym.stderr.contains("refusing to edit symbolic link in-place"));
+            assert_eq!(
+                fs::read_to_string(tmp.path.join("orig.txt")).unwrap(),
+                "hi world\nHello World\n"
+            );
+        }
+
+        // sed `q` prints current line vs `-nq`
+        let r_q = eval_c(h, "printf 'one\\ntwo\\nthree\\n' | sed '2q'");
+        assert_eq!(r_q.exit_code, 0);
+        assert_eq!(r_q.stdout, "one\ntwo\n");
+
+        let r_nq = eval_c(h, "printf 'one\\ntwo\\nthree\\n' | sed -n '2q'");
+        assert_eq!(r_nq.exit_code, 0);
+        assert_eq!(r_nq.stdout, "");
+
+        // sed out-of-range \9 backref and case-insensitive s/pat/repl/i
+        let r_backref = eval_c(h, r#"echo 'abc' | sed 's/\(a\)bc/\1\9/'"#);
+        assert_eq!(r_backref.exit_code, 0);
+        assert_eq!(r_backref.stdout, "a\n");
+
+        let r_ci = eval_c(h, "echo 'HeLLo' | sed 's/hello/bye/i'");
+        assert_eq!(r_ci.exit_code, 0);
+        assert_eq!(r_ci.stdout, "bye\n");
+
+        // grep -o with multi-byte UTF-8
+        let r_utf8 = eval_c(h, "grep -o 'café' utf8.txt");
+        assert_eq!(r_utf8.exit_code, 0);
+        assert_eq!(r_utf8.stdout, "café\ncafé\n");
+
+        // grep exit 2 when mixing matched file + missing file
+        let r_mix = eval_c(h, "grep hi orig.txt does_not_exist.txt");
+        assert_eq!(r_mix.exit_code, 2);
+        assert!(r_mix.stdout.contains("orig.txt:hi world"));
+        assert!(!r_mix.stderr.is_empty());
+
+        // find_all_matches capture-mode `$` single match on "abc" matching NFA mode
+        let re_nfa = crate::regex_engine::RegexPattern::compile("$", false, false).unwrap();
+        let re_cap = crate::regex_engine::RegexPattern::compile_with_captures("$", false).unwrap();
+        assert_eq!(re_nfa.find_all_matches("abc"), vec![(3, 3)]);
+        assert_eq!(re_cap.find_all_matches("abc"), vec![(3, 3)]);
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn code_review_diff_xargs_timeout_test_and_awk_fixes() {
+        let tmp = TempDir::new("cr-utils-awk");
+        let outside = TempDir::new("cr-outside");
+        fs::write(outside.path.join("secret.txt"), "outside\n").unwrap();
+
+        let internal_db = tmp.path.join("VibeArborInternal.noindex").join("db");
+        fs::create_dir_all(&internal_db).unwrap();
+        fs::write(internal_db.join("keys.json"), "secret").unwrap();
+
+        fs::write(tmp.path.join("e1.txt"), "").unwrap();
+        fs::write(tmp.path.join("e2.txt"), "").unwrap();
+        fs::write(tmp.path.join("nl.txt"), "a\n").unwrap();
+        fs::write(tmp.path.join("no_nl.txt"), "a").unwrap();
+        fs::create_dir_all(tmp.path.join("da")).unwrap();
+        fs::create_dir_all(tmp.path.join("db_dir")).unwrap();
+        fs::write(tmp.path.join("da/f.txt"), "same\n").unwrap();
+        fs::write(tmp.path.join("db_dir/f.txt"), "same\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                outside.path.join("secret.txt"),
+                tmp.path.join("da/escape_link.txt"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(tmp.path.join("nl.txt"), tmp.path.join("good_link")).unwrap();
+            std::os::unix::fs::symlink(
+                outside.path.join("secret.txt"),
+                tmp.path.join("esc_link"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                internal_db.join("keys.json"),
+                tmp.path.join("db_link"),
+            )
+            .unwrap();
+        }
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // diff: empty files, trailing-newline difference, -r skipping escaping symlink, exit 2
+        let r_empty = eval_c(h, "diff e1.txt e2.txt");
+        assert_eq!(r_empty.exit_code, 0);
+        assert_eq!(r_empty.stdout, "");
+
+        let r_nl_u = eval_c(h, "diff -u nl.txt no_nl.txt");
+        assert_eq!(r_nl_u.exit_code, 1);
+        assert!(r_nl_u.stdout.contains("\\ No newline at end of file"));
+
+        let r_nl_n = eval_c(h, "diff nl.txt no_nl.txt");
+        assert_eq!(r_nl_n.exit_code, 1);
+        assert!(r_nl_n.stdout.contains("\\ No newline at end of file"));
+
+        let r_diff_r = eval_c(h, "diff -r da db_dir");
+        assert_eq!(r_diff_r.exit_code, 0);
+        assert_eq!(r_diff_r.stdout, "");
+
+        let r_diff_missing = eval_c(h, "diff nl.txt missing.txt");
+        assert_eq!(r_diff_missing.exit_code, 2);
+
+        let r_diff_dir_file = eval_c(h, "diff da nl.txt");
+        assert_eq!(r_diff_dir_file.exit_code, 2);
+
+        // xargs: exit 123 on failing child, quoted items with spaces/escaped quotes
+        let r_x_fail = eval_c(h, "printf 'a b\\n' | xargs -n 1 false");
+        assert_eq!(r_x_fail.exit_code, 123);
+
+        let r_x_quotes = eval_c(
+            h,
+            r#"printf '"hello world" '\''foo'\'' a\"b\n' | xargs -n 1 printf '[%s]'"#,
+        );
+        assert_eq!(r_x_quotes.exit_code, 0);
+        assert_eq!(r_x_quotes.stdout, "[hello world][foo][a\"b]");
+
+        // timeout: --preserve-status, timeout 0, pre-set outer interrupt_flag
+        let r_to_pres = eval_c(h, "timeout --preserve-status 0.03 sleep 1");
+        assert_eq!(r_to_pres.exit_code, 130);
+
+        let r_to_zero = eval_c(h, "timeout 0 echo instant");
+        assert_eq!(r_to_zero.exit_code, 0);
+        assert_eq!(r_to_zero.stdout, "instant\n");
+
+        let handle_ref = unsafe { &*h };
+        let pre_flag = AtomicBool::new(true);
+        let mut sess = handle_ref.session.lock().unwrap().clone();
+        let r_to_int = eval_script(&mut sess, "timeout 1 sleep 1", &pre_flag);
+        assert_eq!(r_to_int.exit_code, 130);
+
+        // test -L / -h (inside-sandbox vs escaping/db) and exit 2 on invalid integer/syntax
+        #[cfg(unix)]
+        {
+            let r_tl = eval_c(
+                h,
+                "test -L good_link && [ -h good_link ] && test ! -L esc_link && test ! -L db_link && echo ok",
+            );
+            assert_eq!(r_tl.exit_code, 0);
+            assert_eq!(r_tl.stdout, "ok\n");
+            assert_eq!(eval_c(h, "test -L esc_link").exit_code, 1);
+            assert_eq!(eval_c(h, "test -L db_link").exit_code, 1);
+        }
+        let r_t_bad_int = eval_c(h, "test abc -gt 1");
+        assert_eq!(r_t_bad_int.exit_code, 2);
+        let r_t_bad_syn = eval_c(h, "[ -f nl.txt");
+        assert_eq!(r_t_bad_syn.exit_code, 2);
+
+        // awk: division by zero, regex FS, $0 vs $i cross-mutation, missing printf args, substr 1e30, printf %999999999s
+        let r_div0 = eval_c(h, "awk 'BEGIN { print 1 / 0 }'");
+        assert_eq!(r_div0.exit_code, 1);
+        assert!(r_div0.stderr.contains("division by zero"));
+
+        let r_mod0 = eval_c(h, "awk 'BEGIN { print 1 % 0 }'");
+        assert_eq!(r_mod0.exit_code, 1);
+        assert!(r_mod0.stderr.contains("division by zero"));
+
+        let r_regex_fs = eval_c(h, r#"printf 'a, b;  c\n' | awk -F '[,;][ ]*' '{ print $1 "|" $2 "|" $3 }'"#);
+        assert_eq!(r_regex_fs.exit_code, 0);
+        assert_eq!(r_regex_fs.stdout, "a|b|c\n");
+
+        let r_mut = eval_c(h, r#"echo 'one two' | awk '{ $2 = "TWO"; print $0; $0 = "x y z"; print $3 }'"#);
+        assert_eq!(r_mut.exit_code, 0);
+        assert_eq!(r_mut.stdout, "one TWO\nz\n");
+
+        let r_printf_missing = eval_c(h, r#"awk 'BEGIN { printf "%s:%d\n", "hi" }'"#);
+        assert_eq!(r_printf_missing.exit_code, 0);
+        assert_eq!(r_printf_missing.stdout, "hi:0\n");
+
+        let r_substr = eval_c(h, r#"awk 'BEGIN { print substr("abc", 2, 1e30) }'"#);
+        assert_eq!(r_substr.exit_code, 0);
+        assert_eq!(r_substr.stdout, "bc\n");
+
+        let r_printf_oom = eval_c(h, r#"awk 'BEGIN { s = sprintf("%999999999s", "x"); f = sprintf("%.999999999f", 1.0); print length(s), (length(f) <= 5000) }'"#);
+        assert_eq!(r_printf_oom.exit_code, 0);
+        assert_eq!(r_printf_oom.stdout, "4096 1\n");
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn code_review_loops_globs_and_parser_braces() {
+        let tmp = TempDir::new("cr-eval-parser");
+        fs::write(tmp.path.join("feed.txt"), "from-file\n").unwrap();
+        fs::write(tmp.path.join("alpha.txt"), "a\n").unwrap();
+        fs::write(tmp.path.join("beta.txt"), "b\n").unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // Loop stdin redirection (`for` and `while`)
+        let r_for_in = eval_c(h, "for x in 1 2; do cat; done < feed.txt");
+        assert_eq!(r_for_in.exit_code, 0);
+        assert_eq!(r_for_in.stdout, "from-file\n");
+
+        let r_while_in = eval_c(h, "while true; do cat; break; done < feed.txt");
+        assert_eq!(r_while_in.exit_code, 0);
+        assert_eq!(r_while_in.stdout, "from-file\n");
+
+        // Loop flushing pager output (e.g. `less` inside loop)
+        let r_loop_pager = eval_c(h, "for x in 1; do less feed.txt; done");
+        assert_eq!(r_loop_pager.exit_code, 0);
+        assert_eq!(r_loop_pager.stdout, "from-file\n");
+
+        // Absolute-path sandboxed glob (`echo "$PWD"/*.txt`) vs outside-sandbox literal
+        let r_abs_glob = eval_c(h, r#"echo "$PWD"/*.txt"#);
+        assert_eq!(r_abs_glob.exit_code, 0);
+        assert!(r_abs_glob.stdout.contains("alpha.txt"));
+        assert!(r_abs_glob.stdout.contains("beta.txt"));
+        assert!(r_abs_glob.stdout.contains("feed.txt"));
+
+        let r_out_glob = eval_c(h, "echo /etc/*");
+        assert_eq!(r_out_glob.exit_code, 0);
+        assert_eq!(r_out_glob.stdout, "/etc/*\n");
+
+        // `${...}` brace scanner with quotes and UTF-8 backslash
+        let r_brace_dq = eval_c(h, r#"echo ${unset_var:-"}"}"#);
+        assert_eq!(r_brace_dq.exit_code, 0);
+        assert_eq!(r_brace_dq.stdout, "\"}\"\n");
+
+        let r_brace_sq = eval_c(h, r#"echo ${unset_var:-'}'}"#);
+        assert_eq!(r_brace_sq.exit_code, 0);
+        assert_eq!(r_brace_sq.stdout, "'}'\n");
+
+        let r_brace_utf8 = eval_c(h, "echo ${unset_var:-\\é}");
+        assert_eq!(r_brace_utf8.exit_code, 0);
+        assert_eq!(r_brace_utf8.stdout, "\\é\n");
 
         unsafe { vibearbor_shell_destroy(h) };
     }

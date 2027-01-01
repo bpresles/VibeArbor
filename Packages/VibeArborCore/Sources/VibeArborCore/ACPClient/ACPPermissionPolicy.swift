@@ -847,6 +847,25 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             )
         }
 
+        let baseCmd = URL(fileURLWithPath: cmd).lastPathComponent.lowercased()
+        if InternalCLIRouter.handlesCommand(baseCmd),
+           tokens.count >= 3,
+           tokens[1].lowercased() == "workspaces",
+           (tokens[2].lowercased() == "delete" || tokens[2].lowercased() == "remove"),
+           !tokens.dropFirst(3).prefix(while: { $0 != "--" }).contains(where: { $0 == "--help" || $0 == "-h" })
+        {
+            if mode == .yolo {
+                return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
+            }
+            return ACPPolicyEvaluation(
+                decision: .requireUserConfirmation(
+                    reason: "Deleting a workspace worktree via `\(baseCmd) workspaces delete` requires confirmation."
+                ),
+                isDestructive: true,
+                resolvedTargetPath: resolvedTarget?.path
+            )
+        }
+
         if mode == .yolo {
             return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
         }

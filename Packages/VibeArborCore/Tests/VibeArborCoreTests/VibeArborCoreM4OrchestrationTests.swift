@@ -552,8 +552,7 @@ struct VibeArborCoreM4OrchestrationTests {
         let invalidInvocations: [[String]] = [
             ["varbor", "agents", "purge"],
             ["paradev", "workspaces", "destroy"],
-            ["superset", "sessions", "list"],
-            ["varbor", "sessions"],
+            ["varbor", "sessions", "purge"],
             ["varbor", "notifications", "clear"],
             ["varbor", "terminals", "kill-all"],
         ]
@@ -568,8 +567,108 @@ struct VibeArborCoreM4OrchestrationTests {
         #expect(help.exitCode == 0)
         #expect(help.stdout.contains("agents <list|create|wait|explain>"))
         #expect(help.stdout.contains("snapshot"))
-        #expect(help.stdout.contains("sessions <read|send|close>"))
+        #expect(help.stdout.contains("sessions <list|read|send|close>"))
         #expect((await defaultRouter.execute(argv: ["varbor", "terminals", "list"], cwd: "/tmp")).exitCode == 0)
+    }
+
+    @Test("InternalCLIRouter intercepts help/--help/-h, normalizes remove/show aliases, and forwards payload --help")
+    func internalCLIRouterHelpInterceptionAndNormalization() async {
+        let recorded = RecordedCLICalls()
+        let router = InternalCLIRouter(
+            panesHandler: { args, cwd in
+                await recorded.append("panes:\(args.joined(separator: " "))")
+                return ShellExecutionResult(exitCode: 0, stdout: "panes ok\n", stderr: "", updatedCwd: cwd)
+            },
+            tasksHandler: { args, cwd in
+                await recorded.append("tasks:\(args.joined(separator: " "))")
+                return ShellExecutionResult(exitCode: 0, stdout: "tasks ok\n", stderr: "", updatedCwd: cwd)
+            },
+            workspacesHandler: { args, cwd in
+                await recorded.append("workspaces:\(args.joined(separator: " "))")
+                return ShellExecutionResult(exitCode: 0, stdout: "ws ok\n", stderr: "", updatedCwd: cwd)
+            },
+            terminalsActionHandler: { args, cwd in
+                await recorded.append("terminals:\(args.joined(separator: " "))")
+                return ShellExecutionResult(exitCode: 0, stdout: "term ok\n", stderr: "", updatedCwd: cwd)
+            },
+            sessionsHandler: { args, cwd in
+                await recorded.append("sessions:\(args.joined(separator: " "))")
+                return ShellExecutionResult(exitCode: 0, stdout: "sessions ok\n", stderr: "", updatedCwd: cwd)
+            },
+            notificationsHandler: { args, cwd in
+                await recorded.append("notifications:\(args.joined(separator: " "))")
+                return ShellExecutionResult(exitCode: 0, stdout: "notifications ok\n", stderr: "", updatedCwd: cwd)
+            },
+            devServerHandler: { args, cwd in
+                await recorded.append("dev-server:\(args.joined(separator: " "))")
+                return ShellExecutionResult(exitCode: 0, stdout: "dev ok\n", stderr: "", updatedCwd: cwd)
+            }
+        )
+
+        // Domain and action help
+        let helpPanes = await router.execute(argv: ["varbor", "help", "panes"], cwd: "/tmp")
+        #expect(helpPanes.exitCode == 0)
+        #expect(helpPanes.stdout.contains("panes <subcommand>"))
+
+        let helpPanesClose = await router.execute(argv: ["varbor", "help", "panes", "close"], cwd: "/tmp")
+        #expect(helpPanesClose.exitCode == 0)
+        #expect(helpPanesClose.stdout.contains("panes close"))
+
+        let dashHelpPanes = await router.execute(argv: ["varbor", "--help", "panes"], cwd: "/tmp")
+        #expect(dashHelpPanes.exitCode == 0)
+        #expect(dashHelpPanes.stdout == helpPanes.stdout)
+
+        let helpBogus = await router.execute(argv: ["varbor", "help", "bogus"], cwd: "/tmp")
+        #expect(helpBogus.exitCode == 2)
+        #expect(helpBogus.stderr.contains("Unknown help topic 'bogus'"))
+
+        let helpUnknownAction = await router.execute(argv: ["varbor", "help", "panes", "bogus"], cwd: "/tmp")
+        #expect(helpUnknownAction.exitCode == 2)
+
+        // --help on actions must NOT invoke handler
+        let panesCloseHelp = await router.execute(argv: ["varbor", "panes", "close", "--help"], cwd: "/tmp")
+        #expect(panesCloseHelp.exitCode == 0)
+        #expect(panesCloseHelp.stdout.contains("panes close"))
+
+        let devServerHelp = await router.execute(argv: ["varbor", "dev-server", "--help"], cwd: "/tmp")
+        #expect(devServerHelp.exitCode == 0)
+        #expect(devServerHelp.stdout.contains("dev-server <subcommand>"))
+
+        let terminalsSendHelp = await router.execute(argv: ["varbor", "terminals", "send", "--help"], cwd: "/tmp")
+        #expect(terminalsSendHelp.exitCode == 0)
+        #expect(terminalsSendHelp.stdout.contains("terminals send"))
+
+        let snapshotHelp = await router.execute(argv: ["varbor", "snapshot", "--help"], cwd: "/tmp")
+        #expect(snapshotHelp.exitCode == 0)
+        #expect(snapshotHelp.stdout.contains("snapshot"))
+
+        let sshHelp = await router.execute(argv: ["varbor", "ssh", "--help"], cwd: "/tmp")
+        #expect(sshHelp.exitCode == 0)
+        #expect(sshHelp.stdout.contains("ssh list"))
+
+        #expect(await recorded.snapshot().isEmpty)
+
+        // Payload --help IS forwarded for `terminals send <uuid> ls --help`
+        let uuid = UUID().uuidString
+        let forwardSend = await router.execute(argv: ["varbor", "terminals", "send", uuid, "ls", "--help"], cwd: "/tmp")
+        #expect(forwardSend.exitCode == 0)
+
+        // Alias normalization and defaults
+        #expect((await router.execute(argv: ["varbor", "workspaces", "remove", "ws-1"], cwd: "/tmp")).exitCode == 0)
+        #expect((await router.execute(argv: ["varbor", "tasks", "remove", "task-1"], cwd: "/tmp")).exitCode == 0)
+        #expect((await router.execute(argv: ["varbor", "notifications", "send", "Build", "done"], cwd: "/tmp")).exitCode == 0)
+        #expect((await router.execute(argv: ["varbor", "notifications"], cwd: "/tmp")).exitCode == 0)
+        #expect((await router.execute(argv: ["varbor", "sessions"], cwd: "/tmp")).exitCode == 0)
+
+        let calls = await recorded.snapshot()
+        #expect(calls == [
+            "terminals:send \(uuid) ls --help",
+            "workspaces:delete ws-1",
+            "tasks:delete task-1",
+            "notifications:send Build done",
+            "notifications:send",
+            "sessions:list",
+        ])
     }
 
     // MARK: - Helpers
