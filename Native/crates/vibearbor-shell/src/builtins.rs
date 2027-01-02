@@ -71,6 +71,7 @@ pub const BUILTIN_CMDS: &[&str] = &[
     "env",
     "export",
     "unset",
+    "set",
     "wc",
     "sort",
     "uniq",
@@ -5455,6 +5456,23 @@ fn cmd_help(args: &[String]) -> (i32, String, String) {
                          -mtime, -maxdepth, -mindepth, -depth, -prune, -print, -print0, -delete\n\
              Security: -delete refuses deleting sandbox root, protected DB, or .git paths.\n\
              Limits: 1 MiB / 10000 lines output cap (streaming).\n"
+                .to_string()
+        }
+        "set" => {
+            "set: display shell variables or configure shell options\n\
+             Usage:\n\
+               set                 List shell environment variables (sorted KEY=VALUE)\n\
+               set -o              Print option states (pipefail on/off)\n\
+               set +o              Print options as reusable commands (set -o/+o pipefail)\n\
+               set -o pipefail     Pipeline returns rightmost non-zero exit code (or 0)\n\
+               set +o pipefail     Pipeline returns last command exit code (default)\n\
+             Pipeline status variable:\n\
+               $PIPESTATUS         Exit code of first pipeline stage\n\
+               ${PIPESTATUS[n]}    Exit code at 0-based index n (negative index counts from end, e.g. -1)\n\
+               ${PIPESTATUS[@]}    All stage exit codes (word-per-element when double-quoted)\n\
+               ${PIPESTATUS[*]}    All stage exit codes joined by first char of IFS (space if unset)\n\
+               ${#PIPESTATUS[@]}   Number of stages in the last pipeline\n\
+               Supports :-, -, :+, + parameter modifiers (e.g. ${PIPESTATUS[2]:-?}).\n"
                 .to_string()
         }
         "cat" | "cut" | "uniq" | "sed" | "awk" | "diff" | "jq" | "less" | "more" | "tree"

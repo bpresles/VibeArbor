@@ -199,6 +199,8 @@ pub unsafe extern "C" fn vibearbor_shell_create(
                 sandbox,
                 env,
                 last_exit_code: 0,
+                pipestatus: vec![0],
+                pipefail: false,
                 ext_cb,
                 ext_ctx: ext_ctx as usize,
                 ext_allow_live_stream,
@@ -5058,6 +5060,302 @@ mod tests {
         let h_grep = eval_c(h, "help grep");
         assert_eq!(h_grep.exit_code, 0);
         assert!(h_grep.stdout.contains("-a/--text is not supported"));
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn pipestatus_tracking_expansion_and_modifiers() {
+        let tmp = TempDir::new("pipestatus_exp");
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // 1. Basic multi-stage pipeline indexing, length, scalar, and negative indices
+        let r1 = eval_c(
+            h,
+            r#"false | true
+printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+  "${PIPESTATUS[0]}" "${PIPESTATUS[1]}" "${PIPESTATUS[*]}" "${#PIPESTATUS[@]}" \
+  "${#PIPESTATUS[*]}" "$PIPESTATUS" "${PIPESTATUS}" "${PIPESTATUS[-1]}" \
+  "${PIPESTATUS[-2]}" "${#PIPESTATUS}"
+"#,
+        );
+        assert_eq!(r1.exit_code, 0, "stderr={}", r1.stderr);
+        assert_eq!(r1.stdout, "1|0|1 0|2|2|1|1|0|1|1\n");
+
+        // 1b. "${PIPESTATUS[@]}" expands to separate arguments
+        let r1_at = eval_c(
+            h,
+            r#"false | true; printf '[%s]\n' "${PIPESTATUS[@]}""#,
+        );
+        assert_eq!(r1_at.exit_code, 0);
+        assert_eq!(r1_at.stdout, "[1]\n[0]\n");
+
+        // 2. Modifiers (:-, -, :+, +)
+        let r2 = eval_c(
+            h,
+            r#"false | true
+printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+  "${PIPESTATUS[0]:-?}" "${PIPESTATUS[5]:-?}" "${PIPESTATUS[5]-?}" \
+  "${PIPESTATUS[-1]:-?}" "${PIPESTATUS[-99]:-?}" "${PIPESTATUS[0]:+ok}" \
+  "${PIPESTATUS[5]:+ok}" "${PIPESTATUS[0]+ok}" "${PIPESTATUS[5]+ok}"
+"#,
+        );
+        assert_eq!(r2.exit_code, 0, "stderr={}", r2.stderr);
+        assert_eq!(r2.stdout, "1|?|?|0|?|ok||ok|\n");
+
+        // 3. Single command resets PIPESTATUS to 1-element vector
+        let r3 = eval_c(h, r#"false | true; true; echo "${PIPESTATUS[@]}" "${#PIPESTATUS[@]}""#);
+        assert_eq!(r3.exit_code, 0);
+        assert_eq!(r3.stdout, "0 1\n");
+
+        // 4. Read-before-overwrite in pipeline & persistence across statements/eval calls
+        let r4a = eval_c(h, r#"false | true; echo "${PIPESTATUS[0]} ${PIPESTATUS[1]}" | cat"#);
+        assert_eq!(r4a.exit_code, 0);
+        assert_eq!(r4a.stdout, "1 0\n");
+
+        // Subsequent eval_c still sees [0, 0] from `echo ... | cat`
+        let r4b = eval_c(h, r#"echo "${PIPESTATUS[@]}" "${#PIPESTATUS[@]}""#);
+        assert_eq!(r4b.exit_code, 0);
+        assert_eq!(r4b.stdout, "0 0 2\n");
+
+        // Persistence across separate eval_c calls after `false | true`
+        let r4c = eval_c(h, "false | true");
+        assert_eq!(r4c.exit_code, 0);
+        let r4d = eval_c(h, r#"echo "${PIPESTATUS[0]} ${PIPESTATUS[1]}""#);
+        assert_eq!(r4d.exit_code, 0);
+        assert_eq!(r4d.stdout, "1 0\n");
+
+        // Within same pipeline, later stage sees previous PIPESTATUS before overwrite
+        let r4e = eval_c(h, r#"true; true; false | echo "prev=${PIPESTATUS[0]}""#);
+        assert_eq!(r4e.exit_code, 0);
+        assert_eq!(r4e.stdout, "prev=0\n");
+
+        // 5. Quoted "${PIPESTATUS[@]}" vs "${PIPESTATUS[*]}" with IFS, for-loop, and affix
+        let r5_ifs = eval_c(
+            h,
+            r#"IFS=:; false | true; printf '%s\n' "${PIPESTATUS[*]}"; false | true; printf '[%s]\n' "${PIPESTATUS[@]}""#,
+        );
+        assert_eq!(r5_ifs.exit_code, 0);
+        assert_eq!(r5_ifs.stdout, "1:0\n[1]\n[0]\n");
+
+        let r5_empty_ifs = eval_c(
+            h,
+            r#"IFS=""; false | true; printf '%s\n' "${PIPESTATUS[*]}""#,
+        );
+        assert_eq!(r5_empty_ifs.exit_code, 0);
+        assert_eq!(r5_empty_ifs.stdout, "10\n");
+
+        let r5_for = eval_c(
+            h,
+            r#"unset IFS; grep --bogus 2>/dev/null | false | true
+for c in "${PIPESTATUS[@]}"; do printf 'c=%s;' "$c"; done
+echo
+grep --bogus 2>/dev/null | false | true
+printf '<%s>\n' "pre-${PIPESTATUS[@]}-post"
+"#,
+        );
+        assert_eq!(r5_for.exit_code, 0);
+        assert_eq!(
+            r5_for.stdout,
+            "c=2;c=1;c=0;\n<pre-2>\n<1>\n<0-post>\n"
+        );
+
+        // 8. Arithmetic & dynamic index
+        let r8 = eval_c(
+            h,
+            r#"false | true
+echo $(( ${PIPESTATUS[0]} + 41 )) $(( $PIPESTATUS + 41 ))
+i=1
+false | true
+echo "${PIPESTATUS[$i]}" "${PIPESTATUS[i]}"
+"#,
+        );
+        assert_eq!(r8.exit_code, 0, "stderr={}", r8.stderr);
+        assert_eq!(r8.stdout, "42 42\n0 0\n");
+
+        // Parse error updates PIPESTATUS to [2]
+        let r_parse = eval_c(h, "echo 'unterminated");
+        assert_eq!(r_parse.exit_code, 2);
+        let r_parse_ps = eval_c(h, r#"echo "${PIPESTATUS[@]}""#);
+        assert_eq!(r_parse_ps.stdout, "2\n");
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn pipestatus_streaming_and_set_pipefail() {
+        let tmp = TempDir::new("pipefail_test");
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // 6. Streaming fast-path pipelines (with pipefail default OFF)
+        let s1 = eval_c(h, r#"false | head -1; echo "${PIPESTATUS[@]}""#);
+        assert_eq!(s1.exit_code, 0);
+        assert_eq!(s1.stdout, "1 0\n");
+
+        let s2 = eval_c(h, "seq 10000 | head -3");
+        assert_eq!(s2.exit_code, 0);
+        assert_eq!(s2.stdout, "1\n2\n3\n");
+        let s2_ps = eval_c(h, r#"echo "${PIPESTATUS[@]}""#);
+        assert_eq!(s2_ps.stdout, "141 0\n");
+
+        let s3 = eval_c(h, r#"false | true | wc -l >/dev/null; echo "${PIPESTATUS[@]}""#);
+        assert_eq!(s3.exit_code, 0);
+        assert_eq!(s3.stdout, "1 0 0\n");
+
+        let s4 = eval_c(h, r#"seq 10000 | head -3 | wc -l"#);
+        assert_eq!(s4.exit_code, 0);
+        assert_eq!(s4.stdout.trim(), "3");
+        let s4_ps = eval_c(h, r#"echo "${PIPESTATUS[@]}""#);
+        assert_eq!(s4_ps.stdout, "141 0 0\n");
+
+        let s5 = eval_c(h, r#"echo hi | grep -q hi; echo "${PIPESTATUS[@]}""#);
+        assert_eq!(s5.stdout, "0 0\n");
+
+        let s6 = eval_c(h, r#"echo hi | grep -q nope; echo "${PIPESTATUS[@]}""#);
+        assert_eq!(s6.stdout, "0 1\n");
+
+        // 7. set -o pipefail / set +o pipefail
+        let def_o = eval_c(h, "set -o");
+        assert_eq!(def_o.exit_code, 0);
+        assert!(def_o.stdout.contains("pipefail") && def_o.stdout.contains("off"));
+
+        let def_plus_o = eval_c(h, "set +o");
+        assert_eq!(def_plus_o.exit_code, 0);
+        assert_eq!(def_plus_o.stdout, "set +o pipefail\n");
+
+        // Enable pipefail
+        let en = eval_c(h, "set -o pipefail");
+        assert_eq!(en.exit_code, 0);
+        assert_eq!(eval_c(h, "set +o").stdout, "set -o pipefail\n");
+        assert!(eval_c(h, "set -o").stdout.contains("on"));
+
+        assert_eq!(eval_c(h, "false | true").exit_code, 1);
+        assert_eq!(
+            eval_c(h, "grep --bogus 2>/dev/null | false | true").exit_code,
+            1
+        );
+        assert_eq!(eval_c(h, "grep --bogus 2>/dev/null | true").exit_code, 2);
+        assert_eq!(eval_c(h, "true | true").exit_code, 0);
+        assert_eq!(eval_c(h, "false | head -1").exit_code, 1);
+        assert_eq!(eval_c(h, "seq 10000 | head -3").exit_code, 141);
+
+        // Disable pipefail
+        assert_eq!(eval_c(h, "set +o pipefail").exit_code, 0);
+        assert_eq!(eval_c(h, "false | true").exit_code, 0);
+
+        // Subshell isolation
+        let sub = eval_c(h, "(set -o pipefail; false | true)");
+        assert_eq!(sub.exit_code, 1);
+        assert_eq!(eval_c(h, "false | true").exit_code, 0);
+        assert_eq!(eval_c(h, "set +o").stdout, "set +o pipefail\n");
+
+        // Streaming `set -o | head -1` and `set -o | grep -q pipefail`
+        let st1 = eval_c(h, "set -o | head -1");
+        assert_eq!(st1.exit_code, 0);
+        assert!(st1.stdout.contains("pipefail"));
+        let st2 = eval_c(h, "set -o | grep -q pipefail");
+        assert_eq!(st2.exit_code, 0);
+
+        // Error handling & atomicity (set -o pipefail -o bogus must NOT mutate pipefail)
+        let err_atomic = eval_c(h, "set -o pipefail -o bogus");
+        assert_eq!(err_atomic.exit_code, 1);
+        assert!(err_atomic.stderr.contains("invalid option name"));
+        assert_eq!(eval_c(h, "set +o").stdout, "set +o pipefail\n");
+
+        let err_e = eval_c(h, "set -e");
+        assert_eq!(err_e.exit_code, 2);
+        assert!(err_e.stderr.contains("is not supported"));
+
+        let err_pos = eval_c(h, "set -- foo");
+        assert_eq!(err_pos.exit_code, 2);
+        assert!(err_pos.stderr.contains("positional parameters"));
+
+        // Compact forms and `set` with no args
+        assert_eq!(eval_c(h, "set -opipefail").exit_code, 0);
+        assert_eq!(eval_c(h, "false | true").exit_code, 1);
+        assert_eq!(eval_c(h, "set +opipefail").exit_code, 0);
+        assert_eq!(eval_c(h, "false | true").exit_code, 0);
+
+        let r_set_list = eval_c(h, "MY_SET_TEST=hello; set");
+        assert_eq!(r_set_list.exit_code, 0);
+        assert!(r_set_list.stdout.contains("MY_SET_TEST=hello\n"));
+
+        // 9. command -v set and help set
+        let cmd_v = eval_c(h, "command -v set");
+        assert_eq!(cmd_v.exit_code, 0);
+        assert_eq!(cmd_v.stdout, "set\n");
+
+        let help_set = eval_c(h, "help set");
+        assert_eq!(help_set.exit_code, 0);
+        assert!(help_set.stdout.contains("pipefail"));
+        assert!(help_set.stdout.contains("PIPESTATUS"));
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn pipestatus_compound_and_review_regressions() {
+        let tmp = TempDir::new("pipestatus_reg");
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // Single-stage in-process compound commands preserve inner PIPESTATUS
+        let r_brace = eval_c(h, r#"{ false | true; }; echo "${PIPESTATUS[@]}""#);
+        assert_eq!(r_brace.exit_code, 0);
+        assert_eq!(r_brace.stdout, "1 0\n");
+
+        let r_if = eval_c(h, r#"if true; then false | true; fi; echo "${PIPESTATUS[@]}""#);
+        assert_eq!(r_if.exit_code, 0);
+        assert_eq!(r_if.stdout, "1 0\n");
+
+        let r_for = eval_c(h, r#"for x in a; do false | true; done; echo "${PIPESTATUS[@]}""#);
+        assert_eq!(r_for.exit_code, 0);
+        assert_eq!(r_for.stdout, "1 0\n");
+
+        // Multi-stage pipeline with compound stage overwrites PIPESTATUS; subshell isolates PIPESTATUS
+        let r_pipe_compound = eval_c(h, r#"{ false | true; } | cat; echo "${PIPESTATUS[@]}""#);
+        assert_eq!(r_pipe_compound.exit_code, 0);
+        assert_eq!(r_pipe_compound.stdout, "0 0\n");
+
+        let r_sub = eval_c(h, r#"(false | true); echo "${PIPESTATUS[@]}""#);
+        assert_eq!(r_sub.exit_code, 0);
+        assert_eq!(r_sub.stdout, "0\n");
+
+        // Compound command under pipefail keeps both exit code and inner PIPESTATUS
+        let r_brace_pf = eval_c(
+            h,
+            r#"(set -o pipefail; { false | true; }; echo "$?|${PIPESTATUS[*]}")"#,
+        );
+        assert_eq!(r_brace_pf.exit_code, 0);
+        assert_eq!(r_brace_pf.stdout, "1|1 0\n");
+
+        // Arithmetic $PIPESTATUS_FOO prefix safety and out-of-bounds ${PIPESTATUS[1]:-0}
+        let r_arith = eval_c(
+            h,
+            r#"PIPESTATUS_FOO=7; false
+echo $(( $PIPESTATUS_FOO + 3 )) $(( ${PIPESTATUS[1]:-0} + 5 ))"#,
+        );
+        assert_eq!(r_arith.exit_code, 0);
+        assert_eq!(r_arith.stdout, "10 5\n");
+
+        // Multibyte UTF-8 IFS with "${PIPESTATUS[*]}"
+        let r_utf8_ifs = eval_c(h, r#"IFS=é; false | true; printf '%s\n' "${PIPESTATUS[*]}""#);
+        assert_eq!(r_utf8_ifs.exit_code, 0);
+        assert_eq!(r_utf8_ifs.stdout, "1é0\n");
+
+        // set --, set -o pipefail -- foo atomicity, unclosed subscript, scalar array fallback
+        assert_eq!(eval_c(h, "set --").exit_code, 0);
+        let r_set_atom = eval_c(h, "set -o pipefail -- foo");
+        assert_eq!(r_set_atom.exit_code, 2);
+        assert!(r_set_atom.stderr.contains("positional parameters"));
+        assert_eq!(eval_c(h, "set +o").stdout, "set +o pipefail\n");
+
+        let r_braced_edge = eval_c(
+            h,
+            r#"ARR=scalar; false | true
+printf '<%s>|<%s>\n' "${PIPESTATUS[0}" "${ARR[0]:-fallback}""#,
+        );
+        assert_eq!(r_braced_edge.exit_code, 0);
+        assert_eq!(r_braced_edge.stdout, "<>|<fallback>\n");
 
         unsafe { vibearbor_shell_destroy(h) };
     }

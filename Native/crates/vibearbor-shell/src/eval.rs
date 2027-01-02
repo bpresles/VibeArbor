@@ -21,8 +21,8 @@ use crate::output::{
 };
 use crate::pager::{self, PagerRequest};
 use crate::parser::{
-    parse, Command, ListNode, ListOp, Pipeline, RedirKind, RedirTarget, Redirection, SimpleCommand,
-    Word, WordPart,
+    is_valid_assignment_name, parse, Command, ListNode, ListOp, Pipeline, RedirKind, RedirTarget,
+    Redirection, SimpleCommand, Word, WordPart,
 };
 use crate::sandbox::SandboxPolicy;
 use crate::search::{try_prepare_quiet_pipeline_matcher, QuietMatchConfig};
@@ -60,6 +60,8 @@ pub struct ShellSession {
     pub sandbox: SandboxPolicy,
     pub env: BTreeMap<String, String>,
     pub last_exit_code: i32,
+    pub pipestatus: Vec<i32>,
+    pub pipefail: bool,
     pub ext_cb: Option<VibeArborExternalCmdFn>,
     pub ext_ctx: usize,
     pub ext_allow_live_stream: Arc<AtomicBool>,
@@ -136,6 +138,7 @@ pub fn eval_script(
     session.pending_pager = None;
     if interrupt_flag.load(Ordering::SeqCst) {
         session.last_exit_code = 130;
+        session.pipestatus = vec![130];
         return EvalOutput::simple(130, String::new(), "Interrupted\n".to_string());
     }
 
@@ -143,6 +146,7 @@ pub fn eval_script(
         Ok(lists) => lists,
         Err(err) => {
             session.last_exit_code = 2;
+            session.pipestatus = vec![2];
             return EvalOutput::simple(2, String::new(), format!("vibearbor-shell: {err}\n"));
         }
     };
@@ -538,7 +542,12 @@ fn eval_producer_into_sink(
                     }
 
                     let cmd_name = expanded_args[0].as_str();
-                    if is_builtin(cmd_name) && cmd_name != "read" {
+                    if is_builtin(cmd_name)
+                        && !matches!(
+                            cmd_name,
+                            "read" | "set" | "break" | "continue" | "command" | "xargs" | "timeout"
+                        )
+                    {
                         let mut scoped_env = if simple.assignments.is_empty() {
                             None
                         } else {
@@ -702,6 +711,7 @@ fn eval_lists(
                 );
             }
             session.last_exit_code = 130;
+            session.pipestatus = vec![130];
             append_bounded_err(&mut total_err, "Interrupted\n");
             return EvalOutput::simple(130, total_out, total_err);
         }
@@ -782,6 +792,7 @@ fn eval_lists(
                     );
                 }
                 session.last_exit_code = 130;
+                session.pipestatus = vec![130];
                 append_bounded_err(&mut total_err, "Interrupted\n");
                 return EvalOutput::simple(130, total_out, total_err);
             }
@@ -878,10 +889,13 @@ fn eval_pipeline(
     let mut last_code = 0;
     let mut last_pager: Option<PagerRequest> = None;
     let mut last_flow = FlowControl::None;
+    let mut stage_codes: Vec<i32> = Vec::with_capacity(pipeline.commands.len());
 
     let mut idx = 0usize;
     while idx < pipeline.commands.len() {
         if interrupt_flag.load(Ordering::SeqCst) {
+            stage_codes.push(130);
+            session.pipestatus = stage_codes;
             append_bounded_err(&mut total_err, "Interrupted\n");
             return EvalOutput::simple(130, String::new(), total_err);
         }
@@ -917,6 +931,8 @@ fn eval_pipeline(
 
                 append_bounded_err(&mut total_err, &prod_err);
                 if prod_code == 130 && interrupt_flag.load(Ordering::SeqCst) {
+                    stage_codes.push(130);
+                    session.pipestatus = stage_codes;
                     return EvalOutput::simple(130, String::new(), total_err);
                 }
 
@@ -925,6 +941,8 @@ fn eval_pipeline(
                     apply_stream_destinations(cons_raw, cons_stdout_dest, cons_stderr_dest);
                 pipe_stdin = cons_res.stdout;
                 append_bounded_err(&mut total_err, &cons_res.stderr);
+                stage_codes.push(prod_code);
+                stage_codes.push(cons_res.exit_code);
                 last_code = cons_res.exit_code;
                 last_pager = cons_res.pager;
                 last_flow = if prod_flow != FlowControl::None {
@@ -968,6 +986,11 @@ fn eval_pipeline(
         };
         pipe_stdin = res.stdout;
         append_bounded_err(&mut total_err, &res.stderr);
+        stage_codes.push(res.exit_code);
+        if res.exit_code == 130 && interrupt_flag.load(Ordering::SeqCst) {
+            session.pipestatus = stage_codes;
+            return EvalOutput::simple(130, pipe_stdin, total_err);
+        }
         last_code = res.exit_code;
         last_pager = res.pager;
         last_flow = res.flow;
@@ -977,8 +1000,33 @@ fn eval_pipeline(
         idx += 1;
     }
 
+    let recorded = if stage_codes.is_empty() {
+        vec![last_code]
+    } else {
+        stage_codes
+    };
+    let is_single_inproc_compound = pipeline.commands.len() == 1
+        && matches!(
+            pipeline.commands[0],
+            Command::BraceGroup { .. }
+                | Command::For { .. }
+                | Command::If { .. }
+                | Command::While { .. }
+                | Command::Case { .. }
+        );
+    let final_code = if is_single_inproc_compound {
+        last_code
+    } else if session.pipefail {
+        recorded.iter().rev().copied().find(|&c| c != 0).unwrap_or(0)
+    } else {
+        last_code
+    };
+    if !is_single_inproc_compound {
+        session.pipestatus = recorded;
+    }
+
     EvalOutput {
-        exit_code: last_code,
+        exit_code: final_code,
         stdout: pipe_stdin,
         stderr: total_err,
         pager: last_pager,
@@ -1467,11 +1515,21 @@ fn expand_case_pattern(
                 push_case_pattern_fragment(&mut out, slice, *quoted);
             }
             WordPart::Var { name, quoted } => {
-                let val = lookup_var(name, &session.env, session.last_exit_code);
+                let val = lookup_var(
+                    name,
+                    &session.env,
+                    session.last_exit_code,
+                    &session.pipestatus,
+                );
                 push_case_pattern_fragment(&mut out, &val, *quoted);
             }
             WordPart::BracedVar { expr, quoted } => {
-                let val = eval_braced_var(expr, &session.env, session.last_exit_code);
+                let val = eval_braced_var(
+                    expr,
+                    &session.env,
+                    session.last_exit_code,
+                    &session.pipestatus,
+                );
                 push_case_pattern_fragment(&mut out, &val, *quoted);
             }
             WordPart::CommandSubst { script, quoted } => {
@@ -1978,6 +2036,10 @@ fn run_command_argv(
         return eval_loop_control(cmd_name, cmd_args, session.loop_depth);
     }
 
+    if cmd_name == "set" {
+        return eval_builtin_set(session, cmd_args);
+    }
+
     if cmd_name == "read" {
         let cursor = session.stdin_cursor.clone();
         let (code, out, err) = crate::builtins::cmd_read_with_cursor(
@@ -2096,6 +2158,118 @@ fn run_command_argv(
     } else {
         EvalOutput::simple(127, String::new(), format!("{cmd_name}: command not found\n"))
     }
+}
+
+fn eval_builtin_set(session: &mut ShellSession, args: &[String]) -> EvalOutput {
+    if args.is_empty() {
+        let mut out = String::new();
+        let mut err = String::new();
+        let mut warned = false;
+        for (k, v) in &session.env {
+            let line = format!("{k}={v}\n");
+            if append_bounded_output(&mut out, &line, &mut err, &mut warned, "set") {
+                break;
+            }
+        }
+        return EvalOutput::simple(if warned { 1 } else { 0 }, out, err);
+    }
+
+    let mut new_pipefail = session.pipefail;
+    let mut out = String::new();
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "-o" {
+            if idx + 1 >= args.len() {
+                out.push_str(&format!(
+                    "pipefail        \t{}\n",
+                    if new_pipefail { "on" } else { "off" }
+                ));
+                idx += 1;
+            } else {
+                let opt = args[idx + 1].as_str();
+                if opt == "pipefail" {
+                    new_pipefail = true;
+                    idx += 2;
+                } else {
+                    return EvalOutput::simple(
+                        1,
+                        String::new(),
+                        format!("set: {opt}: invalid option name\n"),
+                    );
+                }
+            }
+        } else if arg == "+o" {
+            if idx + 1 >= args.len() {
+                out.push_str(&format!(
+                    "set {}o pipefail\n",
+                    if new_pipefail { "-" } else { "+" }
+                ));
+                idx += 1;
+            } else {
+                let opt = args[idx + 1].as_str();
+                if opt == "pipefail" {
+                    new_pipefail = false;
+                    idx += 2;
+                } else {
+                    return EvalOutput::simple(
+                        1,
+                        String::new(),
+                        format!("set: {opt}: invalid option name\n"),
+                    );
+                }
+            }
+        } else if let Some(opt) = arg.strip_prefix("-o") {
+            if opt == "pipefail" {
+                new_pipefail = true;
+                idx += 1;
+            } else {
+                return EvalOutput::simple(
+                    1,
+                    String::new(),
+                    format!("set: {opt}: invalid option name\n"),
+                );
+            }
+        } else if let Some(opt) = arg.strip_prefix("+o") {
+            if opt == "pipefail" {
+                new_pipefail = false;
+                idx += 1;
+            } else {
+                return EvalOutput::simple(
+                    1,
+                    String::new(),
+                    format!("set: {opt}: invalid option name\n"),
+                );
+            }
+        } else if arg == "--" {
+            idx += 1;
+            if idx < args.len() {
+                return EvalOutput::simple(
+                    2,
+                    String::new(),
+                    "set: positional parameters are not supported\n".to_string(),
+                );
+            }
+            break;
+        } else if (arg.starts_with('-') || arg.starts_with('+')) && arg.len() > 1 {
+            return EvalOutput::simple(
+                2,
+                String::new(),
+                format!(
+                    "set: option '{arg}' is not supported (supported: -o pipefail, +o pipefail, -o, +o)\n"
+                ),
+            );
+        } else {
+            return EvalOutput::simple(
+                2,
+                String::new(),
+                "set: positional parameters are not supported\n".to_string(),
+            );
+        }
+    }
+
+    session.pipefail = new_pipefail;
+    EvalOutput::simple(0, out, String::new())
 }
 
 fn eval_loop_control(cmd: &str, args: &[String], loop_depth: usize) -> EvalOutput {
@@ -3258,7 +3432,15 @@ fn expand_arith_expr(
                 let mut depth = 1usize;
                 while j < len && depth > 0 {
                     match bytes[j] {
-                        b'\\' => j = (j + 2).min(len),
+                        b'\\' => {
+                            if j + 1 < len {
+                                let escaped =
+                                    expr[j + 1..].chars().next().map_or(1, char::len_utf8);
+                                j += 1 + escaped;
+                            } else {
+                                j += 1;
+                            }
+                        }
                         b'{' => {
                             depth += 1;
                             j += 1;
@@ -3277,7 +3459,12 @@ fn expand_arith_expr(
                     return Err("vibearbor-shell: unterminated ${...} in arithmetic\n".to_string());
                 }
                 let braced = &expr[i + 2..j];
-                out.push_str(&eval_braced_var(braced, &session.env, session.last_exit_code));
+                out.push_str(&eval_braced_var(
+                    braced,
+                    &session.env,
+                    session.last_exit_code,
+                    &session.pipestatus,
+                ));
                 i = j + 1;
             }
             b'$' if i + 1 < len
@@ -3285,8 +3472,26 @@ fn expand_arith_expr(
                     || bytes[i + 1].is_ascii_digit()) =>
             {
                 let name = (bytes[i + 1] as char).to_string();
-                out.push_str(&lookup_var(&name, &session.env, session.last_exit_code));
+                out.push_str(&lookup_var(
+                    &name,
+                    &session.env,
+                    session.last_exit_code,
+                    &session.pipestatus,
+                ));
                 i += 2;
+            }
+            b'$' if expr[i + 1..].starts_with("PIPESTATUS")
+                && !bytes
+                    .get(i + 1 + "PIPESTATUS".len())
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') =>
+            {
+                out.push_str(&lookup_var(
+                    "PIPESTATUS",
+                    &session.env,
+                    session.last_exit_code,
+                    &session.pipestatus,
+                ));
+                i += 1 + "PIPESTATUS".len();
             }
             _ => {
                 let ch = expr[i..]
@@ -3321,12 +3526,18 @@ fn expand_word_single_with_status(
     for part in &word.parts {
         match part {
             WordPart::Literal { text, .. } => out.push_str(text),
-            WordPart::Var { name, .. } => {
-                out.push_str(&lookup_var(name, &session.env, session.last_exit_code))
-            }
-            WordPart::BracedVar { expr, .. } => {
-                out.push_str(&eval_braced_var(expr, &session.env, session.last_exit_code))
-            }
+            WordPart::Var { name, .. } => out.push_str(&lookup_var(
+                name,
+                &session.env,
+                session.last_exit_code,
+                &session.pipestatus,
+            )),
+            WordPart::BracedVar { expr, .. } => out.push_str(&eval_braced_var(
+                expr,
+                &session.env,
+                session.last_exit_code,
+                &session.pipestatus,
+            )),
             WordPart::CommandSubst { script, .. } => {
                 let (s, code) = eval_command_subst(script, session, interrupt_flag)?;
                 out.push_str(&s);
@@ -3361,34 +3572,64 @@ pub fn expand_word_to_args(
     session: &mut ShellSession,
     interrupt_flag: &AtomicBool,
 ) -> Result<Vec<String>, String> {
-    let mut stream: Vec<(char, bool, bool)> = Vec::new();
+    #[derive(Clone, Copy)]
+    enum StreamItem {
+        Char(char, bool, bool),
+        FieldSep,
+    }
+
+    let mut stream: Vec<StreamItem> = Vec::new();
     for part in &word.parts {
         match part {
             WordPart::Literal { text, quoted } => {
                 let glob_active = !*quoted;
                 for ch in text.chars() {
-                    stream.push((ch, glob_active, false));
+                    stream.push(StreamItem::Char(ch, glob_active, false));
                 }
             }
             WordPart::Var { name, quoted } => {
-                let val = lookup_var(name, &session.env, session.last_exit_code);
+                let val = lookup_var(
+                    name,
+                    &session.env,
+                    session.last_exit_code,
+                    &session.pipestatus,
+                );
                 let active = !*quoted;
                 for ch in val.chars() {
-                    stream.push((ch, active, active));
+                    stream.push(StreamItem::Char(ch, active, active));
                 }
             }
             WordPart::BracedVar { expr, quoted } => {
-                let val = eval_braced_var(expr, &session.env, session.last_exit_code);
-                let active = !*quoted;
-                for ch in val.chars() {
-                    stream.push((ch, active, active));
+                if *quoted && expr == "PIPESTATUS[@]" {
+                    if session.pipestatus.is_empty() && word.parts.len() == 1 {
+                        return Ok(Vec::new());
+                    }
+                    for (idx, code) in session.pipestatus.iter().enumerate() {
+                        if idx > 0 {
+                            stream.push(StreamItem::FieldSep);
+                        }
+                        for ch in code.to_string().chars() {
+                            stream.push(StreamItem::Char(ch, false, false));
+                        }
+                    }
+                } else {
+                    let val = eval_braced_var(
+                        expr,
+                        &session.env,
+                        session.last_exit_code,
+                        &session.pipestatus,
+                    );
+                    let active = !*quoted;
+                    for ch in val.chars() {
+                        stream.push(StreamItem::Char(ch, active, active));
+                    }
                 }
             }
             WordPart::CommandSubst { script, quoted } => {
                 let (val, _) = eval_command_subst(script, session, interrupt_flag)?;
                 let active = !*quoted;
                 for ch in val.chars() {
-                    stream.push((ch, active, active));
+                    stream.push(StreamItem::Char(ch, active, active));
                 }
             }
             WordPart::Arith { expr, quoted } => {
@@ -3398,7 +3639,7 @@ pub fn expand_word_to_args(
                     .to_string();
                 let active = !*quoted;
                 for ch in val.chars() {
-                    stream.push((ch, active, active));
+                    stream.push(StreamItem::Char(ch, active, active));
                 }
             }
         }
@@ -3406,32 +3647,44 @@ pub fn expand_word_to_args(
 
     // Apply tilde expansion when `~` or `~/...` is unquoted at start.
     if !word.quoted && word.tilde_prefix {
-        let is_bare_tilde = stream.len() == 1 && stream[0] == ('~', true, false);
+        let is_bare_tilde =
+            stream.len() == 1 && matches!(stream[0], StreamItem::Char('~', true, false));
         let is_tilde_slash = stream.len() >= 2
-            && stream[0] == ('~', true, false)
-            && stream[1].0 == '/';
+            && matches!(stream[0], StreamItem::Char('~', true, false))
+            && matches!(stream[1], StreamItem::Char('/', _, _));
         if is_bare_tilde || is_tilde_slash {
             if let Some(home) = session.env.get("HOME") {
-                let mut replaced: Vec<(char, bool, bool)> =
-                    home.chars().map(|c| (c, false, false)).collect();
+                let mut replaced: Vec<StreamItem> = home
+                    .chars()
+                    .map(|c| StreamItem::Char(c, false, false))
+                    .collect();
                 replaced.extend_from_slice(&stream[1..]);
                 stream = replaced;
             }
         }
     }
 
-    // Word-split unquoted dynamic expansions on ASCII whitespace.
+    // Word-split unquoted dynamic expansions on ASCII whitespace and quoted array separators.
     let mut fields: Vec<Vec<(char, bool)>> = Vec::new();
     let mut current: Option<Vec<(char, bool)>> = None;
-    for (ch, glob_active, splittable) in stream {
-        if splittable && ch.is_ascii_whitespace() {
-            if let Some(field) = current.take() {
-                fields.push(field);
+    for item in stream {
+        match item {
+            StreamItem::FieldSep => {
+                if let Some(field) = current.take() {
+                    fields.push(field);
+                }
             }
-        } else {
-            current
-                .get_or_insert_with(Vec::new)
-                .push((ch, glob_active));
+            StreamItem::Char(ch, glob_active, splittable) => {
+                if splittable && ch.is_ascii_whitespace() {
+                    if let Some(field) = current.take() {
+                        fields.push(field);
+                    }
+                } else {
+                    current
+                        .get_or_insert_with(Vec::new)
+                        .push((ch, glob_active));
+                }
+            }
         }
     }
     if let Some(field) = current {
@@ -3679,34 +3932,188 @@ fn match_masked_glob_class(p: &[(char, bool)], ch: char) -> Option<(bool, usize)
     None
 }
 
-fn lookup_var(name: &str, env: &BTreeMap<String, String>, last_exit_code: i32) -> String {
+fn lookup_var(
+    name: &str,
+    env: &BTreeMap<String, String>,
+    last_exit_code: i32,
+    pipestatus: &[i32],
+) -> String {
     match name {
         "?" => last_exit_code.to_string(),
         "$" => std::process::id().to_string(),
+        "PIPESTATUS" => pipestatus.first().map(|c| c.to_string()).unwrap_or_default(),
         _ => env.get(name).cloned().unwrap_or_default(),
     }
 }
 
-fn eval_braced_var(expr: &str, env: &BTreeMap<String, String>, last_exit_code: i32) -> String {
-    if let Some((name, default_val)) = expr.split_once(":-") {
-        let val = lookup_var(name, env, last_exit_code);
-        if val.is_empty() {
-            default_val.to_string()
-        } else {
-            val
+fn ifs_first_char(env: &BTreeMap<String, String>) -> Option<char> {
+    match env.get("IFS") {
+        None => Some(' '),
+        Some(ifs) if ifs.is_empty() => None,
+        Some(ifs) => ifs.chars().next(),
+    }
+}
+
+fn join_pipestatus(pipestatus: &[i32], sep: Option<char>) -> String {
+    let mut out = String::new();
+    for (idx, code) in pipestatus.iter().enumerate() {
+        if idx > 0 {
+            if let Some(ch) = sep {
+                out.push(ch);
+            }
         }
-    } else if let Some((name, default_val)) = expr.split_once('-') {
-        if name == "?" || env.contains_key(name) {
-            lookup_var(name, env, last_exit_code)
+        out.push_str(&code.to_string());
+    }
+    out
+}
+
+fn resolve_pipestatus_subscript(
+    sub: &str,
+    env: &BTreeMap<String, String>,
+    pipestatus: &[i32],
+) -> Option<String> {
+    if sub == "@" {
+        return if pipestatus.is_empty() {
+            None
         } else {
-            default_val.to_string()
+            Some(join_pipestatus(pipestatus, Some(' ')))
+        };
+    }
+    if sub == "*" {
+        return if pipestatus.is_empty() {
+            None
+        } else {
+            Some(join_pipestatus(pipestatus, ifs_first_char(env)))
+        };
+    }
+
+    let trimmed = sub.trim();
+    let idx_opt = trimmed.parse::<isize>().ok().or_else(|| {
+        let var_name = trimmed.strip_prefix('$').unwrap_or(trimmed);
+        if is_valid_assignment_name(var_name) {
+            env.get(var_name)
+                .and_then(|v| v.trim().parse::<isize>().ok())
+        } else {
+            None
         }
-    } else if let Some(name) = expr.strip_prefix('#') {
-        lookup_var(name, env, last_exit_code)
-            .chars()
-            .count()
-            .to_string()
+    });
+
+    let idx = idx_opt?;
+    if idx >= 0 {
+        pipestatus.get(idx as usize).map(|c| c.to_string())
     } else {
-        lookup_var(expr, env, last_exit_code)
+        pipestatus
+            .len()
+            .checked_sub(idx.unsigned_abs())
+            .and_then(|pos| pipestatus.get(pos))
+            .map(|c| c.to_string())
+    }
+}
+
+fn parse_braced_target(expr: &str) -> (&str, Option<&str>, &str) {
+    let bytes = expr.as_bytes();
+    if bytes.is_empty() {
+        return ("", None, "");
+    }
+
+    let name_end = if matches!(bytes[0], b'?' | b'$' | b'#' | b'@' | b'*' | b'-')
+        || bytes[0].is_ascii_digit()
+    {
+        1
+    } else if bytes[0].is_ascii_alphabetic() || bytes[0] == b'_' {
+        let mut end = 1;
+        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+            end += 1;
+        }
+        end
+    } else {
+        0
+    };
+
+    let base = &expr[..name_end];
+    if name_end > 0 && bytes.get(name_end) == Some(&b'[') {
+        let after_open = &expr[name_end + 1..];
+        if let Some(rel_close) = after_open.find(']') {
+            let close = name_end + 1 + rel_close;
+            return (base, Some(&expr[name_end + 1..close]), &expr[close + 1..]);
+        }
+    }
+
+    (base, None, &expr[name_end..])
+}
+
+fn lookup_braced_target(
+    base: &str,
+    sub: Option<&str>,
+    env: &BTreeMap<String, String>,
+    last_exit_code: i32,
+    pipestatus: &[i32],
+) -> Option<String> {
+    match (base, sub) {
+        ("PIPESTATUS", Some(s)) => resolve_pipestatus_subscript(s, env, pipestatus),
+        ("PIPESTATUS", None) => pipestatus.first().map(|c| c.to_string()),
+        ("?", None) => Some(last_exit_code.to_string()),
+        ("$", None) => Some(std::process::id().to_string()),
+        (name, None) => env.get(name).cloned(),
+        (_, Some(_)) => None,
+    }
+}
+
+fn eval_braced_var(
+    expr: &str,
+    env: &BTreeMap<String, String>,
+    last_exit_code: i32,
+    pipestatus: &[i32],
+) -> String {
+    if let Some(target_expr) = expr.strip_prefix('#') {
+        if !target_expr.is_empty() {
+            let (base, sub, rest) = parse_braced_target(target_expr);
+            if rest.is_empty() && !base.is_empty() {
+                return match (base, sub) {
+                    ("PIPESTATUS", Some("@" | "*")) => pipestatus.len().to_string(),
+                    ("PIPESTATUS", Some(s)) => resolve_pipestatus_subscript(s, env, pipestatus)
+                        .map(|v| v.chars().count())
+                        .unwrap_or(0)
+                        .to_string(),
+                    ("PIPESTATUS", None) => pipestatus
+                        .first()
+                        .map(|c| c.to_string().chars().count())
+                        .unwrap_or(0)
+                        .to_string(),
+                    (name, None) => lookup_var(name, env, last_exit_code, pipestatus)
+                        .chars()
+                        .count()
+                        .to_string(),
+                    (_, Some(_)) => "0".to_string(),
+                };
+            }
+        }
+    }
+
+    let (base, sub, rest) = parse_braced_target(expr);
+    let val = lookup_braced_target(base, sub, env, last_exit_code, pipestatus);
+
+    if rest.is_empty() {
+        val.unwrap_or_default()
+    } else if let Some(default) = rest.strip_prefix(":-") {
+        match val {
+            Some(s) if !s.is_empty() => s,
+            _ => default.to_string(),
+        }
+    } else if let Some(default) = rest.strip_prefix('-') {
+        val.unwrap_or_else(|| default.to_string())
+    } else if let Some(alt) = rest.strip_prefix(":+") {
+        match val.as_deref() {
+            Some(s) if !s.is_empty() => alt.to_string(),
+            _ => String::new(),
+        }
+    } else if let Some(alt) = rest.strip_prefix('+') {
+        if val.is_some() {
+            alt.to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
     }
 }
