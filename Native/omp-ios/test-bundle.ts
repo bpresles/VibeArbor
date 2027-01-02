@@ -50,6 +50,7 @@ const {
 	StatusLineHost,
 	VfsFileHandle,
 	applyExternalChange,
+	bunJsonlShim,
 	capToolOutput,
 	cfgSessionWorktreeScope,
 	complete,
@@ -64,6 +65,7 @@ const {
 	getSessionsDir,
 	getVcsSnapshot,
 	handleHostMessage,
+	handleVfsResult,
 	hydrateOmpKV,
 	hydrateVfs,
 	loadSkills,
@@ -3437,6 +3439,161 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 		await raceRuntime.stopTUI(false);
 		await raceRuntime.dispose();
 		modelRegistryShim.resetForTest();
+	}
+
+	// 7g. Bun.JSONL.parseChunk / parse parity & Buffer.copy hardening
+	{
+		assert.equal(typeof bunJsonlShim?.parseChunk, "function", "Expected bunJsonlShim.parseChunk export");
+		assert.equal(typeof bunJsonlShim?.parse, "function", "Expected bunJsonlShim.parse export");
+
+		assert.deepEqual(bunJsonlShim.parseChunk(""), { values: [], read: 0, done: true, error: null });
+		assert.deepEqual(bunJsonlShim.parseChunk("   \n\t  "), { values: [], read: 0, done: true, error: null });
+		assert.deepEqual(bunJsonlShim.parseChunk('{"a":1}\n{"b":2}\n'), {
+			values: [{ a: 1 }, { b: 2 }],
+			read: 15,
+			done: true,
+			error: null,
+		});
+		assert.deepEqual(bunJsonlShim.parseChunk('xxx{"a":1}\n{"b":2}\nyyy', 3, 19), {
+			values: [{ a: 1 }, { b: 2 }],
+			read: 18,
+			done: true,
+			error: null,
+		});
+
+		const utf8Bytes = new TextEncoder().encode('{"a":"é"}\n{"b":2}\n');
+		assert.deepEqual(bunJsonlShim.parseChunk(utf8Bytes), {
+			values: [{ a: "é" }, { b: 2 }],
+			read: utf8Bytes.byteLength - 1,
+			done: true,
+			error: null,
+		});
+		const partialBytes = new TextEncoder().encode('xxx{"a":"é"}\n{"b":2}\n');
+		assert.deepEqual(bunJsonlShim.parseChunk(partialBytes, 3, 15), {
+			values: [{ a: "é" }],
+			read: 13,
+			done: false,
+			error: null,
+		});
+
+		// Truncated object, string, and primitive tokens return done=false, error=null
+		assert.deepEqual(bunJsonlShim.parseChunk('{"a":1}\n{"b":'), {
+			values: [{ a: 1 }],
+			read: 7,
+			done: false,
+			error: null,
+		});
+		assert.deepEqual(bunJsonlShim.parseChunk('{"a":"unterm'), {
+			values: [],
+			read: 0,
+			done: false,
+			error: null,
+		});
+		assert.deepEqual(bunJsonlShim.parseChunk("tru"), {
+			values: [],
+			read: 0,
+			done: false,
+			error: null,
+		});
+
+		// Multiline JSON and escaped quotes
+		assert.deepEqual(bunJsonlShim.parseChunk('{\n  "a": "x\\"}y"\n}\n{"b":2}\n'), {
+			values: [{ a: 'x"}y' }, { b: 2 }],
+			read: 26,
+			done: true,
+			error: null,
+		});
+
+		// Same-line adjacent objects produce SyntaxError after first value
+		const adjacent = bunJsonlShim.parseChunk('{"a":1}{"b":2}\n');
+		assert.deepEqual(adjacent.values, [{ a: 1 }]);
+		assert.equal(adjacent.read, 7);
+		assert.equal(adjacent.done, false);
+		assert.ok(adjacent.error instanceof SyntaxError);
+
+		const adjacentSpaced = bunJsonlShim.parseChunk('{"a":1} {"b":2}\n');
+		assert.deepEqual(adjacentSpaced.values, [{ a: 1 }]);
+		assert.equal(adjacentSpaced.read, 7);
+		assert.equal(adjacentSpaced.done, false);
+		assert.ok(adjacentSpaced.error instanceof SyntaxError);
+
+		// Malformed line stops parseChunk with SyntaxError after valid prefix
+		const malformed = bunJsonlShim.parseChunk('{"a":1}\n{bad}\n{"b":2}\n');
+		assert.deepEqual(malformed.values, [{ a: 1 }]);
+		assert.equal(malformed.read, 7);
+		assert.equal(malformed.done, false);
+		assert.ok(malformed.error instanceof SyntaxError);
+
+		// parse() returns values and throws on error or truncated input
+		assert.deepEqual(bunJsonlShim.parse('{"a":1}\n{"b":2}\n'), [{ a: 1 }, { b: 2 }]);
+		assert.throws(() => bunJsonlShim.parse('{"a":1}\n{bad}\n'), SyntaxError);
+		assert.throws(() => bunJsonlShim.parse('{"a":'), SyntaxError);
+
+		// Ensure Buffer.copy works for ConcatSink streaming buffers (including BufferShim)
+		const { BufferShim } = await import("./shims/node-buffer");
+		const srcBuf = BufferShim.from("hello world", "utf8");
+		const dstBuf = BufferShim.alloc(8, 0x2e);
+		const copied = srcBuf.copy(dstBuf, 2, 6, 11);
+		assert.equal(copied, 5);
+		assert.equal(dstBuf.toString("utf8"), "..world.");
+	}
+
+	// 7h. Pre-hydration rejected /workspace/.omp/agent/sessions RPC must not wipe hydrated session files
+	{
+		resetVfsForTest();
+		const capturedMsgs: Array<Record<string, unknown>> = [];
+		setVfsTransport(msg => {
+			capturedMsgs.push(msg as unknown as Record<string, unknown>);
+		});
+		setVfsErrorHandler(() => {});
+
+		// Emit a pre-hydration mkdir under the default /workspace/.omp alias
+		vfsStore.mkdirSync("/workspace/.omp/agent/sessions", { recursive: true });
+		await flushVfsWrites();
+		const preHydrateMkdir = capturedMsgs.find(
+			m => m.type === "vfs.mkdir" && m.path === "/workspace/.omp/agent/sessions",
+		);
+		assert.ok(preHydrateMkdir && typeof preHydrateMkdir.requestId === "string", "Expected pre-hydration mkdir requestId");
+
+		const realOmpRoot = "/private/var/mobile/Containers/Shared/AppGroup/ALIAS/VibeArborInternal.noindex/omp";
+		const realWorktree = "/private/var/mobile/Containers/Shared/AppGroup/ALIAS/Repos/demo";
+		const sessionFilePath = `${realOmpRoot}/agent/sessions/--private-var-mobile-Containers-Shared-AppGroup-ALIAS-Repos-demo--/2027-01-02T00-00-00-000Z_11111111-1111-4111-8111-111111111111.jsonl`;
+		const sessionContent =
+			'{"type":"session","version":3,"id":"11111111-1111-4111-8111-111111111111","timestamp":"2027-01-02T00:00:00.000Z","cwd":"/private/var/mobile/Containers/Shared/AppGroup/ALIAS/Repos/demo"}\n';
+
+		handleHostMessage({
+			type: "runtime.hydrate",
+			vfs: {
+				ompConfigRoot: realOmpRoot,
+				worktreeRoot: realWorktree,
+				entries: [
+					{
+						path: sessionFilePath,
+						isDirectory: false,
+						contentBase64: Buffer.from(sessionContent, "utf8").toString("base64"),
+						size: Buffer.byteLength(sessionContent, "utf8"),
+						mtimeMs: Date.now(),
+					},
+				],
+			},
+		});
+		assert.ok(vfsStore.existsSync(sessionFilePath), "Hydrated session file must exist before stale error");
+
+		// Simulate Swift rejecting the pre-hydration /workspace/.omp/agent/sessions mkdir with EACCES
+		handleVfsResult({
+			type: "vfs.result",
+			requestId: preHydrateMkdir.requestId,
+			ok: false,
+			code: "EACCES",
+			denied: true,
+			error: "Path access denied",
+		});
+
+		assert.ok(
+			vfsStore.existsSync(sessionFilePath),
+			"Rejected pre-hydration /workspace/.omp/agent/sessions must NOT invalidate hydrated real ompConfigRoot session files",
+		);
+		setVfsErrorHandler(null);
 	}
 
 	console.log("[7/7] Track C: Bun.Glob + VfsFileHandle.readLines & lazy-load + agentDir/getSessionsDir + /resume lifecycle OK");

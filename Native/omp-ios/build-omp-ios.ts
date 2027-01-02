@@ -713,6 +713,15 @@ const RUNTIME_BANNER = `(() => {
       static concat(list) { const total = list.reduce((s, x) => s + x.byteLength, 0); const o = new B(total); let p = 0; for (const x of list) { o.set(x, p); p += x.byteLength; } return o; }
       static byteLength(v, encoding = "utf8") { return typeof v === "string" ? B.from(v, encoding).byteLength : v.byteLength; }
       static isBuffer(v) { return v instanceof Uint8Array; }
+      copy(target, targetStart = 0, sourceStart = 0, sourceEnd = this.length) {
+        const tStart = Math.max(0, Math.min(Math.trunc(targetStart), target.length));
+        const sStart = Math.max(0, Math.min(Math.trunc(sourceStart), this.length));
+        const sEnd = Math.max(sStart, Math.min(Math.trunc(sourceEnd), this.length));
+        const len = Math.min(sEnd - sStart, target.length - tStart);
+        if (len <= 0) return 0;
+        target.set(this.subarray(sStart, sStart + len), tStart);
+        return len;
+      }
       toString(encoding = "utf8") {
         const e = String(encoding).toLowerCase();
         if (e === "base64") { let s = ""; for (let i = 0; i < this.length; i++) s += String.fromCharCode(this[i]); return btoa(s); }

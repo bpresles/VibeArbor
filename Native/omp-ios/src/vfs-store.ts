@@ -714,7 +714,7 @@ class VfsStore {
 	#invalidatePaths(paths: Array<string | undefined>): void {
 		for (const raw of paths) {
 			if (!raw) continue;
-			const norm = this.#normalizePath(raw);
+			const norm = normalizeRawPosix(raw, "/");
 			const prefix = norm === "/" ? "/" : `${norm}/`;
 			for (const key of [...this.#nodes.keys()]) {
 				if (key === norm || key.startsWith(prefix)) {

@@ -276,6 +276,146 @@ export const JSONC = {
 	parse: parseJSONC,
 };
 
+export interface JsonlParseChunkResult {
+	values: unknown[];
+	read: number;
+	done: boolean;
+	error: SyntaxError | null;
+}
+
+function isJsonlWhitespace(code: number): boolean {
+	return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d;
+}
+
+function toJsonlInput(input: string | Uint8Array | ArrayBuffer | ArrayBufferView): {
+	isBytes: boolean;
+	str: string;
+	bytes: Uint8Array;
+	length: number;
+} {
+	if (typeof input === "string") {
+		return { isBytes: false, str: input, bytes: new Uint8Array(0), length: input.length };
+	}
+	let bytes: Uint8Array;
+	if (input instanceof Uint8Array) {
+		bytes = input;
+	} else if (input instanceof ArrayBuffer) {
+		bytes = new Uint8Array(input);
+	} else {
+		bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+	}
+	return { isBytes: true, str: "", bytes, length: bytes.length };
+}
+
+export function parseJsonlChunk(
+	input: string | Uint8Array | ArrayBuffer | ArrayBufferView,
+	start = 0,
+	end?: number,
+): JsonlParseChunkResult {
+	const { isBytes, str, bytes, length } = toJsonlInput(input);
+	const at = isBytes ? (i: number) => bytes[i]! : (i: number) => str.charCodeAt(i);
+	const s = Math.max(0, Math.min(Math.trunc(start), length));
+	const e = end === undefined ? length : Math.max(s, Math.min(Math.trunc(end), length));
+	const values: unknown[] = [];
+	let read = s;
+	let cursor = s;
+	let needNewline = false;
+
+	while (cursor < e) {
+		let sawNewline = false;
+		let i = cursor;
+		while (i < e && isJsonlWhitespace(at(i))) {
+			if (at(i) === 0x0a) sawNewline = true;
+			i++;
+		}
+		if (i >= e) {
+			return { values, read, done: true, error: null };
+		}
+		if (needNewline && !sawNewline) {
+			return { values, read, done: false, error: new SyntaxError("Failed to parse JSONL") };
+		}
+
+		const first = at(i);
+		let tokEnd = -1;
+		let isPrimitive = false;
+		let reachedEnd = false;
+
+		if (first === 0x7b || first === 0x5b) {
+			let depth = 0;
+			let inString = false;
+			let escaped = false;
+			for (let j = i; j < e; j++) {
+				const c = at(j);
+				if (inString) {
+					if (escaped) escaped = false;
+					else if (c === 0x5c) escaped = true;
+					else if (c === 0x22) inString = false;
+					continue;
+				}
+				if (c === 0x22) inString = true;
+				else if (c === 0x7b || c === 0x5b) depth++;
+				else if (c === 0x7d || c === 0x5d) {
+					depth--;
+					if (depth === 0) {
+						tokEnd = j + 1;
+						break;
+					}
+				}
+			}
+			if (tokEnd === -1) {
+				return { values, read, done: false, error: null };
+			}
+		} else if (first === 0x22) {
+			let escaped = false;
+			for (let j = i + 1; j < e; j++) {
+				const c = at(j);
+				if (escaped) escaped = false;
+				else if (c === 0x5c) escaped = true;
+				else if (c === 0x22) {
+					tokEnd = j + 1;
+					break;
+				}
+			}
+			if (tokEnd === -1) {
+				return { values, read, done: false, error: null };
+			}
+		} else {
+			isPrimitive = true;
+			let j = i;
+			while (j < e && !isJsonlWhitespace(at(j))) j++;
+			tokEnd = j;
+			reachedEnd = j === e;
+		}
+
+		const slice = isBytes ? textDecoder.decode(bytes.subarray(i, tokEnd)) : str.slice(i, tokEnd);
+		try {
+			values.push(JSON.parse(slice));
+			read = tokEnd;
+			cursor = tokEnd;
+			needNewline = true;
+		} catch {
+			if (isPrimitive && reachedEnd) {
+				return { values, read, done: false, error: null };
+			}
+			return { values, read, done: false, error: new SyntaxError("Failed to parse JSONL") };
+		}
+	}
+
+	return { values, read, done: true, error: null };
+}
+
+export function parseJsonl(input: string | Uint8Array | ArrayBuffer | ArrayBufferView): unknown[] {
+	const { values, error, done } = parseJsonlChunk(input);
+	if (error) throw error;
+	if (!done) throw new SyntaxError("Failed to parse JSONL");
+	return values;
+}
+
+export const JSONL = {
+	parse: parseJsonl,
+	parseChunk: parseJsonlChunk,
+};
+
 export const CryptoHasher = fallbackCryptoHasher;
 export const SHA256 = fallbackSHA256;
 export const SHA1 = fallbackSHA1;
@@ -758,6 +898,7 @@ export class Glob {
 export default {
 	YAML,
 	JSONC,
+	JSONL,
 	$,
 	Cookie,
 	CookieMap,

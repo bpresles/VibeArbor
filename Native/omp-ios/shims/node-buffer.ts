@@ -77,6 +77,16 @@ export class BufferShim extends Uint8Array {
 		return value instanceof BufferShim || value instanceof Uint8Array;
 	}
 
+	copy(target: Uint8Array, targetStart = 0, sourceStart = 0, sourceEnd = this.length): number {
+		const tStart = Math.max(0, Math.min(Math.trunc(targetStart), target.length));
+		const sStart = Math.max(0, Math.min(Math.trunc(sourceStart), this.length));
+		const sEnd = Math.max(sStart, Math.min(Math.trunc(sourceEnd), this.length));
+		const len = Math.min(sEnd - sStart, target.length - tStart);
+		if (len <= 0) return 0;
+		target.set(this.subarray(sStart, sStart + len), tStart);
+		return len;
+	}
+
 	override toString(encoding: string = "utf8"): string {
 		const enc = encoding.toLowerCase();
 		if (enc === "base64") return bytesToBase64(this);

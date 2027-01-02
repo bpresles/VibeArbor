@@ -164,6 +164,9 @@ if (g.Bun) {
 	g.Bun.file = bunStubs.file;
 	g.Bun.write = bunStubs.write;
 	g.Bun.Glob = bunStubs.Glob;
+	if (!g.Bun.JSONL?.parseChunk) {
+		g.Bun.JSONL = bunStubs.JSONL;
+	}
 	if (!g.Bun.CryptoHasher?.hash) {
 		Object.assign(g.Bun, {
 			YAML: bunStubs.YAML,
@@ -2721,6 +2724,7 @@ export const SessionIndex = SessionIndexMod.SessionIndex;
 export const VfsFileHandle = nodeFs.VfsFileHandle;
 export const vfsFsPromises = nodeFs.promises;
 export const vfsNodeFs = nodeFs;
+export const bunJsonlShim = bunStubs.JSONL;
 
 export {
 	AgentSession,
