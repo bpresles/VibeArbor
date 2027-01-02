@@ -417,6 +417,14 @@ fn parse_config_override(raw: &str, overrides: &mut HashMap<String, String>) -> 
     if key.is_empty() {
         return Err("error: invalid config override `-c' with empty key\n".to_string());
     }
+    if cli_inspect::is_dangerous_git_config_key(key)
+        && !cli_inspect::is_safe_ephemeral_pager_override(key, &val)
+    {
+        return Err(format!(
+            "error: security-sensitive git config override '-c {}' is prohibited in VibeArbor\n",
+            key
+        ));
+    }
     overrides.insert(key.to_ascii_lowercase(), val);
     Ok(())
 }

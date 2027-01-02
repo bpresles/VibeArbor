@@ -11,7 +11,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::builtins::{
-    execute_builtin, is_builtin, is_external_delegated, parse_duration_arg, BuiltinContext,
+    execute_builtin, format_wc_counts, is_builtin, is_external_delegated, parse_duration_arg,
+    parse_head_tail_args, parse_wc_args, BuiltinContext, HeadTailMode, WcOptions,
+};
+use crate::output::{
+    floor_char_boundary, read_file_bounded, HeadBytesSink, HeadLinesSink, OutputSink,
+    ReadBoundedError, SinkError, TailBytesSink, TailLinesSink, WcCountingSink, MAX_LINE_BYTES,
+    MAX_OUTPUT_BYTES, MAX_READ_FILE_BYTES,
 };
 use crate::pager::{self, PagerRequest};
 use crate::parser::{
@@ -19,6 +25,7 @@ use crate::parser::{
     Word, WordPart,
 };
 use crate::sandbox::SandboxPolicy;
+use crate::search::{try_prepare_quiet_pipeline_matcher, QuietMatchConfig};
 
 const MAX_SUBST_DEPTH: usize = 16;
 const MAX_LOOP_ITERATIONS: usize = 100_000;
@@ -143,6 +150,516 @@ pub fn eval_script(
     eval_lists(session, &lists, "", false, false, false, interrupt_flag)
 }
 
+fn append_bounded_output(
+    total_out: &mut String,
+    chunk: &str,
+    total_err: &mut String,
+    already_warned: &mut bool,
+    context_label: &str,
+) -> bool {
+    if chunk.is_empty() {
+        return false;
+    }
+    if total_out.len() >= MAX_OUTPUT_BYTES {
+        if !*already_warned {
+            if !total_err.contains("output truncated") {
+                append_bounded_err(
+                    total_err,
+                    &format!("{context_label}: output truncated at {MAX_OUTPUT_BYTES} bytes\n"),
+                );
+            }
+            *already_warned = true;
+        }
+        return true;
+    }
+    let avail = MAX_OUTPUT_BYTES - total_out.len();
+    if chunk.len() <= avail {
+        total_out.push_str(chunk);
+        false
+    } else {
+        let cut = floor_char_boundary(chunk, avail);
+        total_out.push_str(&chunk[..cut]);
+        if !*already_warned {
+            if !total_err.contains("output truncated") {
+                append_bounded_err(
+                    total_err,
+                    &format!("{context_label}: output truncated at {MAX_OUTPUT_BYTES} bytes\n"),
+                );
+            }
+            *already_warned = true;
+        }
+        true
+    }
+}
+
+fn append_bounded_err(total_err: &mut String, chunk: &str) {
+    if chunk.is_empty() || total_err.len() >= MAX_OUTPUT_BYTES {
+        return;
+    }
+    let avail = MAX_OUTPUT_BYTES - total_err.len();
+    if chunk.len() <= avail {
+        total_err.push_str(chunk);
+    } else {
+        let cut = floor_char_boundary(chunk, avail);
+        total_err.push_str(&chunk[..cut]);
+    }
+}
+
+struct LineMatchQuietSink {
+    cfg: QuietMatchConfig,
+    partial: String,
+    matched: bool,
+}
+
+impl LineMatchQuietSink {
+    fn new(cfg: QuietMatchConfig) -> Self {
+        Self {
+            cfg,
+            partial: String::new(),
+            matched: false,
+        }
+    }
+
+    fn finish(mut self) -> bool {
+        if !self.matched && !self.partial.is_empty() {
+            let line = self.partial.trim_end_matches('\r');
+            if self.cfg.matches_line(line) {
+                self.matched = true;
+            }
+        }
+        self.matched
+    }
+}
+
+impl OutputSink for LineMatchQuietSink {
+    fn write_str(&mut self, s: &str) -> Result<(), SinkError> {
+        if self.matched {
+            return Err(SinkError::BrokenPipe);
+        }
+        if s.is_empty() {
+            return Ok(());
+        }
+        for chunk in s.split_inclusive('\n') {
+            if let Some(stripped) = chunk.strip_suffix('\n') {
+                if self.partial.is_empty() {
+                    let line = stripped.trim_end_matches('\r');
+                    if self.cfg.matches_line(line) {
+                        self.matched = true;
+                        return Err(SinkError::BrokenPipe);
+                    }
+                } else {
+                    if self.partial.len() < MAX_LINE_BYTES {
+                        let avail = MAX_LINE_BYTES - self.partial.len();
+                        let cut = floor_char_boundary(stripped, avail);
+                        self.partial.push_str(&stripped[..cut]);
+                    }
+                    let line = self.partial.trim_end_matches('\r');
+                    let hit = self.cfg.matches_line(line);
+                    self.partial.clear();
+                    if hit {
+                        self.matched = true;
+                        return Err(SinkError::BrokenPipe);
+                    }
+                }
+            } else if self.partial.len() < MAX_LINE_BYTES {
+                let avail = MAX_LINE_BYTES - self.partial.len();
+                let cut = floor_char_boundary(chunk, avail);
+                self.partial.push_str(&chunk[..cut]);
+            }
+        }
+        Ok(())
+    }
+
+    fn write_line(&mut self, line: &str) -> Result<(), SinkError> {
+        if self.matched {
+            return Err(SinkError::BrokenPipe);
+        }
+        if self.partial.is_empty() {
+            let trimmed = line.trim_end_matches('\r');
+            if self.cfg.matches_line(trimmed) {
+                self.matched = true;
+                return Err(SinkError::BrokenPipe);
+            }
+            Ok(())
+        } else {
+            self.write_str(line)?;
+            self.write_str("\n")
+        }
+    }
+
+    fn write_bytes(&mut self, data: &[u8]) -> Result<(), SinkError> {
+        if self.matched {
+            return Err(SinkError::BrokenPipe);
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(data);
+        self.write_str(&text)
+    }
+
+    fn is_broken(&self) -> bool {
+        self.matched
+    }
+}
+
+enum StreamingConsumer {
+    HeadLines(HeadLinesSink),
+    HeadBytes(HeadBytesSink),
+    TailLines(TailLinesSink),
+    TailBytes(TailBytesSink),
+    Wc(WcCountingSink, WcOptions),
+    QuietMatch(LineMatchQuietSink),
+}
+
+impl StreamingConsumer {
+    fn as_sink_mut(&mut self) -> &mut dyn OutputSink {
+        match self {
+            Self::HeadLines(s) => s,
+            Self::HeadBytes(s) => s,
+            Self::TailLines(s) => s,
+            Self::TailBytes(s) => s,
+            Self::Wc(s, _) => s,
+            Self::QuietMatch(s) => s,
+        }
+    }
+
+    fn finalize(self) -> EvalOutput {
+        match self {
+            Self::HeadLines(s) => {
+                if s.is_limit_hit() {
+                    EvalOutput::simple(
+                        1,
+                        s.take_string(),
+                        format!("head: output truncated at {MAX_OUTPUT_BYTES} bytes\n"),
+                    )
+                } else {
+                    EvalOutput::simple(0, s.take_string(), String::new())
+                }
+            }
+            Self::HeadBytes(s) => {
+                if s.is_limit_hit() {
+                    EvalOutput::simple(
+                        1,
+                        s.take_string(),
+                        format!("head: output truncated at {MAX_OUTPUT_BYTES} bytes\n"),
+                    )
+                } else {
+                    EvalOutput::simple(0, s.take_string(), String::new())
+                }
+            }
+            Self::TailLines(s) => EvalOutput::simple(0, s.finish(), String::new()),
+            Self::TailBytes(s) => EvalOutput::simple(0, s.finish(), String::new()),
+            Self::Wc(mut s, opts) => {
+                s.finish();
+                let lbl = if opts.files.is_empty() {
+                    None
+                } else {
+                    Some("-")
+                };
+                let out = format_wc_counts(s.lines, s.words, s.bytes, s.chars, &opts, lbl);
+                EvalOutput::simple(0, out, String::new())
+            }
+            Self::QuietMatch(s) => {
+                let matched = s.finish();
+                EvalOutput::simple(if matched { 0 } else { 1 }, String::new(), String::new())
+            }
+        }
+    }
+}
+
+fn try_prepare_streaming_consumer(
+    session: &mut ShellSession,
+    cmd: &Command,
+    interrupt_flag: &AtomicBool,
+) -> Option<(StreamingConsumer, StreamDest, StreamDest)> {
+    let Command::Simple(simple) = cmd else {
+        return None;
+    };
+    if !simple.assignments.is_empty() {
+        return None;
+    }
+    if simple
+        .redirections
+        .iter()
+        .any(|r| matches!(r.kind, RedirKind::Input))
+    {
+        return None;
+    }
+
+    let mut expanded_args = Vec::new();
+    for word in &simple.args {
+        let mut vals = expand_word_to_args(word, session, interrupt_flag).ok()?;
+        expanded_args.append(&mut vals);
+    }
+    let cmd_name = expanded_args.first()?.as_str();
+    let cmd_args = &expanded_args[1..];
+
+    let consumer = match cmd_name {
+        "head" => {
+            let (mode, files) = parse_head_tail_args(cmd_args, "head").ok()?;
+            let stdin_only = files.is_empty() || (files.len() == 1 && files[0] == "-");
+            if !stdin_only {
+                return None;
+            }
+            match mode {
+                HeadTailMode::Lines(n) => StreamingConsumer::HeadLines(HeadLinesSink::new(n)),
+                HeadTailMode::Bytes(n) => StreamingConsumer::HeadBytes(HeadBytesSink::new(n)),
+            }
+        }
+        "tail" => {
+            let (mode, files) = parse_head_tail_args(cmd_args, "tail").ok()?;
+            let stdin_only = files.is_empty() || (files.len() == 1 && files[0] == "-");
+            if !stdin_only {
+                return None;
+            }
+            match mode {
+                HeadTailMode::Lines(n) => StreamingConsumer::TailLines(TailLinesSink::new(n)),
+                HeadTailMode::Bytes(n) => StreamingConsumer::TailBytes(TailBytesSink::new(n)),
+            }
+        }
+        "wc" => {
+            let opts = parse_wc_args(cmd_args).ok()?;
+            let stdin_only = opts.files.is_empty() || (opts.files.len() == 1 && opts.files[0] == "-");
+            if !stdin_only {
+                return None;
+            }
+            StreamingConsumer::Wc(WcCountingSink::new(), opts)
+        }
+        "grep" | "rg" => {
+            let cfg = try_prepare_quiet_pipeline_matcher(
+                cmd_name,
+                cmd_args,
+                &session.cwd,
+                &session.sandbox,
+            )?;
+            StreamingConsumer::QuietMatch(LineMatchQuietSink::new(cfg))
+        }
+        _ => return None,
+    };
+
+    let (input_override, stdout_dest, stderr_dest) =
+        resolve_redirections(&simple.redirections, session, interrupt_flag).ok()?;
+    if input_override.is_some() {
+        return None;
+    }
+
+    Some((consumer, stdout_dest, stderr_dest))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_producer_into_sink(
+    session: &mut ShellSession,
+    cmd: &Command,
+    stdin: &str,
+    from_pipeline: bool,
+    outer_stderr_captured: bool,
+    sink: &mut dyn OutputSink,
+    interrupt_flag: &AtomicBool,
+) -> (i32, String, Option<PagerRequest>, FlowControl) {
+    if let Command::Simple(simple) = cmd {
+        if !simple.redirections.iter().any(|r| {
+            matches!(
+                r.kind,
+                RedirKind::OutputTrunc
+                    | RedirKind::OutputAppend
+                    | RedirKind::BothTrunc
+                    | RedirKind::BothAppend
+                    | RedirKind::DupOutToErr
+            )
+        }) {
+            if let Ok((input_override, stdout_dest, stderr_dest)) =
+                resolve_redirections(&simple.redirections, session, interrupt_flag)
+            {
+                if matches!(stdout_dest, StreamDest::CaptureOut) {
+                    let mut expanded_args = Vec::new();
+                    let mut arg_err: Option<String> = None;
+                    for word in &simple.args {
+                        match expand_word_to_args(word, session, interrupt_flag) {
+                            Ok(mut vals) => expanded_args.append(&mut vals),
+                            Err(e) => {
+                                arg_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(err) = arg_err {
+                        let res = apply_stream_destinations(
+                            EvalOutput::simple(1, String::new(), err),
+                            StreamDest::CaptureOut,
+                            stderr_dest,
+                        );
+                        if !res.stdout.is_empty() && !sink.is_broken() {
+                            let _ = sink.write_str(&res.stdout);
+                        }
+                        return (res.exit_code, res.stderr, None, FlowControl::None);
+                    }
+                    if expanded_args.is_empty() {
+                        let mut assign_exit = 0;
+                        for (name, val_word) in &simple.assignments {
+                            match expand_word_single_with_status(val_word, session, interrupt_flag)
+                            {
+                                Ok((val, subst_code)) => {
+                                    if let Some(c) = subst_code {
+                                        assign_exit = c;
+                                    }
+                                    session.env.insert(name.clone(), val);
+                                }
+                                Err(err) => {
+                                    let res = apply_stream_destinations(
+                                        EvalOutput::simple(1, String::new(), err),
+                                        StreamDest::CaptureOut,
+                                        stderr_dest,
+                                    );
+                                    if !res.stdout.is_empty() && !sink.is_broken() {
+                                        let _ = sink.write_str(&res.stdout);
+                                    }
+                                    return (res.exit_code, res.stderr, None, FlowControl::None);
+                                }
+                            }
+                        }
+                        return (assign_exit, String::new(), None, FlowControl::None);
+                    }
+
+                    let cmd_name = expanded_args[0].as_str();
+                    if is_builtin(cmd_name) && cmd_name != "read" {
+                        let mut scoped_env = if simple.assignments.is_empty() {
+                            None
+                        } else {
+                            let mut cloned = session.env.clone();
+                            for (name, val_word) in &simple.assignments {
+                                match expand_word_single(val_word, session, interrupt_flag) {
+                                    Ok(val) => {
+                                        cloned.insert(name.clone(), val);
+                                    }
+                                    Err(err) => {
+                                        let res = apply_stream_destinations(
+                                            EvalOutput::simple(1, String::new(), err),
+                                            StreamDest::CaptureOut,
+                                            stderr_dest,
+                                        );
+                                        if !res.stdout.is_empty() && !sink.is_broken() {
+                                            let _ = sink.write_str(&res.stdout);
+                                        }
+                                        return (
+                                            res.exit_code,
+                                            res.stderr,
+                                            None,
+                                            FlowControl::None,
+                                        );
+                                    }
+                                }
+                            }
+                            Some(cloned)
+                        };
+
+                        let effective_stdin = input_override.as_deref().unwrap_or(stdin);
+                        let has_stdin_input = input_override.is_some() || from_pipeline;
+                        let cmd_args = &expanded_args[1..];
+                        let prev_tty = session.is_tty;
+                        session.is_tty = false;
+                        let mut builtin_pager: Option<PagerRequest> = None;
+
+                        let run_b = |sess: &mut ShellSession,
+                                     sc: Option<&mut BTreeMap<String, String>>,
+                                     pg: &mut Option<PagerRequest>,
+                                     snk: &mut dyn OutputSink|
+                         -> (i32, String, String) {
+                            match sc {
+                                Some(temp_env) => {
+                                    let snapshot = temp_env.clone();
+                                    let mut ctx = BuiltinContext {
+                                        cwd: &mut sess.cwd,
+                                        sandbox: &sess.sandbox,
+                                        env: temp_env,
+                                        scoped_env: &snapshot,
+                                        stdin: effective_stdin,
+                                        interrupt_flag,
+                                        stdout_is_tty: false,
+                                        has_stdin_input,
+                                        pending_pager: pg,
+                                        stdout_sink: Some(snk),
+                                    };
+                                    execute_builtin(cmd_name, cmd_args, &mut ctx)
+                                }
+                                None => {
+                                    let snapshot = sess.env.clone();
+                                    let mut ctx = BuiltinContext {
+                                        cwd: &mut sess.cwd,
+                                        sandbox: &sess.sandbox,
+                                        env: &mut sess.env,
+                                        scoped_env: &snapshot,
+                                        stdin: effective_stdin,
+                                        interrupt_flag,
+                                        stdout_is_tty: false,
+                                        has_stdin_input,
+                                        pending_pager: pg,
+                                        stdout_sink: Some(snk),
+                                    };
+                                    execute_builtin(cmd_name, cmd_args, &mut ctx)
+                                }
+                            }
+                        };
+
+                        let (code, out, err) = if input_override.is_some() {
+                            with_stdin_cursor(session, None, |sess| {
+                                run_b(sess, scoped_env.as_mut(), &mut builtin_pager, sink)
+                            })
+                        } else {
+                            run_b(session, scoped_env.as_mut(), &mut builtin_pager, sink)
+                        };
+                        session.is_tty = prev_tty;
+
+                        if !out.is_empty() && !sink.is_broken() {
+                            let _ = sink.write_str(&out);
+                        }
+                        if let Some(pg) = builtin_pager {
+                            if !pg.content.is_empty() && !sink.is_broken() {
+                                let _ = sink.write_str(&pg.content);
+                            }
+                        }
+                        let mut final_err = String::new();
+                        match stderr_dest {
+                            StreamDest::CaptureOut => {
+                                if !err.is_empty() && !sink.is_broken() {
+                                    let _ = sink.write_str(&err);
+                                }
+                            }
+                            StreamDest::CaptureErr => final_err.push_str(&err),
+                            StreamDest::DevNull => {}
+                            StreamDest::File { path, append } => {
+                                if let Err(w_err) = write_to_file(&path, &err, append) {
+                                    final_err.push_str(&w_err);
+                                }
+                            }
+                        }
+                        return (code, final_err, None, FlowControl::None);
+                    }
+                }
+            }
+        }
+    }
+
+    let res = eval_command(
+        session,
+        cmd,
+        stdin,
+        from_pipeline,
+        true,
+        outer_stderr_captured,
+        interrupt_flag,
+    );
+    if !res.stdout.is_empty() && !sink.is_broken() {
+        let _ = sink.write_str(&res.stdout);
+    }
+    if let Some(ref pg) = res.pager {
+        if !pg.content.is_empty() && !sink.is_broken() {
+            let _ = sink.write_str(&pg.content);
+        }
+    }
+    (res.exit_code, res.stderr, None, res.flow)
+}
+
 fn eval_lists(
     session: &mut ShellSession,
     lists: &[ListNode],
@@ -155,19 +672,35 @@ fn eval_lists(
     let mut total_out = String::new();
     let mut total_err = String::new();
     let mut first_cmd = true;
+    let mut out_warned = false;
 
     for list in lists {
         if interrupt_flag.load(Ordering::SeqCst) {
             if let Some(prev) = session.pending_pager.take() {
-                total_out.push_str(&prev.content);
+                append_bounded_output(
+                    &mut total_out,
+                    &prev.content,
+                    &mut total_err,
+                    &mut out_warned,
+                    "vibearbor-shell",
+                );
             }
             session.last_exit_code = 130;
-            total_err.push_str("Interrupted\n");
+            append_bounded_err(&mut total_err, "Interrupted\n");
             return EvalOutput::simple(130, total_out, total_err);
         }
 
         if let Some(prev) = session.pending_pager.take() {
-            total_out.push_str(&prev.content);
+            if append_bounded_output(
+                &mut total_out,
+                &prev.content,
+                &mut total_err,
+                &mut out_warned,
+                "vibearbor-shell",
+            ) {
+                session.last_exit_code = 1;
+                break;
+            }
         }
 
         let (stdin_for_first, from_pipeline_for_first) = if first_cmd {
@@ -187,12 +720,28 @@ fn eval_lists(
         );
         if let Some(pager_req) = res.pager {
             if let Some(prev) = session.pending_pager.take() {
-                total_out.push_str(&prev.content);
+                let _ = append_bounded_output(
+                    &mut total_out,
+                    &prev.content,
+                    &mut total_err,
+                    &mut out_warned,
+                    "vibearbor-shell",
+                );
             }
             session.pending_pager = Some(pager_req);
         }
-        total_out.push_str(&res.stdout);
-        total_err.push_str(&res.stderr);
+        append_bounded_err(&mut total_err, &res.stderr);
+        let truncated = append_bounded_output(
+            &mut total_out,
+            &res.stdout,
+            &mut total_err,
+            &mut out_warned,
+            "vibearbor-shell",
+        );
+        if truncated {
+            session.last_exit_code = 1;
+            break;
+        }
         session.last_exit_code = res.exit_code;
 
         if res.flow != FlowControl::None {
@@ -208,10 +757,16 @@ fn eval_lists(
         for (op, pipeline) in &list.rest {
             if interrupt_flag.load(Ordering::SeqCst) {
                 if let Some(prev) = session.pending_pager.take() {
-                    total_out.push_str(&prev.content);
+                    let _ = append_bounded_output(
+                        &mut total_out,
+                        &prev.content,
+                        &mut total_err,
+                        &mut out_warned,
+                        "vibearbor-shell",
+                    );
                 }
                 session.last_exit_code = 130;
-                total_err.push_str("Interrupted\n");
+                append_bounded_err(&mut total_err, "Interrupted\n");
                 return EvalOutput::simple(130, total_out, total_err);
             }
 
@@ -225,7 +780,16 @@ fn eval_lists(
             }
 
             if let Some(prev) = session.pending_pager.take() {
-                total_out.push_str(&prev.content);
+                if append_bounded_output(
+                    &mut total_out,
+                    &prev.content,
+                    &mut total_err,
+                    &mut out_warned,
+                    "vibearbor-shell",
+                ) {
+                    session.last_exit_code = 1;
+                    return EvalOutput::simple(1, total_out, total_err);
+                }
             }
 
             let res = eval_pipeline(
@@ -239,12 +803,28 @@ fn eval_lists(
             );
             if let Some(pager_req) = res.pager {
                 if let Some(prev) = session.pending_pager.take() {
-                    total_out.push_str(&prev.content);
+                    let _ = append_bounded_output(
+                        &mut total_out,
+                        &prev.content,
+                        &mut total_err,
+                        &mut out_warned,
+                        "vibearbor-shell",
+                    );
                 }
                 session.pending_pager = Some(pager_req);
             }
-            total_out.push_str(&res.stdout);
-            total_err.push_str(&res.stderr);
+            append_bounded_err(&mut total_err, &res.stderr);
+            let truncated = append_bounded_output(
+                &mut total_out,
+                &res.stdout,
+                &mut total_err,
+                &mut out_warned,
+                "vibearbor-shell",
+            );
+            if truncated {
+                session.last_exit_code = 1;
+                return EvalOutput::simple(1, total_out, total_err);
+            }
             session.last_exit_code = res.exit_code;
 
             if res.flow != FlowControl::None {
@@ -283,11 +863,68 @@ fn eval_pipeline(
     let mut last_pager: Option<PagerRequest> = None;
     let mut last_flow = FlowControl::None;
 
-    for (idx, cmd) in pipeline.commands.iter().enumerate() {
+    let mut idx = 0usize;
+    while idx < pipeline.commands.len() {
         if interrupt_flag.load(Ordering::SeqCst) {
-            return EvalOutput::simple(130, String::new(), format!("{total_err}Interrupted\n"));
+            append_bounded_err(&mut total_err, "Interrupted\n");
+            return EvalOutput::simple(130, String::new(), total_err);
         }
 
+        if idx + 1 < pipeline.commands.len() {
+            if let Some((mut consumer, cons_stdout_dest, cons_stderr_dest)) =
+                try_prepare_streaming_consumer(session, &pipeline.commands[idx + 1], interrupt_flag)
+            {
+                let cmd_from_pipeline = if idx == 0 { outer_from_pipeline } else { true };
+                let (prod_code, prod_err, _prod_pager, prod_flow) = if idx >= 1 {
+                    with_stdin_cursor(session, None, |sess| {
+                        eval_producer_into_sink(
+                            sess,
+                            &pipeline.commands[idx],
+                            &pipe_stdin,
+                            cmd_from_pipeline,
+                            outer_stderr_captured,
+                            consumer.as_sink_mut(),
+                            interrupt_flag,
+                        )
+                    })
+                } else {
+                    eval_producer_into_sink(
+                        session,
+                        &pipeline.commands[idx],
+                        &pipe_stdin,
+                        cmd_from_pipeline,
+                        outer_stderr_captured,
+                        consumer.as_sink_mut(),
+                        interrupt_flag,
+                    )
+                };
+
+                append_bounded_err(&mut total_err, &prod_err);
+                if prod_code == 130 && interrupt_flag.load(Ordering::SeqCst) {
+                    return EvalOutput::simple(130, String::new(), total_err);
+                }
+
+                let cons_raw = consumer.finalize();
+                let cons_res =
+                    apply_stream_destinations(cons_raw, cons_stdout_dest, cons_stderr_dest);
+                pipe_stdin = cons_res.stdout;
+                append_bounded_err(&mut total_err, &cons_res.stderr);
+                last_code = cons_res.exit_code;
+                last_pager = cons_res.pager;
+                last_flow = if prod_flow != FlowControl::None {
+                    prod_flow
+                } else {
+                    cons_res.flow
+                };
+                if last_flow != FlowControl::None {
+                    break;
+                }
+                idx += 2;
+                continue;
+            }
+        }
+
+        let cmd = &pipeline.commands[idx];
         let cmd_stdout_captured = outer_stdout_captured || (idx + 1 < pipeline.commands.len());
         let cmd_from_pipeline = if idx == 0 { outer_from_pipeline } else { true };
         let res = if idx >= 1 {
@@ -314,13 +951,14 @@ fn eval_pipeline(
             )
         };
         pipe_stdin = res.stdout;
-        total_err.push_str(&res.stderr);
+        append_bounded_err(&mut total_err, &res.stderr);
         last_code = res.exit_code;
         last_pager = res.pager;
         last_flow = res.flow;
         if last_flow != FlowControl::None {
             break;
         }
+        idx += 1;
     }
 
     EvalOutput {
@@ -591,6 +1229,7 @@ fn eval_if(
 ) -> EvalOutput {
     let mut total_out = String::new();
     let mut total_err = String::new();
+    let mut out_warned = false;
 
     for (cond, body) in branches {
         let cond_res = eval_lists(
@@ -602,8 +1241,17 @@ fn eval_if(
             stderr_captured,
             interrupt_flag,
         );
-        total_out.push_str(&cond_res.stdout);
-        total_err.push_str(&cond_res.stderr);
+        append_bounded_err(&mut total_err, &cond_res.stderr);
+        let cond_trunc = append_bounded_output(
+            &mut total_out,
+            &cond_res.stdout,
+            &mut total_err,
+            &mut out_warned,
+            "vibearbor-shell",
+        );
+        if cond_trunc {
+            return EvalOutput::simple(1, total_out, total_err);
+        }
         if cond_res.flow != FlowControl::None {
             return EvalOutput {
                 exit_code: cond_res.exit_code,
@@ -616,6 +1264,17 @@ fn eval_if(
         if interrupt_flag.load(Ordering::SeqCst) {
             return EvalOutput::simple(130, total_out, total_err);
         }
+        if let Some(pager_req) = cond_res.pager {
+            if append_bounded_output(
+                &mut total_out,
+                &pager_req.content,
+                &mut total_err,
+                &mut out_warned,
+                "vibearbor-shell",
+            ) {
+                return EvalOutput::simple(1, total_out, total_err);
+            }
+        }
         if cond_res.exit_code == 0 {
             let body_res = eval_lists(
                 session,
@@ -626,10 +1285,16 @@ fn eval_if(
                 stderr_captured,
                 interrupt_flag,
             );
-            total_out.push_str(&body_res.stdout);
-            total_err.push_str(&body_res.stderr);
+            append_bounded_err(&mut total_err, &body_res.stderr);
+            let body_trunc = append_bounded_output(
+                &mut total_out,
+                &body_res.stdout,
+                &mut total_err,
+                &mut out_warned,
+                "vibearbor-shell",
+            );
             return EvalOutput {
-                exit_code: body_res.exit_code,
+                exit_code: if body_trunc { 1 } else { body_res.exit_code },
                 stdout: total_out,
                 stderr: total_err,
                 pager: body_res.pager,
@@ -648,10 +1313,16 @@ fn eval_if(
             stderr_captured,
             interrupt_flag,
         );
-        total_out.push_str(&else_res.stdout);
-        total_err.push_str(&else_res.stderr);
+        append_bounded_err(&mut total_err, &else_res.stderr);
+        let else_trunc = append_bounded_output(
+            &mut total_out,
+            &else_res.stdout,
+            &mut total_err,
+            &mut out_warned,
+            "vibearbor-shell",
+        );
         return EvalOutput {
-            exit_code: else_res.exit_code,
+            exit_code: if else_trunc { 1 } else { else_res.exit_code },
             stdout: total_out,
             stderr: total_err,
             pager: else_res.pager,
@@ -840,6 +1511,7 @@ fn eval_for_loop_body(
     let mut total_out = String::new();
     let mut total_err = String::new();
     let mut last_code = 0;
+    let mut out_warned = false;
 
     for (iter_idx, item) in expanded_items.iter().enumerate() {
         if interrupt_flag.load(Ordering::SeqCst) {
@@ -865,12 +1537,27 @@ fn eval_for_loop_body(
             stderr_captured,
             interrupt_flag,
         );
-        total_out.push_str(&res.stdout);
+        append_bounded_err(&mut total_err, &res.stderr);
+        let mut truncated = append_bounded_output(
+            &mut total_out,
+            &res.stdout,
+            &mut total_err,
+            &mut out_warned,
+            "vibearbor-shell",
+        );
         if let Some(pager_req) = res.pager {
-            total_out.push_str(&pager_req.content);
+            truncated |= append_bounded_output(
+                &mut total_out,
+                &pager_req.content,
+                &mut total_err,
+                &mut out_warned,
+                "vibearbor-shell",
+            );
         }
-        total_err.push_str(&res.stderr);
-        last_code = res.exit_code;
+        last_code = if truncated { 1 } else { res.exit_code };
+        if truncated {
+            break;
+        }
 
         match res.flow {
             FlowControl::None => {}
@@ -971,6 +1658,7 @@ fn eval_while_loop_body(
     let mut total_out = String::new();
     let mut total_err = String::new();
     let mut last_code = 0;
+    let mut out_warned = false;
 
     for iter_idx in 0..MAX_LOOP_ITERATIONS {
         if interrupt_flag.load(Ordering::SeqCst) {
@@ -993,11 +1681,27 @@ fn eval_while_loop_body(
             stderr_captured,
             interrupt_flag,
         );
-        total_out.push_str(&cond_res.stdout);
+        append_bounded_err(&mut total_err, &cond_res.stderr);
+        let mut cond_trunc = append_bounded_output(
+            &mut total_out,
+            &cond_res.stdout,
+            &mut total_err,
+            &mut out_warned,
+            "vibearbor-shell",
+        );
         if let Some(pager_req) = cond_res.pager {
-            total_out.push_str(&pager_req.content);
+            cond_trunc |= append_bounded_output(
+                &mut total_out,
+                &pager_req.content,
+                &mut total_err,
+                &mut out_warned,
+                "vibearbor-shell",
+            );
         }
-        total_err.push_str(&cond_res.stderr);
+        if cond_trunc {
+            last_code = 1;
+            break;
+        }
 
         match cond_res.flow {
             FlowControl::None => {}
@@ -1046,12 +1750,27 @@ fn eval_while_loop_body(
             stderr_captured,
             interrupt_flag,
         );
-        total_out.push_str(&body_res.stdout);
+        append_bounded_err(&mut total_err, &body_res.stderr);
+        let mut body_trunc = append_bounded_output(
+            &mut total_out,
+            &body_res.stdout,
+            &mut total_err,
+            &mut out_warned,
+            "vibearbor-shell",
+        );
         if let Some(pager_req) = body_res.pager {
-            total_out.push_str(&pager_req.content);
+            body_trunc |= append_bounded_output(
+                &mut total_out,
+                &pager_req.content,
+                &mut total_err,
+                &mut out_warned,
+                "vibearbor-shell",
+            );
         }
-        total_err.push_str(&body_res.stderr);
-        last_code = body_res.exit_code;
+        last_code = if body_trunc { 1 } else { body_res.exit_code };
+        if body_trunc {
+            break;
+        }
 
         match body_res.flow {
             FlowControl::None => {}
@@ -1275,6 +1994,7 @@ fn run_command_argv(
                     stdout_is_tty,
                     has_stdin_input,
                     pending_pager: &mut builtin_pager,
+                    stdout_sink: None,
                 };
                 execute_builtin(cmd_name, cmd_args, &mut ctx)
             }
@@ -1290,6 +2010,7 @@ fn run_command_argv(
                     stdout_is_tty,
                     has_stdin_input,
                     pending_pager: &mut builtin_pager,
+                    stdout_sink: None,
                 };
                 execute_builtin(cmd_name, cmd_args, &mut ctx)
             }
@@ -1722,10 +2443,11 @@ fn eval_xargs(
     let mut total_out = String::new();
     let mut total_err = String::new();
     let mut exit_code = 0i32;
+    let mut out_warned = false;
 
     for batch_argv in batches {
         if interrupt_flag.load(Ordering::SeqCst) {
-            total_err.push_str("Interrupted\n");
+            append_bounded_err(&mut total_err, "Interrupted\n");
             return EvalOutput::simple(130, total_out, total_err);
         }
         let res = run_command_argv(
@@ -1738,8 +2460,17 @@ fn eval_xargs(
             allow_live_streaming,
             interrupt_flag,
         );
-        total_out.push_str(&res.stdout);
-        total_err.push_str(&res.stderr);
+        append_bounded_err(&mut total_err, &res.stderr);
+        if append_bounded_output(
+            &mut total_out,
+            &res.stdout,
+            &mut total_err,
+            &mut out_warned,
+            "xargs",
+        ) {
+            exit_code = 1;
+            break;
+        }
         if res.exit_code == 130 {
             return EvalOutput::simple(130, total_out, total_err);
         }
@@ -2207,9 +2938,22 @@ fn resolve_redirections(
                         .sandbox
                         .resolve_path(&session.cwd, &raw)
                         .map_err(|e| format!("vibearbor-shell: {e}\n"))?;
-                    let content = fs::read_to_string(&path)
-                        .map_err(|e| format!("vibearbor-shell: {raw}: {e}\n"))?;
-                    input_override = Some(content);
+                    match read_file_bounded(&path, MAX_READ_FILE_BYTES) {
+                        Ok(bytes) => {
+                            input_override = Some(String::from_utf8_lossy(&bytes).into_owned());
+                        }
+                        Err(ReadBoundedError::IsDirectory) => {
+                            return Err(format!("vibearbor-shell: {raw}: Is a directory\n"));
+                        }
+                        Err(ReadBoundedError::TooLarge(_)) => {
+                            return Err(format!(
+                                "vibearbor-shell: {raw}: input exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"
+                            ));
+                        }
+                        Err(ReadBoundedError::Io(e)) => {
+                            return Err(format!("vibearbor-shell: {raw}: {e}\n"));
+                        }
+                    }
                 }
                 RedirTarget::Fd(_) => {}
             },
@@ -2378,6 +3122,9 @@ fn eval_command_subst(
     let out = eval_lists(&mut sub_session, &lists, "", false, true, false, interrupt_flag);
     if interrupt_flag.load(Ordering::SeqCst) {
         return Err("Interrupted\n".to_string());
+    }
+    if out.stderr.contains("output truncated") {
+        return Err(out.stderr);
     }
     Ok((out.stdout.trim_end_matches('\n').to_string(), out.exit_code))
 }

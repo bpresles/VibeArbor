@@ -44,7 +44,7 @@ public struct OnboardingPaywallView: View {
         PlanDescriptor(
             productID: .yearly,
             title: "VibeArbor Pro Yearly",
-            subtitle: "14-day free trial",
+            subtitle: "Billed annually",
             badge: nil,
             periodSuffix: "/yr",
             periodWord: "year",
@@ -53,7 +53,7 @@ public struct OnboardingPaywallView: View {
         PlanDescriptor(
             productID: .monthly,
             title: "VibeArbor Pro Monthly",
-            subtitle: "14-day free trial",
+            subtitle: "Billed monthly",
             badge: nil,
             periodSuffix: "/mo",
             periodWord: "month",
@@ -102,9 +102,7 @@ public struct OnboardingPaywallView: View {
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .task {
-                if entitlementGate.products.isEmpty {
-                    await entitlementGate.refreshAll()
-                }
+                await entitlementGate.refreshAll()
             }
             .applyOfferCodeRedemption(isPresented: $isShowingOfferCodeRedemption) { result in
                 handleOfferCodeRedemptionResult(result)
@@ -276,11 +274,20 @@ public struct OnboardingPaywallView: View {
             if descriptor.isOneTimePurchase {
                 return "One-time purchase · No subscription"
             }
-            let trialText = storeProduct?.introTrialLabel ?? descriptor.subtitle
-            if descriptor.productID == .yearly, let savingsPercent {
-                return "\(trialText) · Save \(savingsPercent)% vs. monthly"
+            let baseText: String
+            if let storeProduct {
+                if isTrialEligible(for: storeProduct), let trialLabel = storeProduct.introTrialLabel {
+                    baseText = trialLabel
+                } else {
+                    baseText = descriptor.productID == .yearly ? "Billed annually" : "Billed monthly"
+                }
+            } else {
+                baseText = descriptor.subtitle
             }
-            return trialText
+            if descriptor.productID == .yearly, let savingsPercent {
+                return "\(baseText) · Save \(savingsPercent)% vs. monthly"
+            }
+            return baseText
         }()
         let priceLabel: String = {
             if let storeProduct {
@@ -538,6 +545,10 @@ public struct OnboardingPaywallView: View {
         entitlementGate.products.first { $0.id == selectedProductID.rawValue }
     }
 
+    private func isTrialEligible(for product: EntitlementProductSummary?) -> Bool {
+        product?.isEligibleForIntroOffer == true && product?.introTrialLabel != nil
+    }
+
     private var disclosureText: String {
         if selectedDescriptor.isOneTimePurchase {
             if let price = selectedProduct?.displayPrice {
@@ -546,17 +557,27 @@ public struct OnboardingPaywallView: View {
             return "One-time non-consumable purchase billed once to your Apple Account at your local App Store price. Permanently unlocks all VibeArbor Pro features with no recurring subscription fees."
         }
         let periodWord = selectedDescriptor.periodWord
-        if let price = selectedProduct?.displayPrice {
-            return "Free for 14 days, then renews automatically at \(price)/\(periodWord) unless cancelled at least 24 hours before the end of the trial. Cancel anytime in your Apple Account settings and keep full access until day 14. After expiration, VibeArbor switches to Read & Export Only mode so you always keep access to your files."
+        if let product = selectedProduct {
+            let price = product.displayPrice
+            if isTrialEligible(for: product), let trialLabel = product.introTrialLabel {
+                return "Includes a \(trialLabel), then renews automatically at \(price)/\(periodWord) unless cancelled at least 24 hours before the end of the current period. Payment is charged to your Apple Account at confirmation of purchase after the \(trialLabel). Cancel anytime in your Apple Account settings. After expiration, VibeArbor switches to Read & Export Only mode so you always keep access to your files."
+            }
+            return "Renews automatically at \(price)/\(periodWord) unless cancelled at least 24 hours before the end of the current period. Payment is charged to your Apple Account at confirmation of purchase. Cancel anytime in your Apple Account settings. After expiration, VibeArbor switches to Read & Export Only mode so you always keep access to your files."
         }
-        return "Includes a 14-day free introductory trial for eligible accounts, then renews automatically each \(periodWord) at your local App Store price unless cancelled at least 24 hours before the end of the trial. After expiration, VibeArbor switches to Read & Export Only mode so you always keep access to your files."
+        return "Renews automatically each \(periodWord) at your local App Store price (with a free introductory trial for eligible accounts) unless cancelled at least 24 hours before the end of the current period. Payment is charged to your Apple Account at confirmation of purchase. After expiration, VibeArbor switches to Read & Export Only mode so you always keep access to your files."
     }
 
     private var primaryCTATitle: String {
         if selectedDescriptor.isOneTimePurchase {
             return selectedProduct.map { "Unlock Lifetime (\($0.displayPrice))" } ?? "Unlock Lifetime"
         }
-        return "Start 14-Day Free Trial"
+        if isTrialEligible(for: selectedProduct), let trialLabel = selectedProduct?.introTrialLabel {
+            return "Start \(trialLabel.capitalized)"
+        }
+        if let product = selectedProduct {
+            return "Subscribe (\(product.displayPrice)\(selectedDescriptor.periodSuffix))"
+        }
+        return "Subscribe"
     }
 
     private func purchaseSelectedPlan() async {

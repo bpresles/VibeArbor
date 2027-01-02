@@ -2,14 +2,43 @@
 //! `nl`, `tac`, `rev`, `paste`, and `comm`.
 
 use std::cmp::Ordering;
-use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
+use crate::output::{
+    floor_char_boundary, read_file_bounded, ReadBoundedError, MAX_OUTPUT_BYTES,
+    MAX_READ_FILE_BYTES,
+};
 use crate::sandbox::SandboxPolicy;
 
-const MAX_TEXT_INPUT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TEXT_INPUT_BYTES: usize = MAX_READ_FILE_BYTES as usize;
 const MAX_NL_WIDTH: usize = 64;
+
+fn append_bounded_text(
+    out: &mut String,
+    chunk: &str,
+    prog: &str,
+    err: &mut String,
+) -> bool {
+    if out.len() >= MAX_OUTPUT_BYTES {
+        err.push_str(&format!(
+            "{prog}: output truncated at {MAX_OUTPUT_BYTES} bytes\n"
+        ));
+        return false;
+    }
+    let avail = MAX_OUTPUT_BYTES - out.len();
+    if chunk.len() <= avail {
+        out.push_str(chunk);
+        true
+    } else {
+        let cut = floor_char_boundary(chunk, avail);
+        out.push_str(&chunk[..cut]);
+        err.push_str(&format!(
+            "{prog}: output truncated at {MAX_OUTPUT_BYTES} bytes\n"
+        ));
+        false
+    }
+}
 
 fn read_bounded_text(
     prog: &str,
@@ -20,17 +49,14 @@ fn read_bounded_text(
     let resolved = sandbox
         .resolve_path(cwd, raw)
         .map_err(|e| format!("{prog}: {e}\n"))?;
-    let meta = fs::metadata(&resolved).map_err(|e| format!("{prog}: {raw}: {e}\n"))?;
-    if meta.is_dir() {
-        return Err(format!("{prog}: {raw}: Is a directory\n"));
-    }
-    if meta.len() > MAX_TEXT_INPUT_BYTES as u64 {
-        return Err(format!(
+    match read_file_bounded(&resolved, MAX_READ_FILE_BYTES) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(ReadBoundedError::IsDirectory) => Err(format!("{prog}: {raw}: Is a directory\n")),
+        Err(ReadBoundedError::TooLarge(_)) => Err(format!(
             "{prog}: {raw}: input exceeds maximum size ({MAX_TEXT_INPUT_BYTES} bytes)\n"
-        ));
+        )),
+        Err(ReadBoundedError::Io(e)) => Err(format!("{prog}: {raw}: {e}\n")),
     }
-    let bytes = fs::read(&resolved).map_err(|e| format!("{prog}: {raw}: {e}\n"))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn split_lines_preserve(input: &str) -> Vec<&str> {
@@ -84,112 +110,103 @@ pub fn run_nl(
         }
         if !end_of_opts && arg.starts_with('-') && arg.len() > 1 {
             let chars: Vec<char> = arg[1..].chars().collect();
-            let j = 0usize;
-            while j < chars.len() {
-                let take_val = |j: usize, i: &mut usize| -> Option<String> {
-                    let rest: String = chars[j + 1..].iter().collect();
-                    if !rest.is_empty() {
-                        Some(rest)
-                    } else {
-                        *i += 1;
-                        args.get(*i).cloned()
-                    }
-                };
-                match chars[j] {
-                    'b' => {
-                        let Some(val) = take_val(j, &mut i) else {
-                            return (2, String::new(), "nl: option '-b' requires an argument\n".to_string());
-                        };
-                        body_style = match val.as_str() {
-                            "a" => NlBodyStyle::All,
-                            "t" => NlBodyStyle::NonEmpty,
-                            "n" => NlBodyStyle::None,
-                            _ => {
-                                return (
-                                    2,
-                                    String::new(),
-                                    format!("nl: invalid body numbering style '{val}'\n"),
-                                );
-                            }
-                        };
-                        break;
-                    }
-                    'n' => {
-                        let Some(val) = take_val(j, &mut i) else {
-                            return (2, String::new(), "nl: option '-n' requires an argument\n".to_string());
-                        };
-                        num_fmt = match val.as_str() {
-                            "ln" => NlNumFmt::Left,
-                            "rn" => NlNumFmt::RightSpace,
-                            "rz" => NlNumFmt::RightZero,
-                            _ => {
-                                return (
-                                    2,
-                                    String::new(),
-                                    format!("nl: invalid line numbering format '{val}'\n"),
-                                );
-                            }
-                        };
-                        break;
-                    }
-                    's' => {
-                        let Some(val) = take_val(j, &mut i) else {
-                            return (2, String::new(), "nl: option '-s' requires an argument\n".to_string());
-                        };
-                        sep = val;
-                        break;
-                    }
-                    'w' => {
-                        let Some(val) = take_val(j, &mut i) else {
-                            return (2, String::new(), "nl: option '-w' requires an argument\n".to_string());
-                        };
-                        match val.parse::<usize>() {
-                            Ok(w) if (1..=MAX_NL_WIDTH).contains(&w) => width = w,
-                            _ => {
-                                return (
-                                    2,
-                                    String::new(),
-                                    format!("nl: invalid line number width '{val}' (must be 1..={MAX_NL_WIDTH})\n"),
-                                );
-                            }
+            let take_val = |i: &mut usize| -> Option<String> {
+                let rest: String = chars[1..].iter().collect();
+                if !rest.is_empty() {
+                    Some(rest)
+                } else {
+                    *i += 1;
+                    args.get(*i).cloned()
+                }
+            };
+            match chars[0] {
+                'b' => {
+                    let Some(val) = take_val(&mut i) else {
+                        return (2, String::new(), "nl: option '-b' requires an argument\n".to_string());
+                    };
+                    body_style = match val.as_str() {
+                        "a" => NlBodyStyle::All,
+                        "t" => NlBodyStyle::NonEmpty,
+                        "n" => NlBodyStyle::None,
+                        _ => {
+                            return (
+                                2,
+                                String::new(),
+                                format!("nl: invalid body numbering style '{val}'\n"),
+                            );
                         }
-                        break;
-                    }
-                    'v' => {
-                        let Some(val) = take_val(j, &mut i) else {
-                            return (2, String::new(), "nl: option '-v' requires an argument\n".to_string());
-                        };
-                        match val.parse::<i64>() {
-                            Ok(v) => start_num = v,
-                            Err(_) => {
-                                return (
-                                    2,
-                                    String::new(),
-                                    format!("nl: invalid starting line number '{val}'\n"),
-                                );
-                            }
+                    };
+                }
+                'n' => {
+                    let Some(val) = take_val(&mut i) else {
+                        return (2, String::new(), "nl: option '-n' requires an argument\n".to_string());
+                    };
+                    num_fmt = match val.as_str() {
+                        "ln" => NlNumFmt::Left,
+                        "rn" => NlNumFmt::RightSpace,
+                        "rz" => NlNumFmt::RightZero,
+                        _ => {
+                            return (
+                                2,
+                                String::new(),
+                                format!("nl: invalid line numbering format '{val}'\n"),
+                            );
                         }
-                        break;
-                    }
-                    'i' => {
-                        let Some(val) = take_val(j, &mut i) else {
-                            return (2, String::new(), "nl: option '-i' requires an argument\n".to_string());
-                        };
-                        match val.parse::<i64>() {
-                            Ok(v) => incr = v,
-                            Err(_) => {
-                                return (
-                                    2,
-                                    String::new(),
-                                    format!("nl: invalid line number increment '{val}'\n"),
-                                );
-                            }
+                    };
+                }
+                's' => {
+                    let Some(val) = take_val(&mut i) else {
+                        return (2, String::new(), "nl: option '-s' requires an argument\n".to_string());
+                    };
+                    sep = val;
+                }
+                'w' => {
+                    let Some(val) = take_val(&mut i) else {
+                        return (2, String::new(), "nl: option '-w' requires an argument\n".to_string());
+                    };
+                    match val.parse::<usize>() {
+                        Ok(w) if (1..=MAX_NL_WIDTH).contains(&w) => width = w,
+                        _ => {
+                            return (
+                                2,
+                                String::new(),
+                                format!("nl: invalid line number width '{val}' (must be 1..={MAX_NL_WIDTH})\n"),
+                            );
                         }
-                        break;
                     }
-                    other => {
-                        return (2, String::new(), format!("nl: unknown option '-{other}'\n"));
+                }
+                'v' => {
+                    let Some(val) = take_val(&mut i) else {
+                        return (2, String::new(), "nl: option '-v' requires an argument\n".to_string());
+                    };
+                    match val.parse::<i64>() {
+                        Ok(v) => start_num = v,
+                        Err(_) => {
+                            return (
+                                2,
+                                String::new(),
+                                format!("nl: invalid starting line number '{val}'\n"),
+                            );
+                        }
                     }
+                }
+                'i' => {
+                    let Some(val) = take_val(&mut i) else {
+                        return (2, String::new(), "nl: option '-i' requires an argument\n".to_string());
+                    };
+                    match val.parse::<i64>() {
+                        Ok(v) => incr = v,
+                        Err(_) => {
+                            return (
+                                2,
+                                String::new(),
+                                format!("nl: invalid line number increment '{val}'\n"),
+                            );
+                        }
+                    }
+                }
+                other => {
+                    return (2, String::new(), format!("nl: unknown option '-{other}'\n"));
                 }
             }
             i += 1;
@@ -241,20 +258,15 @@ pub fn run_nl(
                 NlBodyStyle::NonEmpty => !line.is_empty(),
                 NlBodyStyle::None => false,
             };
-            if should_number {
+            let formatted = if should_number {
                 let num_str = format_nl_number(line_num, width, num_fmt);
-                out.push_str(&num_str);
-                out.push_str(&sep);
-                out.push_str(line);
-                out.push('\n');
                 line_num = line_num.saturating_add(incr);
+                format!("{num_str}{sep}{line}\n")
             } else {
-                for _ in 0..width {
-                    out.push(' ');
-                }
-                out.push_str(&sep);
-                out.push_str(line);
-                out.push('\n');
+                format!("{:width$}{sep}{line}\n", "")
+            };
+            if !append_bounded_text(&mut out, &formatted, "nl", &mut err) {
+                return (1, out, err);
             }
         }
     }
@@ -334,8 +346,11 @@ pub fn run_tac(
             if interrupt_flag.load(AtomicOrdering::SeqCst) {
                 return (130, out, "Interrupted\n".to_string());
             }
-            out.push_str(line);
-            out.push('\n');
+            if !append_bounded_text(&mut out, line, "tac", &mut err)
+                || !append_bounded_text(&mut out, "\n", "tac", &mut err)
+            {
+                return (1, out, err);
+            }
         }
     }
 
@@ -397,10 +412,11 @@ pub fn run_rev(
             if interrupt_flag.load(AtomicOrdering::SeqCst) {
                 return (130, out, "Interrupted\n".to_string());
             }
-            for ch in line.chars().rev() {
-                out.push(ch);
+            let mut rev_line: String = line.chars().rev().collect();
+            rev_line.push('\n');
+            if !append_bounded_text(&mut out, &rev_line, "rev", &mut err) {
+                return (1, out, err);
             }
-            out.push('\n');
         }
     }
 
@@ -549,6 +565,7 @@ pub fn run_paste(
     let stdin_lines: Vec<&str> = split_lines_preserve(stdin);
     let mut stdin_cursor = 0usize;
     let mut out = String::new();
+    let mut err = String::new();
 
     if serial {
         for src in &sources {
@@ -563,19 +580,19 @@ pub fn run_paste(
                 }
                 Source::Lines(v) => v.iter().map(String::as_str).collect(),
             };
-            if lines.is_empty() {
-                out.push('\n');
-                continue;
-            }
+            let mut row_buf = String::new();
             for (idx, line) in lines.iter().enumerate() {
                 if idx > 0 {
                     if let Some(d) = delims[(idx - 1) % delims.len()] {
-                        out.push(d);
+                        row_buf.push(d);
                     }
                 }
-                out.push_str(line);
+                row_buf.push_str(line);
             }
-            out.push('\n');
+            row_buf.push('\n');
+            if !append_bounded_text(&mut out, &row_buf, "paste", &mut err) {
+                return (1, out, err);
+            }
         }
     } else {
         let mut file_cursors = vec![0usize; sources.len()];
@@ -611,19 +628,23 @@ pub fn run_paste(
             if !any_present {
                 break;
             }
+            let mut row_buf = String::new();
             for (col_idx, val) in row.iter().enumerate() {
                 if col_idx > 0 {
                     if let Some(d) = delims[(col_idx - 1) % delims.len()] {
-                        out.push(d);
+                        row_buf.push(d);
                     }
                 }
-                out.push_str(val);
+                row_buf.push_str(val);
             }
-            out.push('\n');
+            row_buf.push('\n');
+            if !append_bounded_text(&mut out, &row_buf, "paste", &mut err) {
+                return (1, out, err);
+            }
         }
     }
 
-    (0, out, String::new())
+    (0, out, err)
 }
 
 pub fn run_comm(
@@ -716,6 +737,7 @@ pub fn run_comm(
     let mut i1 = 0usize;
     let mut i2 = 0usize;
     let mut out = String::new();
+    let mut err = String::new();
 
     while i1 < lines1.len() && i2 < lines2.len() {
         if interrupt_flag.load(AtomicOrdering::SeqCst) {
@@ -723,25 +745,31 @@ pub fn run_comm(
         }
         match lines1[i1].cmp(lines2[i2]) {
             Ordering::Less => {
-                if !suppress_1 {
-                    out.push_str(lines1[i1]);
-                    out.push('\n');
+                if !suppress_1
+                    && (!append_bounded_text(&mut out, lines1[i1], "comm", &mut err)
+                        || !append_bounded_text(&mut out, "\n", "comm", &mut err))
+                {
+                    return (1, out, err);
                 }
                 i1 += 1;
             }
             Ordering::Greater => {
-                if !suppress_2 {
-                    out.push_str(col2_prefix);
-                    out.push_str(lines2[i2]);
-                    out.push('\n');
+                if !suppress_2
+                    && (!append_bounded_text(&mut out, col2_prefix, "comm", &mut err)
+                        || !append_bounded_text(&mut out, lines2[i2], "comm", &mut err)
+                        || !append_bounded_text(&mut out, "\n", "comm", &mut err))
+                {
+                    return (1, out, err);
                 }
                 i2 += 1;
             }
             Ordering::Equal => {
-                if !suppress_3 {
-                    out.push_str(&col3_prefix);
-                    out.push_str(lines1[i1]);
-                    out.push('\n');
+                if !suppress_3
+                    && (!append_bounded_text(&mut out, &col3_prefix, "comm", &mut err)
+                        || !append_bounded_text(&mut out, lines1[i1], "comm", &mut err)
+                        || !append_bounded_text(&mut out, "\n", "comm", &mut err))
+                {
+                    return (1, out, err);
                 }
                 i1 += 1;
                 i2 += 1;
@@ -753,9 +781,11 @@ pub fn run_comm(
         if interrupt_flag.load(AtomicOrdering::SeqCst) {
             return (130, out, "Interrupted\n".to_string());
         }
-        if !suppress_1 {
-            out.push_str(lines1[i1]);
-            out.push('\n');
+        if !suppress_1
+            && (!append_bounded_text(&mut out, lines1[i1], "comm", &mut err)
+                || !append_bounded_text(&mut out, "\n", "comm", &mut err))
+        {
+            return (1, out, err);
         }
         i1 += 1;
     }
@@ -764,13 +794,15 @@ pub fn run_comm(
         if interrupt_flag.load(AtomicOrdering::SeqCst) {
             return (130, out, "Interrupted\n".to_string());
         }
-        if !suppress_2 {
-            out.push_str(col2_prefix);
-            out.push_str(lines2[i2]);
-            out.push('\n');
+        if !suppress_2
+            && (!append_bounded_text(&mut out, col2_prefix, "comm", &mut err)
+                || !append_bounded_text(&mut out, lines2[i2], "comm", &mut err)
+                || !append_bounded_text(&mut out, "\n", "comm", &mut err))
+        {
+            return (1, out, err);
         }
         i2 += 1;
     }
 
-    (0, out, String::new())
+    (0, out, err)
 }

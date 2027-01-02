@@ -12,7 +12,7 @@ public enum WASIHostConstants {
     public static let runtimeHTML = """
     <!doctype html>
     <html>
-    <head><meta charset="utf-8"><title>VibeArbor WASIHost</title></head>
+    <head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; connect-src 'none';"><title>VibeArbor WASIHost</title></head>
     <body>
     <script>
     (function () {

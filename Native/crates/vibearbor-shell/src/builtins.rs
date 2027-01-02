@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,6 +12,11 @@ use chrono::{DateTime, Utc};
 
 use crate::eval::StdinCursor;
 use crate::jq;
+use crate::output::{
+    floor_char_boundary, read_bounded_line, read_file_bounded, trim_incomplete_utf8_tail,
+    BoundedStringSink, OutputSink, ReadBoundedError, SinkError, TailLinesSink, WcCountingSink,
+    MAX_OUTPUT_BYTES, MAX_READ_FILE_BYTES,
+};
 use crate::pager::{self, PagerRequest};
 use crate::parser::is_valid_assignment_name;
 use crate::sandbox::SandboxPolicy;
@@ -131,6 +136,7 @@ pub struct BuiltinContext<'a> {
     pub stdout_is_tty: bool,
     pub has_stdin_input: bool,
     pub pending_pager: &'a mut Option<PagerRequest>,
+    pub stdout_sink: Option<&'a mut dyn OutputSink>,
 }
 
 pub fn execute_builtin(
@@ -141,10 +147,38 @@ pub fn execute_builtin(
     match cmd {
         "pwd" => (0, format!("{}\n", ctx.cwd.display()), String::new()),
         "cd" => cmd_cd(args, ctx.cwd, ctx.sandbox, ctx.env),
-        "ls" => cmd_ls(args, ctx.cwd, ctx.sandbox, ctx.stdout_is_tty, ctx.interrupt_flag),
-        "cat" => cmd_cat(args, ctx.stdin, ctx.cwd, ctx.sandbox),
-        "head" => cmd_head(args, ctx.stdin, ctx.cwd, ctx.sandbox),
-        "tail" => cmd_tail(args, ctx.stdin, ctx.cwd, ctx.sandbox),
+        "ls" => cmd_ls(
+            args,
+            ctx.cwd,
+            ctx.sandbox,
+            ctx.stdout_is_tty,
+            ctx.interrupt_flag,
+            ctx.stdout_sink.take(),
+        ),
+        "cat" => cmd_cat(
+            args,
+            ctx.stdin,
+            ctx.cwd,
+            ctx.sandbox,
+            ctx.interrupt_flag,
+            ctx.stdout_sink.take(),
+        ),
+        "head" => cmd_head(
+            args,
+            ctx.stdin,
+            ctx.cwd,
+            ctx.sandbox,
+            ctx.interrupt_flag,
+            ctx.stdout_sink.take(),
+        ),
+        "tail" => cmd_tail(
+            args,
+            ctx.stdin,
+            ctx.cwd,
+            ctx.sandbox,
+            ctx.interrupt_flag,
+            ctx.stdout_sink.take(),
+        ),
         "less" | "more" => pager::run_less_or_more(cmd, args, ctx),
         "cp" => cmd_cp(args, ctx.cwd, ctx.sandbox, ctx.interrupt_flag),
         "mv" => cmd_mv(args, ctx.cwd, ctx.sandbox),
@@ -157,26 +191,64 @@ pub fn execute_builtin(
         "env" => cmd_env(ctx.scoped_env),
         "export" => cmd_export(args, ctx.env),
         "unset" => cmd_unset(args, ctx.env),
-        "wc" => cmd_wc(args, ctx.stdin, ctx.cwd, ctx.sandbox),
+        "wc" => cmd_wc(
+            args,
+            ctx.stdin,
+            ctx.cwd,
+            ctx.sandbox,
+            ctx.interrupt_flag,
+            ctx.stdout_sink.take(),
+        ),
         "sort" => cmd_sort(args, ctx.stdin, ctx.cwd, ctx.sandbox),
         "uniq" => cmd_uniq(args, ctx.stdin, ctx.cwd, ctx.sandbox),
-        "tr" => cmd_tr(args, ctx.stdin),
-        "cut" => cmd_cut(args, ctx.stdin, ctx.cwd, ctx.sandbox),
+        "tr" => cmd_tr(args, ctx.stdin, ctx.stdout_sink.take()),
+        "cut" => cmd_cut(
+            args,
+            ctx.stdin,
+            ctx.cwd,
+            ctx.sandbox,
+            ctx.interrupt_flag,
+            ctx.stdout_sink.take(),
+        ),
         "basename" => cmd_basename(args),
         "dirname" => cmd_dirname(args),
         "realpath" => cmd_realpath(args, ctx.cwd, ctx.sandbox),
         "stat" => cmd_stat(args, ctx.cwd, ctx.sandbox),
-        "seq" => cmd_seq(args),
-        "grep" => search::run_grep(args, ctx.stdin, ctx.cwd, ctx.sandbox, ctx.interrupt_flag),
-        "find" => search::run_find(args, ctx.cwd, ctx.sandbox, ctx.interrupt_flag),
+        "seq" => cmd_seq(args, ctx.interrupt_flag, ctx.stdout_sink.take()),
+        "grep" => {
+            if let Some(sink) = ctx.stdout_sink.take() {
+                let (code, err) =
+                    search::run_grep_to_sink(args, ctx.stdin, ctx.cwd, ctx.sandbox, ctx.interrupt_flag, sink);
+                (code, String::new(), err)
+            } else {
+                search::run_grep(args, ctx.stdin, ctx.cwd, ctx.sandbox, ctx.interrupt_flag)
+            }
+        }
+        "find" => {
+            if let Some(sink) = ctx.stdout_sink.take() {
+                let (code, err) =
+                    search::run_find_to_sink(args, ctx.cwd, ctx.sandbox, ctx.interrupt_flag, sink);
+                (code, String::new(), err)
+            } else {
+                search::run_find(args, ctx.cwd, ctx.sandbox, ctx.interrupt_flag)
+            }
+        }
         "which" => cmd_which(args),
         "uname" => cmd_uname(args),
         "date" => cmd_date(args),
         "true" => (0, String::new(), String::new()),
         "false" => (1, String::new(), String::new()),
         "clear" => (0, "\x1b[2J\x1b[H".to_string(), String::new()),
-        "help" => cmd_help(),
-        "rg" => search::run_rg(args, ctx.stdin, ctx.cwd, ctx.sandbox, ctx.interrupt_flag),
+        "help" => cmd_help(args),
+        "rg" => {
+            if let Some(sink) = ctx.stdout_sink.take() {
+                let (code, err) =
+                    search::run_rg_to_sink(args, ctx.stdin, ctx.cwd, ctx.sandbox, ctx.interrupt_flag, sink);
+                (code, String::new(), err)
+            } else {
+                search::run_rg(args, ctx.stdin, ctx.cwd, ctx.sandbox, ctx.interrupt_flag)
+            }
+        }
         "jq" => jq::run_jq(args, ctx.stdin, ctx.cwd, ctx.sandbox, ctx.interrupt_flag),
         "rtk" => crate::rtk::cmd_rtk(args, None),
         "docker" | "docker-compose" => cmd_docker_stub(cmd),
@@ -244,7 +316,15 @@ pub fn execute_builtin(
             ctx.interrupt_flag,
         ),
         "du" => crate::fs_utils::run_du(args, ctx.cwd, ctx.sandbox, ctx.interrupt_flag),
-        "tree" => crate::fs_utils::run_tree(args, ctx.cwd, ctx.sandbox, ctx.interrupt_flag),
+        "tree" => {
+            if let Some(sink) = ctx.stdout_sink.take() {
+                let (code, err) =
+                    crate::fs_utils::run_tree_to_sink(args, ctx.cwd, ctx.sandbox, ctx.interrupt_flag, sink);
+                (code, String::new(), err)
+            } else {
+                crate::fs_utils::run_tree(args, ctx.cwd, ctx.sandbox, ctx.interrupt_flag)
+            }
+        }
         "file" => crate::fs_utils::run_file(
             args,
             ctx.stdin,
@@ -341,6 +421,7 @@ fn cmd_ls(
     sandbox: &SandboxPolicy,
     stdout_is_tty: bool,
     interrupt_flag: &AtomicBool,
+    stdout_sink: Option<&mut dyn OutputSink>,
 ) -> (i32, String, String) {
     let mut opts = LsOpts {
         long_fmt: false,
@@ -359,6 +440,24 @@ fn cmd_ls(
     for arg in args {
         if !end_of_opts && arg == "--" {
             end_of_opts = true;
+            continue;
+        }
+        if !end_of_opts && arg.starts_with("--") {
+            match arg.as_str() {
+                "--all" => opts.show_all = true,
+                "--human-readable" => opts.human_readable = true,
+                "--reverse" => opts.reverse = true,
+                "--recursive" => opts.recursive = true,
+                "--directory" => opts.dir_itself = true,
+                "--classify" => opts.classify = true,
+                _ => {
+                    return (
+                        1,
+                        String::new(),
+                        format!("ls: unrecognized option '{arg}'\n"),
+                    );
+                }
+            }
             continue;
         }
         if !end_of_opts && arg.starts_with('-') && arg.len() > 1 {
@@ -387,10 +486,46 @@ fn cmd_ls(
         targets.push(".".to_string());
     }
 
-    let mut out = String::new();
+    let mut local_sink = if stdout_sink.is_none() {
+        Some(BoundedStringSink::default_bounded())
+    } else {
+        None
+    };
+    let out_sink: &mut dyn OutputSink = match stdout_sink {
+        Some(s) => s,
+        None => local_sink.as_mut().unwrap(),
+    };
+
     let mut err_out = String::new();
     let mut exit_code = 0;
     let multi = targets.len() > 1;
+
+    let finish = |code: i32,
+                  err: String,
+                  local: Option<BoundedStringSink>|
+     -> (i32, String, String) {
+        let out_str = local.map(BoundedStringSink::take_string).unwrap_or_default();
+        (code, out_str, err)
+    };
+
+    let handle_sink_err = |e: SinkError,
+                           err: &mut String,
+                           local: Option<BoundedStringSink>|
+     -> (i32, String, String) {
+        match e {
+            SinkError::Interrupted => finish(130, "Interrupted\n".to_string(), local),
+            SinkError::BrokenPipe => finish(141, err.clone(), local),
+            SinkError::LimitReached {
+                bytes_cap,
+                lines_cap,
+            } => {
+                err.push_str(&format!(
+                    "ls: output truncated at {bytes_cap} bytes / {lines_cap} lines\n"
+                ));
+                finish(1, err.clone(), local)
+            }
+        }
+    };
 
     if opts.dir_itself {
         let mut items: Vec<(String, Option<fs::Metadata>)> = Vec::new();
@@ -412,14 +547,19 @@ fn cmd_ls(
             }
         }
         sort_ls_items(&mut items, opts);
-        emit_ls_items(&items, opts, &mut out);
-        return (exit_code, out, err_out);
+        if let Err(e) = emit_ls_items(&items, opts, out_sink) {
+            return handle_sink_err(e, &mut err_out, local_sink);
+        }
+        return finish(exit_code, err_out, local_sink);
     }
 
     let mut printed_section = false;
     for raw in &targets {
         if interrupt_flag.load(Ordering::SeqCst) {
-            return (130, out, "Interrupted\n".to_string());
+            return finish(130, "Interrupted\n".to_string(), local_sink);
+        }
+        if out_sink.is_broken() {
+            return finish(141, err_out, local_sink);
         }
         let path = match sandbox.resolve_path(cwd, raw) {
             Ok(p) => p,
@@ -436,13 +576,14 @@ fn cmd_ls(
         };
 
         if !meta.is_dir() {
-            out.push_str(&format_ls_entry(raw, Some(&meta), opts));
-            out.push('\n');
+            if let Err(e) = out_sink.write_line(&format_ls_entry(raw, Some(&meta), opts)) {
+                return handle_sink_err(e, &mut err_out, local_sink);
+            }
             printed_section = true;
             continue;
         }
 
-        if let Err(interrupted) = ls_dir_visit(
+        if let Err(e) = ls_dir_visit(
             &path,
             raw,
             multi || opts.recursive,
@@ -450,17 +591,15 @@ fn cmd_ls(
             sandbox,
             interrupt_flag,
             &mut printed_section,
-            &mut out,
+            out_sink,
             &mut err_out,
             &mut exit_code,
         ) {
-            if interrupted {
-                return (130, out, "Interrupted\n".to_string());
-            }
+            return handle_sink_err(e, &mut err_out, local_sink);
         }
     }
 
-    (exit_code, out, err_out)
+    finish(exit_code, err_out, local_sink)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -472,12 +611,15 @@ fn ls_dir_visit(
     sandbox: &SandboxPolicy,
     interrupt_flag: &AtomicBool,
     printed_section: &mut bool,
-    out: &mut String,
+    out: &mut dyn OutputSink,
     err_out: &mut String,
     exit_code: &mut i32,
-) -> Result<(), bool> {
+) -> Result<(), SinkError> {
     if interrupt_flag.load(Ordering::SeqCst) {
-        return Err(true);
+        return Err(SinkError::Interrupted);
+    }
+    if out.is_broken() {
+        return Err(SinkError::BrokenPipe);
     }
     if !path.starts_with(&sandbox.root) || sandbox.is_protected_db_path(path) {
         return Ok(());
@@ -490,10 +632,10 @@ fn ls_dir_visit(
     };
 
     if *printed_section {
-        out.push('\n');
+        out.write_str("\n")?;
     }
     if show_header {
-        out.push_str(&format!("{display}:\n"));
+        out.write_line(&format!("{display}:"))?;
     }
     *printed_section = true;
 
@@ -522,7 +664,7 @@ fn ls_dir_visit(
     }
 
     sort_ls_items(&mut items, opts);
-    emit_ls_items(&items, opts, out);
+    emit_ls_items(&items, opts, out)?;
 
     if opts.recursive {
         entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -581,20 +723,23 @@ fn sort_ls_items(items: &mut [(String, Option<fs::Metadata>)], opts: LsOpts) {
     });
 }
 
-fn emit_ls_items(items: &[(String, Option<fs::Metadata>)], opts: LsOpts, out: &mut String) {
+fn emit_ls_items(
+    items: &[(String, Option<fs::Metadata>)],
+    opts: LsOpts,
+    out: &mut dyn OutputSink,
+) -> Result<(), SinkError> {
     if opts.long_fmt || opts.one_per_line {
         for (name, meta) in items {
-            out.push_str(&format_ls_entry(name, meta.as_ref(), opts));
-            out.push('\n');
+            out.write_line(&format_ls_entry(name, meta.as_ref(), opts))?;
         }
     } else if !items.is_empty() {
         let names: Vec<String> = items
             .iter()
             .map(|(name, meta)| format_ls_entry(name, meta.as_ref(), opts))
             .collect();
-        out.push_str(&names.join("  "));
-        out.push('\n');
+        out.write_line(&names.join("  "))?;
     }
+    Ok(())
 }
 
 fn format_human_size(bytes: u64) -> String {
@@ -695,15 +840,32 @@ fn read_inputs(
     cmd_name: &str,
 ) -> (i32, Vec<(String, String)>, String) {
     if files.is_empty() {
+        if stdin.len() as u64 > MAX_READ_FILE_BYTES {
+            return (
+                1,
+                Vec::new(),
+                format!(
+                    "{cmd_name}: stdin exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"
+                ),
+            );
+        }
         return (0, vec![("-".to_string(), stdin.to_string())], String::new());
     }
 
     let mut items = Vec::new();
     let mut err_out = String::new();
     let mut code = 0;
+    let mut cumulative_bytes: u64 = 0;
 
     for raw in files {
         if raw == "-" {
+            cumulative_bytes = cumulative_bytes.saturating_add(stdin.len() as u64);
+            if cumulative_bytes > MAX_READ_FILE_BYTES {
+                err_out.push_str(&format!(
+                    "{cmd_name}: input exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"
+                ));
+                return (1, items, err_out);
+            }
             items.push(("-".to_string(), stdin.to_string()));
             continue;
         }
@@ -715,14 +877,28 @@ fn read_inputs(
                 continue;
             }
         };
-        if path.is_dir() {
-            err_out.push_str(&format!("{cmd_name}: {raw}: Is a directory\n"));
-            code = 1;
-            continue;
-        }
-        match fs::read(&path) {
-            Ok(bytes) => items.push((raw.clone(), String::from_utf8_lossy(&bytes).into_owned())),
-            Err(err) => {
+        match read_file_bounded(&path, MAX_READ_FILE_BYTES) {
+            Ok(bytes) => {
+                cumulative_bytes = cumulative_bytes.saturating_add(bytes.len() as u64);
+                if cumulative_bytes > MAX_READ_FILE_BYTES {
+                    err_out.push_str(&format!(
+                        "{cmd_name}: {raw}: cumulative input exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"
+                    ));
+                    return (1, items, err_out);
+                }
+                items.push((raw.clone(), String::from_utf8_lossy(&bytes).into_owned()));
+            }
+            Err(ReadBoundedError::IsDirectory) => {
+                err_out.push_str(&format!("{cmd_name}: {raw}: Is a directory\n"));
+                code = 1;
+            }
+            Err(ReadBoundedError::TooLarge(_)) => {
+                err_out.push_str(&format!(
+                    "{cmd_name}: {raw}: input exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"
+                ));
+                code = 1;
+            }
+            Err(ReadBoundedError::Io(err)) => {
                 err_out.push_str(&format!("{cmd_name}: {raw}: {err}\n"));
                 code = 1;
             }
@@ -732,11 +908,103 @@ fn read_inputs(
     (code, items, err_out)
 }
 
+fn stream_reader_utf8_chunks<R: Read>(
+    reader: &mut R,
+    sink: &mut dyn OutputSink,
+    interrupt_flag: &AtomicBool,
+) -> Result<(), Result<SinkError, std::io::Error>> {
+    let mut buf = [0u8; 64 * 1024];
+    let mut carry = [0u8; 4];
+    let mut carry_len = 0usize;
+
+    loop {
+        if interrupt_flag.load(Ordering::SeqCst) {
+            return Err(Ok(SinkError::Interrupted));
+        }
+        if sink.is_broken() {
+            return Err(Ok(SinkError::BrokenPipe));
+        }
+        let n = match reader.read(&mut buf[carry_len..]) {
+            Ok(n) => n,
+            Err(e) => return Err(Err(e)),
+        };
+        if n == 0 {
+            if carry_len > 0 {
+                let s = String::from_utf8_lossy(&carry[..carry_len]);
+                if let Err(e) = sink.write_str(&s) {
+                    return Err(Ok(e));
+                }
+            }
+            return Ok(());
+        }
+        if carry_len > 0 {
+            // Move carry bytes into the front of buf? We read into buf[carry_len..], so copy carry into buf[..carry_len].
+            buf[..carry_len].copy_from_slice(&carry[..carry_len]);
+        }
+        let total = carry_len + n;
+        let valid_slice = trim_incomplete_utf8_tail(&buf[..total]);
+        let rem = total - valid_slice.len();
+        if rem > 0 && rem <= 4 {
+            carry[..rem].copy_from_slice(&buf[valid_slice.len()..total]);
+            carry_len = rem;
+        } else {
+            carry_len = 0;
+        }
+        let text = String::from_utf8_lossy(valid_slice);
+        if let Err(e) = sink.write_str(&text) {
+            return Err(Ok(e));
+        }
+    }
+}
+
+fn finish_sink_cmd(
+    cmd: &str,
+    code: i32,
+    mut err_out: String,
+    local_sink: Option<BoundedStringSink>,
+) -> (i32, String, String) {
+    let out = local_sink.map(BoundedStringSink::take_string).unwrap_or_default();
+    let _ = (&cmd, &mut err_out);
+    (code, out, err_out)
+}
+
+fn handle_builtin_sink_err(
+    cmd: &str,
+    err_kind: SinkError,
+    mut err_out: String,
+    local_sink: Option<BoundedStringSink>,
+) -> (i32, String, String) {
+    match err_kind {
+        SinkError::Interrupted => {
+            let out = local_sink.map(BoundedStringSink::take_string).unwrap_or_default();
+            (130, out, "Interrupted\n".to_string())
+        }
+        SinkError::BrokenPipe => finish_sink_cmd(cmd, 141, err_out, local_sink),
+        SinkError::LimitReached {
+            bytes_cap,
+            lines_cap,
+        } => {
+            if lines_cap < usize::MAX {
+                err_out.push_str(&format!(
+                    "{cmd}: output truncated at {bytes_cap} bytes / {lines_cap} lines\n"
+                ));
+            } else {
+                err_out.push_str(&format!(
+                    "{cmd}: output truncated at {bytes_cap} bytes\n"
+                ));
+            }
+            finish_sink_cmd(cmd, 1, err_out, local_sink)
+        }
+    }
+}
+
 fn cmd_cat(
     args: &[String],
     stdin: &str,
     cwd: &Path,
     sandbox: &SandboxPolicy,
+    interrupt_flag: &AtomicBool,
+    stdout_sink: Option<&mut dyn OutputSink>,
 ) -> (i32, String, String) {
     let mut number_lines = false;
     let mut files = Vec::new();
@@ -757,25 +1025,118 @@ fn cmd_cat(
         files.push(arg.clone());
     }
 
-    let (code, items, err_out) = read_inputs(&files, stdin, cwd, sandbox, "cat");
-    let mut out = String::new();
-    let mut line_no = 1usize;
+    let targets: Vec<String> = if files.is_empty() {
+        vec!["-".to_string()]
+    } else {
+        files
+    };
 
-    for (_, content) in items {
+    let mut local_sink = if stdout_sink.is_none() {
+        Some(BoundedStringSink::bytes_bounded(MAX_OUTPUT_BYTES))
+    } else {
+        None
+    };
+    let sink: &mut dyn OutputSink = match stdout_sink {
+        Some(s) => s,
+        None => local_sink.as_mut().unwrap(),
+    };
+
+    let mut err_out = String::new();
+    let mut code = 0;
+    let mut line_no = 1usize;
+    let mut line_buf = Vec::with_capacity(4096);
+
+    for raw in &targets {
+        if interrupt_flag.load(Ordering::SeqCst) {
+            return handle_builtin_sink_err("cat", SinkError::Interrupted, err_out, local_sink);
+        }
+        if sink.is_broken() {
+            return handle_builtin_sink_err("cat", SinkError::BrokenPipe, err_out, local_sink);
+        }
+
+        if raw == "-" {
+            if !number_lines {
+                if let Err(e) = sink.write_str(stdin) {
+                    return handle_builtin_sink_err("cat", e, err_out, local_sink);
+                }
+            } else {
+                for line in stdin.split_inclusive('\n') {
+                    if let Err(e) = sink.write_str(&format!("{line_no:>6}\t{line}")) {
+                        return handle_builtin_sink_err("cat", e, err_out, local_sink);
+                    }
+                    line_no += 1;
+                }
+            }
+            continue;
+        }
+
+        let path = match sandbox.resolve_path(cwd, raw) {
+            Ok(p) => p,
+            Err(err) => {
+                err_out.push_str(&format!("cat: {err}\n"));
+                code = 1;
+                continue;
+            }
+        };
+        if path.is_dir() {
+            err_out.push_str(&format!("cat: {raw}: Is a directory\n"));
+            code = 1;
+            continue;
+        }
+        let mut file = match fs::File::open(&path) {
+            Ok(f) => f,
+            Err(err) => {
+                err_out.push_str(&format!("cat: {raw}: {err}\n"));
+                code = 1;
+                continue;
+            }
+        };
         if !number_lines {
-            out.push_str(&content);
+            if let Err(err) = stream_reader_utf8_chunks(&mut file, sink, interrupt_flag) {
+                match err {
+                    Ok(se) => return handle_builtin_sink_err("cat", se, err_out, local_sink),
+                    Err(io_e) => {
+                        err_out.push_str(&format!("cat: {raw}: {io_e}\n"));
+                        code = 1;
+                    }
+                }
+            }
         } else {
-            for line in content.split_inclusive('\n') {
-                out.push_str(&format!("{line_no:>6}\t{line}"));
-                line_no += 1;
+            let mut reader = BufReader::with_capacity(64 * 1024, file);
+            loop {
+                if interrupt_flag.load(Ordering::SeqCst) {
+                    return handle_builtin_sink_err("cat", SinkError::Interrupted, err_out, local_sink);
+                }
+                match read_bounded_line(&mut reader, &mut line_buf, MAX_OUTPUT_BYTES) {
+                    Ok(status) => {
+                        if status.eof {
+                            break;
+                        }
+                        let s = String::from_utf8_lossy(&line_buf);
+                        let formatted = if status.had_newline {
+                            format!("{line_no:>6}\t{s}\n")
+                        } else {
+                            format!("{line_no:>6}\t{s}")
+                        };
+                        if let Err(e) = sink.write_str(&formatted) {
+                            return handle_builtin_sink_err("cat", e, err_out, local_sink);
+                        }
+                        line_no += 1;
+                    }
+                    Err(io_e) => {
+                        err_out.push_str(&format!("cat: {raw}: {io_e}\n"));
+                        code = 1;
+                        break;
+                    }
+                }
             }
         }
     }
 
-    (code, out, err_out)
+    finish_sink_cmd("cat", code, err_out, local_sink)
 }
 
-enum HeadTailMode {
+pub(crate) enum HeadTailMode {
     Lines(usize),
     Bytes(u64),
 }
@@ -798,7 +1159,7 @@ fn parse_scaled_count(raw: &str, cmd_name: &str, label: &str) -> Result<u64, Str
         .ok_or_else(|| format!("{cmd_name}: invalid number of {label}: '{raw}'\n"))
 }
 
-fn parse_head_tail_args(
+pub(crate) fn parse_head_tail_args(
     args: &[String],
     cmd_name: &str,
 ) -> Result<(HeadTailMode, Vec<String>), String> {
@@ -814,7 +1175,7 @@ fn parse_head_tail_args(
             i += 1;
             continue;
         }
-        if !end_of_opts && arg == "-n" {
+        if !end_of_opts && (arg == "-n" || arg == "--lines") {
             i += 1;
             if i >= args.len() {
                 return Err(format!("{cmd_name}: option requires an argument -- 'n'\n"));
@@ -825,6 +1186,12 @@ fn parse_head_tail_args(
             continue;
         }
         if !end_of_opts {
+            if let Some(rest) = arg.strip_prefix("--lines=") {
+                let n = parse_scaled_count(rest, cmd_name, "lines")?;
+                mode = HeadTailMode::Lines(usize::try_from(n).unwrap_or(usize::MAX));
+                i += 1;
+                continue;
+            }
             if let Some(rest) = arg.strip_prefix("-n") {
                 let n = parse_scaled_count(rest, cmd_name, "lines")?;
                 mode = HeadTailMode::Lines(usize::try_from(n).unwrap_or(usize::MAX));
@@ -832,7 +1199,7 @@ fn parse_head_tail_args(
                 continue;
             }
         }
-        if !end_of_opts && arg == "-c" {
+        if !end_of_opts && (arg == "-c" || arg == "--bytes") {
             i += 1;
             if i >= args.len() {
                 return Err(format!("{cmd_name}: option requires an argument -- 'c'\n"));
@@ -843,12 +1210,21 @@ fn parse_head_tail_args(
             continue;
         }
         if !end_of_opts {
+            if let Some(rest) = arg.strip_prefix("--bytes=") {
+                let n = parse_scaled_count(rest, cmd_name, "bytes")?;
+                mode = HeadTailMode::Bytes(n);
+                i += 1;
+                continue;
+            }
             if let Some(rest) = arg.strip_prefix("-c") {
                 let n = parse_scaled_count(rest, cmd_name, "bytes")?;
                 mode = HeadTailMode::Bytes(n);
                 i += 1;
                 continue;
             }
+        }
+        if !end_of_opts && arg.starts_with("--") {
+            return Err(format!("{cmd_name}: unrecognized option '{arg}'\n"));
         }
         if !end_of_opts && arg.starts_with('-') && arg.len() > 1 {
             if let Ok(n) = arg[1..].parse::<usize>() {
@@ -865,21 +1241,14 @@ fn parse_head_tail_args(
     Ok((mode, files))
 }
 
-fn read_file_head_bytes(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
-    let file = fs::File::open(path)?;
-    let cap = usize::try_from(limit.min(65_536)).unwrap_or(65_536);
-    let mut buf = Vec::with_capacity(cap);
-    file.take(limit).read_to_end(&mut buf)?;
-    Ok(buf)
-}
-
 fn read_file_tail_bytes(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
     let mut file = fs::File::open(path)?;
     let file_len = file.metadata()?.len();
-    let to_read = limit.min(file_len);
+    let capped_limit = limit.min((MAX_OUTPUT_BYTES + 1) as u64);
+    let to_read = capped_limit.min(file_len);
     if to_read == 0 {
         return Ok(Vec::new());
     }
@@ -891,6 +1260,7 @@ fn read_file_tail_bytes(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_head_or_tail_bytes(
     files: &[String],
     limit: u64,
@@ -899,6 +1269,8 @@ fn cmd_head_or_tail_bytes(
     sandbox: &SandboxPolicy,
     cmd_name: &str,
     is_tail: bool,
+    interrupt_flag: &AtomicBool,
+    stdout_sink: Option<&mut dyn OutputSink>,
 ) -> (i32, String, String) {
     let targets: Vec<String> = if files.is_empty() {
         vec!["-".to_string()]
@@ -906,12 +1278,27 @@ fn cmd_head_or_tail_bytes(
         files.to_vec()
     };
     let multi = targets.len() > 1;
-    let mut out = String::new();
+    let mut local_sink = if stdout_sink.is_none() {
+        Some(BoundedStringSink::bytes_bounded(MAX_OUTPUT_BYTES))
+    } else {
+        None
+    };
+    let sink: &mut dyn OutputSink = match stdout_sink {
+        Some(s) => s,
+        None => local_sink.as_mut().unwrap(),
+    };
+
     let mut err_out = String::new();
     let mut code = 0;
 
     for (idx, raw) in targets.iter().enumerate() {
-        let content = if raw == "-" {
+        if interrupt_flag.load(Ordering::SeqCst) {
+            return handle_builtin_sink_err(cmd_name, SinkError::Interrupted, err_out, local_sink);
+        }
+        if sink.is_broken() {
+            return handle_builtin_sink_err(cmd_name, SinkError::BrokenPipe, err_out, local_sink);
+        }
+        if raw == "-" {
             let bytes = stdin.as_bytes();
             let slice = if is_tail {
                 let n = usize::try_from(limit).unwrap_or(usize::MAX);
@@ -921,46 +1308,93 @@ fn cmd_head_or_tail_bytes(
                 let n = usize::try_from(limit).unwrap_or(usize::MAX);
                 &bytes[..bytes.len().min(n)]
             };
-            String::from_utf8_lossy(slice).into_owned()
-        } else {
-            let path = match sandbox.resolve_path(cwd, raw) {
-                Ok(p) => p,
-                Err(err) => {
-                    err_out.push_str(&format!("{cmd_name}: {err}\n"));
-                    code = 1;
-                    continue;
+            if multi {
+                let hdr = if idx > 0 {
+                    format!("\n==> {raw} <==\n")
+                } else {
+                    format!("==> {raw} <==\n")
+                };
+                if let Err(e) = sink.write_str(&hdr) {
+                    return handle_builtin_sink_err(cmd_name, e, err_out, local_sink);
                 }
-            };
-            if path.is_dir() {
-                err_out.push_str(&format!("{cmd_name}: {raw}: Is a directory\n"));
+            }
+            let content = String::from_utf8_lossy(slice);
+            if let Err(e) = sink.write_str(&content) {
+                return handle_builtin_sink_err(cmd_name, e, err_out, local_sink);
+            }
+            continue;
+        }
+
+        let path = match sandbox.resolve_path(cwd, raw) {
+            Ok(p) => p,
+            Err(err) => {
+                err_out.push_str(&format!("{cmd_name}: {err}\n"));
                 code = 1;
                 continue;
             }
-            let res = if is_tail {
-                read_file_tail_bytes(&path, limit)
-            } else {
-                read_file_head_bytes(&path, limit)
-            };
-            match res {
-                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        };
+        if path.is_dir() {
+            err_out.push_str(&format!("{cmd_name}: {raw}: Is a directory\n"));
+            code = 1;
+            continue;
+        }
+
+        if is_tail {
+            let bytes = match read_file_tail_bytes(&path, limit) {
+                Ok(b) => b,
                 Err(err) => {
                     err_out.push_str(&format!("{cmd_name}: {raw}: {err}\n"));
                     code = 1;
                     continue;
                 }
+            };
+            if multi {
+                let hdr = if idx > 0 {
+                    format!("\n==> {raw} <==\n")
+                } else {
+                    format!("==> {raw} <==\n")
+                };
+                if let Err(e) = sink.write_str(&hdr) {
+                    return handle_builtin_sink_err(cmd_name, e, err_out, local_sink);
+                }
             }
-        };
-
-        if multi {
-            if idx > 0 {
-                out.push('\n');
+            let content = String::from_utf8_lossy(&bytes);
+            if let Err(e) = sink.write_str(&content) {
+                return handle_builtin_sink_err(cmd_name, e, err_out, local_sink);
             }
-            out.push_str(&format!("==> {raw} <==\n"));
+        } else {
+            let file = match fs::File::open(&path) {
+                Ok(f) => f,
+                Err(err) => {
+                    err_out.push_str(&format!("{cmd_name}: {raw}: {err}\n"));
+                    code = 1;
+                    continue;
+                }
+            };
+            if multi {
+                let hdr = if idx > 0 {
+                    format!("\n==> {raw} <==\n")
+                } else {
+                    format!("==> {raw} <==\n")
+                };
+                if let Err(e) = sink.write_str(&hdr) {
+                    return handle_builtin_sink_err(cmd_name, e, err_out, local_sink);
+                }
+            }
+            let mut limited = file.take(limit);
+            if let Err(err) = stream_reader_utf8_chunks(&mut limited, sink, interrupt_flag) {
+                match err {
+                    Ok(se) => return handle_builtin_sink_err(cmd_name, se, err_out, local_sink),
+                    Err(io_e) => {
+                        err_out.push_str(&format!("{cmd_name}: {raw}: {io_e}\n"));
+                        code = 1;
+                    }
+                }
+            }
         }
-        out.push_str(&content);
     }
 
-    (code, out, err_out)
+    finish_sink_cmd(cmd_name, code, err_out, local_sink)
 }
 
 fn cmd_head(
@@ -968,6 +1402,8 @@ fn cmd_head(
     stdin: &str,
     cwd: &Path,
     sandbox: &SandboxPolicy,
+    interrupt_flag: &AtomicBool,
+    stdout_sink: Option<&mut dyn OutputSink>,
 ) -> (i32, String, String) {
     let (mode, files) = match parse_head_tail_args(args, "head") {
         Ok(v) => v,
@@ -975,26 +1411,134 @@ fn cmd_head(
     };
     let count = match mode {
         HeadTailMode::Bytes(n) => {
-            return cmd_head_or_tail_bytes(&files, n, stdin, cwd, sandbox, "head", false)
+            return cmd_head_or_tail_bytes(
+                &files,
+                n,
+                stdin,
+                cwd,
+                sandbox,
+                "head",
+                false,
+                interrupt_flag,
+                stdout_sink,
+            )
         }
         HeadTailMode::Lines(n) => n,
     };
-    let (code, items, err_out) = read_inputs(&files, stdin, cwd, sandbox, "head");
-    let multi = items.len() > 1;
-    let mut out = String::new();
 
-    for (idx, (label, content)) in items.iter().enumerate() {
-        if multi {
-            if idx > 0 {
-                out.push('\n');
-            }
-            out.push_str(&format!("==> {label} <==\n"));
+    let targets: Vec<String> = if files.is_empty() {
+        vec!["-".to_string()]
+    } else {
+        files
+    };
+    let multi = targets.len() > 1;
+    let mut local_sink = if stdout_sink.is_none() {
+        Some(BoundedStringSink::bytes_bounded(MAX_OUTPUT_BYTES))
+    } else {
+        None
+    };
+    let sink: &mut dyn OutputSink = match stdout_sink {
+        Some(s) => s,
+        None => local_sink.as_mut().unwrap(),
+    };
+
+    let mut err_out = String::new();
+    let mut code = 0;
+    let mut line_buf = Vec::with_capacity(4096);
+
+    for (idx, raw) in targets.iter().enumerate() {
+        if interrupt_flag.load(Ordering::SeqCst) {
+            return handle_builtin_sink_err("head", SinkError::Interrupted, err_out, local_sink);
         }
-        for line in content.split_inclusive('\n').take(count) {
-            out.push_str(line);
+        if sink.is_broken() {
+            return handle_builtin_sink_err("head", SinkError::BrokenPipe, err_out, local_sink);
+        }
+
+        if raw == "-" {
+            if multi {
+                let hdr = if idx > 0 {
+                    format!("\n==> {raw} <==\n")
+                } else {
+                    format!("==> {raw} <==\n")
+                };
+                if let Err(e) = sink.write_str(&hdr) {
+                    return handle_builtin_sink_err("head", e, err_out, local_sink);
+                }
+            }
+            for line in stdin.split_inclusive('\n').take(count) {
+                if let Err(e) = sink.write_str(line) {
+                    return handle_builtin_sink_err("head", e, err_out, local_sink);
+                }
+            }
+            continue;
+        }
+
+        let path = match sandbox.resolve_path(cwd, raw) {
+            Ok(p) => p,
+            Err(err) => {
+                err_out.push_str(&format!("head: {err}\n"));
+                code = 1;
+                continue;
+            }
+        };
+        if path.is_dir() {
+            err_out.push_str(&format!("head: {raw}: Is a directory\n"));
+            code = 1;
+            continue;
+        }
+        let file = match fs::File::open(&path) {
+            Ok(f) => f,
+            Err(err) => {
+                err_out.push_str(&format!("head: {raw}: {err}\n"));
+                code = 1;
+                continue;
+            }
+        };
+        if multi {
+            let hdr = if idx > 0 {
+                format!("\n==> {raw} <==\n")
+            } else {
+                format!("==> {raw} <==\n")
+            };
+            if let Err(e) = sink.write_str(&hdr) {
+                return handle_builtin_sink_err("head", e, err_out, local_sink);
+            }
+        }
+        if count == 0 {
+            continue;
+        }
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut emitted = 0usize;
+        while emitted < count {
+            if interrupt_flag.load(Ordering::SeqCst) {
+                return handle_builtin_sink_err("head", SinkError::Interrupted, err_out, local_sink);
+            }
+            match read_bounded_line(&mut reader, &mut line_buf, MAX_OUTPUT_BYTES) {
+                Ok(status) => {
+                    if status.eof {
+                        break;
+                    }
+                    let s = String::from_utf8_lossy(&line_buf);
+                    let res = if status.had_newline {
+                        sink.write_line(&s)
+                    } else {
+                        sink.write_str(&s)
+                    };
+                    if let Err(e) = res {
+                        return handle_builtin_sink_err("head", e, err_out, local_sink);
+                    }
+                    emitted += 1;
+                }
+                Err(io_e) => {
+                    err_out.push_str(&format!("head: {raw}: {io_e}\n"));
+                    code = 1;
+                    break;
+                }
+            }
         }
     }
-    (code, out, err_out)
+
+    finish_sink_cmd("head", code, err_out, local_sink)
 }
 
 fn cmd_tail(
@@ -1002,6 +1546,8 @@ fn cmd_tail(
     stdin: &str,
     cwd: &Path,
     sandbox: &SandboxPolicy,
+    interrupt_flag: &AtomicBool,
+    stdout_sink: Option<&mut dyn OutputSink>,
 ) -> (i32, String, String) {
     let (mode, files) = match parse_head_tail_args(args, "tail") {
         Ok(v) => v,
@@ -1009,28 +1555,136 @@ fn cmd_tail(
     };
     let count = match mode {
         HeadTailMode::Bytes(n) => {
-            return cmd_head_or_tail_bytes(&files, n, stdin, cwd, sandbox, "tail", true)
+            return cmd_head_or_tail_bytes(
+                &files,
+                n,
+                stdin,
+                cwd,
+                sandbox,
+                "tail",
+                true,
+                interrupt_flag,
+                stdout_sink,
+            )
         }
         HeadTailMode::Lines(n) => n,
     };
-    let (code, items, err_out) = read_inputs(&files, stdin, cwd, sandbox, "tail");
-    let multi = items.len() > 1;
-    let mut out = String::new();
 
-    for (idx, (label, content)) in items.iter().enumerate() {
-        if multi {
-            if idx > 0 {
-                out.push('\n');
-            }
-            out.push_str(&format!("==> {label} <==\n"));
+    let targets: Vec<String> = if files.is_empty() {
+        vec!["-".to_string()]
+    } else {
+        files
+    };
+    let multi = targets.len() > 1;
+    let mut local_sink = if stdout_sink.is_none() {
+        Some(BoundedStringSink::bytes_bounded(MAX_OUTPUT_BYTES))
+    } else {
+        None
+    };
+    let sink: &mut dyn OutputSink = match stdout_sink {
+        Some(s) => s,
+        None => local_sink.as_mut().unwrap(),
+    };
+
+    let mut err_out = String::new();
+    let mut code = 0;
+    let mut line_buf = Vec::with_capacity(4096);
+
+    for (idx, raw) in targets.iter().enumerate() {
+        if interrupt_flag.load(Ordering::SeqCst) {
+            return handle_builtin_sink_err("tail", SinkError::Interrupted, err_out, local_sink);
         }
-        let lines: Vec<&str> = content.split_inclusive('\n').collect();
-        let skip = lines.len().saturating_sub(count);
-        for line in &lines[skip..] {
-            out.push_str(line);
+        if sink.is_broken() {
+            return handle_builtin_sink_err("tail", SinkError::BrokenPipe, err_out, local_sink);
+        }
+
+        if raw == "-" {
+            if multi {
+                let hdr = if idx > 0 {
+                    format!("\n==> {raw} <==\n")
+                } else {
+                    format!("==> {raw} <==\n")
+                };
+                if let Err(e) = sink.write_str(&hdr) {
+                    return handle_builtin_sink_err("tail", e, err_out, local_sink);
+                }
+            }
+            let mut tail_ring = TailLinesSink::new(count);
+            for line in stdin.split_inclusive('\n') {
+                let _ = tail_ring.write_str(line);
+            }
+            if let Err(e) = sink.write_str(&tail_ring.finish()) {
+                return handle_builtin_sink_err("tail", e, err_out, local_sink);
+            }
+            continue;
+        }
+
+        let path = match sandbox.resolve_path(cwd, raw) {
+            Ok(p) => p,
+            Err(err) => {
+                err_out.push_str(&format!("tail: {err}\n"));
+                code = 1;
+                continue;
+            }
+        };
+        if path.is_dir() {
+            err_out.push_str(&format!("tail: {raw}: Is a directory\n"));
+            code = 1;
+            continue;
+        }
+        let file = match fs::File::open(&path) {
+            Ok(f) => f,
+            Err(err) => {
+                err_out.push_str(&format!("tail: {raw}: {err}\n"));
+                code = 1;
+                continue;
+            }
+        };
+        if multi {
+            let hdr = if idx > 0 {
+                format!("\n==> {raw} <==\n")
+            } else {
+                format!("==> {raw} <==\n")
+            };
+            if let Err(e) = sink.write_str(&hdr) {
+                return handle_builtin_sink_err("tail", e, err_out, local_sink);
+            }
+        }
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut tail_ring = TailLinesSink::new(count);
+        let mut read_failed = false;
+        loop {
+            if interrupt_flag.load(Ordering::SeqCst) {
+                return handle_builtin_sink_err("tail", SinkError::Interrupted, err_out, local_sink);
+            }
+            match read_bounded_line(&mut reader, &mut line_buf, MAX_OUTPUT_BYTES) {
+                Ok(status) => {
+                    if status.eof {
+                        break;
+                    }
+                    let s = String::from_utf8_lossy(&line_buf);
+                    if status.had_newline {
+                        let _ = tail_ring.write_line(&s);
+                    } else {
+                        let _ = tail_ring.write_str(&s);
+                    }
+                }
+                Err(io_e) => {
+                    err_out.push_str(&format!("tail: {raw}: {io_e}\n"));
+                    code = 1;
+                    read_failed = true;
+                    break;
+                }
+            }
+        }
+        if !read_failed {
+            if let Err(e) = sink.write_str(&tail_ring.finish()) {
+                return handle_builtin_sink_err("tail", e, err_out, local_sink);
+            }
         }
     }
-    (code, out, err_out)
+
+    finish_sink_cmd("tail", code, err_out, local_sink)
 }
 
 fn copy_dir_recursive(
@@ -1052,6 +1706,11 @@ fn copy_dir_recursive(
     if sandbox.is_protected_git_hooks_path(dst) {
         return Err("Access denied: writing to .git/hooks is prohibited".to_string());
     }
+    if sandbox.is_protected_git_path(dst) {
+        return Err(
+            "Access denied: direct writes to .git are prohibited (use git subcommands)".to_string(),
+        );
+    }
     fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
     let entries = fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))?;
     for entry in entries.filter_map(Result::ok) {
@@ -1069,6 +1728,12 @@ fn copy_dir_recursive(
         if ft.is_dir() {
             copy_dir_recursive(&src_child, &dst_child, sandbox, interrupt_flag)?;
         } else if ft.is_file() {
+            if sandbox.is_protected_git_path(&dst_child) {
+                return Err(
+                    "Access denied: direct writes to .git are prohibited (use git subcommands)"
+                        .to_string(),
+                );
+            }
             fs::copy(&src_child, &dst_child)
                 .map_err(|e| format!("{}: {e}", src_child.display()))?;
         }
@@ -1158,6 +1823,13 @@ fn cmd_cp(
             code = 1;
             continue;
         }
+        if sandbox.is_protected_git_path(&target) {
+            err_out.push_str(
+                "cp: Access denied: direct writes to .git are prohibited (use git subcommands)\n",
+            );
+            code = 1;
+            continue;
+        }
 
         if src_path.is_dir() {
             if !recursive {
@@ -1178,6 +1850,40 @@ fn cmd_cp(
     }
 
     (code, String::new(), err_out)
+}
+
+fn dir_contains_protected_git_path(path: &Path, sandbox: &SandboxPolicy) -> bool {
+    if sandbox.is_protected_git_path(path) {
+        return true;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if sandbox.is_protected_git_path(&dir) {
+            return true;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name();
+            if name.to_string_lossy().eq_ignore_ascii_case(".git") {
+                return true;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_symlink() && ft.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    false
 }
 
 fn dir_contains_protected_git_hooks(path: &Path, sandbox: &SandboxPolicy) -> bool {
@@ -1288,12 +1994,20 @@ fn cmd_mv(args: &[String], cwd: &Path, sandbox: &SandboxPolicy) -> (i32, String,
         }
         if sandbox.is_protected_git_hooks_path(&target)
             || dir_contains_protected_git_hooks(&src_path, sandbox)
-            || (src_path.is_dir()
-                && target
-                    .file_name()
-                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".git")))
         {
             err_out.push_str("mv: Access denied: writing to .git/hooks is prohibited\n");
+            code = 1;
+            continue;
+        }
+        if sandbox.is_protected_git_path(&target)
+            || dir_contains_protected_git_path(&src_path, sandbox)
+            || target
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".git"))
+        {
+            err_out.push_str(
+                "mv: Access denied: direct writes to .git are prohibited (use git subcommands)\n",
+            );
             code = 1;
             continue;
         }
@@ -1378,6 +2092,13 @@ fn cmd_rm(
             }
             if dir_contains_protected_git_hooks(&path, sandbox) {
                 err_out.push_str("rm: Access denied: writing to .git/hooks is prohibited\n");
+                code = 1;
+                continue;
+            }
+            if dir_contains_protected_git_path(&path, sandbox) {
+                err_out.push_str(
+                    "rm: Access denied: direct writes to .git are prohibited (use git subcommands)\n",
+                );
                 code = 1;
                 continue;
             }
@@ -2485,15 +3206,19 @@ fn cmd_unset(args: &[String], env: &mut BTreeMap<String, String>) -> (i32, Strin
     (0, String::new(), String::new())
 }
 
-fn cmd_wc(
-    args: &[String],
-    stdin: &str,
-    cwd: &Path,
-    sandbox: &SandboxPolicy,
-) -> (i32, String, String) {
+pub(crate) struct WcOptions {
+    pub show_lines: bool,
+    pub show_words: bool,
+    pub show_bytes: bool,
+    pub show_chars: bool,
+    pub files: Vec<String>,
+}
+
+pub(crate) fn parse_wc_args(args: &[String]) -> Result<WcOptions, String> {
     let mut show_lines = false;
     let mut show_words = false;
     let mut show_bytes = false;
+    let mut show_chars = false;
     let mut files = Vec::new();
     let mut end_of_opts = false;
 
@@ -2502,13 +3227,24 @@ fn cmd_wc(
             end_of_opts = true;
             continue;
         }
+        if !end_of_opts && arg.starts_with("--") {
+            match arg.as_str() {
+                "--lines" => show_lines = true,
+                "--words" => show_words = true,
+                "--bytes" => show_bytes = true,
+                "--chars" => show_chars = true,
+                _ => return Err(format!("wc: unrecognized option '{arg}'\n")),
+            }
+            continue;
+        }
         if !end_of_opts && arg.starts_with('-') && arg.len() > 1 {
             for ch in arg[1..].chars() {
                 match ch {
                     'l' => show_lines = true,
                     'w' => show_words = true,
-                    'c' | 'm' => show_bytes = true,
-                    _ => return (1, String::new(), format!("wc: invalid option -- '{ch}'\n")),
+                    'c' => show_bytes = true,
+                    'm' => show_chars = true,
+                    _ => return Err(format!("wc: invalid option -- '{ch}'\n")),
                 }
             }
             continue;
@@ -2516,59 +3252,183 @@ fn cmd_wc(
         files.push(arg.clone());
     }
 
-    if !show_lines && !show_words && !show_bytes {
+    if !show_lines && !show_words && !show_bytes && !show_chars {
         show_lines = true;
         show_words = true;
         show_bytes = true;
     }
 
-    let (code, items, err_out) = read_inputs(&files, stdin, cwd, sandbox, "wc");
-    let mut out = String::new();
-    let mut total_l = 0usize;
-    let mut total_w = 0usize;
-    let mut total_b = 0usize;
+    Ok(WcOptions {
+        show_lines,
+        show_words,
+        show_bytes,
+        show_chars,
+        files,
+    })
+}
 
-    let format_counts = |l: usize, w: usize, b: usize, label: Option<&str>| -> String {
-        let mut cols = Vec::new();
-        if show_lines {
-            cols.push(l.to_string());
-        }
-        if show_words {
-            cols.push(w.to_string());
-        }
-        if show_bytes {
-            cols.push(b.to_string());
-        }
-        let mut line = cols.join(" ");
-        if let Some(lbl) = label {
-            line.push(' ');
-            line.push_str(lbl);
-        }
-        line.push('\n');
-        line
+pub(crate) fn format_wc_counts(
+    l: u64,
+    w: u64,
+    b: u64,
+    c: u64,
+    opts: &WcOptions,
+    label: Option<&str>,
+) -> String {
+    let mut cols = Vec::new();
+    if opts.show_lines {
+        cols.push(l.to_string());
+    }
+    if opts.show_words {
+        cols.push(w.to_string());
+    }
+    if opts.show_bytes {
+        cols.push(b.to_string());
+    }
+    if opts.show_chars {
+        cols.push(c.to_string());
+    }
+    let mut line = cols.join(" ");
+    if let Some(lbl) = label {
+        line.push(' ');
+        line.push_str(lbl);
+    }
+    line.push('\n');
+    line
+}
+
+fn cmd_wc(
+    args: &[String],
+    stdin: &str,
+    cwd: &Path,
+    sandbox: &SandboxPolicy,
+    interrupt_flag: &AtomicBool,
+    stdout_sink: Option<&mut dyn OutputSink>,
+) -> (i32, String, String) {
+    let opts = match parse_wc_args(args) {
+        Ok(o) => o,
+        Err(e) => return (1, String::new(), e),
     };
 
-    for (label, content) in &items {
-        let lines = content.bytes().filter(|&b| b == b'\n').count();
-        let words = content.split_whitespace().count();
-        let bytes = content.len();
-        total_l += lines;
-        total_w += words;
-        total_b += bytes;
+    let targets: Vec<String> = if opts.files.is_empty() {
+        vec!["-".to_string()]
+    } else {
+        opts.files.clone()
+    };
 
-        let lbl = if files.is_empty() {
+    let mut local_sink = if stdout_sink.is_none() {
+        Some(BoundedStringSink::default_bounded())
+    } else {
+        None
+    };
+    let sink: &mut dyn OutputSink = match stdout_sink {
+        Some(s) => s,
+        None => local_sink.as_mut().unwrap(),
+    };
+
+    let mut err_out = String::new();
+    let mut code = 0;
+    let mut total_l = 0u64;
+    let mut total_w = 0u64;
+    let mut total_b = 0u64;
+    let mut total_c = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+
+    for raw in &targets {
+        if interrupt_flag.load(Ordering::SeqCst) {
+            return handle_builtin_sink_err("wc", SinkError::Interrupted, err_out, local_sink);
+        }
+        let mut counter = WcCountingSink::new();
+        if raw == "-" {
+            let _ = counter.write_str(stdin);
+        } else {
+            let path = match sandbox.resolve_path(cwd, raw) {
+                Ok(p) => p,
+                Err(err) => {
+                    err_out.push_str(&format!("wc: {err}\n"));
+                    code = 1;
+                    continue;
+                }
+            };
+            if path.is_dir() {
+                err_out.push_str(&format!("wc: {raw}: Is a directory\n"));
+                code = 1;
+                continue;
+            }
+            let mut file = match fs::File::open(&path) {
+                Ok(f) => f,
+                Err(err) => {
+                    err_out.push_str(&format!("wc: {raw}: {err}\n"));
+                    code = 1;
+                    continue;
+                }
+            };
+            let mut read_err = false;
+            loop {
+                if interrupt_flag.load(Ordering::SeqCst) {
+                    return handle_builtin_sink_err(
+                        "wc",
+                        SinkError::Interrupted,
+                        err_out,
+                        local_sink,
+                    );
+                }
+                match file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let _ = counter.write_bytes(&buf[..n]);
+                    }
+                    Err(err) => {
+                        err_out.push_str(&format!("wc: {raw}: {err}\n"));
+                        code = 1;
+                        read_err = true;
+                        break;
+                    }
+                }
+            }
+            if read_err {
+                continue;
+            }
+        }
+        counter.finish();
+        total_l = total_l.saturating_add(counter.lines);
+        total_w = total_w.saturating_add(counter.words);
+        total_b = total_b.saturating_add(counter.bytes);
+        total_c = total_c.saturating_add(counter.chars);
+
+        let lbl = if opts.files.is_empty() {
             None
         } else {
-            Some(label.as_str())
+            Some(raw.as_str())
         };
-        out.push_str(&format_counts(lines, words, bytes, lbl));
+        let line = format_wc_counts(
+            counter.lines,
+            counter.words,
+            counter.bytes,
+            counter.chars,
+            &opts,
+            lbl,
+        );
+        if let Err(e) = sink.write_str(&line) {
+            return handle_builtin_sink_err("wc", e, err_out, local_sink);
+        }
     }
 
-    if items.len() > 1 {
-        out.push_str(&format_counts(total_l, total_w, total_b, Some("total")));
+    if targets.len() > 1 {
+        let total_line = format_wc_counts(
+            total_l,
+            total_w,
+            total_b,
+            total_c,
+            &opts,
+            Some("total"),
+        );
+        if let Err(e) = sink.write_str(&total_line) {
+            return handle_builtin_sink_err("wc", e, err_out, local_sink);
+        }
     }
 
-    (code, out, err_out)
+    finish_sink_cmd("wc", code, err_out, local_sink)
 }
 
 #[derive(Clone, Copy)]
@@ -2814,6 +3674,79 @@ fn cmd_sort(
             i += 1;
             continue;
         }
+        if !end_of_opts && arg.starts_with("--") {
+            match arg.as_str() {
+                "--reverse" => reverse = true,
+                "--unique" => unique = true,
+                "--numeric-sort" => numeric = true,
+                "--ignore-case" => ignore_case = true,
+                "--key" => {
+                    i += 1;
+                    if i >= args.len() {
+                        return (
+                            1,
+                            String::new(),
+                            "sort: option '--key' requires an argument\n".to_string(),
+                        );
+                    }
+                    match parse_sort_key_spec(&args[i]) {
+                        Ok(k) => keys.push(k),
+                        Err(e) => return (1, String::new(), e),
+                    }
+                }
+                "--field-separator" => {
+                    i += 1;
+                    if i >= args.len() {
+                        return (
+                            1,
+                            String::new(),
+                            "sort: option '--field-separator' requires an argument\n".to_string(),
+                        );
+                    }
+                    let mut sc = args[i].chars();
+                    match (sc.next(), sc.next()) {
+                        (Some(ch), None) => sep = Some(ch),
+                        _ => {
+                            return (
+                                1,
+                                String::new(),
+                                format!("sort: multi-character tab '{}'\n", args[i]),
+                            )
+                        }
+                    }
+                }
+                s if s.starts_with("--key=") => {
+                    let val = s.strip_prefix("--key=").unwrap_or("");
+                    match parse_sort_key_spec(val) {
+                        Ok(k) => keys.push(k),
+                        Err(e) => return (1, String::new(), e),
+                    }
+                }
+                s if s.starts_with("--field-separator=") => {
+                    let val = s.strip_prefix("--field-separator=").unwrap_or("");
+                    let mut sc = val.chars();
+                    match (sc.next(), sc.next()) {
+                        (Some(ch), None) => sep = Some(ch),
+                        _ => {
+                            return (
+                                1,
+                                String::new(),
+                                format!("sort: multi-character tab '{val}'\n"),
+                            )
+                        }
+                    }
+                }
+                _ => {
+                    return (
+                        1,
+                        String::new(),
+                        format!("sort: unrecognized option '{arg}'\n"),
+                    );
+                }
+            }
+            i += 1;
+            continue;
+        }
         if !end_of_opts && arg.starts_with('-') && arg.len() > 1 {
             let chars: Vec<char> = arg[1..].chars().collect();
             let mut j = 0;
@@ -2889,7 +3822,7 @@ fn cmd_sort(
         i += 1;
     }
 
-    let (code, items, err_out) = read_inputs(&files, stdin, cwd, sandbox, "sort");
+    let (mut code, items, mut err_out) = read_inputs(&files, stdin, cwd, sandbox, "sort");
     let mut lines: Vec<String> = Vec::new();
     for (_, content) in items {
         lines.extend(content.lines().map(ToString::to_string));
@@ -2956,6 +3889,14 @@ fn cmd_sort(
     if !out.is_empty() {
         out.push('\n');
     }
+    if out.len() > MAX_OUTPUT_BYTES {
+        let cut = floor_char_boundary(&out, MAX_OUTPUT_BYTES);
+        out.truncate(cut);
+        err_out.push_str(&format!(
+            "sort: output truncated at {MAX_OUTPUT_BYTES} bytes\n"
+        ));
+        code = 1;
+    }
     (code, out, err_out)
 }
 
@@ -3013,7 +3954,7 @@ fn cmd_uniq(
         files.push(arg.clone());
     }
 
-    let (code, items, err_out) = read_inputs(&files, stdin, cwd, sandbox, "uniq");
+    let (mut code, items, mut err_out) = read_inputs(&files, stdin, cwd, sandbox, "uniq");
     let combined: String = items.into_iter().map(|(_, s)| s).collect();
 
     let mut out = String::new();
@@ -3057,6 +3998,15 @@ fn cmd_uniq(
 
     if let Some(p) = prev {
         emit(&mut out, p, prev_count);
+    }
+
+    if out.len() > MAX_OUTPUT_BYTES {
+        let cut = floor_char_boundary(&out, MAX_OUTPUT_BYTES);
+        out.truncate(cut);
+        err_out.push_str(&format!(
+            "uniq: output truncated at {MAX_OUTPUT_BYTES} bytes\n"
+        ));
+        code = 1;
     }
 
     (code, out, err_out)
@@ -3173,7 +4123,11 @@ fn expand_tr_set(spec: &str) -> Result<Vec<char>, String> {
     Ok(result)
 }
 
-fn cmd_tr(args: &[String], stdin: &str) -> (i32, String, String) {
+fn cmd_tr(
+    args: &[String],
+    stdin: &str,
+    stdout_sink: Option<&mut dyn OutputSink>,
+) -> (i32, String, String) {
     let mut delete_mode = false;
     let mut squeeze_mode = false;
     let mut complement_mode = false;
@@ -3183,6 +4137,21 @@ fn cmd_tr(args: &[String], stdin: &str) -> (i32, String, String) {
     for arg in args {
         if !end_of_opts && arg == "--" {
             end_of_opts = true;
+            continue;
+        }
+        if !end_of_opts && arg.starts_with("--") && sets.is_empty() {
+            match arg.as_str() {
+                "--delete" => delete_mode = true,
+                "--squeeze-repeats" => squeeze_mode = true,
+                "--complement" => complement_mode = true,
+                _ => {
+                    return (
+                        1,
+                        String::new(),
+                        format!("tr: unrecognized option '{arg}'\n"),
+                    );
+                }
+            }
             continue;
         }
         if !end_of_opts && arg.starts_with('-') && arg.len() > 1 && sets.is_empty() {
@@ -3209,8 +4178,29 @@ fn cmd_tr(args: &[String], stdin: &str) -> (i32, String, String) {
     };
     let set1_hash: HashSet<char> = raw_set1.iter().copied().collect();
 
+    let mut local_sink = if stdout_sink.is_none() {
+        Some(BoundedStringSink::bytes_bounded(MAX_OUTPUT_BYTES))
+    } else {
+        None
+    };
+    let sink: &mut dyn OutputSink = match stdout_sink {
+        Some(s) => s,
+        None => local_sink.as_mut().unwrap(),
+    };
+
+    let mut chunk_buf = String::with_capacity(4096);
+    let flush_char = |ch: char, buf: &mut String, sink: &mut dyn OutputSink| -> Result<(), SinkError> {
+        buf.push(ch);
+        if buf.len() >= 4096 {
+            let res = sink.write_str(buf);
+            buf.clear();
+            res
+        } else {
+            Ok(())
+        }
+    };
+
     if delete_mode {
-        let mut out = String::with_capacity(stdin.len());
         let mut last: Option<char> = None;
         for ch in stdin.chars() {
             let in_set1 = set1_hash.contains(&ch);
@@ -3221,9 +4211,16 @@ fn cmd_tr(args: &[String], stdin: &str) -> (i32, String, String) {
                 continue;
             }
             last = Some(ch);
-            out.push(ch);
+            if let Err(e) = flush_char(ch, &mut chunk_buf, sink) {
+                return handle_builtin_sink_err("tr", e, String::new(), local_sink);
+            }
         }
-        return (0, out, String::new());
+        if !chunk_buf.is_empty() {
+            if let Err(e) = sink.write_str(&chunk_buf) {
+                return handle_builtin_sink_err("tr", e, String::new(), local_sink);
+            }
+        }
+        return finish_sink_cmd("tr", 0, String::new(), local_sink);
     }
 
     let set1: Vec<char> = if complement_mode {
@@ -3238,16 +4235,22 @@ fn cmd_tr(args: &[String], stdin: &str) -> (i32, String, String) {
     if sets.len() < 2 {
         if squeeze_mode {
             let sq: HashSet<char> = set1.into_iter().collect();
-            let mut out = String::with_capacity(stdin.len());
             let mut last: Option<char> = None;
             for ch in stdin.chars() {
                 if sq.contains(&ch) && last == Some(ch) {
                     continue;
                 }
                 last = Some(ch);
-                out.push(ch);
+                if let Err(e) = flush_char(ch, &mut chunk_buf, sink) {
+                    return handle_builtin_sink_err("tr", e, String::new(), local_sink);
+                }
             }
-            return (0, out, String::new());
+            if !chunk_buf.is_empty() {
+                if let Err(e) = sink.write_str(&chunk_buf) {
+                    return handle_builtin_sink_err("tr", e, String::new(), local_sink);
+                }
+            }
+            return finish_sink_cmd("tr", 0, String::new(), local_sink);
         }
         return (
             1,
@@ -3272,7 +4275,6 @@ fn cmd_tr(args: &[String], stdin: &str) -> (i32, String, String) {
     }
 
     let sq_set: HashSet<char> = set2.into_iter().collect();
-    let mut out = String::with_capacity(stdin.len());
     let mut prev: Option<char> = None;
     for ch in stdin.chars() {
         let mapped = if complement_mode && !set1_hash.contains(&ch) && !map.contains_key(&ch) {
@@ -3284,10 +4286,17 @@ fn cmd_tr(args: &[String], stdin: &str) -> (i32, String, String) {
             continue;
         }
         prev = Some(mapped);
-        out.push(mapped);
+        if let Err(e) = flush_char(mapped, &mut chunk_buf, sink) {
+            return handle_builtin_sink_err("tr", e, String::new(), local_sink);
+        }
+    }
+    if !chunk_buf.is_empty() {
+        if let Err(e) = sink.write_str(&chunk_buf) {
+            return handle_builtin_sink_err("tr", e, String::new(), local_sink);
+        }
     }
 
-    (0, out, String::new())
+    finish_sink_cmd("tr", 0, String::new(), local_sink)
 }
 
 fn posix_basename(path: &str, suffix: Option<&str>) -> String {
@@ -3701,7 +4710,11 @@ fn cmd_stat(args: &[String], cwd: &Path, sandbox: &SandboxPolicy) -> (i32, Strin
     (code, out, err_out)
 }
 
-fn cmd_seq(args: &[String]) -> (i32, String, String) {
+fn cmd_seq(
+    args: &[String],
+    interrupt_flag: &AtomicBool,
+    stdout_sink: Option<&mut dyn OutputSink>,
+) -> (i32, String, String) {
     let mut sep = "\n".to_string();
     let mut equal_width = false;
     let mut nums: Vec<String> = Vec::new();
@@ -3774,6 +4787,16 @@ fn cmd_seq(args: &[String]) -> (i32, String, String) {
         }
     };
 
+    let mut local_sink = if stdout_sink.is_none() {
+        Some(BoundedStringSink::bytes_bounded(MAX_OUTPUT_BYTES))
+    } else {
+        None
+    };
+    let sink: &mut dyn OutputSink = match stdout_sink {
+        Some(s) => s,
+        None => local_sink.as_mut().unwrap(),
+    };
+
     let all_int = !first_str.contains('.') && !inc_str.contains('.') && !last_str.contains('.');
     if all_int {
         let Ok(first) = first_str.parse::<i128>() else {
@@ -3801,7 +4824,7 @@ fn cmd_seq(args: &[String]) -> (i32, String, String) {
             return (1, String::new(), "seq: Zero increment\n".to_string());
         }
         if (inc > 0 && first > last) || (inc < 0 && first < last) {
-            return (0, String::new(), String::new());
+            return finish_sink_cmd("seq", 0, String::new(), local_sink);
         }
         let steps = last.abs_diff(first) / inc.unsigned_abs();
         if steps >= MAX_SEQ_COUNT as u128 {
@@ -3820,26 +4843,38 @@ fn cmd_seq(args: &[String]) -> (i32, String, String) {
         } else {
             0
         };
-        let mut out = String::new();
         for idx in 0..count {
+            if interrupt_flag.load(Ordering::SeqCst) {
+                return handle_builtin_sink_err("seq", SinkError::Interrupted, String::new(), local_sink);
+            }
+            if sink.is_broken() {
+                return handle_builtin_sink_err("seq", SinkError::BrokenPipe, String::new(), local_sink);
+            }
             if idx > 0 {
-                out.push_str(&sep);
+                if let Err(e) = sink.write_str(&sep) {
+                    return handle_builtin_sink_err("seq", e, String::new(), local_sink);
+                }
             }
             let val = first + (idx as i128) * inc;
-            if equal_width {
+            let item = if equal_width {
                 if val < 0 {
-                    out.push_str(&format!("-{:0>w$}", val.unsigned_abs(), w = width.saturating_sub(1)));
+                    format!("-{:0>w$}", val.unsigned_abs(), w = width.saturating_sub(1))
                 } else {
-                    out.push_str(&format!("{val:0>width$}"));
+                    format!("{val:0>width$}")
                 }
             } else {
-                out.push_str(&val.to_string());
+                val.to_string()
+            };
+            if let Err(e) = sink.write_str(&item) {
+                return handle_builtin_sink_err("seq", e, String::new(), local_sink);
             }
         }
         if count > 0 {
-            out.push('\n');
+            if let Err(e) = sink.write_str("\n") {
+                return handle_builtin_sink_err("seq", e, String::new(), local_sink);
+            }
         }
-        return (0, out, String::new());
+        return finish_sink_cmd("seq", 0, String::new(), local_sink);
     }
 
     let Ok(first) = first_str.parse::<f64>() else {
@@ -3870,7 +4905,7 @@ fn cmd_seq(args: &[String]) -> (i32, String, String) {
         return (1, String::new(), "seq: Zero increment\n".to_string());
     }
     if (inc > 0.0 && first > last) || (inc < 0.0 && first < last) {
-        return (0, String::new(), String::new());
+        return finish_sink_cmd("seq", 0, String::new(), local_sink);
     }
 
     let approx_count = ((last - first) / inc).floor() + 1.0;
@@ -3889,10 +4924,15 @@ fn cmd_seq(args: &[String]) -> (i32, String, String) {
         .max(dec_places(inc_str))
         .max(dec_places(last_str));
 
-    let mut out = String::new();
     let mut count = 0usize;
     let eps = inc.abs() * 1e-9;
     loop {
+        if interrupt_flag.load(Ordering::SeqCst) {
+            return handle_builtin_sink_err("seq", SinkError::Interrupted, String::new(), local_sink);
+        }
+        if sink.is_broken() {
+            return handle_builtin_sink_err("seq", SinkError::BrokenPipe, String::new(), local_sink);
+        }
         let val = first + (count as f64) * inc;
         let done = if inc > 0.0 {
             val > last + eps
@@ -3910,16 +4950,22 @@ fn cmd_seq(args: &[String]) -> (i32, String, String) {
             );
         }
         if count > 0 {
-            out.push_str(&sep);
+            if let Err(e) = sink.write_str(&sep) {
+                return handle_builtin_sink_err("seq", e, String::new(), local_sink);
+            }
         }
         let v_clean = if val.abs() < 1e-12 { 0.0 } else { val };
-        out.push_str(&format!("{v_clean:.prec$}"));
+        if let Err(e) = sink.write_str(&format!("{v_clean:.prec$}")) {
+            return handle_builtin_sink_err("seq", e, String::new(), local_sink);
+        }
         count += 1;
     }
     if count > 0 {
-        out.push('\n');
+        if let Err(e) = sink.write_str("\n") {
+            return handle_builtin_sink_err("seq", e, String::new(), local_sink);
+        }
     }
-    (0, out, String::new())
+    finish_sink_cmd("seq", 0, String::new(), local_sink)
 }
 
 fn parse_cut_ranges(spec: &str) -> Result<Vec<(usize, Option<usize>)>, String> {
@@ -3972,6 +5018,8 @@ fn cmd_cut(
     stdin: &str,
     cwd: &Path,
     sandbox: &SandboxPolicy,
+    interrupt_flag: &AtomicBool,
+    stdout_sink: Option<&mut dyn OutputSink>,
 ) -> (i32, String, String) {
     let mut delim = '\t';
     let mut fields_spec: Option<String> = None;
@@ -4042,35 +5090,107 @@ fn cmd_cut(
         Err(err) => return (1, String::new(), err),
     };
 
-    let (code, items, err_out) = read_inputs(&files, stdin, cwd, sandbox, "cut");
-    let mut out = String::new();
+    let targets: Vec<String> = if files.is_empty() {
+        vec!["-".to_string()]
+    } else {
+        files
+    };
 
-    for (_, content) in items {
-        for line in content.lines() {
-            if is_char_mode {
-                let selected: String = line
-                    .chars()
-                    .enumerate()
-                    .filter_map(|(idx, ch)| index_in_ranges(idx + 1, &ranges).then_some(ch))
-                    .collect();
-                out.push_str(&selected);
-                out.push('\n');
-            } else if !line.contains(delim) {
-                out.push_str(line);
-                out.push('\n');
-            } else {
-                let selected: Vec<&str> = line
-                    .split(delim)
-                    .enumerate()
-                    .filter_map(|(idx, field)| index_in_ranges(idx + 1, &ranges).then_some(field))
-                    .collect();
-                out.push_str(&selected.join(&delim.to_string()));
-                out.push('\n');
+    let mut local_sink = if stdout_sink.is_none() {
+        Some(BoundedStringSink::bytes_bounded(MAX_OUTPUT_BYTES))
+    } else {
+        None
+    };
+    let sink: &mut dyn OutputSink = match stdout_sink {
+        Some(s) => s,
+        None => local_sink.as_mut().unwrap(),
+    };
+
+    let mut err_out = String::new();
+    let mut code = 0;
+    let mut line_buf = Vec::with_capacity(4096);
+
+    let emit_cut_line = |line: &str, sink: &mut dyn OutputSink| -> Result<(), SinkError> {
+        if is_char_mode {
+            let selected: String = line
+                .chars()
+                .enumerate()
+                .filter_map(|(idx, ch)| index_in_ranges(idx + 1, &ranges).then_some(ch))
+                .collect();
+            sink.write_line(&selected)
+        } else if !line.contains(delim) {
+            sink.write_line(line)
+        } else {
+            let selected: Vec<&str> = line
+                .split(delim)
+                .enumerate()
+                .filter_map(|(idx, field)| index_in_ranges(idx + 1, &ranges).then_some(field))
+                .collect();
+            sink.write_line(&selected.join(&delim.to_string()))
+        }
+    };
+
+    for raw in &targets {
+        if interrupt_flag.load(Ordering::SeqCst) {
+            return handle_builtin_sink_err("cut", SinkError::Interrupted, err_out, local_sink);
+        }
+        if sink.is_broken() {
+            return handle_builtin_sink_err("cut", SinkError::BrokenPipe, err_out, local_sink);
+        }
+        if raw == "-" {
+            for line in stdin.lines() {
+                if let Err(e) = emit_cut_line(line, sink) {
+                    return handle_builtin_sink_err("cut", e, err_out, local_sink);
+                }
+            }
+            continue;
+        }
+        let path = match sandbox.resolve_path(cwd, raw) {
+            Ok(p) => p,
+            Err(err) => {
+                err_out.push_str(&format!("cut: {err}\n"));
+                code = 1;
+                continue;
+            }
+        };
+        if path.is_dir() {
+            err_out.push_str(&format!("cut: {raw}: Is a directory\n"));
+            code = 1;
+            continue;
+        }
+        let file = match fs::File::open(&path) {
+            Ok(f) => f,
+            Err(err) => {
+                err_out.push_str(&format!("cut: {raw}: {err}\n"));
+                code = 1;
+                continue;
+            }
+        };
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        loop {
+            if interrupt_flag.load(Ordering::SeqCst) {
+                return handle_builtin_sink_err("cut", SinkError::Interrupted, err_out, local_sink);
+            }
+            match read_bounded_line(&mut reader, &mut line_buf, MAX_OUTPUT_BYTES) {
+                Ok(status) => {
+                    if status.eof {
+                        break;
+                    }
+                    let s = String::from_utf8_lossy(&line_buf);
+                    if let Err(e) = emit_cut_line(&s, sink) {
+                        return handle_builtin_sink_err("cut", e, err_out, local_sink);
+                    }
+                }
+                Err(io_e) => {
+                    err_out.push_str(&format!("cut: {raw}: {io_e}\n"));
+                    code = 1;
+                    break;
+                }
             }
         }
     }
 
-    (code, out, err_out)
+    finish_sink_cmd("cut", code, err_out, local_sink)
 }
 
 fn cmd_which(args: &[String]) -> (i32, String, String) {
@@ -4180,15 +5300,141 @@ fn cmd_date(args: &[String]) -> (i32, String, String) {
     (0, format!("{formatted}\n"), String::new())
 }
 
-fn cmd_help() -> (i32, String, String) {
-    let msg = format!(
-        "VibeArbor Shell\n\
-         Built-ins: {}\n\
-         Delegated tools: {}\n",
-        BUILTIN_CMDS.join(", "),
-        EXTERNAL_DELEGATED_CMDS.join(", ")
-    );
-    (0, msg, String::new())
+fn cmd_help(args: &[String]) -> (i32, String, String) {
+    if args.is_empty() {
+        let msg = format!(
+            "VibeArbor Shell\n\
+             Built-ins: {}\n\
+             Delegated tools: {}\n\
+             Tip: run 'help <command>' for details (e.g. 'help grep', 'help rg', 'help ls'), or 'help limits' for active Jetsam/memory caps.\n",
+            BUILTIN_CMDS.join(", "),
+            EXTERNAL_DELEGATED_CMDS.join(", ")
+        );
+        return (0, msg, String::new());
+    }
+
+    let topic = args[0].as_str();
+    let text = match topic {
+        "limits" => format!(
+            "VibeArbor Shell Jetsam & Memory Limits:\n\
+             - Standard output cap: {MAX_OUTPUT_BYTES} bytes (1 MiB) / 10000 lines\n\
+             - Line length cap (streaming search): 65536 bytes (64 KiB)\n\
+             - Search file size cap (grep/rg): 16777216 bytes (16 MiB)\n\
+             - File read cap (<, sort, uniq, sed, awk, diff, base64, text utils, jq input): {MAX_READ_FILE_BYTES} bytes (8 MiB)\n\
+             - Pattern file cap (grep -f): 1048576 bytes (1 MiB)\n\
+             - Pager (less/more) & jq output cap: 2097152 bytes (2 MiB)\n\
+             - Sequence/item/loop limits: 100000 (seq, jq items, shell loops)\n\
+             - Streaming pipelines (| head, | tail, | wc, | grep -q, | rg -q) run in bounded/O(1) RAM;\n\
+               wc bypasses the 1 MiB output cap and counts arbitrarily large streams.\n\
+             - Deliberately omitted: 'eval' and 'yes' are omitted for iPadOS sandbox/hang safety.\n"
+        ),
+        "grep" => {
+            "grep: search text in files or standard input\n\
+             Usage: grep [OPTION]... PATTERNS [FILE]...\n\
+             Short options: -i, -n, -r/-R, -v, -l, -L, -F, -E, -I, -s, -x, -c, -o, -q, -w, -H, -h,\n\
+                            -e PAT, -f FILE, -A N, -B N, -C N, -m N\n\
+             Long options:  --ignore-case, --line-number, --recursive, --invert-match,\n\
+                            --files-with-matches, --files-without-match, --fixed-strings,\n\
+                            --extended-regexp, --binary-files=without-match, --no-messages,\n\
+                            --line-regexp, --count, --only-matching, --quiet, --silent,\n\
+                            --word-regexp, --with-filename, --no-filename, --regexp=PAT,\n\
+                            --file=FILE, --after-context=N, --before-context=N, --context=N,\n\
+                            --max-count=N, --include=GLOB, --exclude=GLOB, --exclude-dir=GLOB\n\
+             Behavior vs rg: grep -r does NOT read .gitignore (so node_modules/dist/*.map are\n\
+                            searched unless excluded with --exclude-dir/--exclude), and skips\n\
+                            .git directories during recursion unless explicitly targeted.\n\
+             Limits: 1 MiB / 10000 lines output cap (exit 2), 64 KiB line cap, 16 MiB file cap,\n\
+                     1 MiB pattern file (-f) cap; binaries (NUL in first 8 KiB) are skipped.\n"
+                .to_string()
+        }
+        "rg" => {
+            "rg: recursive pattern search respecting .gitignore\n\
+             Usage: rg [OPTION]... PATTERN [PATH]...\n\
+             Options: -i/--ignore-case, -n/-N/--no-line-number, -l/--files-with-matches,\n\
+                      -F/--fixed-strings, -v/--invert-match, -o/--only-matching,\n\
+                      -q/--quiet/--silent, -c/--count, -w/--word-regexp, -e/--regexp,\n\
+                      -t/--type, -g/--glob, -m/--max-count, -A/--after-context,\n\
+                      -B/--before-context, -C/--context, --files, --hidden,\n\
+                      --no-ignore, --no-ignore-vcs, -u/--unrestricted\n\
+             Security & ignore rules: respects .gitignore by default; -u disables ignore files,\n\
+                      -uu also searches hidden files. .git is ALWAYS excluded even with\n\
+                      --hidden, --no-ignore, or -uu.\n\
+             Limits: 1 MiB / 10000 lines output cap (exit 2), 64 KiB line cap, 16 MiB file cap.\n"
+                .to_string()
+        }
+        "ls" => {
+            "ls: list directory contents\n\
+             Options: -l, -a/--all, -1, -C, -R/--recursive, -h/--human-readable,\n\
+                      -r/--reverse, -t, -S, -d/--directory, -F/--classify\n\
+             Limits: 1 MiB / 10000 lines output cap (streaming; pipes to head stop early).\n"
+                .to_string()
+        }
+        "sort" => {
+            "sort: sort lines of text files\n\
+             Options: -r/--reverse, -u/--unique, -n/--numeric-sort, -f/--ignore-case,\n\
+                      -b, -s, -k/--key=POS, -t/--field-separator=CHAR\n\
+             Limits: 8 MiB cumulative input cap, 1 MiB output cap.\n"
+                .to_string()
+        }
+        "wc" => {
+            "wc: print newline, word, byte, and character counts\n\
+             Options: -l/--lines, -w/--words, -c/--bytes, -m/--chars\n\
+             Note: streams in O(1) memory and bypasses the 1 MiB output cap when counting.\n"
+                .to_string()
+        }
+        "head" => {
+            "head: output the first part of files\n\
+             Options: -n/--lines=N, -c/--bytes=N (supports b/k/m suffixes), -N\n\
+             Note: in pipelines (| head), stops the producer immediately once satisfied.\n"
+                .to_string()
+        }
+        "tail" => {
+            "tail: output the last part of files\n\
+             Options: -n/--lines=N, -c/--bytes=N (supports b/k/m suffixes), -N\n\
+             Note: streams in a bounded ring buffer capped at 1 MiB.\n"
+                .to_string()
+        }
+        "tr" => {
+            "tr: translate or delete characters from stdin\n\
+             Options: -d/--delete, -s/--squeeze-repeats, -c/-C/--complement\n\
+             Supports POSIX classes ([:lower:], [:digit:], etc.) and ranges.\n"
+                .to_string()
+        }
+        "find" => {
+            "find: search for files in a directory hierarchy\n\
+             Predicates: -name, -iname, -path, -ipath, -type (f/d/l), -empty, -size,\n\
+                         -mtime, -maxdepth, -mindepth, -depth, -prune, -print, -print0, -delete\n\
+             Security: -delete refuses deleting sandbox root, protected DB, or .git paths.\n\
+             Limits: 1 MiB / 10000 lines output cap (streaming).\n"
+                .to_string()
+        }
+        "cat" | "cut" | "uniq" | "sed" | "awk" | "diff" | "jq" | "less" | "more" | "tree"
+        | "du" | "tee" => {
+            format!(
+                "{topic}: VibeArbor built-in utility (run 'help limits' for active Jetsam/memory caps).\n\
+                 Protected writes: direct writes/modifications to .git (including .git/hooks) and internal DB paths are denied.\n"
+            )
+        }
+        "eval" | "yes" => {
+            format!(
+                "{topic}: deliberately omitted in VibeArbor Shell for iPadOS sandbox safety and anti-hang guarantees.\n"
+            )
+        }
+        _ if is_builtin(topic) => {
+            format!("{topic}: VibeArbor built-in command (run 'help limits' for active Jetsam/memory caps).\n")
+        }
+        _ if is_external_delegated(topic) => {
+            format!("{topic}: delegated external tool.\n")
+        }
+        _ => {
+            return (
+                1,
+                String::new(),
+                format!("help: no help topics match '{topic}'\n"),
+            );
+        }
+    };
+    (0, text, String::new())
 }
 
 fn cmd_docker_stub(cmd: &str) -> (i32, String, String) {

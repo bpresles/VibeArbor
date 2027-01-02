@@ -3471,4 +3471,140 @@ mod tests {
         assert!(opened.head_detached().unwrap());
         assert_eq!(opened.state(), git2::RepositoryState::Clean);
     }
+
+    #[test]
+    fn test_app_store_compliance_no_forbidden_process_or_dl_apis() {
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let forbidden: [String; 12] = [
+            concat!("std::process::", "Command").to_string(),
+            concat!("posix_", "spawn").to_string(),
+            concat!("posix_", "spawnp").to_string(),
+            concat!("execve", "(").to_string(),
+            concat!("libc::", "fork").to_string(),
+            concat!("stat", "fs").to_string(),
+            concat!("stat", "vfs").to_string(),
+            concat!("po", "pen").to_string(),
+            concat!("sys", "tem(").to_string(),
+            concat!("dl", "open").to_string(),
+            concat!("dl", "sym").to_string(),
+            concat!("mpro", "tect").to_string(),
+        ];
+
+        let mut scanned_files = 0usize;
+        for entry in fs::read_dir(&src_dir).expect("read src dir") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+                continue;
+            }
+            scanned_files += 1;
+            let content = fs::read_to_string(&path).expect("read rust source");
+            for needle in &forbidden {
+                assert!(
+                    !content.contains(needle.as_str()),
+                    "App Store compliance violation in {}: found '{}'",
+                    path.display(),
+                    needle
+                );
+            }
+        }
+        assert!(scanned_files > 0, "expected at least one .rs file in src/");
+    }
+
+    #[test]
+    fn test_dangerous_git_config_denylist_and_ephemeral_pager_allowlist() {
+        let (_tmp, repo) = init_repo_with_files("config_denylist", &[("README.md", "hi\n")]);
+
+        // Pre-seed a dangerous key directly via git2::Config to test `--unset` denial and `--get` allowance.
+        {
+            let opened = git2::Repository::open(&repo).unwrap();
+            let local_cfg_path = opened.path().join("config");
+            let mut cfg = git2::Config::open(&local_cfg_path).unwrap();
+            cfg.set_str("core.pager", "cat").unwrap();
+            cfg.set_str("core.hooksPath", "/tmp/preseeded-hooks").unwrap();
+        }
+
+        let dangerous_keys = [
+            "core.hooksPath",
+            "Core.HooksPath",
+            "core.pager",
+            "core.editor",
+            "core.sshCommand",
+            "core.fsmonitor",
+            "core.filemode",
+            "core.worktree",
+            "core.bare",
+            "alias.x",
+            "filter.lfs.clean",
+            "diff.x.textconv",
+            "diff.x.command",
+            "merge.x.driver",
+            "url.https://example.com.insteadOf",
+            "credential.helper",
+            "include.path",
+            "includeIf.gitdir:foo.path",
+            "protocol.file.allow",
+            "http.https://example.com.proxy",
+            "gpg.program",
+            "pager.log",
+        ];
+
+        for key in dangerous_keys {
+            let (code, _, err) = run_cli(&repo, &["config", key, "evil"]);
+            assert_ne!(code, 0, "expected set denial for key '{key}'");
+            assert!(
+                err.contains("prohibited") && err.contains(key),
+                "expected prohibition message for set '{key}', got: {err}"
+            );
+
+            let (code, _, err) = run_cli(&repo, &["config", "--unset", key]);
+            assert_ne!(code, 0, "expected --unset denial for key '{key}'");
+            assert!(
+                err.contains("prohibited") && err.contains(key),
+                "expected prohibition message for --unset '{key}', got: {err}"
+            );
+        }
+
+        // Dangerous `-c` overrides must be rejected.
+        for override_arg in [
+            "core.sshCommand=evil",
+            "core.pager=sh -c evil",
+            "alias.co=checkout",
+            "core.hooksPath=/tmp",
+            "http.https://example.com.proxy=http://127.0.0.1:8080",
+        ] {
+            let (code, _, err) = run_cli(&repo, &["-c", override_arg, "log", "-n", "1"]);
+            assert_ne!(code, 0, "expected -c denial for '{override_arg}'");
+            assert!(
+                err.contains("prohibited"),
+                "expected prohibition message for '-c {override_arg}', got: {err}"
+            );
+        }
+
+        // Safe keys remain allowed on write, read, and unset.
+        for (key, val) in [
+            ("user.name", "Alice"),
+            ("user.email", "alice@example.com"),
+            ("pull.rebase", "true"),
+            ("rebase.autostash", "true"),
+            ("branch.main.rebase", "true"),
+            ("custom.key", "custom_val"),
+        ] {
+            let (code, _, err) = run_cli(&repo, &["config", key, val]);
+            assert_eq!(code, 0, "expected set allowed for '{key}': {err}");
+            let (code, out, err) = run_cli(&repo, &["config", "--get", key]);
+            assert_eq!(code, 0, "expected --get allowed for '{key}': {err}");
+            assert_eq!(out.trim(), val);
+        }
+
+        // Read-only `--get` on dangerous keys remains allowed.
+        let (code, pager_val, err) = run_cli(&repo, &["config", "--get", "core.pager"]);
+        assert_eq!(code, 0, "expected --get core.pager allowed: {err}");
+        assert_eq!(pager_val.trim(), "cat");
+
+        // Safe ephemeral `-c` pager overrides remain allowed.
+        for safe_pager in ["core.pager=cat", "core.pager=less", "pager.log=false"] {
+            let (code, _, err) = run_cli(&repo, &["-c", safe_pager, "log", "-n", "1"]);
+            assert_eq!(code, 0, "expected safe -c '{safe_pager}' allowed: {err}");
+        }
+    }
 }

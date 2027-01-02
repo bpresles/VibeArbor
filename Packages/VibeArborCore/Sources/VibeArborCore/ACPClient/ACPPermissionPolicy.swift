@@ -187,14 +187,21 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
                 sensitiveFileReason = "Accessing sensitive file '\(candidate.lastPathComponent)' requires explicit confirmation."
             }
 
-            if (action.toolKind == .writeFile || action.toolKind == .editFileHashline),
-               isProtectedGitHooksPath(candidate, worktree: canonicalWorktree)
-            {
-                return ACPPolicyEvaluation(
-                    decision: .deny(reason: "Writing to .git/hooks ('\(candidate.path)') is strictly prohibited."),
-                    isDestructive: false,
-                    resolvedTargetPath: candidate.path
-                )
+            if action.toolKind == .writeFile || action.toolKind == .editFileHashline {
+                if isProtectedGitHooksPath(candidate, worktree: canonicalWorktree) {
+                    return ACPPolicyEvaluation(
+                        decision: .deny(reason: "Writing to .git/hooks ('\(candidate.path)') is strictly prohibited."),
+                        isDestructive: false,
+                        resolvedTargetPath: candidate.path
+                    )
+                }
+                if isInsideGitMetadataDir(candidate, worktree: canonicalWorktree) {
+                    return ACPPolicyEvaluation(
+                        decision: .deny(reason: "Writing to .git metadata ('\(candidate.path)') is strictly prohibited."),
+                        isDestructive: false,
+                        resolvedTargetPath: candidate.path
+                    )
+                }
             }
         }
 
@@ -619,12 +626,20 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
         rules: [OmpApprovalRule],
         mode: OmpApprovalMode
     ) -> ACPPolicyEvaluation {
+        let trimmed = commandLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tokens = tokenizeCommand(trimmed)
+        if let deniedReason = Self.checkDangerousGitConfigViolation(in: tokens) {
+            return ACPPolicyEvaluation(
+                decision: .deny(reason: deniedReason),
+                isDestructive: false,
+                resolvedTargetPath: resolvedTarget?.path
+            )
+        }
+
         if mode == .yolo {
             return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
         }
 
-        let trimmed = commandLine.trimmingCharacters(in: .whitespacesAndNewlines)
-        let tokens = tokenizeCommand(trimmed)
         let subcommand = Self.firstNonFlagGitToken(in: tokens)
 
         if subcommand == "push" {
@@ -783,9 +798,6 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             if let existing = strictestConfirmation, existing.isDestructive {
                 return existing
             }
-            if let nestedGitMutation = findGitMetadataMutationConfirmation(in: trimmed, worktree: worktree, depth: 0) {
-                return nestedGitMutation
-            }
             let hasSubst = scannedSegments.contains { $0.segment.hasUnquotedCommandSubst }
             let reason = hasSubst
                 ? "Shell command using subshells or command substitution requires confirmation."
@@ -833,9 +845,6 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
         mode: OmpApprovalMode
     ) -> ACPPolicyEvaluation {
         let trimmedSegment = segment.trimmingCharacters(in: .whitespacesAndNewlines)
-        if mode != .yolo, let gitMetaConfirmation = checkGitMetadataMutation(in: scannedSegment, worktree: worktree) {
-            return gitMetaConfirmation
-        }
         let tokens = ShellCommandScanner.unwrappedCommandWords(in: scannedSegment)
         guard let rawCmd = tokens.first, !rawCmd.isEmpty else {
             return ACPPolicyEvaluation(decision: .autoApprove, isDestructive: false, resolvedTargetPath: resolvedTarget?.path)
@@ -1094,53 +1103,93 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
         return false
     }
 
+    private func directoryContainsGitMetadata(_ url: URL) -> Bool {
+        if url.lastPathComponent.lowercased() == ".git" {
+            return FileManager.default.fileExists(atPath: url.path)
+        }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
+            return false
+        }
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           (attrs[.type] as? FileAttributeType) == .typeSymbolicLink
+        {
+            return false
+        }
+        var stack: [URL] = [url]
+        while let dir = stack.popLast() {
+            guard let children = try? FileManager.default.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: []
+            ) else {
+                continue
+            }
+            for child in children {
+                if child.lastPathComponent.lowercased() == ".git" {
+                    return true
+                }
+                let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                if values?.isSymbolicLink == true {
+                    continue
+                }
+                if values?.isDirectory == true {
+                    stack.append(child)
+                }
+            }
+        }
+        return false
+    }
+
     private struct MutatingWriteAnalysis {
         var writeTargets: [String] = []
         var gitDirTargetCandidates: [String] = []
         var dirDeleteOrMoveCandidates: [String] = []
         var findDeleteUnsafeRoots: [String] = []
         var findDeleteHasGitOrHooksOperand = false
+        var gitConfigFileTargets: [String] = []
     }
 
-    private func checkGitMetadataMutation(
-        in segment: ScannedShellSegment,
-        worktree: URL
-    ) -> ACPPolicyEvaluation? {
-        for rawTarget in analyzeMutatingWrites(in: segment).writeTargets {
-            let cleaned = rawTarget.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`()"))
-            guard !cleaned.isEmpty, cleaned != "/dev/null" else { continue }
-            guard let resolved = Self.canonicalizePath(cleaned, relativeTo: worktree) else { continue }
-            if isInsideGitMetadataDir(resolved, worktree: worktree) {
-                return ACPPolicyEvaluation(
-                    decision: .requireUserConfirmation(
-                        reason: "Mutating git internal metadata ('\(cleaned)') outside `git` requires confirmation."
-                    ),
-                    isDestructive: true,
-                    resolvedTargetPath: resolved.path
-                )
-            }
+    private static func analyzeFallbackMutatingWrites(tokens: [String]) -> MutatingWriteAnalysis {
+        var analysis = MutatingWriteAnalysis(writeTargets: tokens)
+        let cleaned = tokens.map {
+            $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`()"))
         }
-        return nil
-    }
+        let cmdNames = cleaned.map {
+            URL(fileURLWithPath: $0).lastPathComponent.lowercased()
+        }
 
-    private func findGitMetadataMutationConfirmation(
-        in commandLine: String,
-        worktree: URL,
-        depth: Int
-    ) -> ACPPolicyEvaluation? {
-        guard depth <= ShellCommandScanner.maxRecursionDepth else { return nil }
-        let segments = ShellCommandScanner.scanCommandLine(commandLine, depth: depth)
-        for segment in segments {
-            if let hit = checkGitMetadataMutation(in: segment, worktree: worktree) {
-                return hit
-            }
-            for sub in segment.commandSubstitutions {
-                if let hit = findGitMetadataMutationConfirmation(in: sub, worktree: worktree, depth: depth + 1) {
-                    return hit
+        if cmdNames.contains(where: { $0 == "rm" || $0 == "mv" || $0 == "rmdir" }) {
+            analysis.gitDirTargetCandidates = tokens
+            analysis.dirDeleteOrMoveCandidates = tokens
+        } else if cmdNames.contains("cp") {
+            analysis.gitDirTargetCandidates = tokens
+        }
+
+        if let findIdx = cmdNames.firstIndex(of: "find"),
+           cleaned.contains("-delete")
+        {
+            var roots: [String] = []
+            for tok in cleaned[(findIdx + 1)...] {
+                if tok.isEmpty { continue }
+                if tok.hasPrefix("-") || tok == "!" || tok == "(" {
+                    break
                 }
+                roots.append(tok)
+            }
+            if roots.isEmpty {
+                roots.append(".")
+            }
+            analysis.findDeleteUnsafeRoots = roots
+            if cleaned.contains(where: {
+                let lower = $0.lowercased()
+                return lower.contains(".git") || lower.contains("hooks")
+            }) {
+                analysis.findDeleteHasGitOrHooksOperand = true
             }
         }
-        return nil
+
+        return analysis
     }
 
     private func checkGitHooksWriteViolations(
@@ -1156,6 +1205,29 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             if isProtectedGitHooksPath(resolved, worktree: worktree) {
                 return "Writing to .git/hooks ('\(resolved.path)') is strictly prohibited."
             }
+            if isInsideGitMetadataDir(resolved, worktree: worktree) {
+                return "Writing to or mutating .git metadata ('\(resolved.path)') outside git is strictly prohibited."
+            }
+        }
+
+        for rawToken in analysis.gitConfigFileTargets {
+            let token = rawToken.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`()"))
+            guard !token.isEmpty else { continue }
+            guard let resolved = Self.canonicalizePath(token, relativeTo: worktree) else {
+                return "Git config file target '\(token)' could not be safely resolved."
+            }
+            if isProtectedGitHooksPath(resolved, worktree: worktree) {
+                return "Writing to .git/hooks ('\(resolved.path)') is strictly prohibited."
+            }
+            if isInsideGitMetadataDir(resolved, worktree: worktree) {
+                let comps = resolved.pathComponents
+                let isStandardGitConfig = comps.count >= 2
+                    && comps[comps.count - 2].lowercased() == ".git"
+                    && comps[comps.count - 1].lowercased() == "config"
+                if !isStandardGitConfig {
+                    return "Writing to or accessing .git metadata ('\(resolved.path)') via `git config -f` is strictly prohibited."
+                }
+            }
         }
 
         for rawToken in analysis.gitDirTargetCandidates {
@@ -1165,7 +1237,10 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
                 return "Target '\(token)' could not be safely resolved."
             }
             if resolved.lastPathComponent.lowercased() == ".git" {
-                return "Mutating .git directory ('\(resolved.path)') is prohibited to protect .git/hooks."
+                if directoryContainsGitHooks(resolved) {
+                    return "Mutating .git directory ('\(resolved.path)') is prohibited to protect .git/hooks."
+                }
+                return "Writing to or mutating .git metadata ('\(resolved.path)') outside git is strictly prohibited."
             }
         }
 
@@ -1177,6 +1252,9 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             }
             if directoryContainsGitHooks(resolved) {
                 return "Deleting or moving directory containing .git/hooks ('\(resolved.path)') is strictly prohibited."
+            }
+            if directoryContainsGitMetadata(resolved) {
+                return "Deleting or moving directory containing .git metadata ('\(resolved.path)') outside git is strictly prohibited."
             }
         }
 
@@ -1191,10 +1269,14 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
                 return "Search root '\(token)' could not be safely resolved."
             }
             if isProtectedGitHooksPath(resolvedRoot, worktree: worktree)
-                || isInsideGitMetadataDir(resolvedRoot, worktree: worktree)
                 || directoryContainsGitHooks(resolvedRoot)
             {
                 return "Running `find -delete` across .git/hooks without pruning .git is strictly prohibited."
+            }
+            if isInsideGitMetadataDir(resolvedRoot, worktree: worktree)
+                || directoryContainsGitMetadata(resolvedRoot)
+            {
+                return "Running `find -delete` across .git metadata without pruning .git is strictly prohibited."
             }
         }
 
@@ -1456,7 +1538,7 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             }
 
         case "find":
-            if args.contains(where: { $0.text == "-delete" }) {
+            if let deleteIdx = args.firstIndex(where: { $0.text == "-delete" }) {
                 var roots: [String] = []
                 for arg in args {
                     if arg.text.hasPrefix("-") || arg.text == "!" || arg.text == "(" {
@@ -1469,18 +1551,34 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
                 }
                 analysis.writeTargets.append(contentsOf: roots)
 
-                let hasPrune = args.contains { $0.text == "-prune" }
-                let prunesGit = hasPrune && args.enumerated().contains { idx, tok in
-                    let pred = tok.text.lowercased()
-                    guard pred == "-name" || pred == "-iname" || pred == "-path" || pred == "-ipath",
-                          idx + 1 < args.count
-                    else {
-                        return false
+                var prunesGitBeforeDelete = false
+                var matchedGitInCurrentClause = false
+                var fi = 0
+                while fi < deleteIdx {
+                    let t = args[fi].text.lowercased()
+                    if t == "-o" || t == "-or" || t == "," {
+                        matchedGitInCurrentClause = false
+                        fi += 1
+                        continue
                     }
-                    let pat = args[idx + 1].text.lowercased()
-                    return pat == ".git" || pat.contains("/.git")
+                    if t == "-name" || t == "-iname" || t == "-path" || t == "-ipath" {
+                        if fi + 1 < deleteIdx {
+                            let pat = args[fi + 1].text.lowercased()
+                            if pat == ".git" || pat.contains("/.git") {
+                                matchedGitInCurrentClause = true
+                            }
+                            fi += 2
+                            continue
+                        }
+                    }
+                    if t == "-prune" && matchedGitInCurrentClause {
+                        prunesGitBeforeDelete = true
+                        break
+                    }
+                    fi += 1
                 }
-                if !prunesGit {
+
+                if !prunesGitBeforeDelete {
                     analysis.findDeleteUnsafeRoots.append(contentsOf: roots)
                     if args.contains(where: {
                         let lower = $0.text.lowercased()
@@ -1489,6 +1587,171 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
                         analysis.findDeleteHasGitOrHooksOperand = true
                     }
                 }
+            }
+
+        case "git":
+            var gi = 0
+            var subcommand: String?
+            while gi < args.count {
+                let tok = args[gi].text
+                if tok == "-C" || tok == "-c" || tok == "--git-dir" || tok == "--work-tree"
+                    || tok == "--namespace" || tok == "--exec-path" || tok == "--super-prefix"
+                    || tok == "--config-env"
+                {
+                    gi += 2
+                    continue
+                }
+                if tok.hasPrefix("-C") || tok.hasPrefix("-c") {
+                    gi += 1
+                    continue
+                }
+                if tok == "--" {
+                    gi += 1
+                    if gi < args.count {
+                        subcommand = args[gi].text.lowercased()
+                        gi += 1
+                    }
+                    break
+                }
+                if tok.hasPrefix("-") {
+                    gi += 1
+                    continue
+                }
+                subcommand = tok.lowercased()
+                gi += 1
+                break
+            }
+
+            if subcommand == "config" {
+                var endOfFlags = false
+                while gi < args.count {
+                    let arg = args[gi].text
+                    if !endOfFlags && arg == "--" {
+                        endOfFlags = true
+                        gi += 1
+                        continue
+                    }
+                    if !endOfFlags && arg == "--file" {
+                        if gi + 1 < args.count {
+                            analysis.gitConfigFileTargets.append(args[gi + 1].text)
+                            gi += 2
+                        } else {
+                            gi += 1
+                        }
+                        continue
+                    }
+                    if !endOfFlags && arg.hasPrefix("--file=") {
+                        let val = String(arg.dropFirst("--file=".count))
+                        if !val.isEmpty {
+                            analysis.gitConfigFileTargets.append(val)
+                        }
+                        gi += 1
+                        continue
+                    }
+                    if !endOfFlags && arg.hasPrefix("-") && !arg.hasPrefix("--") && arg.count > 1 {
+                        let chars = Array(arg.dropFirst())
+                        var consumedNext = false
+                        for (ci, c) in chars.enumerated() {
+                            if c == "f" {
+                                let rest = ci + 1 < chars.count ? String(chars[(ci + 1)...]) : nil
+                                if let rest, !rest.isEmpty {
+                                    analysis.gitConfigFileTargets.append(rest)
+                                } else if gi + 1 < args.count {
+                                    analysis.gitConfigFileTargets.append(args[gi + 1].text)
+                                    consumedNext = true
+                                }
+                                break
+                            }
+                        }
+                        gi += consumedNext ? 2 : 1
+                        continue
+                    }
+                    gi += 1
+                }
+            }
+
+        case "curl":
+            let valueLongFlags: Set<String> = [
+                "--url", "--request", "--header", "--data", "--data-raw", "--data-binary",
+                "--data-urlencode", "--max-time", "--connect-timeout", "--write-out",
+                "--user-agent", "--user", "--config", "--unix-socket", "--libcurl",
+                "--upload-file", "--netrc-file", "--proxy", "--socks5", "--socks4",
+            ]
+            let outputLongFlags: Set<String> = [
+                "--output", "--output-dir", "--dump-header",
+                "--cookie-jar", "--trace", "--trace-ascii",
+            ]
+            let valueShortChars: Set<Character> = ["X", "H", "d", "m", "w", "A", "u", "K", "T", "x"]
+            let outputShortChars: Set<Character> = ["o", "D", "c"]
+            var endOfFlags = false
+            var i = 0
+            while i < args.count {
+                let arg = args[i].text
+                if !endOfFlags && arg == "--" {
+                    endOfFlags = true
+                    i += 1
+                    continue
+                }
+                if !endOfFlags && arg.hasPrefix("--") {
+                    if let eqIdx = arg.firstIndex(of: "=") {
+                        let flag = String(arg[..<eqIdx])
+                        let val = String(arg[arg.index(after: eqIdx)...])
+                        if outputLongFlags.contains(flag), !val.isEmpty, val != "/dev/null" {
+                            analysis.writeTargets.append(val)
+                        }
+                        i += 1
+                        continue
+                    }
+                    if outputLongFlags.contains(arg) {
+                        i += 1
+                        if i < args.count {
+                            let val = args[i].text
+                            if !val.isEmpty, val != "/dev/null" {
+                                analysis.writeTargets.append(val)
+                            }
+                            i += 1
+                        }
+                        continue
+                    }
+                    if valueLongFlags.contains(arg) {
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    continue
+                }
+                if !endOfFlags && arg.hasPrefix("-") && arg.count > 1 {
+                    let chars = Array(arg.dropFirst())
+                    var consumedNext = false
+                    for (ci, c) in chars.enumerated() {
+                        let rest = ci + 1 < chars.count ? String(chars[(ci + 1)...]) : nil
+                        if outputShortChars.contains(c) {
+                            if let rest, !rest.isEmpty {
+                                if rest != "/dev/null" {
+                                    analysis.writeTargets.append(rest)
+                                }
+                            } else {
+                                consumedNext = true
+                                if i + 1 < args.count {
+                                    let val = args[i + 1].text
+                                    if !val.isEmpty, val != "/dev/null" {
+                                        analysis.writeTargets.append(val)
+                                    }
+                                }
+                            }
+                            break
+                        }
+                        if valueShortChars.contains(c) {
+                            if rest == nil || rest?.isEmpty == true {
+                                consumedNext = true
+                            }
+                            break
+                        }
+                    }
+                    i += consumedNext ? 2 : 1
+                    continue
+                }
+                i += 1
             }
 
         default:
@@ -1506,9 +1769,12 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
         if depth > ShellCommandScanner.maxRecursionDepth {
             let fallbackTokens = ShellCommandScanner.rawFallbackSplit(commandLine)
             if let deniedReason = checkGitHooksWriteViolations(
-                analysis: MutatingWriteAnalysis(writeTargets: fallbackTokens),
+                analysis: Self.analyzeFallbackMutatingWrites(tokens: fallbackTokens),
                 worktree: worktree
             ) {
+                return (deniedReason, nil)
+            }
+            if let deniedReason = Self.checkDangerousGitConfigViolationInFallbackTokens(fallbackTokens) {
                 return (deniedReason, nil)
             }
             if let deniedReason = checkCommandLinePathViolations(candidates: fallbackTokens, worktree: worktree) {
@@ -1537,15 +1803,30 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
                 }
             }
 
-            // Hard `.git/hooks` write guard (inviolable, even in `.yolo` mode).
+            // Hard `.git/hooks` and `.git` metadata write guard (inviolable, even in `.yolo` mode).
             let hooksAnalysis = segment.parseFailed
-                ? MutatingWriteAnalysis(writeTargets: fallbackTokens)
+                ? Self.analyzeFallbackMutatingWrites(tokens: fallbackTokens)
                 : analyzeMutatingWrites(in: segment)
             if let hooksDenied = checkGitHooksWriteViolations(
                 analysis: hooksAnalysis,
                 worktree: worktree
             ) {
                 return (hooksDenied, nil)
+            }
+
+            // Hard dangerous `git config` / `git -c` guard (inviolable, even in `.yolo` mode).
+            if segment.parseFailed {
+                if let gitConfigDenied = Self.checkDangerousGitConfigViolationInFallbackTokens(fallbackTokens) {
+                    return (gitConfigDenied, nil)
+                }
+            } else {
+                let (unwrapped, fromXargs) = ShellCommandScanner.unwrappedCommandWordsWithXargsFlag(in: segment)
+                if let first = unwrapped.first,
+                   URL(fileURLWithPath: first).lastPathComponent.lowercased() == "git",
+                   let gitConfigDenied = Self.checkDangerousGitConfigViolation(in: unwrapped, fromXargs: fromXargs)
+                {
+                    return (gitConfigDenied, nil)
+                }
             }
 
             // Path violation check: check pathOperands (or fail-closed across ALL raw tokens when parseFailed).
@@ -2108,14 +2389,26 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
 
     private static func firstNonFlagGitToken(in tokens: [String]) -> String? {
         var index = 0
-        if tokens.first?.lowercased() == "git" {
+        if let first = tokens.first,
+           URL(fileURLWithPath: first).lastPathComponent.lowercased() == "git"
+        {
             index = 1
         }
         while index < tokens.count {
             let token = tokens[index]
-            if token == "-C" || token == "-c" || token == "--git-dir" || token == "--work-tree" {
+            if token == "-C" || token == "-c" || token == "--git-dir" || token == "--work-tree"
+                || token == "--namespace" || token == "--exec-path" || token == "--super-prefix"
+                || token == "--config-env"
+            {
                 index += 2
                 continue
+            }
+            if token == "--" {
+                index += 1
+                if index < tokens.count {
+                    return tokens[index].lowercased()
+                }
+                return nil
             }
             if token.hasPrefix("-") {
                 index += 1
@@ -2123,6 +2416,345 @@ public final class ACPPermissionPolicy: @unchecked Sendable {
             }
             return token.lowercased()
         }
+        return nil
+    }
+
+    // MARK: - Dangerous `git config` & `-c` Override Denylist
+
+    /// Returns `true` if `key` is a security-sensitive git config key that could trigger command
+    /// execution, hook hijacking, credential leakage, or repository metadata subversion.
+    public static func isDangerousGitConfigKey(_ key: String) -> Bool {
+        let normalized = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return false }
+
+        let exactKeys: Set<String> = [
+            "core.hookspath",
+            "core.pager",
+            "core.editor",
+            "core.sshcommand",
+            "core.fsmonitor",
+            "core.gitproxy",
+            "core.askpass",
+            "core.attributesfile",
+            "core.excludesfile",
+            "core.alternaterefscommand",
+            "core.worktree",
+            "core.bare",
+            "core.filemode",
+            "sequence.editor",
+            "diff.external",
+            "protocol.allow",
+            "http.proxy",
+            "http.sslcainfo",
+            "http.sslverify",
+            "http.cookiefile",
+            "http.extraheader",
+            "gpg.program",
+            "web.browser",
+        ]
+        if exactKeys.contains(normalized) {
+            return true
+        }
+
+        let prefixFamilies = [
+            "credential.",
+            "alias.",
+            "filter.",
+            "mergetool.",
+            "difftool.",
+            "include.",
+            "includeif.",
+            "sendemail.",
+            "uploadpack.",
+            "receive.",
+            "browser.",
+            "man.",
+            "pager.",
+        ]
+        if prefixFamilies.contains(where: { normalized.hasPrefix($0) }) {
+            return true
+        }
+
+        if let firstDot = normalized.firstIndex(of: "."),
+           let lastDot = normalized.lastIndex(of: "."),
+           firstDot < lastDot
+        {
+            let section = String(normalized[..<firstDot])
+            let variable = String(normalized[normalized.index(after: lastDot)...])
+            switch (section, variable) {
+            case ("diff", "command"), ("diff", "textconv"):
+                return true
+            case ("merge", "driver"):
+                return true
+            case ("url", "insteadof"), ("url", "pushinsteadof"):
+                return true
+            case ("protocol", "allow"):
+                return true
+            case ("http", "proxy"),
+                 ("http", "sslcainfo"),
+                 ("http", "sslverify"),
+                 ("http", "cookiefile"),
+                 ("http", "extraheader"):
+                return true
+            case ("gpg", "program"):
+                return true
+            default:
+                break
+            }
+        }
+
+        return false
+    }
+
+    /// Returns `true` only for safe ephemeral `-c` pager overrides (`core.pager` / `pager.*` with
+    /// built-in safe pager literals such as `cat`, `less`, `more`, boolean/empty values).
+    public static func isSafeEphemeralPagerOverride(key: String, value: String) -> Bool {
+        let normKey = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard normKey == "core.pager" || normKey.hasPrefix("pager.") else {
+            return false
+        }
+        let normVal = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let allowed: Set<String> = [
+            "", "cat", "less", "more", "false", "true", "0", "1", "no", "yes", "off", "on",
+        ]
+        return allowed.contains(normVal)
+    }
+
+    private static let dangerousConfigSections: Set<String> = [
+        "alias", "filter", "credential", "include", "includeif", "core", "diff",
+        "merge", "url", "protocol", "http", "gpg", "pager", "sendemail",
+        "uploadpack", "receive", "mergetool", "difftool", "browser", "man",
+        "sequence", "web",
+    ]
+
+    private static func checkDangerousGitConfigOverrideRaw(_ rawOverride: String) -> String? {
+        let key: String
+        let value: String
+        if let eqIdx = rawOverride.firstIndex(of: "=") {
+            key = String(rawOverride[..<eqIdx])
+            value = String(rawOverride[rawOverride.index(after: eqIdx)...])
+        } else {
+            key = rawOverride
+            value = "true"
+        }
+        if isDangerousGitConfigKey(key) && !isSafeEphemeralPagerOverride(key: key, value: value) {
+            return "Security-sensitive git config override '-c \(key)' is prohibited."
+        }
+        return nil
+    }
+
+    private static func checkDangerousGitConfigViolationInFallbackTokens(_ tokens: [String]) -> String? {
+        let cleanedTokens = tokens.map {
+            $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`()"))
+        }
+        let sawXargs = cleanedTokens.contains {
+            !$0.isEmpty && URL(fileURLWithPath: $0).lastPathComponent.lowercased() == "xargs"
+        }
+        for index in cleanedTokens.indices {
+            let tok = cleanedTokens[index]
+            if !tok.isEmpty, URL(fileURLWithPath: tok).lastPathComponent.lowercased() == "git" {
+                if let denied = checkDangerousGitConfigViolation(in: Array(cleanedTokens[index...]), fromXargs: sawXargs) {
+                    return denied
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func checkDangerousGitConfigViolation(in tokens: [String], fromXargs: Bool = false) -> String? {
+        guard !tokens.isEmpty else { return nil }
+        var index = 0
+        if let first = tokens.first,
+           URL(fileURLWithPath: first).lastPathComponent.lowercased() == "git"
+        {
+            index = 1
+        }
+
+        var subcommand: String?
+        while index < tokens.count {
+            let token = tokens[index]
+            if token == "-c" {
+                guard index + 1 < tokens.count else { break }
+                if let denied = checkDangerousGitConfigOverrideRaw(tokens[index + 1]) {
+                    return denied
+                }
+                index += 2
+                continue
+            }
+            if token.hasPrefix("-c") && token.count > 2 {
+                let raw = String(token.dropFirst(2))
+                if let denied = checkDangerousGitConfigOverrideRaw(raw) {
+                    return denied
+                }
+                index += 1
+                continue
+            }
+            if token == "--config-env" {
+                guard index + 1 < tokens.count else { break }
+                let raw = tokens[index + 1]
+                let key = raw.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? raw
+                if isDangerousGitConfigKey(key) {
+                    return "Security-sensitive git config override '--config-env \(key)' is prohibited."
+                }
+                index += 2
+                continue
+            }
+            if token.hasPrefix("--config-env=") {
+                let raw = String(token.dropFirst("--config-env=".count))
+                let key = raw.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? raw
+                if isDangerousGitConfigKey(key) {
+                    return "Security-sensitive git config override '--config-env=\(key)' is prohibited."
+                }
+                index += 1
+                continue
+            }
+            if token == "-C" || token == "--git-dir" || token == "--work-tree"
+                || token == "--namespace" || token == "--exec-path" || token == "--super-prefix"
+            {
+                index += 2
+                continue
+            }
+            if token.hasPrefix("-C") && token.count > 2 {
+                index += 1
+                continue
+            }
+            if token == "--" {
+                index += 1
+                if index < tokens.count {
+                    subcommand = tokens[index].lowercased()
+                    index += 1
+                }
+                break
+            }
+            if token.hasPrefix("-") {
+                index += 1
+                continue
+            }
+            subcommand = token.lowercased()
+            index += 1
+            break
+        }
+
+        guard subcommand == "config" else {
+            return nil
+        }
+
+        var hasEdit = false
+        var hasRenameOrRemoveSection = false
+        var hasMutatingFlag = false
+        var hasReadOnlyFlag = false
+        var positionals: [String] = []
+        var endOfFlags = false
+
+        let valueLongFlags: Set<String> = [
+            "--file", "--blob", "--type", "--default", "--comment", "--value",
+        ]
+
+        var i = index
+        while i < tokens.count {
+            let arg = tokens[i]
+            if !endOfFlags && arg == "--" {
+                endOfFlags = true
+                i += 1
+                continue
+            }
+            if !endOfFlags && arg.hasPrefix("--") {
+                if let eqIdx = arg.firstIndex(of: "=") {
+                    let flag = String(arg[..<eqIdx])
+                    if flag == "--get" || flag == "--get-all" || flag == "--get-regexp" || flag == "--get-urlmatch" {
+                        hasReadOnlyFlag = true
+                    }
+                    i += 1
+                    continue
+                }
+                switch arg {
+                case "--edit":
+                    hasEdit = true
+                case "--rename-section", "--remove-section":
+                    hasRenameOrRemoveSection = true
+                case "--unset", "--unset-all", "--replace-all", "--add":
+                    hasMutatingFlag = true
+                case "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list":
+                    hasReadOnlyFlag = true
+                case let f where valueLongFlags.contains(f):
+                    i += 2
+                    continue
+                default:
+                    break
+                }
+                i += 1
+                continue
+            }
+            if !endOfFlags && arg.hasPrefix("-") && arg.count > 1 {
+                let chars = Array(arg.dropFirst())
+                var consumedNext = false
+                for (ci, c) in chars.enumerated() {
+                    let rest = ci + 1 < chars.count ? String(chars[(ci + 1)...]) : nil
+                    switch c {
+                    case "e":
+                        hasEdit = true
+                    case "l":
+                        hasReadOnlyFlag = true
+                    case "f":
+                        if rest == nil || rest?.isEmpty == true {
+                            consumedNext = true
+                        }
+                    default:
+                        break
+                    }
+                    if consumedNext || (c == "f" && rest != nil && rest?.isEmpty == false) {
+                        break
+                    }
+                }
+                i += consumedNext ? 2 : 1
+                continue
+            }
+            positionals.append(arg)
+            i += 1
+        }
+
+        if hasEdit {
+            return "Running `git config --edit` is strictly prohibited."
+        }
+
+        if hasRenameOrRemoveSection {
+            for section in positionals {
+                let sectionNorm = section.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let baseSection = sectionNorm.split(separator: ".", maxSplits: 1).first.map(String.init) ?? sectionNorm
+                if dangerousConfigSections.contains(baseSection) {
+                    return "Modifying security-sensitive git config section '\(section)' is prohibited."
+                }
+            }
+            return nil
+        }
+
+        // Git 2.46+ `git config <subcommand>` forms (`set`, `unset`, `get`, `list`, `edit`)
+        if !hasMutatingFlag && !hasReadOnlyFlag, let firstPos = positionals.first?.lowercased() {
+            switch firstPos {
+            case "edit":
+                return "Running `git config edit` is strictly prohibited."
+            case "list", "get":
+                return nil
+            case "unset":
+                if positionals.count >= 2, isDangerousGitConfigKey(positionals[1]) {
+                    return "Modifying security-sensitive git config key '\(positionals[1])' is prohibited."
+                }
+                return nil
+            case "set":
+                if positionals.count >= (fromXargs ? 2 : 3), isDangerousGitConfigKey(positionals[1]) {
+                    return "Modifying security-sensitive git config key '\(positionals[1])' is prohibited."
+                }
+                return nil
+            default:
+                break
+            }
+        }
+
+        let isMutating = hasMutatingFlag || (!hasReadOnlyFlag && positionals.count >= (fromXargs ? 1 : 2))
+        if isMutating, let key = positionals.first, isDangerousGitConfigKey(key) {
+            return "Modifying security-sensitive git config key '\(key)' is prohibited."
+        }
+
         return nil
     }
 }

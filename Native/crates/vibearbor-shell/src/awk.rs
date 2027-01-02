@@ -1,11 +1,14 @@
 //! Pure-Rust AWK interpreter with BEGIN/END, patterns, expressions, arrays, and built-in functions.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::output::{
+    floor_char_boundary, read_file_bounded, ReadBoundedError, MAX_OUTPUT_BYTES,
+    MAX_READ_FILE_BYTES,
+};
 use crate::regex_engine::RegexPattern;
 use crate::sandbox::SandboxPolicy;
 
@@ -1339,6 +1342,13 @@ impl<'a> AwkVm<'a> {
                     }
                     self.out.push_str(&ors);
                 }
+                if self.out.len() > MAX_OUTPUT_BYTES {
+                    let cut = floor_char_boundary(&self.out, MAX_OUTPUT_BYTES);
+                    self.out.truncate(cut);
+                    return Flow::Abort(format!(
+                        "awk: output truncated at {MAX_OUTPUT_BYTES} bytes"
+                    ));
+                }
                 Flow::None
             }
             Stmt::Printf(args) => {
@@ -1352,6 +1362,13 @@ impl<'a> AwkVm<'a> {
                 let fmt = vals[0].as_string();
                 let formatted = format_awk_printf(&fmt, &vals[1..]);
                 self.out.push_str(&formatted);
+                if self.out.len() > MAX_OUTPUT_BYTES {
+                    let cut = floor_char_boundary(&self.out, MAX_OUTPUT_BYTES);
+                    self.out.truncate(cut);
+                    return Flow::Abort(format!(
+                        "awk: output truncated at {MAX_OUTPUT_BYTES} bytes"
+                    ));
+                }
                 Flow::None
             }
             Stmt::If(cond, then_b, else_b) => {
@@ -2183,11 +2200,27 @@ pub fn run_awk(
 
     if !exiting && !prog.rules.is_empty() {
         let inputs: Vec<(String, String)> = if files.is_empty() {
+            if stdin.len() as u64 > MAX_READ_FILE_BYTES {
+                return (
+                    1,
+                    vm.out,
+                    format!("awk: stdin exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"),
+                );
+            }
             vec![("-".to_string(), stdin.to_string())]
         } else {
             let mut list = Vec::with_capacity(files.len());
+            let mut total_bytes: u64 = 0;
             for raw in files {
                 if raw == "-" {
+                    total_bytes = total_bytes.saturating_add(stdin.len() as u64);
+                    if total_bytes > MAX_READ_FILE_BYTES {
+                        return (
+                            1,
+                            vm.out,
+                            format!("awk: input exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"),
+                        );
+                    }
                     list.push(("-".to_string(), stdin.to_string()));
                     continue;
                 }
@@ -2195,14 +2228,35 @@ pub fn run_awk(
                     Ok(p) => p,
                     Err(err) => return (1, vm.out, format!("awk: {err}\n")),
                 };
-                if path.is_dir() {
-                    return (1, vm.out, format!("awk: {raw}: Is a directory\n"));
-                }
-                match fs::read(&path) {
+                match read_file_bounded(&path, MAX_READ_FILE_BYTES) {
                     Ok(bytes) => {
-                        list.push((raw.clone(), String::from_utf8_lossy(&bytes).into_owned()))
+                        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                        if total_bytes > MAX_READ_FILE_BYTES {
+                            return (
+                                1,
+                                vm.out,
+                                format!(
+                                    "awk: input exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"
+                                ),
+                            );
+                        }
+                        list.push((raw.clone(), String::from_utf8_lossy(&bytes).into_owned()));
                     }
-                    Err(err) => return (1, vm.out, format!("awk: {raw}: {err}\n")),
+                    Err(ReadBoundedError::IsDirectory) => {
+                        return (1, vm.out, format!("awk: {raw}: Is a directory\n"));
+                    }
+                    Err(ReadBoundedError::TooLarge(_)) => {
+                        return (
+                            1,
+                            vm.out,
+                            format!(
+                                "awk: {raw}: input exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"
+                            ),
+                        );
+                    }
+                    Err(ReadBoundedError::Io(err)) => {
+                        return (1, vm.out, format!("awk: {raw}: {err}\n"));
+                    }
                 }
             }
             list

@@ -1,19 +1,21 @@
 //! Pure-Rust implementations of `grep`, `rg`, and `find`.
 
-use std::ffi::OsStr;
+use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fs;
+use std::io::{self, BufRead, BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
-use crate::gitignore::{self, GlobFilter, WalkOptions};
+use crate::gitignore::{self, GlobFilter, WalkOptions, WalkStop};
+use crate::output::{
+    open_text_file_checked, read_bounded_line, read_file_bounded, trim_incomplete_utf8_tail,
+    BoundedStringSink, OutputSink, ReadBoundedError, SinkError, TextFileCheck, MAX_LINE_BYTES,
+    MAX_OUTPUT_LINES, MAX_PATTERN_FILE_BYTES, MAX_SEARCH_FILE_BYTES,
+};
 use crate::regex_engine::{glob_match, glob_match_path, is_word_char, RegexPattern};
 use crate::sandbox::SandboxPolicy;
-
-fn is_probably_binary(bytes: &[u8]) -> bool {
-    let check_len = bytes.len().min(8192);
-    bytes[..check_len].contains(&0)
-}
 
 #[derive(Clone, Copy)]
 struct SearchDisplayOpts {
@@ -22,6 +24,7 @@ struct SearchDisplayOpts {
     files_with_matches: bool,
     files_without_match: bool,
     count_only: bool,
+    emit_zero_count: bool,
     only_matching: bool,
     quiet: bool,
     whole_word: bool,
@@ -30,6 +33,26 @@ struct SearchDisplayOpts {
     before_context: usize,
     after_context: usize,
     max_count: Option<usize>,
+}
+
+pub(crate) struct QuietMatchConfig {
+    pub regexes: Vec<RegexPattern>,
+    pub invert: bool,
+    pub fixed_strings: bool,
+    pub whole_word: bool,
+    pub whole_line: bool,
+}
+
+impl QuietMatchConfig {
+    pub fn matches_line(&self, line: &str) -> bool {
+        line_is_match(
+            line,
+            &self.regexes,
+            self.fixed_strings,
+            self.whole_word,
+            self.whole_line,
+        ) ^ self.invert
+    }
 }
 
 fn compile_patterns(
@@ -140,152 +163,259 @@ fn format_line_prefix(
     }
 }
 
-fn search_text_target(
-    text: &str,
+enum StreamSearchOutcome {
+    Done { matched: bool },
+    SinkErr(SinkError),
+    IoErr(io::Error),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_reader_streaming<R: BufRead>(
+    reader: &mut R,
     label: Option<&str>,
-    stdin_l_label: &str,
+    l_label: &str,
     regexes: &[RegexPattern],
     opts: SearchDisplayOpts,
-    out: &mut String,
+    out: &mut dyn OutputSink,
     printed_any_hunk: &mut bool,
+    truncated_lines: &mut usize,
     interrupt_flag: &AtomicBool,
-) -> Result<bool, ()> {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut is_match = vec![false; lines.len()];
+) -> StreamSearchOutcome {
+    let mut line_buf = Vec::with_capacity(4096);
+    let mut line_no = 0usize;
     let mut match_count = 0usize;
     let mut matched = false;
 
-    for (idx, line) in lines.iter().enumerate() {
+    let has_context = opts.before_context > 0 || opts.after_context > 0;
+    let before_cap = if opts.count_only
+        || opts.files_with_matches
+        || opts.files_without_match
+        || opts.only_matching
+        || opts.quiet
+    {
+        0
+    } else {
+        opts.before_context.min(MAX_OUTPUT_LINES)
+    };
+    let mut before_buf: VecDeque<(usize, String, bool)> =
+        VecDeque::with_capacity(before_cap.min(64));
+    let mut after_remaining = 0usize;
+    let mut last_emitted_line: Option<usize> = None;
+
+    loop {
         if interrupt_flag.load(Ordering::SeqCst) {
-            return Err(());
+            return StreamSearchOutcome::SinkErr(SinkError::Interrupted);
         }
-        if opts.max_count.is_some_and(|m| match_count >= m) {
+        if out.is_broken() {
+            return StreamSearchOutcome::SinkErr(SinkError::BrokenPipe);
+        }
+        let max_reached = opts.max_count.is_some_and(|m| match_count >= m);
+        if max_reached && after_remaining == 0 {
             break;
         }
-        let hit = line_is_match(
-            line,
-            regexes,
-            opts.fixed_strings,
-            opts.whole_word,
-            opts.whole_line,
-        ) ^ opts.invert;
+
+        let status = match read_bounded_line(reader, &mut line_buf, MAX_LINE_BYTES) {
+            Ok(s) => s,
+            Err(e) => return StreamSearchOutcome::IoErr(e),
+        };
+        if status.eof {
+            break;
+        }
+        line_no += 1;
+
+        let slice = if status.truncated {
+            trim_incomplete_utf8_tail(&line_buf)
+        } else {
+            &line_buf
+        };
+        let raw_cow = String::from_utf8_lossy(slice);
+        let raw_line: &str = &raw_cow;
+
+        let hit = if max_reached {
+            false
+        } else {
+            line_is_match(
+                raw_line,
+                regexes,
+                opts.fixed_strings,
+                opts.whole_word,
+                opts.whole_line,
+            ) ^ opts.invert
+        };
+
         if hit {
             matched = true;
             match_count += 1;
-            is_match[idx] = true;
             if opts.quiet {
-                return Ok(true);
+                return StreamSearchOutcome::Done { matched: true };
             }
             if opts.files_without_match {
-                return Ok(true);
+                return StreamSearchOutcome::Done { matched: true };
             }
             if opts.files_with_matches {
-                out.push_str(label.unwrap_or(stdin_l_label));
-                out.push('\n');
-                return Ok(true);
+                if let Err(e) = out.write_line(l_label) {
+                    return StreamSearchOutcome::SinkErr(e);
+                }
+                return StreamSearchOutcome::Done { matched: true };
             }
+            if opts.count_only {
+                continue;
+            }
+            if opts.only_matching {
+                if !opts.invert {
+                    let ranges = matching_ranges(
+                        raw_line,
+                        regexes,
+                        opts.fixed_strings,
+                        opts.whole_word,
+                        opts.whole_line,
+                    );
+                    for (s, e) in ranges {
+                        let piece = &raw_line[s..e];
+                        if piece.is_empty() {
+                            continue;
+                        }
+                        let lno = opts.line_numbers.then_some(line_no);
+                        let formatted = format_line_prefix(label, lno, ':', piece);
+                        if let Err(err) = out.write_str(&formatted) {
+                            return StreamSearchOutcome::SinkErr(err);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let display_line: Cow<'_, str> = if status.truncated {
+                Cow::Owned(format!(
+                    "{raw_line} [line truncated at {MAX_LINE_BYTES} bytes]"
+                ))
+            } else {
+                Cow::Borrowed(raw_line)
+            };
+
+            for (b_no, b_line, b_trunc) in before_buf.drain(..) {
+                if last_emitted_line.is_some_and(|prev| b_no <= prev) {
+                    continue;
+                }
+                if has_context {
+                    if let Some(prev) = last_emitted_line {
+                        if b_no > prev + 1 {
+                            if let Err(e) = out.write_line("--") {
+                                return StreamSearchOutcome::SinkErr(e);
+                            }
+                        }
+                    } else if *printed_any_hunk {
+                        if let Err(e) = out.write_line("--") {
+                            return StreamSearchOutcome::SinkErr(e);
+                        }
+                    }
+                    *printed_any_hunk = true;
+                }
+                last_emitted_line = Some(b_no);
+                if b_trunc {
+                    *truncated_lines += 1;
+                }
+                let lno = opts.line_numbers.then_some(b_no);
+                let formatted = format_line_prefix(label, lno, '-', &b_line);
+                if let Err(e) = out.write_str(&formatted) {
+                    return StreamSearchOutcome::SinkErr(e);
+                }
+            }
+
+            if has_context {
+                if let Some(prev) = last_emitted_line {
+                    if line_no > prev + 1 {
+                        if let Err(e) = out.write_line("--") {
+                            return StreamSearchOutcome::SinkErr(e);
+                        }
+                    }
+                } else if *printed_any_hunk {
+                    if let Err(e) = out.write_line("--") {
+                        return StreamSearchOutcome::SinkErr(e);
+                    }
+                }
+                *printed_any_hunk = true;
+            }
+            last_emitted_line = Some(line_no);
+            if status.truncated {
+                *truncated_lines += 1;
+            }
+            let lno = opts.line_numbers.then_some(line_no);
+            let formatted = format_line_prefix(label, lno, ':', &display_line);
+            if let Err(e) = out.write_str(&formatted) {
+                return StreamSearchOutcome::SinkErr(e);
+            }
+            after_remaining = opts.after_context;
+        } else if after_remaining > 0 {
+            let display_line: Cow<'_, str> = if status.truncated {
+                Cow::Owned(format!(
+                    "{raw_line} [line truncated at {MAX_LINE_BYTES} bytes]"
+                ))
+            } else {
+                Cow::Borrowed(raw_line)
+            };
+            *printed_any_hunk = true;
+            last_emitted_line = Some(line_no);
+            if status.truncated {
+                *truncated_lines += 1;
+            }
+            let lno = opts.line_numbers.then_some(line_no);
+            let formatted = format_line_prefix(label, lno, '-', &display_line);
+            if let Err(e) = out.write_str(&formatted) {
+                return StreamSearchOutcome::SinkErr(e);
+            }
+            after_remaining -= 1;
+        } else if before_cap > 0 {
+            let display_line = if status.truncated {
+                format!("{raw_line} [line truncated at {MAX_LINE_BYTES} bytes]")
+            } else {
+                raw_line.to_string()
+            };
+            if before_buf.len() == before_cap {
+                before_buf.pop_front();
+            }
+            before_buf.push_back((line_no, display_line, status.truncated));
         }
     }
 
     if !matched {
         if opts.files_without_match && !opts.quiet {
-            out.push_str(label.unwrap_or(stdin_l_label));
-            out.push('\n');
-            return Ok(false);
+            if let Err(e) = out.write_line(l_label) {
+                return StreamSearchOutcome::SinkErr(e);
+            }
+            return StreamSearchOutcome::Done { matched: false };
         }
-        if opts.count_only && !opts.quiet && !opts.files_with_matches {
-            if let Some(lbl) = label {
-                out.push_str(&format!("{lbl}:0\n"));
-            } else {
-                out.push_str("0\n");
+        if opts.count_only
+            && opts.emit_zero_count
+            && !opts.quiet
+            && !opts.files_with_matches
+        {
+            let count_line = match label {
+                Some(lbl) => format!("{lbl}:0"),
+                None => "0".to_string(),
+            };
+            if let Err(e) = out.write_line(&count_line) {
+                return StreamSearchOutcome::SinkErr(e);
             }
         }
-        return Ok(false);
+        return StreamSearchOutcome::Done { matched: false };
     }
 
     if opts.files_without_match {
-        return Ok(true);
+        return StreamSearchOutcome::Done { matched: true };
     }
 
     if opts.count_only {
-        if let Some(lbl) = label {
-            out.push_str(&format!("{lbl}:{match_count}\n"));
-        } else {
-            out.push_str(&format!("{match_count}\n"));
-        }
-        return Ok(true);
-    }
-
-    if opts.only_matching {
-        if opts.invert {
-            return Ok(true);
-        }
-        for (idx, line) in lines.iter().enumerate() {
-            if !is_match[idx] {
-                continue;
-            }
-            let ranges = matching_ranges(
-                line,
-                regexes,
-                opts.fixed_strings,
-                opts.whole_word,
-                opts.whole_line,
-            );
-            for (s, e) in ranges {
-                let piece = &line[s..e];
-                if piece.is_empty() {
-                    continue;
-                }
-                let lno = opts.line_numbers.then_some(idx + 1);
-                out.push_str(&format_line_prefix(label, lno, ':', piece));
-            }
-        }
-        return Ok(true);
-    }
-
-    let has_context = opts.before_context > 0 || opts.after_context > 0;
-    if !has_context {
-        for (idx, line) in lines.iter().enumerate() {
-            if is_match[idx] {
-                let lno = opts.line_numbers.then_some(idx + 1);
-                out.push_str(&format_line_prefix(label, lno, ':', line));
-            }
-        }
-        return Ok(true);
-    }
-
-    let mut is_print = vec![false; lines.len()];
-    for (idx, &m) in is_match.iter().enumerate() {
-        if m {
-            let start = idx.saturating_sub(opts.before_context);
-            let end = (idx + opts.after_context).min(lines.len().saturating_sub(1));
-            for slot in &mut is_print[start..=end] {
-                *slot = true;
-            }
+        let count_line = match label {
+            Some(lbl) => format!("{lbl}:{match_count}"),
+            None => format!("{match_count}"),
+        };
+        if let Err(e) = out.write_line(&count_line) {
+            return StreamSearchOutcome::SinkErr(e);
         }
     }
 
-    let mut prev_printed: Option<usize> = None;
-    for (idx, line) in lines.iter().enumerate() {
-        if !is_print[idx] {
-            continue;
-        }
-        if let Some(prev) = prev_printed {
-            if idx > prev + 1 {
-                out.push_str("--\n");
-            }
-        } else if *printed_any_hunk {
-            out.push_str("--\n");
-        }
-        *printed_any_hunk = true;
-        prev_printed = Some(idx);
-
-        let sep = if is_match[idx] { ':' } else { '-' };
-        let lno = opts.line_numbers.then_some(idx + 1);
-        out.push_str(&format_line_prefix(label, lno, sep, line));
-    }
-
-    Ok(true)
+    StreamSearchOutcome::Done { matched: true }
 }
 
 fn parse_usize_opt(val: &str, cmd: &str, flag: &str) -> Result<usize, String> {
@@ -293,13 +423,23 @@ fn parse_usize_opt(val: &str, cmd: &str, flag: &str) -> Result<usize, String> {
         .map_err(|_| format!("{cmd}: invalid number '{val}' for {flag}\n"))
 }
 
-pub fn run_grep(
+struct ParsedGrep {
+    recursive: bool,
+    no_messages: bool,
+    filename_mode: Option<bool>,
+    display_opts: SearchDisplayOpts,
+    regexes: Vec<RegexPattern>,
+    include_globs: Vec<String>,
+    exclude_globs: Vec<String>,
+    exclude_dir_globs: Vec<String>,
+    paths: Vec<String>,
+}
+
+fn parse_grep_args(
     args: &[String],
-    stdin: &str,
     cwd: &Path,
     sandbox: &SandboxPolicy,
-    interrupt_flag: &AtomicBool,
-) -> (i32, String, String) {
+) -> Result<ParsedGrep, (i32, String)> {
     let mut ignore_case = false;
     let mut line_numbers = false;
     let mut recursive = false;
@@ -337,11 +477,7 @@ pub fn run_grep(
             if arg == "-e" || arg == "--regexp" {
                 i += 1;
                 if i >= args.len() {
-                    return (
-                        2,
-                        String::new(),
-                        "grep: option requires an argument -- e\n".to_string(),
-                    );
+                    return Err((2, "grep: option requires an argument -- e\n".to_string()));
                 }
                 patterns.push(args[i].clone());
                 has_pattern_spec = true;
@@ -357,15 +493,11 @@ pub fn run_grep(
             if arg == "-f" || arg == "--file" {
                 i += 1;
                 if i >= args.len() {
-                    return (
-                        2,
-                        String::new(),
-                        "grep: option requires an argument -- f\n".to_string(),
-                    );
+                    return Err((2, "grep: option requires an argument -- f\n".to_string()));
                 }
                 match read_pattern_file(&args[i], cwd, sandbox) {
                     Ok(mut pats) => patterns.append(&mut pats),
-                    Err(err) => return (2, String::new(), format!("grep: {err}\n")),
+                    Err(err) => return Err((2, format!("grep: {err}\n"))),
                 }
                 has_pattern_spec = true;
                 i += 1;
@@ -374,7 +506,7 @@ pub fn run_grep(
             if let Some(f) = arg.strip_prefix("--file=") {
                 match read_pattern_file(f, cwd, sandbox) {
                     Ok(mut pats) => patterns.append(&mut pats),
-                    Err(err) => return (2, String::new(), format!("grep: {err}\n")),
+                    Err(err) => return Err((2, format!("grep: {err}\n"))),
                 }
                 has_pattern_spec = true;
                 i += 1;
@@ -383,33 +515,21 @@ pub fn run_grep(
             if arg == "-A" || arg == "--after-context" {
                 i += 1;
                 if i >= args.len() {
-                    return (
-                        2,
-                        String::new(),
-                        "grep: option requires an argument -- A\n".to_string(),
-                    );
+                    return Err((2, "grep: option requires an argument -- A\n".to_string()));
                 }
-                match parse_usize_opt(&args[i], "grep", "-A") {
-                    Ok(n) => after_context = n,
-                    Err(e) => return (2, String::new(), e),
-                }
+                after_context = parse_usize_opt(&args[i], "grep", "-A").map_err(|e| (2, e))?;
                 i += 1;
                 continue;
             }
             if let Some(v) = arg.strip_prefix("--after-context=") {
-                match parse_usize_opt(v, "grep", "--after-context") {
-                    Ok(n) => after_context = n,
-                    Err(e) => return (2, String::new(), e),
-                }
+                after_context =
+                    parse_usize_opt(v, "grep", "--after-context").map_err(|e| (2, e))?;
                 i += 1;
                 continue;
             }
             if let Some(v) = arg.strip_prefix("-A") {
                 if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) {
-                    match parse_usize_opt(v, "grep", "-A") {
-                        Ok(n) => after_context = n,
-                        Err(e) => return (2, String::new(), e),
-                    }
+                    after_context = parse_usize_opt(v, "grep", "-A").map_err(|e| (2, e))?;
                     i += 1;
                     continue;
                 }
@@ -417,33 +537,21 @@ pub fn run_grep(
             if arg == "-B" || arg == "--before-context" {
                 i += 1;
                 if i >= args.len() {
-                    return (
-                        2,
-                        String::new(),
-                        "grep: option requires an argument -- B\n".to_string(),
-                    );
+                    return Err((2, "grep: option requires an argument -- B\n".to_string()));
                 }
-                match parse_usize_opt(&args[i], "grep", "-B") {
-                    Ok(n) => before_context = n,
-                    Err(e) => return (2, String::new(), e),
-                }
+                before_context = parse_usize_opt(&args[i], "grep", "-B").map_err(|e| (2, e))?;
                 i += 1;
                 continue;
             }
             if let Some(v) = arg.strip_prefix("--before-context=") {
-                match parse_usize_opt(v, "grep", "--before-context") {
-                    Ok(n) => before_context = n,
-                    Err(e) => return (2, String::new(), e),
-                }
+                before_context =
+                    parse_usize_opt(v, "grep", "--before-context").map_err(|e| (2, e))?;
                 i += 1;
                 continue;
             }
             if let Some(v) = arg.strip_prefix("-B") {
                 if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) {
-                    match parse_usize_opt(v, "grep", "-B") {
-                        Ok(n) => before_context = n,
-                        Err(e) => return (2, String::new(), e),
-                    }
+                    before_context = parse_usize_opt(v, "grep", "-B").map_err(|e| (2, e))?;
                     i += 1;
                     continue;
                 }
@@ -451,42 +559,26 @@ pub fn run_grep(
             if arg == "-C" || arg == "--context" {
                 i += 1;
                 if i >= args.len() {
-                    return (
-                        2,
-                        String::new(),
-                        "grep: option requires an argument -- C\n".to_string(),
-                    );
+                    return Err((2, "grep: option requires an argument -- C\n".to_string()));
                 }
-                match parse_usize_opt(&args[i], "grep", "-C") {
-                    Ok(n) => {
-                        before_context = n;
-                        after_context = n;
-                    }
-                    Err(e) => return (2, String::new(), e),
-                }
+                let n = parse_usize_opt(&args[i], "grep", "-C").map_err(|e| (2, e))?;
+                before_context = n;
+                after_context = n;
                 i += 1;
                 continue;
             }
             if let Some(v) = arg.strip_prefix("--context=") {
-                match parse_usize_opt(v, "grep", "--context") {
-                    Ok(n) => {
-                        before_context = n;
-                        after_context = n;
-                    }
-                    Err(e) => return (2, String::new(), e),
-                }
+                let n = parse_usize_opt(v, "grep", "--context").map_err(|e| (2, e))?;
+                before_context = n;
+                after_context = n;
                 i += 1;
                 continue;
             }
             if let Some(v) = arg.strip_prefix("-C") {
                 if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) {
-                    match parse_usize_opt(v, "grep", "-C") {
-                        Ok(n) => {
-                            before_context = n;
-                            after_context = n;
-                        }
-                        Err(e) => return (2, String::new(), e),
-                    }
+                    let n = parse_usize_opt(v, "grep", "-C").map_err(|e| (2, e))?;
+                    before_context = n;
+                    after_context = n;
                     i += 1;
                     continue;
                 }
@@ -494,33 +586,22 @@ pub fn run_grep(
             if arg == "-m" || arg == "--max-count" {
                 i += 1;
                 if i >= args.len() {
-                    return (
-                        2,
-                        String::new(),
-                        "grep: option requires an argument -- m\n".to_string(),
-                    );
+                    return Err((2, "grep: option requires an argument -- m\n".to_string()));
                 }
-                match parse_usize_opt(&args[i], "grep", "-m") {
-                    Ok(n) => max_count = Some(n),
-                    Err(e) => return (2, String::new(), e),
-                }
+                max_count = Some(parse_usize_opt(&args[i], "grep", "-m").map_err(|e| (2, e))?);
                 i += 1;
                 continue;
             }
             if let Some(v) = arg.strip_prefix("--max-count=") {
-                match parse_usize_opt(v, "grep", "--max-count") {
-                    Ok(n) => max_count = Some(n),
-                    Err(e) => return (2, String::new(), e),
-                }
+                max_count =
+                    Some(parse_usize_opt(v, "grep", "--max-count").map_err(|e| (2, e))?);
                 i += 1;
                 continue;
             }
             if let Some(v) = arg.strip_prefix("-m") {
                 if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) {
-                    match parse_usize_opt(v, "grep", "-m") {
-                        Ok(n) => max_count = Some(n),
-                        Err(e) => return (2, String::new(), e),
-                    }
+                    max_count =
+                        Some(parse_usize_opt(v, "grep", "-m").map_err(|e| (2, e))?);
                     i += 1;
                     continue;
                 }
@@ -528,11 +609,10 @@ pub fn run_grep(
             if arg == "--include" {
                 i += 1;
                 if i >= args.len() {
-                    return (
+                    return Err((
                         2,
-                        String::new(),
                         "grep: option '--include' requires an argument\n".to_string(),
-                    );
+                    ));
                 }
                 include_globs.push(args[i].clone());
                 i += 1;
@@ -546,11 +626,10 @@ pub fn run_grep(
             if arg == "--exclude" {
                 i += 1;
                 if i >= args.len() {
-                    return (
+                    return Err((
                         2,
-                        String::new(),
                         "grep: option '--exclude' requires an argument\n".to_string(),
-                    );
+                    ));
                 }
                 exclude_globs.push(args[i].clone());
                 i += 1;
@@ -564,11 +643,10 @@ pub fn run_grep(
             if arg == "--exclude-dir" {
                 i += 1;
                 if i >= args.len() {
-                    return (
+                    return Err((
                         2,
-                        String::new(),
                         "grep: option '--exclude-dir' requires an argument\n".to_string(),
-                    );
+                    ));
                 }
                 let trimmed = args[i].trim_end_matches('/');
                 exclude_dir_globs.push(if trimmed.is_empty() {
@@ -674,11 +752,7 @@ pub fn run_grep(
                 _ => {}
             }
             if arg.starts_with("--") {
-                return (
-                    2,
-                    String::new(),
-                    format!("grep: unrecognized option '{arg}'\n"),
-                );
+                return Err((2, format!("grep: unrecognized option '{arg}'\n")));
             }
             if arg.starts_with('-') && arg.len() > 1 {
                 let mut chars = arg[1..].chars();
@@ -697,8 +771,7 @@ pub fn run_grep(
                             files_with_matches = false;
                         }
                         'F' => fixed_strings = true,
-                        'E' => {}
-                        'I' => {}
+                        'E' | 'I' => {}
                         's' => no_messages = true,
                         'x' => whole_line = true,
                         'c' => count_only = true,
@@ -714,11 +787,10 @@ pub fn run_grep(
                             } else {
                                 i += 1;
                                 if i >= args.len() {
-                                    return (
+                                    return Err((
                                         2,
-                                        String::new(),
                                         "grep: option requires an argument -- e\n".to_string(),
-                                    );
+                                    ));
                                 }
                                 patterns.push(args[i].clone());
                             }
@@ -732,27 +804,22 @@ pub fn run_grep(
                             } else {
                                 i += 1;
                                 if i >= args.len() {
-                                    return (
+                                    return Err((
                                         2,
-                                        String::new(),
                                         "grep: option requires an argument -- f\n".to_string(),
-                                    );
+                                    ));
                                 }
                                 args[i].clone()
                             };
                             match read_pattern_file(&file_arg, cwd, sandbox) {
                                 Ok(mut pats) => patterns.append(&mut pats),
-                                Err(err) => return (2, String::new(), format!("grep: {err}\n")),
+                                Err(err) => return Err((2, format!("grep: {err}\n"))),
                             }
                             has_pattern_spec = true;
                             break;
                         }
                         _ => {
-                            return (
-                                2,
-                                String::new(),
-                                format!("grep: invalid option -- '{ch}'\n"),
-                            )
+                            return Err((2, format!("grep: invalid option -- '{ch}'\n")));
                         }
                     }
                 }
@@ -770,188 +837,438 @@ pub fn run_grep(
     }
 
     if !has_pattern_spec {
-        return (2, String::new(), "grep: missing pattern\n".to_string());
+        return Err((2, "grep: missing pattern\n".to_string()));
     }
-    let regexes = match compile_patterns(
+    let regexes = compile_patterns(
         &patterns,
         ignore_case,
         fixed_strings,
         whole_word,
         whole_line,
-    ) {
-        Ok(r) => r,
-        Err(err) => return (2, String::new(), format!("grep: invalid pattern: {err}\n")),
+    )
+    .map_err(|err| (2, format!("grep: invalid pattern: {err}\n")))?;
+
+    Ok(ParsedGrep {
+        recursive,
+        no_messages,
+        filename_mode,
+        display_opts: SearchDisplayOpts {
+            line_numbers,
+            invert,
+            files_with_matches,
+            files_without_match,
+            count_only,
+            emit_zero_count: true,
+            only_matching,
+            quiet,
+            whole_word,
+            whole_line,
+            fixed_strings,
+            before_context,
+            after_context,
+            max_count,
+        },
+        regexes,
+        include_globs,
+        exclude_globs,
+        exclude_dir_globs,
+        paths,
+    })
+}
+
+fn search_limit_warning(cmd: &str, bytes_cap: usize, lines_cap: usize) -> String {
+    format!(
+        "{cmd}: output truncated at {bytes_cap} bytes / {lines_cap} lines (narrow your search, use rg, --exclude-dir=node_modules, --exclude='*.map', or pipe to head)\n"
+    )
+}
+
+fn emit_search_summary_notes(
+    cmd: &str,
+    skipped_large_count: usize,
+    truncated_line_count: usize,
+    quiet: bool,
+    no_messages: bool,
+    err_out: &mut String,
+) {
+    if quiet {
+        return;
+    }
+    if skipped_large_count > 0 && !no_messages {
+        err_out.push_str(&format!(
+            "{cmd}: skipped {skipped_large_count} file(s) exceeding {MAX_SEARCH_FILE_BYTES} bytes\n"
+        ));
+    }
+    if truncated_line_count > 0 {
+        err_out.push_str(&format!(
+            "{cmd}: {truncated_line_count} matched line(s) truncated at {MAX_LINE_BYTES} bytes\n"
+        ));
+    }
+}
+
+pub fn run_grep(
+    args: &[String],
+    stdin: &str,
+    cwd: &Path,
+    sandbox: &SandboxPolicy,
+    interrupt_flag: &AtomicBool,
+) -> (i32, String, String) {
+    let mut sink = BoundedStringSink::default_bounded();
+    let (code, err) = run_grep_to_sink(args, stdin, cwd, sandbox, interrupt_flag, &mut sink);
+    (code, sink.take_string(), err)
+}
+
+pub fn run_grep_to_sink(
+    args: &[String],
+    stdin: &str,
+    cwd: &Path,
+    sandbox: &SandboxPolicy,
+    interrupt_flag: &AtomicBool,
+    out: &mut dyn OutputSink,
+) -> (i32, String) {
+    let parsed = match parse_grep_args(args, cwd, sandbox) {
+        Ok(p) => p,
+        Err((code, err)) => return (code, err),
     };
 
-    let display_opts = SearchDisplayOpts {
-        line_numbers,
-        invert,
-        files_with_matches,
-        files_without_match,
-        count_only,
-        only_matching,
-        quiet,
-        whole_word,
-        whole_line,
-        fixed_strings,
-        before_context,
-        after_context,
-        max_count,
-    };
-
-    let mut out = String::new();
-    let mut err_out = String::new();
-    let mut had_error = false;
-    let mut matched_any = false;
-    let mut printed_any_hunk = false;
-
-    if paths.is_empty() {
-        let lbl = if filename_mode == Some(true) {
+    if parsed.paths.is_empty() {
+        let mut err_out = String::new();
+        let mut printed_any_hunk = false;
+        let mut truncated_line_count = 0usize;
+        let lbl = if parsed.filename_mode == Some(true) {
             Some("(standard input)")
         } else {
             None
         };
-        match search_text_target(
-            stdin,
+        let mut reader = BufReader::new(Cursor::new(stdin.as_bytes()));
+        return match search_reader_streaming(
+            &mut reader,
             lbl,
             "(standard input)",
-            &regexes,
-            display_opts,
-            &mut out,
+            &parsed.regexes,
+            parsed.display_opts,
+            out,
             &mut printed_any_hunk,
+            &mut truncated_line_count,
             interrupt_flag,
         ) {
-            Ok(matched) => {
-                let selected = if files_without_match {
+            StreamSearchOutcome::Done { matched } => {
+                emit_search_summary_notes(
+                    "grep",
+                    0,
+                    truncated_line_count,
+                    parsed.display_opts.quiet,
+                    parsed.no_messages,
+                    &mut err_out,
+                );
+                let selected = if parsed.display_opts.files_without_match {
                     !matched
                 } else {
                     matched
                 };
-                return (if selected { 0 } else { 1 }, out, err_out);
+                (if selected { 0 } else { 1 }, err_out)
             }
-            Err(()) => return (130, out, "Interrupted\n".to_string()),
+            StreamSearchOutcome::SinkErr(SinkError::Interrupted) => (130, "Interrupted\n".to_string()),
+            StreamSearchOutcome::SinkErr(SinkError::BrokenPipe) => (141, err_out),
+            StreamSearchOutcome::SinkErr(SinkError::LimitReached {
+                bytes_cap,
+                lines_cap,
+            }) => {
+                err_out.push_str(&search_limit_warning("grep", bytes_cap, lines_cap));
+                (2, err_out)
+            }
+            StreamSearchOutcome::IoErr(e) => (2, format!("grep: (standard input): {e}\n")),
+        };
+    }
+
+    let show_filename = parsed.filename_mode.unwrap_or_else(|| {
+        if parsed.recursive {
+            return true;
+        }
+        if parsed.include_globs.is_empty() && parsed.exclude_globs.is_empty() {
+            return parsed.paths.len() > 1;
+        }
+        let matching_explicit = parsed
+            .paths
+            .iter()
+            .filter(|raw| {
+                if raw.as_str() == "-" {
+                    return true;
+                }
+                let basename = Path::new(raw.as_str())
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                grep_file_matches_globs(
+                    &basename,
+                    raw,
+                    &parsed.include_globs,
+                    &parsed.exclude_globs,
+                )
+            })
+            .count();
+        matching_explicit > 1
+    });
+    let quiet = parsed.display_opts.quiet;
+
+    struct GrepRunState {
+        err_out: String,
+        had_error: bool,
+        matched_any: bool,
+        printed_any_hunk: bool,
+        skipped_large_count: usize,
+        truncated_line_count: usize,
+    }
+
+    let mut state = GrepRunState {
+        err_out: String::new(),
+        had_error: false,
+        matched_any: false,
+        printed_any_hunk: false,
+        skipped_large_count: 0,
+        truncated_line_count: 0,
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn grep_search_single_target(
+        path: Option<&Path>,
+        label: &str,
+        show_filename: bool,
+        stdin: &str,
+        parsed: &ParsedGrep,
+        out: &mut dyn OutputSink,
+        state: &mut GrepRunState,
+        interrupt_flag: &AtomicBool,
+    ) -> Result<(), (i32, String)> {
+        if interrupt_flag.load(Ordering::SeqCst) {
+            return Err((130, "Interrupted\n".to_string()));
+        }
+        if out.is_broken() {
+            return Err((141, state.err_out.clone()));
+        }
+        let target_label = show_filename.then_some(label);
+        let outcome = if let Some(p) = path {
+            match open_text_file_checked(p, MAX_SEARCH_FILE_BYTES) {
+                Ok(TextFileCheck::SkippedTooLarge(_)) => {
+                    state.skipped_large_count += 1;
+                    return Ok(());
+                }
+                Ok(TextFileCheck::SkippedBinary | TextFileCheck::SkippedNonRegular) => return Ok(()),
+                Ok(TextFileCheck::Reader(reader)) => {
+                    let mut bounded = reader.take(MAX_SEARCH_FILE_BYTES);
+                    search_reader_streaming(
+                        &mut bounded,
+                        target_label,
+                        label,
+                        &parsed.regexes,
+                        parsed.display_opts,
+                        out,
+                        &mut state.printed_any_hunk,
+                        &mut state.truncated_line_count,
+                        interrupt_flag,
+                    )
+                }
+                Err(err) => {
+                    state.had_error = true;
+                    if !parsed.no_messages {
+                        state.err_out.push_str(&format!("grep: {label}: {err}\n"));
+                    }
+                    return Ok(());
+                }
+            }
+        } else {
+            let mut reader = BufReader::new(Cursor::new(stdin.as_bytes()));
+            search_reader_streaming(
+                &mut reader,
+                target_label,
+                label,
+                &parsed.regexes,
+                parsed.display_opts,
+                out,
+                &mut state.printed_any_hunk,
+                &mut state.truncated_line_count,
+                interrupt_flag,
+            )
+        };
+
+        match outcome {
+            StreamSearchOutcome::Done { matched } => {
+                let selected = if parsed.display_opts.files_without_match {
+                    !matched
+                } else {
+                    matched
+                };
+                if selected {
+                    state.matched_any = true;
+                    if parsed.display_opts.quiet {
+                        return Err((0, String::new()));
+                    }
+                }
+                Ok(())
+            }
+            StreamSearchOutcome::SinkErr(SinkError::Interrupted) => {
+                Err((130, "Interrupted\n".to_string()))
+            }
+            StreamSearchOutcome::SinkErr(SinkError::BrokenPipe) => {
+                Err((141, state.err_out.clone()))
+            }
+            StreamSearchOutcome::SinkErr(SinkError::LimitReached {
+                bytes_cap,
+                lines_cap,
+            }) => {
+                state
+                    .err_out
+                    .push_str(&search_limit_warning("grep", bytes_cap, lines_cap));
+                Err((2, state.err_out.clone()))
+            }
+            StreamSearchOutcome::IoErr(err) => {
+                state.had_error = true;
+                if !parsed.no_messages {
+                    state.err_out.push_str(&format!("grep: {label}: {err}\n"));
+                }
+                Ok(())
+            }
         }
     }
 
-    let mut file_targets: Vec<(PathBuf, String)> = Vec::new();
-    for raw in &paths {
+    for raw in &parsed.paths {
+        if interrupt_flag.load(Ordering::SeqCst) {
+            return (130, "Interrupted\n".to_string());
+        }
         if raw == "-" {
-            file_targets.push((PathBuf::new(), "-".to_string()));
+            if let Err(early) = grep_search_single_target(
+                None,
+                "-",
+                show_filename,
+                stdin,
+                &parsed,
+                out,
+                &mut state,
+                interrupt_flag,
+            ) {
+                return early;
+            }
             continue;
         }
         let resolved = match sandbox.resolve_path(cwd, raw) {
             Ok(p) => p,
             Err(err) => {
-                had_error = true;
-                if !no_messages {
-                    err_out.push_str(&format!("grep: {err}\n"));
+                state.had_error = true;
+                if !parsed.no_messages {
+                    state.err_out.push_str(&format!("grep: {err}\n"));
                 }
                 continue;
             }
         };
         if resolved.is_dir() {
-            if !recursive {
-                had_error = true;
-                if !no_messages {
-                    err_out.push_str(&format!("grep: {raw}: Is a directory\n"));
+            if !parsed.recursive {
+                state.had_error = true;
+                if !parsed.no_messages {
+                    state.err_out.push_str(&format!("grep: {raw}: Is a directory\n"));
                 }
                 continue;
             }
-            collect_files_recursive(
+            let allow_git_dir = Path::new(raw).components().any(|c| {
+                c.as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(".git")
+            });
+            let mut early_exit: Option<(i32, String)> = None;
+            let walk_res = walk_grep_recursive(
                 &resolved,
                 Path::new(raw),
-                &include_globs,
-                &exclude_globs,
-                &exclude_dir_globs,
+                &parsed.include_globs,
+                &parsed.exclude_globs,
+                &parsed.exclude_dir_globs,
+                allow_git_dir,
                 sandbox,
                 interrupt_flag,
-                &mut file_targets,
+                &mut |file_path, disp_str| {
+                    if let Err(early) = grep_search_single_target(
+                        Some(&file_path),
+                        &disp_str,
+                        show_filename,
+                        stdin,
+                        &parsed,
+                        out,
+                        &mut state,
+                        interrupt_flag,
+                    ) {
+                        let stop = if early.0 == 130 {
+                            WalkStop::Interrupted
+                        } else {
+                            WalkStop::Stopped
+                        };
+                        early_exit = Some(early);
+                        return Err(stop);
+                    }
+                    Ok(())
+                },
             );
+            if let Some(early) = early_exit {
+                return early;
+            }
+            if matches!(walk_res, Err(WalkStop::Interrupted)) {
+                return (130, "Interrupted\n".to_string());
+            }
         } else {
             let basename = Path::new(raw)
                 .file_name()
                 .or_else(|| resolved.file_name())
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            if grep_file_matches_globs(&basename, raw, &include_globs, &exclude_globs) {
-                file_targets.push((resolved, raw.clone()));
+            if grep_file_matches_globs(&basename, raw, &parsed.include_globs, &parsed.exclude_globs)
+            {
+                if let Err(early) = grep_search_single_target(
+                    Some(&resolved),
+                    raw,
+                    show_filename,
+                    stdin,
+                    &parsed,
+                    out,
+                    &mut state,
+                    interrupt_flag,
+                ) {
+                    return early;
+                }
             }
         }
     }
 
-    let show_filename = filename_mode.unwrap_or(file_targets.len() > 1 || recursive);
-    for (path, label) in file_targets {
-        if interrupt_flag.load(Ordering::SeqCst) {
-            return (130, out, "Interrupted\n".to_string());
-        }
-        let text = if label == "-" {
-            stdin.to_string()
-        } else {
-            match fs::read(&path) {
-                Ok(bytes) => {
-                    if is_probably_binary(&bytes) {
-                        continue;
-                    }
-                    String::from_utf8_lossy(&bytes).into_owned()
-                }
-                Err(err) => {
-                    had_error = true;
-                    if !no_messages {
-                        err_out.push_str(&format!("grep: {label}: {err}\n"));
-                    }
-                    continue;
-                }
-            }
-        };
+    emit_search_summary_notes(
+        "grep",
+        state.skipped_large_count,
+        state.truncated_line_count,
+        quiet,
+        parsed.no_messages,
+        &mut state.err_out,
+    );
 
-        let target_label = show_filename.then_some(label.as_str());
-        match search_text_target(
-            &text,
-            target_label,
-            &label,
-            &regexes,
-            display_opts,
-            &mut out,
-            &mut printed_any_hunk,
-            interrupt_flag,
-        ) {
-            Ok(matched) => {
-                let selected = if files_without_match {
-                    !matched
-                } else {
-                    matched
-                };
-                if selected {
-                    matched_any = true;
-                    if quiet {
-                        return (0, String::new(), String::new());
-                    }
-                }
-            }
-            Err(()) => return (130, out, "Interrupted\n".to_string()),
-        }
-    }
-
-    let code = if had_error {
+    let code = if state.had_error {
         2
-    } else if matched_any {
+    } else if state.matched_any {
         0
     } else {
         1
     };
-    (code, out, err_out)
+    (code, state.err_out)
 }
 
 fn read_pattern_file(raw: &str, cwd: &Path, sandbox: &SandboxPolicy) -> Result<Vec<String>, String> {
     let path = sandbox.resolve_path(cwd, raw)?;
-    if path.is_dir() {
-        return Err(format!("{raw}: Is a directory"));
+    match read_file_bounded(&path, MAX_PATTERN_FILE_BYTES) {
+        Ok(bytes) => {
+            let content = String::from_utf8_lossy(&bytes);
+            Ok(content
+                .lines()
+                .map(|l| l.trim_end_matches('\r').to_string())
+                .collect())
+        }
+        Err(ReadBoundedError::IsDirectory) => Err(format!("{raw}: Is a directory")),
+        Err(ReadBoundedError::TooLarge(_)) => Err(format!(
+            "{raw}: pattern file exceeds maximum size ({MAX_PATTERN_FILE_BYTES} bytes)"
+        )),
+        Err(ReadBoundedError::Io(e)) => Err(format!("{raw}: {e}")),
     }
-    let content = fs::read_to_string(&path).map_err(|e| format!("{raw}: {e}"))?;
-    Ok(content
-        .lines()
-        .map(|l| l.trim_end_matches('\r').to_string())
-        .collect())
 }
 
 fn grep_glob_matches(glob: &str, basename: &str, rel_path: &str) -> bool {
@@ -988,28 +1305,35 @@ fn grep_file_matches_globs(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_files_recursive(
+fn walk_grep_recursive<F>(
     dir: &Path,
     display: &Path,
     include_globs: &[String],
     exclude_globs: &[String],
     exclude_dir_globs: &[String],
+    allow_git_dir: bool,
     sandbox: &SandboxPolicy,
     interrupt_flag: &AtomicBool,
-    out: &mut Vec<(PathBuf, String)>,
-) {
-    if interrupt_flag.load(Ordering::SeqCst)
-        || !dir.starts_with(&sandbox.root)
-        || sandbox.is_protected_db_path(dir)
-    {
-        return;
+    on_file: &mut F,
+) -> Result<(), WalkStop>
+where
+    F: FnMut(PathBuf, String) -> Result<(), WalkStop>,
+{
+    if interrupt_flag.load(Ordering::SeqCst) {
+        return Err(WalkStop::Interrupted);
+    }
+    if !dir.starts_with(&sandbox.root) || sandbox.is_protected_db_path(dir) {
+        return Ok(());
     }
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return Ok(());
     };
     let mut sorted: Vec<_> = entries.filter_map(Result::ok).collect();
     sorted.sort_by_key(|e| e.file_name());
     for entry in sorted {
+        if interrupt_flag.load(Ordering::SeqCst) {
+            return Err(WalkStop::Interrupted);
+        }
         let Ok(ft) = entry.file_type() else {
             continue;
         };
@@ -1024,26 +1348,31 @@ fn collect_files_recursive(
         let name_str = name.to_string_lossy();
         let disp = display.join(&name);
         if ft.is_dir() {
+            if !allow_git_dir && name_str.eq_ignore_ascii_case(".git") {
+                continue;
+            }
             if exclude_dir_globs.iter().any(|g| glob_match(g, &name_str)) {
                 continue;
             }
-            collect_files_recursive(
+            walk_grep_recursive(
                 &path,
                 &disp,
                 include_globs,
                 exclude_globs,
                 exclude_dir_globs,
+                allow_git_dir,
                 sandbox,
                 interrupt_flag,
-                out,
-            );
+                on_file,
+            )?;
         } else if ft.is_file() {
             let disp_str = disp.to_string_lossy().into_owned();
             if grep_file_matches_globs(&name_str, &disp_str, include_globs, exclude_globs) {
-                out.push((path, disp_str));
+                on_file(path, disp_str)?;
             }
         }
     }
+    Ok(())
 }
 
 fn rg_type_globs(type_name: &str) -> Option<&'static [&'static str]> {
@@ -1073,13 +1402,18 @@ fn rg_type_globs(type_name: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-pub fn run_rg(
-    args: &[String],
-    stdin: &str,
-    cwd: &Path,
-    sandbox: &SandboxPolicy,
-    interrupt_flag: &AtomicBool,
-) -> (i32, String, String) {
+struct ParsedRg {
+    list_files_only: bool,
+    walk_opts: WalkOptions,
+    globs: Vec<GlobFilter>,
+    type_globs: Vec<GlobFilter>,
+    raw_roots: Vec<String>,
+    no_explicit_path: bool,
+    display_opts: SearchDisplayOpts,
+    regexes: Vec<RegexPattern>,
+}
+
+fn parse_rg_args(args: &[String]) -> Result<ParsedRg, (i32, String)> {
     let mut ignore_case = false;
     let mut line_numbers = true;
     let mut files_with_matches = false;
@@ -1135,11 +1469,7 @@ pub fn run_rg(
             if arg == "-e" || arg == "--regexp" {
                 i += 1;
                 if i >= args.len() {
-                    return (
-                        2,
-                        String::new(),
-                        "rg: --regexp requires an argument\n".to_string(),
-                    );
+                    return Err((2, "rg: --regexp requires an argument\n".to_string()));
                 }
                 patterns.push(args[i].clone());
                 has_pattern_spec = true;
@@ -1155,18 +1485,10 @@ pub fn run_rg(
             if arg == "-t" || arg == "--type" {
                 i += 1;
                 if i >= args.len() {
-                    return (
-                        2,
-                        String::new(),
-                        "rg: --type requires an argument\n".to_string(),
-                    );
+                    return Err((2, "rg: --type requires an argument\n".to_string()));
                 }
                 let Some(exts) = rg_type_globs(&args[i]) else {
-                    return (
-                        2,
-                        String::new(),
-                        format!("rg: unrecognized file type: {}\n", args[i]),
-                    );
+                    return Err((2, format!("rg: unrecognized file type: {}\n", args[i])));
                 };
                 for pat in exts {
                     type_globs.push(GlobFilter::parse(pat));
@@ -1176,7 +1498,7 @@ pub fn run_rg(
             }
             if let Some(t) = arg.strip_prefix("--type=") {
                 let Some(exts) = rg_type_globs(t) else {
-                    return (2, String::new(), format!("rg: unrecognized file type: {t}\n"));
+                    return Err((2, format!("rg: unrecognized file type: {t}\n")));
                 };
                 for pat in exts {
                     type_globs.push(GlobFilter::parse(pat));
@@ -1187,33 +1509,20 @@ pub fn run_rg(
             if arg == "-m" || arg == "--max-count" {
                 i += 1;
                 if i >= args.len() {
-                    return (
-                        2,
-                        String::new(),
-                        "rg: --max-count requires an argument\n".to_string(),
-                    );
+                    return Err((2, "rg: --max-count requires an argument\n".to_string()));
                 }
-                match parse_usize_opt(&args[i], "rg", "-m") {
-                    Ok(n) => max_count = Some(n),
-                    Err(e) => return (2, String::new(), e),
-                }
+                max_count = Some(parse_usize_opt(&args[i], "rg", "-m").map_err(|e| (2, e))?);
                 i += 1;
                 continue;
             }
             if let Some(v) = arg.strip_prefix("--max-count=") {
-                match parse_usize_opt(v, "rg", "--max-count") {
-                    Ok(n) => max_count = Some(n),
-                    Err(e) => return (2, String::new(), e),
-                }
+                max_count = Some(parse_usize_opt(v, "rg", "--max-count").map_err(|e| (2, e))?);
                 i += 1;
                 continue;
             }
             if let Some(v) = arg.strip_prefix("-m") {
                 if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) {
-                    match parse_usize_opt(v, "rg", "-m") {
-                        Ok(n) => max_count = Some(n),
-                        Err(e) => return (2, String::new(), e),
-                    }
+                    max_count = Some(parse_usize_opt(v, "rg", "-m").map_err(|e| (2, e))?);
                     i += 1;
                     continue;
                 }
@@ -1221,11 +1530,7 @@ pub fn run_rg(
             if arg == "-g" || arg == "--glob" {
                 i += 1;
                 if i >= args.len() {
-                    return (
-                        2,
-                        String::new(),
-                        "rg: --glob requires an argument\n".to_string(),
-                    );
+                    return Err((2, "rg: --glob requires an argument\n".to_string()));
                 }
                 globs.push(GlobFilter::parse(&args[i]));
                 i += 1;
@@ -1239,33 +1544,21 @@ pub fn run_rg(
             if arg == "-A" || arg == "--after-context" {
                 i += 1;
                 if i >= args.len() {
-                    return (
-                        2,
-                        String::new(),
-                        "rg: --after-context requires an argument\n".to_string(),
-                    );
+                    return Err((2, "rg: --after-context requires an argument\n".to_string()));
                 }
-                match parse_usize_opt(&args[i], "rg", "-A") {
-                    Ok(n) => after_context = n,
-                    Err(e) => return (2, String::new(), e),
-                }
+                after_context = parse_usize_opt(&args[i], "rg", "-A").map_err(|e| (2, e))?;
                 i += 1;
                 continue;
             }
             if let Some(v) = arg.strip_prefix("--after-context=") {
-                match parse_usize_opt(v, "rg", "--after-context") {
-                    Ok(n) => after_context = n,
-                    Err(e) => return (2, String::new(), e),
-                }
+                after_context =
+                    parse_usize_opt(v, "rg", "--after-context").map_err(|e| (2, e))?;
                 i += 1;
                 continue;
             }
             if let Some(v) = arg.strip_prefix("-A") {
                 if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) {
-                    match parse_usize_opt(v, "rg", "-A") {
-                        Ok(n) => after_context = n,
-                        Err(e) => return (2, String::new(), e),
-                    }
+                    after_context = parse_usize_opt(v, "rg", "-A").map_err(|e| (2, e))?;
                     i += 1;
                     continue;
                 }
@@ -1273,33 +1566,21 @@ pub fn run_rg(
             if arg == "-B" || arg == "--before-context" {
                 i += 1;
                 if i >= args.len() {
-                    return (
-                        2,
-                        String::new(),
-                        "rg: --before-context requires an argument\n".to_string(),
-                    );
+                    return Err((2, "rg: --before-context requires an argument\n".to_string()));
                 }
-                match parse_usize_opt(&args[i], "rg", "-B") {
-                    Ok(n) => before_context = n,
-                    Err(e) => return (2, String::new(), e),
-                }
+                before_context = parse_usize_opt(&args[i], "rg", "-B").map_err(|e| (2, e))?;
                 i += 1;
                 continue;
             }
             if let Some(v) = arg.strip_prefix("--before-context=") {
-                match parse_usize_opt(v, "rg", "--before-context") {
-                    Ok(n) => before_context = n,
-                    Err(e) => return (2, String::new(), e),
-                }
+                before_context =
+                    parse_usize_opt(v, "rg", "--before-context").map_err(|e| (2, e))?;
                 i += 1;
                 continue;
             }
             if let Some(v) = arg.strip_prefix("-B") {
                 if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) {
-                    match parse_usize_opt(v, "rg", "-B") {
-                        Ok(n) => before_context = n,
-                        Err(e) => return (2, String::new(), e),
-                    }
+                    before_context = parse_usize_opt(v, "rg", "-B").map_err(|e| (2, e))?;
                     i += 1;
                     continue;
                 }
@@ -1307,42 +1588,26 @@ pub fn run_rg(
             if arg == "-C" || arg == "--context" {
                 i += 1;
                 if i >= args.len() {
-                    return (
-                        2,
-                        String::new(),
-                        "rg: --context requires an argument\n".to_string(),
-                    );
+                    return Err((2, "rg: --context requires an argument\n".to_string()));
                 }
-                match parse_usize_opt(&args[i], "rg", "-C") {
-                    Ok(n) => {
-                        before_context = n;
-                        after_context = n;
-                    }
-                    Err(e) => return (2, String::new(), e),
-                }
+                let n = parse_usize_opt(&args[i], "rg", "-C").map_err(|e| (2, e))?;
+                before_context = n;
+                after_context = n;
                 i += 1;
                 continue;
             }
             if let Some(v) = arg.strip_prefix("--context=") {
-                match parse_usize_opt(v, "rg", "--context") {
-                    Ok(n) => {
-                        before_context = n;
-                        after_context = n;
-                    }
-                    Err(e) => return (2, String::new(), e),
-                }
+                let n = parse_usize_opt(v, "rg", "--context").map_err(|e| (2, e))?;
+                before_context = n;
+                after_context = n;
                 i += 1;
                 continue;
             }
             if let Some(v) = arg.strip_prefix("-C") {
                 if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) {
-                    match parse_usize_opt(v, "rg", "-C") {
-                        Ok(n) => {
-                            before_context = n;
-                            after_context = n;
-                        }
-                        Err(e) => return (2, String::new(), e),
-                    }
+                    let n = parse_usize_opt(v, "rg", "-C").map_err(|e| (2, e))?;
+                    before_context = n;
+                    after_context = n;
                     i += 1;
                     continue;
                 }
@@ -1412,11 +1677,10 @@ pub fn run_rg(
                             } else {
                                 i += 1;
                                 if i >= args.len() {
-                                    return (
+                                    return Err((
                                         2,
-                                        String::new(),
                                         "rg: --regexp requires an argument\n".to_string(),
-                                    );
+                                    ));
                                 }
                                 patterns.push(args[i].clone());
                             }
@@ -1430,27 +1694,25 @@ pub fn run_rg(
                             } else {
                                 i += 1;
                                 if i >= args.len() {
-                                    return (
+                                    return Err((
                                         2,
-                                        String::new(),
                                         "rg: --type requires an argument\n".to_string(),
-                                    );
+                                    ));
                                 }
                                 args[i].clone()
                             };
                             let Some(exts) = rg_type_globs(&t_name) else {
-                                return (
+                                return Err((
                                     2,
-                                    String::new(),
                                     format!("rg: unrecognized file type: {t_name}\n"),
-                                );
+                                ));
                             };
                             for pat in exts {
                                 type_globs.push(GlobFilter::parse(pat));
                             }
                             break;
                         }
-                        _ => return (2, String::new(), format!("rg: unknown flag '-{ch}'\n")),
+                        _ => return Err((2, format!("rg: unknown flag '-{ch}'\n"))),
                     }
                 }
                 i += 1;
@@ -1466,191 +1728,371 @@ pub fn run_rg(
         no_ignore: no_ignore || unrestricted >= 1,
     };
 
-    let filter_by_type = |files: Vec<(PathBuf, String)>| -> Vec<(PathBuf, String)> {
-        if type_globs.is_empty() {
-            return files;
-        }
-        files
-            .into_iter()
-            .filter(|(p, disp)| {
-                let fname = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                gitignore::should_include_with_globs(&type_globs, disp, &fname)
-            })
-            .collect()
-    };
-
     if list_files_only {
         let raw_roots: Vec<String> = if positional.is_empty() {
             vec![".".to_string()]
         } else {
             positional
         };
-        let mut roots = Vec::with_capacity(raw_roots.len());
-        for r in &raw_roots {
-            match sandbox.resolve_path(cwd, r) {
-                Ok(p) => roots.push(p),
-                Err(err) => return (2, String::new(), format!("rg: {err}\n")),
-            }
-        }
-        let display_roots: Vec<PathBuf> = raw_roots.iter().map(PathBuf::from).collect();
-        let files = match gitignore::walk_files_with_options(
-            &roots,
-            &display_roots,
-            &globs,
+        return Ok(ParsedRg {
+            list_files_only: true,
             walk_opts,
-            sandbox,
-            interrupt_flag,
-        ) {
-            Ok(f) => filter_by_type(f),
-            Err(_) => return (130, String::new(), "Interrupted\n".to_string()),
-        };
-        let mut out = String::new();
-        for (_, disp) in &files {
-            out.push_str(disp);
-            out.push('\n');
-        }
-        return (if files.is_empty() { 1 } else { 0 }, out, String::new());
+            globs,
+            type_globs,
+            raw_roots,
+            no_explicit_path: false,
+            display_opts: SearchDisplayOpts {
+                line_numbers,
+                invert,
+                files_with_matches,
+                files_without_match: false,
+                count_only,
+                emit_zero_count: false,
+                only_matching,
+                quiet,
+                whole_word,
+                whole_line: false,
+                fixed_strings,
+                before_context,
+                after_context,
+                max_count,
+            },
+            regexes: Vec::new(),
+        });
     }
 
-    let raw_roots: Vec<String>;
-    if has_pattern_spec {
-        raw_roots = if positional.is_empty() {
+    let raw_roots: Vec<String> = if has_pattern_spec {
+        if positional.is_empty() {
             vec![".".to_string()]
         } else {
             positional.clone()
-        };
+        }
     } else {
         let Some(pat_str) = positional.first() else {
-            return (2, String::new(), "rg: missing search pattern\n".to_string());
+            return Err((2, "rg: missing search pattern\n".to_string()));
         };
         patterns.push(pat_str.clone());
-        raw_roots = if positional.len() <= 1 {
+        if positional.len() <= 1 {
             vec![".".to_string()]
         } else {
             positional[1..].to_vec()
-        };
-    }
-
-    let regexes = match compile_patterns(
-        &patterns,
-        ignore_case,
-        fixed_strings,
-        whole_word,
-        false,
-    ) {
-        Ok(r) => r,
-        Err(err) => return (2, String::new(), format!("rg: invalid regex: {err}\n")),
+        }
     };
 
-    let display_opts = SearchDisplayOpts {
-        line_numbers,
-        invert,
-        files_with_matches,
-        files_without_match: false,
-        count_only,
-        only_matching,
-        quiet,
-        whole_word,
-        whole_line: false,
-        fixed_strings,
-        before_context,
-        after_context,
-        max_count,
-    };
+    let regexes = compile_patterns(&patterns, ignore_case, fixed_strings, whole_word, false)
+        .map_err(|err| (2, format!("rg: invalid regex: {err}\n")))?;
 
     let no_explicit_path = if has_pattern_spec {
         positional.is_empty()
     } else {
         positional.len() == 1
     };
-    // If stdin was piped and no explicit path was passed, search stdin (like ripgrep).
-    if no_explicit_path && !stdin.is_empty() {
-        let mut out = String::new();
-        let mut printed_any_hunk = false;
-        match search_text_target(
-            stdin,
-            None,
-            "<stdin>",
-            &regexes,
-            display_opts,
-            &mut out,
-            &mut printed_any_hunk,
-            interrupt_flag,
-        ) {
-            Ok(matched) => return (if matched { 0 } else { 1 }, out, String::new()),
-            Err(()) => return (130, out, "Interrupted\n".to_string()),
-        }
-    }
 
-    let mut roots = Vec::with_capacity(raw_roots.len());
-    for r in &raw_roots {
-        match sandbox.resolve_path(cwd, r) {
-            Ok(p) => roots.push(p),
-            Err(err) => return (2, String::new(), format!("rg: {err}\n")),
-        }
-    }
-    let display_roots: Vec<PathBuf> = raw_roots.iter().map(PathBuf::from).collect();
-
-    let files = match gitignore::walk_files_with_options(
-        &roots,
-        &display_roots,
-        &globs,
+    Ok(ParsedRg {
+        list_files_only: false,
         walk_opts,
-        sandbox,
-        interrupt_flag,
-    ) {
-        Ok(f) => filter_by_type(f),
-        Err(_) => return (130, String::new(), "Interrupted\n".to_string()),
+        globs,
+        type_globs,
+        raw_roots,
+        no_explicit_path,
+        display_opts: SearchDisplayOpts {
+            line_numbers,
+            invert,
+            files_with_matches,
+            files_without_match: false,
+            count_only,
+            emit_zero_count: false,
+            only_matching,
+            quiet,
+            whole_word,
+            whole_line: false,
+            fixed_strings,
+            before_context,
+            after_context,
+            max_count,
+        },
+        regexes,
+    })
+}
+
+/// Returns a streaming line matcher if `cmd` (`grep` or `rg`) is invoked in quiet mode reading stdin.
+pub(crate) fn try_prepare_quiet_pipeline_matcher(
+    cmd: &str,
+    args: &[String],
+    cwd: &Path,
+    sandbox: &SandboxPolicy,
+) -> Option<QuietMatchConfig> {
+    match cmd {
+        "grep" => {
+            let parsed = parse_grep_args(args, cwd, sandbox).ok()?;
+            let stdin_only =
+                parsed.paths.is_empty() || (parsed.paths.len() == 1 && parsed.paths[0] == "-");
+            if !parsed.display_opts.quiet
+                || parsed.display_opts.files_without_match
+                || !stdin_only
+            {
+                return None;
+            }
+            Some(QuietMatchConfig {
+                regexes: parsed.regexes,
+                invert: parsed.display_opts.invert,
+                fixed_strings: parsed.display_opts.fixed_strings,
+                whole_word: parsed.display_opts.whole_word,
+                whole_line: parsed.display_opts.whole_line,
+            })
+        }
+        "rg" => {
+            let parsed = parse_rg_args(args).ok()?;
+            if parsed.list_files_only || !parsed.display_opts.quiet || !parsed.no_explicit_path {
+                return None;
+            }
+            Some(QuietMatchConfig {
+                regexes: parsed.regexes,
+                invert: parsed.display_opts.invert,
+                fixed_strings: parsed.display_opts.fixed_strings,
+                whole_word: parsed.display_opts.whole_word,
+                whole_line: parsed.display_opts.whole_line,
+            })
+        }
+        _ => None,
+    }
+}
+
+pub fn run_rg(
+    args: &[String],
+    stdin: &str,
+    cwd: &Path,
+    sandbox: &SandboxPolicy,
+    interrupt_flag: &AtomicBool,
+) -> (i32, String, String) {
+    let mut sink = BoundedStringSink::default_bounded();
+    let (code, err) = run_rg_to_sink(args, stdin, cwd, sandbox, interrupt_flag, &mut sink);
+    (code, sink.take_string(), err)
+}
+
+pub fn run_rg_to_sink(
+    args: &[String],
+    stdin: &str,
+    cwd: &Path,
+    sandbox: &SandboxPolicy,
+    interrupt_flag: &AtomicBool,
+    out: &mut dyn OutputSink,
+) -> (i32, String) {
+    let parsed = match parse_rg_args(args) {
+        Ok(p) => p,
+        Err((code, err)) => return (code, err),
     };
 
-    let mut out = String::new();
-    let mut matched_any = false;
-    let mut printed_any_hunk = false;
-    let show_file_prefix = !(files.len() == 1 && roots.len() == 1 && roots[0].is_file());
+    let matches_type = |p: &Path, disp: &str| -> bool {
+        if parsed.type_globs.is_empty() {
+            return true;
+        }
+        let fname = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        gitignore::should_include_with_globs(&parsed.type_globs, disp, &fname)
+    };
 
-    for (path, display) in files {
-        if interrupt_flag.load(Ordering::SeqCst) {
-            return (130, out, "Interrupted\n".to_string());
-        }
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        if is_probably_binary(&bytes) {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        let label = show_file_prefix.then_some(display.as_str());
-        // For `rg -c`, skip files with 0 matches (standard ripgrep behavior).
-        let mut file_out = String::new();
-        match search_text_target(
-            &text,
-            label,
-            &display,
-            &regexes,
-            display_opts,
-            &mut file_out,
-            &mut printed_any_hunk,
-            interrupt_flag,
-        ) {
-            Ok(matched) => {
-                if matched {
-                    matched_any = true;
-                    if quiet {
-                        return (0, String::new(), String::new());
-                    }
-                    out.push_str(&file_out);
-                } else if !count_only {
-                    out.push_str(&file_out);
-                }
+    if parsed.list_files_only {
+        let mut roots = Vec::with_capacity(parsed.raw_roots.len());
+        for r in &parsed.raw_roots {
+            match sandbox.resolve_path(cwd, r) {
+                Ok(p) => roots.push(p),
+                Err(err) => return (2, format!("rg: {err}\n")),
             }
-            Err(()) => return (130, out, "Interrupted\n".to_string()),
         }
+        let display_roots: Vec<PathBuf> = parsed.raw_roots.iter().map(PathBuf::from).collect();
+        let mut any_file = false;
+        let mut sink_err: Option<SinkError> = None;
+        let walk_res = gitignore::walk_files_streaming(
+            &roots,
+            &display_roots,
+            &parsed.globs,
+            parsed.walk_opts,
+            sandbox,
+            interrupt_flag,
+            |path, disp| {
+                if !matches_type(&path, &disp) {
+                    return Ok(());
+                }
+                any_file = true;
+                if let Err(e) = out.write_line(&disp) {
+                    sink_err = Some(e);
+                    return Err(if matches!(e, SinkError::Interrupted) {
+                        WalkStop::Interrupted
+                    } else {
+                        WalkStop::Stopped
+                    });
+                }
+                Ok(())
+            },
+        );
+        if let Some(err) = sink_err {
+            return match err {
+                SinkError::Interrupted => (130, "Interrupted\n".to_string()),
+                SinkError::BrokenPipe => (141, String::new()),
+                SinkError::LimitReached {
+                    bytes_cap,
+                    lines_cap,
+                } => (2, search_limit_warning("rg", bytes_cap, lines_cap)),
+            };
+        }
+        if matches!(walk_res, Err(WalkStop::Interrupted)) {
+            return (130, "Interrupted\n".to_string());
+        }
+        return (if any_file { 0 } else { 1 }, String::new());
     }
 
-    (if matched_any { 0 } else { 1 }, out, String::new())
+    let mut err_out = String::new();
+    let mut printed_any_hunk = false;
+    let mut truncated_line_count = 0usize;
+
+    // If stdin was piped and no explicit path was passed, search stdin (like ripgrep).
+    if parsed.no_explicit_path && !stdin.is_empty() {
+        let mut stdin_opts = parsed.display_opts;
+        stdin_opts.emit_zero_count = true;
+        let mut reader = BufReader::new(Cursor::new(stdin.as_bytes()));
+        return match search_reader_streaming(
+            &mut reader,
+            None,
+            "<stdin>",
+            &parsed.regexes,
+            stdin_opts,
+            out,
+            &mut printed_any_hunk,
+            &mut truncated_line_count,
+            interrupt_flag,
+        ) {
+            StreamSearchOutcome::Done { matched } => {
+                emit_search_summary_notes(
+                    "rg",
+                    0,
+                    truncated_line_count,
+                    parsed.display_opts.quiet,
+                    false,
+                    &mut err_out,
+                );
+                (if matched { 0 } else { 1 }, err_out)
+            }
+            StreamSearchOutcome::SinkErr(SinkError::Interrupted) => (130, "Interrupted\n".to_string()),
+            StreamSearchOutcome::SinkErr(SinkError::BrokenPipe) => (141, err_out),
+            StreamSearchOutcome::SinkErr(SinkError::LimitReached {
+                bytes_cap,
+                lines_cap,
+            }) => {
+                err_out.push_str(&search_limit_warning("rg", bytes_cap, lines_cap));
+                (2, err_out)
+            }
+            StreamSearchOutcome::IoErr(e) => (2, format!("rg: <stdin>: {e}\n")),
+        };
+    }
+
+    let mut roots = Vec::with_capacity(parsed.raw_roots.len());
+    for r in &parsed.raw_roots {
+        match sandbox.resolve_path(cwd, r) {
+            Ok(p) => roots.push(p),
+            Err(err) => return (2, format!("rg: {err}\n")),
+        }
+    }
+    let display_roots: Vec<PathBuf> = parsed.raw_roots.iter().map(PathBuf::from).collect();
+
+    let show_file_prefix = roots.len() > 1 || !roots[0].is_file();
+    let mut matched_any = false;
+    let mut skipped_large_count = 0usize;
+    let mut early_exit: Option<(i32, String)> = None;
+
+    let walk_res = gitignore::walk_files_streaming(
+        &roots,
+        &display_roots,
+        &parsed.globs,
+        parsed.walk_opts,
+        sandbox,
+        interrupt_flag,
+        |path, display| {
+            if interrupt_flag.load(Ordering::SeqCst) {
+                early_exit = Some((130, "Interrupted\n".to_string()));
+                return Err(WalkStop::Interrupted);
+            }
+            if out.is_broken() {
+                early_exit = Some((141, err_out.clone()));
+                return Err(WalkStop::Stopped);
+            }
+            if !matches_type(&path, &display) {
+                return Ok(());
+            }
+
+            let reader = match open_text_file_checked(&path, MAX_SEARCH_FILE_BYTES) {
+                Ok(TextFileCheck::SkippedTooLarge(_)) => {
+                    skipped_large_count += 1;
+                    return Ok(());
+                }
+                Ok(TextFileCheck::SkippedBinary | TextFileCheck::SkippedNonRegular) => return Ok(()),
+                Ok(TextFileCheck::Reader(r)) => r,
+                Err(_) => return Ok(()),
+            };
+            let mut bounded = reader.take(MAX_SEARCH_FILE_BYTES);
+            let label = show_file_prefix.then_some(display.as_str());
+
+            match search_reader_streaming(
+                &mut bounded,
+                label,
+                &display,
+                &parsed.regexes,
+                parsed.display_opts,
+                out,
+                &mut printed_any_hunk,
+                &mut truncated_line_count,
+                interrupt_flag,
+            ) {
+                StreamSearchOutcome::Done { matched } => {
+                    if matched {
+                        matched_any = true;
+                        if parsed.display_opts.quiet {
+                            early_exit = Some((0, String::new()));
+                            return Err(WalkStop::Stopped);
+                        }
+                    }
+                    Ok(())
+                }
+                StreamSearchOutcome::SinkErr(SinkError::Interrupted) => {
+                    early_exit = Some((130, "Interrupted\n".to_string()));
+                    Err(WalkStop::Interrupted)
+                }
+                StreamSearchOutcome::SinkErr(SinkError::BrokenPipe) => {
+                    early_exit = Some((141, err_out.clone()));
+                    Err(WalkStop::Stopped)
+                }
+                StreamSearchOutcome::SinkErr(SinkError::LimitReached {
+                    bytes_cap,
+                    lines_cap,
+                }) => {
+                    err_out.push_str(&search_limit_warning("rg", bytes_cap, lines_cap));
+                    early_exit = Some((2, err_out.clone()));
+                    Err(WalkStop::Stopped)
+                }
+                StreamSearchOutcome::IoErr(_) => Ok(()),
+            }
+        },
+    );
+
+    if let Some(early) = early_exit {
+        return early;
+    }
+    if matches!(walk_res, Err(WalkStop::Interrupted)) {
+        return (130, "Interrupted\n".to_string());
+    }
+
+    emit_search_summary_notes(
+        "rg",
+        skipped_large_count,
+        truncated_line_count,
+        parsed.display_opts.quiet,
+        false,
+        &mut err_out,
+    );
+
+    (if matched_any { 0 } else { 1 }, err_out)
 }
 
 #[derive(Clone, Copy)]
@@ -1939,6 +2381,18 @@ pub fn run_find(
     sandbox: &SandboxPolicy,
     interrupt_flag: &AtomicBool,
 ) -> (i32, String, String) {
+    let mut sink = BoundedStringSink::default_bounded();
+    let (code, err) = run_find_to_sink(args, cwd, sandbox, interrupt_flag, &mut sink);
+    (code, sink.take_string(), err)
+}
+
+pub fn run_find_to_sink(
+    args: &[String],
+    cwd: &Path,
+    sandbox: &SandboxPolicy,
+    interrupt_flag: &AtomicBool,
+    out: &mut dyn OutputSink,
+) -> (i32, String) {
     let mut roots = Vec::new();
     let mut expr_start = 0usize;
     while expr_start < args.len() {
@@ -1967,12 +2421,11 @@ pub fn run_find(
         };
         let parsed = match parser.parse_or(0) {
             Ok(e) => e,
-            Err(err) => return (1, String::new(), err),
+            Err(err) => return (1, err),
         };
         if parser.pos < parser.tokens.len() {
             return (
                 1,
-                String::new(),
                 format!("find: unexpected token `{}'\n", parser.tokens[parser.pos]),
             );
         }
@@ -1983,7 +2436,6 @@ pub fn run_find(
     let post_order = depth_first || has_delete;
     let implicit_print = !expr.has_explicit_output_or_delete();
 
-    let mut out = String::new();
     let mut err_out = String::new();
     let mut exit_code = 0;
 
@@ -2011,20 +2463,31 @@ pub fn run_find(
             sandbox,
             interrupt_flag,
         };
-        if let Err(()) = find_walk(
+        match find_walk(
             &resolved,
             Path::new(&raw),
             0,
             &ctx,
-            &mut out,
+            out,
             &mut err_out,
             &mut exit_code,
         ) {
-            return (130, out, "Interrupted\n".to_string());
+            Ok(()) => {}
+            Err(SinkError::Interrupted) => return (130, "Interrupted\n".to_string()),
+            Err(SinkError::BrokenPipe) => return (141, err_out),
+            Err(SinkError::LimitReached {
+                bytes_cap,
+                lines_cap,
+            }) => {
+                err_out.push_str(&format!(
+                    "find: output truncated at {bytes_cap} bytes / {lines_cap} lines (narrow your path, use -maxdepth, or pipe to head)\n"
+                ));
+                return (1, err_out);
+            }
         }
     }
 
-    (exit_code, out, err_out)
+    (exit_code, err_out)
 }
 
 struct FindWalkCfg<'a> {
@@ -2039,9 +2502,14 @@ struct FindWalkCfg<'a> {
 }
 
 fn is_git_path(path: &Path) -> bool {
-    path.components().any(|c| c.as_os_str() == OsStr::new(".git"))
+    path.components().any(|c| {
+        c.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(".git")
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_find_expr(
     expr: &FindExpr,
     real_path: &Path,
@@ -2049,12 +2517,12 @@ fn eval_find_expr(
     meta: &fs::Metadata,
     sandbox: &SandboxPolicy,
     pruned: &mut bool,
-    out: &mut String,
+    out: &mut dyn OutputSink,
     err_out: &mut String,
     exit_code: &mut i32,
-) -> bool {
+) -> Result<bool, SinkError> {
     let ft = meta.file_type();
-    match expr {
+    Ok(match expr {
         FindExpr::True => true,
         FindExpr::Not(inner) => !eval_find_expr(
             inner,
@@ -2066,7 +2534,7 @@ fn eval_find_expr(
             out,
             err_out,
             exit_code,
-        ),
+        )?,
         FindExpr::And(a, b) => {
             eval_find_expr(
                 a,
@@ -2078,7 +2546,7 @@ fn eval_find_expr(
                 out,
                 err_out,
                 exit_code,
-            ) && eval_find_expr(
+            )? && eval_find_expr(
                 b,
                 real_path,
                 display_path,
@@ -2088,7 +2556,7 @@ fn eval_find_expr(
                 out,
                 err_out,
                 exit_code,
-            )
+            )?
         }
         FindExpr::Or(a, b) => {
             eval_find_expr(
@@ -2101,7 +2569,7 @@ fn eval_find_expr(
                 out,
                 err_out,
                 exit_code,
-            ) || eval_find_expr(
+            )? || eval_find_expr(
                 b,
                 real_path,
                 display_path,
@@ -2111,7 +2579,7 @@ fn eval_find_expr(
                 out,
                 err_out,
                 exit_code,
-            )
+            )?
         }
         FindExpr::Name { pat, ci } => {
             let fname = display_path
@@ -2163,7 +2631,7 @@ fn eval_find_expr(
         }
         FindExpr::Mtime(spec) => {
             let Ok(mtime) = meta.modified() else {
-                return false;
+                return Ok(false);
             };
             let age_days = SystemTime::now()
                 .duration_since(mtime)
@@ -2181,15 +2649,19 @@ fn eval_find_expr(
             true
         }
         FindExpr::Print { nul } => {
-            out.push_str(&display_path.to_string_lossy());
-            out.push(if *nul { '\0' } else { '\n' });
+            let s = display_path.to_string_lossy();
+            if *nul {
+                out.write_str(&format!("{s}\0"))?;
+            } else {
+                out.write_line(&s)?;
+            }
             true
         }
         FindExpr::Delete => {
             if real_path == sandbox.root {
                 err_out.push_str("find: refusing to delete sandbox root directory\n");
                 *exit_code = 1;
-                return false;
+                return Ok(false);
             }
             if !real_path.starts_with(&sandbox.root) || sandbox.is_protected_db_path(real_path) {
                 err_out.push_str(&format!(
@@ -2197,12 +2669,12 @@ fn eval_find_expr(
                     display_path.display()
                 ));
                 *exit_code = 1;
-                return false;
+                return Ok(false);
             }
             if sandbox.is_protected_git_hooks_path(real_path) {
                 err_out.push_str("find: Access denied: writing to .git/hooks is prohibited\n");
                 *exit_code = 1;
-                return false;
+                return Ok(false);
             }
             if is_git_path(real_path.strip_prefix(&sandbox.root).unwrap_or(real_path))
                 || is_git_path(display_path)
@@ -2212,7 +2684,7 @@ fn eval_find_expr(
                     display_path.display()
                 ));
                 *exit_code = 1;
-                return false;
+                return Ok(false);
             }
             let res = if ft.is_symlink() || ft.is_file() {
                 fs::remove_file(real_path)
@@ -2233,7 +2705,7 @@ fn eval_find_expr(
                 }
             }
         }
-    }
+    })
 }
 
 fn find_walk(
@@ -2241,12 +2713,15 @@ fn find_walk(
     display_path: &Path,
     depth: usize,
     cfg: &FindWalkCfg<'_>,
-    out: &mut String,
+    out: &mut dyn OutputSink,
     err_out: &mut String,
     exit_code: &mut i32,
-) -> Result<(), ()> {
+) -> Result<(), SinkError> {
     if cfg.interrupt_flag.load(Ordering::SeqCst) {
-        return Err(());
+        return Err(SinkError::Interrupted);
+    }
+    if out.is_broken() {
+        return Err(SinkError::BrokenPipe);
     }
     if !real_path.starts_with(&cfg.sandbox.root) || cfg.sandbox.is_protected_db_path(real_path) {
         return Ok(());
@@ -2280,10 +2755,9 @@ fn find_walk(
             out,
             err_out,
             exit_code,
-        );
+        )?;
         if matched && cfg.implicit_print {
-            out.push_str(&display_path.to_string_lossy());
-            out.push('\n');
+            out.write_line(&display_path.to_string_lossy())?;
         }
     }
 
@@ -2323,10 +2797,9 @@ fn find_walk(
             out,
             err_out,
             exit_code,
-        );
+        )?;
         if matched && cfg.implicit_print {
-            out.push_str(&display_path.to_string_lossy());
-            out.push('\n');
+            out.write_line(&display_path.to_string_lossy())?;
         }
     }
 

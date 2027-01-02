@@ -9,6 +9,7 @@ mod eval;
 mod fs_utils;
 mod gitignore;
 mod jq;
+mod output;
 mod pager;
 mod parser;
 mod regex_engine;
@@ -1032,13 +1033,27 @@ mod tests {
 
         unsafe { vibearbor_shell_destroy(h) };
 
-        // Static source scan ensuring zero forbidden process spawning APIs in src/.
+        // Static source scan ensuring zero forbidden process spawning / App Store APIs in src/.
         let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let forbidden = [
             concat!("std::process", "::Command"),
             concat!("posix_", "spawn"),
+            concat!("posix_", "spawnp"),
             concat!("exec", "ve("),
+            concat!("exec", "vp("),
+            concat!("exec", "l("),
+            concat!("exec", "le("),
+            concat!("exec", "lp("),
+            concat!("exec", "v("),
             concat!("libc::", "fork"),
+            concat!("fo", "rk("),
+            concat!("stat", "fs"),
+            concat!("stat", "vfs"),
+            concat!("po", "pen"),
+            concat!("sys", "tem("),
+            concat!("dl", "open"),
+            concat!("dl", "sym"),
+            concat!("mpro", "tect"),
         ];
         for entry in fs::read_dir(&src_dir).unwrap() {
             let path = entry.unwrap().path();
@@ -4081,6 +4096,610 @@ mod tests {
         assert!(!tmp.path.join("target_repo/.git").exists());
         assert!(tmp.path.join(".git/hooks/pre-commit.sample").exists());
         assert!(tmp.path.join("subrepo/.git/hooks").exists());
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn step1a_output_caps_d1() {
+        let tmp = TempDir::new("step1a_caps");
+        fs::create_dir_all(tmp.path.join("bigtree")).unwrap();
+
+        // Create > 2.5 MiB of matching lines across multiple files (> 10,000 lines too)
+        let line = "match_token_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n";
+        let chunk = line.repeat(200); // ~14.6 KiB, 200 lines per file
+        for idx in 0..180 {
+            fs::write(
+                tmp.path.join(format!("bigtree/file_{idx:03}.txt")),
+                &chunk,
+            )
+            .unwrap();
+        }
+        // Single > 2.5 MiB file for `cat`, `sed`, `awk`, `diff`, `<`
+        let big_single = line.repeat(36_000); // ~2.6 MiB
+        fs::write(tmp.path.join("big_single.txt"), &big_single).unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // grep -r & rg cap at 1 MiB / 10,000 lines with exit code 2 and explicit stderr warning
+        for cmd in [
+            "grep -r match_token bigtree",
+            "rg match_token bigtree",
+        ] {
+            let r = eval_c(h, cmd);
+            assert_eq!(r.exit_code, 2, "expected exit 2 for `{cmd}`: stderr={}", r.stderr);
+            assert!(r.stdout.len() <= crate::output::MAX_OUTPUT_BYTES);
+            assert!(r.stdout.lines().count() <= crate::output::MAX_OUTPUT_LINES);
+            assert!(r.stderr.contains("output truncated"), "stderr={}", r.stderr);
+        }
+
+        // find, ls -R, tree, cat cap at 1 MiB / 10,000 lines with exit code 1 and stderr warning
+        // Create 10,500 tiny files in a dir for find / ls -R / tree line cap
+        fs::create_dir_all(tmp.path.join("manyfiles")).unwrap();
+        for sub in 0..105 {
+            let subdir = tmp.path.join(format!("manyfiles/d_{sub:03}"));
+            fs::create_dir_all(&subdir).unwrap();
+            for f in 0..100 {
+                fs::write(subdir.join(format!("f_{f:02}.txt")), b"").unwrap();
+            }
+        }
+        for cmd in [
+            "find manyfiles -type f",
+            "ls -R manyfiles",
+            "tree manyfiles",
+            "cat big_single.txt",
+        ] {
+            let r = eval_c(h, cmd);
+            assert_eq!(r.exit_code, 1, "expected exit 1 for `{cmd}`: stderr={}", r.stderr);
+            assert!(r.stdout.len() <= crate::output::MAX_OUTPUT_BYTES);
+            assert!(r.stderr.contains("output truncated"), "cmd=`{cmd}` stderr={}", r.stderr);
+        }
+
+        // jq 2 MiB output cap
+        let r_jq = eval_c(h, r#"jq -n '"a" * 3000000'"#);
+        assert_ne!(r_jq.exit_code, 0);
+        assert!(r_jq.stderr.contains("output byte limit exceeded"), "stderr={}", r_jq.stderr);
+
+        // < large_file 8 MiB cap
+        let over_8m = vec![b'a'; (crate::output::MAX_READ_FILE_BYTES as usize) + 1024];
+        fs::write(tmp.path.join("over_8m.txt"), &over_8m).unwrap();
+        let r_redir = eval_c(h, "cat < over_8m.txt");
+        assert_ne!(r_redir.exit_code, 0);
+        assert!(r_redir.stderr.contains("exceeds maximum size"), "stderr={}", r_redir.stderr);
+
+        // sed / awk / diff output cap (> 1 MiB)
+        let r_sed = eval_c(h, "sed 's/match_token/MATCH_TOKEN/' big_single.txt");
+        assert_eq!(r_sed.exit_code, 1);
+        assert!(r_sed.stdout.len() <= crate::output::MAX_OUTPUT_BYTES);
+        assert!(r_sed.stderr.contains("output truncated"), "stderr={}", r_sed.stderr);
+
+        let r_awk = eval_c(h, "awk '{print $0}' big_single.txt");
+        assert_eq!(r_awk.exit_code, 1);
+        assert!(r_awk.stdout.len() <= crate::output::MAX_OUTPUT_BYTES);
+        assert!(r_awk.stderr.contains("output truncated"), "stderr={}", r_awk.stderr);
+
+        fs::write(tmp.path.join("big_single_b.txt"), big_single.replace("match_token", "other_token")).unwrap();
+        let r_diff = eval_c(h, "diff -u big_single.txt big_single_b.txt");
+        assert_eq!(r_diff.exit_code, 1);
+        assert!(r_diff.stdout.len() <= crate::output::MAX_OUTPUT_BYTES);
+        assert!(r_diff.stderr.contains("output truncated"), "stderr={}", r_diff.stderr);
+
+        // Global script/loop output cap
+        let r_loop = eval_c(
+            h,
+            "for i in $(seq 1 50); do cat big_single.txt; done",
+        );
+        assert_eq!(r_loop.exit_code, 1);
+        assert!(r_loop.stdout.len() <= crate::output::MAX_OUTPUT_BYTES);
+        assert!(r_loop.stderr.contains("output truncated"), "stderr={}", r_loop.stderr);
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn step1a_streaming_and_early_stop_d2() {
+        let tmp = TempDir::new("step1a_streaming");
+        fs::create_dir_all(tmp.path.join("bigdir")).unwrap();
+
+        let line = "export const VALUE_0123456789abcdef_0123456789abcdef = 42;\n";
+        let file_body = line.repeat(30); // ~1.7 KiB per file
+        let mut expected_bytes = 0usize;
+        let mut expected_lines = 0usize;
+        // 2,000 files -> ~3.4 MiB, 60,000 lines!
+        for idx in 0..2000 {
+            let rel = format!("bigdir/f_{idx:04}.ts");
+            let mut content = file_body.clone();
+            if idx == 5 {
+                content.push_str("export const SPECIAL_NEEDLE = true;\n");
+            }
+            for l in content.lines() {
+                expected_lines += 1;
+                expected_bytes += format!("{rel}:{l}\n").len();
+            }
+            fs::write(tmp.path.join(&rel), &content).unwrap();
+        }
+        fs::write(tmp.path.join("other.txt"), "from_other_file\nsecond\n").unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // grep -r ... 2>&1 | head -3 -> exit 0, exactly 3 lines, no truncation warning
+        let r_head = eval_c(h, "grep -r 'export' bigdir 2>&1 | head -3");
+        assert_eq!(r_head.exit_code, 0, "stderr={}", r_head.stderr);
+        assert_eq!(r_head.stdout.lines().count(), 3);
+        assert_eq!(r_head.stderr, "");
+
+        // grep -r ... | wc -c and | wc -l exact across > 3 MiB without hitting 1 MiB cap
+        let r_wcc = eval_c(h, "grep -r 'export' bigdir | wc -c");
+        assert_eq!(r_wcc.exit_code, 0, "stderr={}", r_wcc.stderr);
+        assert_eq!(r_wcc.stdout.trim(), expected_bytes.to_string());
+
+        let r_wcl = eval_c(h, "grep -r 'export' bigdir | wc -l");
+        assert_eq!(r_wcl.exit_code, 0, "stderr={}", r_wcl.stderr);
+        assert_eq!(r_wcl.stdout.trim(), expected_lines.to_string());
+
+        // | tail -5 returns exact last 5 lines
+        let r_tail = eval_c(h, "grep -r 'export' bigdir | tail -5");
+        assert_eq!(r_tail.exit_code, 0, "stderr={}", r_tail.stderr);
+        assert_eq!(r_tail.stdout.lines().count(), 5);
+        assert!(r_tail.stdout.contains("bigdir/f_1999.ts:export"));
+
+        // | grep -q and | rg -q
+        let r_gq_hit = eval_c(h, "grep -r 'export' bigdir | grep -q 'SPECIAL_NEEDLE'");
+        assert_eq!(r_gq_hit.exit_code, 0);
+        assert_eq!(r_gq_hit.stdout, "");
+
+        let r_gq_miss = eval_c(h, "grep -r 'export' bigdir | rg -q 'NO_SUCH_SYMBOL_XYZ'");
+        assert_eq!(r_gq_miss.exit_code, 1);
+        assert_eq!(r_gq_miss.stdout, "");
+
+        // 2>&1 | head -3 with missing paths captures stderr into head cleanly
+        let r_err_pipe = eval_c(h, "grep -r 'export' missing_a missing_b 2>&1 | head -1");
+        assert_eq!(r_err_pipe.exit_code, 0);
+        assert_eq!(r_err_pipe.stdout.lines().count(), 1);
+        assert_eq!(r_err_pipe.stderr, "");
+
+        // echo hi | head -1 other.txt uses explicit file, not stdin
+        let r_explicit = eval_c(h, "echo hi | head -1 other.txt");
+        assert_eq!(r_explicit.exit_code, 0);
+        assert_eq!(r_explicit.stdout, "from_other_file\n");
+
+        // head -n 0 and tail -n 999999999 edge cases
+        let r_zero = eval_c(h, "grep -r 'export' bigdir | head -n 0");
+        assert_eq!(r_zero.exit_code, 0);
+        assert_eq!(r_zero.stdout, "");
+
+        let r_huge_tail = eval_c(h, "printf 'a\\nb\\n' | tail -n 999999999");
+        assert_eq!(r_huge_tail.exit_code, 0);
+        assert_eq!(r_huge_tail.stdout, "a\nb\n");
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn step1a_giant_lines_binaries_and_context_d4() {
+        let tmp = TempDir::new("step1a_d4");
+
+        // 4 MiB single-line .map file with match near the start
+        let mut map_line = String::from("{\"version\":3,\"sources\":[\"needle_source\"],\"mappings\":\"");
+        map_line.push_str(&"AAAA;".repeat(820_000)); // > 4 MiB single line
+        map_line.push_str("\"}\n");
+        fs::write(tmp.path.join("bundle.js.map"), &map_line).unwrap();
+
+        // 2 MiB binary file with NUL byte in first 8 KiB
+        let mut bin_buf = vec![b'x'; 2 * 1024 * 1024];
+        bin_buf[100] = 0;
+        bin_buf[200..213].copy_from_slice(b"needle_source");
+        fs::write(tmp.path.join("binary.dat"), &bin_buf).unwrap();
+
+        // Context test file
+        fs::write(
+            tmp.path.join("ctx.txt"),
+            "L1\nL2\nHIT1\nL4\nHIT2\nL6\nL7\nL8\nL9\nHIT3\nL11\n",
+        )
+        .unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // grep on giant single-line + binary file
+        let r_grep = eval_c(h, "grep -r 'needle_source' .");
+        assert_eq!(r_grep.exit_code, 0, "stderr={}", r_grep.stderr);
+        assert!(r_grep.stdout.contains("bundle.js.map:"));
+        assert!(r_grep.stdout.contains("[line truncated at 65536 bytes]"));
+        assert!(!r_grep.stdout.contains("binary.dat"));
+        assert!(r_grep.stderr.contains("truncated at 65536 bytes"), "stderr={}", r_grep.stderr);
+
+        // rg on giant single-line + binary file
+        let r_rg = eval_c(h, "rg 'needle_source' .");
+        assert_eq!(r_rg.exit_code, 0, "stderr={}", r_rg.stderr);
+        assert!(r_rg.stdout.contains("bundle.js.map:1:"));
+        assert!(r_rg.stdout.contains("[line truncated at 65536 bytes]"));
+        assert!(!r_rg.stdout.contains("binary.dat"));
+
+        // -A 1 -B 1 and -C 1 overlapping context accuracy
+        let r_ctx = eval_c(h, "grep -n -C 1 'HIT' ctx.txt");
+        assert_eq!(r_ctx.exit_code, 0);
+        assert_eq!(
+            r_ctx.stdout,
+            "2-L2\n3:HIT1\n4-L4\n5:HIT2\n6-L6\n--\n9-L9\n10:HIT3\n11-L11\n"
+        );
+
+        // grep -f > 1 MiB rejected cleanly
+        let big_pat = "abc\n".repeat(300_000); // > 1.2 MiB
+        fs::write(tmp.path.join("big_pats.txt"), &big_pat).unwrap();
+        let r_pat = eval_c(h, "grep -f big_pats.txt ctx.txt");
+        assert_eq!(r_pat.exit_code, 2);
+        assert!(r_pat.stderr.contains("exceeds maximum size"), "stderr={}", r_pat.stderr);
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn step1a_git_write_hardening_and_read_allowance() {
+        let tmp = TempDir::new("step1a_git_hardening");
+        fs::create_dir_all(tmp.path.join(".git/hooks")).unwrap();
+        fs::create_dir_all(tmp.path.join(".git/refs/heads")).unwrap();
+        fs::create_dir_all(tmp.path.join("worktree_sub")).unwrap();
+        fs::write(tmp.path.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(tmp.path.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+        fs::write(tmp.path.join(".git/refs/heads/main"), "000000\n").unwrap();
+        fs::write(tmp.path.join(".git/hooks/pre-commit.sample"), "#!/bin/sh\n").unwrap();
+        // Worktree .git file (no hooks dir!)
+        fs::write(tmp.path.join("worktree_sub/.git"), "gitdir: ../.git/worktrees/sub\n").unwrap();
+        fs::write(tmp.path.join("src_file.txt"), "bare = false\n").unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // Read-only access to .git files must remain allowed
+        for cmd in [
+            "cat .git/HEAD",
+            "cat .git/config",
+            "cat .git/refs/heads/main",
+            "cat < .git/hooks/pre-commit.sample",
+            "grep bare .git/config",
+        ] {
+            let r = eval_c(h, cmd);
+            assert_eq!(r.exit_code, 0, "read `{cmd}` failed: stderr={}", r.stderr);
+        }
+
+        // grep -r . skips .git, while explicit .git target works
+        let r_rec = eval_c(h, "grep -r bare .");
+        assert_eq!(r_rec.exit_code, 0);
+        assert!(r_rec.stdout.contains("src_file.txt"));
+        assert!(!r_rec.stdout.contains(".git/config"));
+
+        // Direct writes to .git (not just .git/hooks) and worktree .git file must be denied
+        for cmd in [
+            "echo evil > .git/probe-file",
+            "echo evil >> .git/config",
+            "echo evil > .GIT/CONFIG",
+            "echo evil > worktree_sub/.git",
+            "cp src_file.txt .git/config",
+            "cp src_file.txt .git/new_obj",
+            "mv src_file.txt .git/config",
+            "mv worktree_sub/.git ./stolen_git",
+            "rm .git/config",
+            "rm worktree_sub/.git",
+            "rm -rf worktree_sub",
+            "mv worktree_sub worktree_moved",
+            "touch .git/probe-touch",
+            "mkdir .git/probe-dir",
+            "echo evil | tee .git/probe-tee",
+            "sed -i 's/false/true/' .git/config",
+            "sed -i 's/sub/pwn/' worktree_sub/.git",
+            "find .git/config -delete",
+            "find worktree_sub -delete",
+        ] {
+            let r = eval_c(h, cmd);
+            assert_ne!(r.exit_code, 0, "expected denial for `{cmd}`");
+            assert!(
+                r.stderr.contains("prohibited") || r.stderr.contains("refusing"),
+                "unexpected stderr for `{cmd}`: {}",
+                r.stderr
+            );
+        }
+
+        assert!(!tmp.path.join(".git/probe-file").exists());
+        assert!(!tmp.path.join(".git/probe-touch").exists());
+        assert!(!tmp.path.join(".git/probe-dir").exists());
+        assert!(!tmp.path.join(".git/probe-tee").exists());
+        assert!(tmp.path.join(".git/config").exists());
+        assert!(tmp.path.join("worktree_sub/.git").exists());
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn step1a_long_options_and_enriched_help() {
+        let tmp = TempDir::new("step1a_long_opts");
+        fs::write(tmp.path.join(".hidden"), "h\n").unwrap();
+        fs::write(tmp.path.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        fs::write(tmp.path.join("kv.txt"), "b:10\na:2\na:2\nC:1\n").unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // ls long options
+        let r_ls = eval_c(h, "ls --all --human-readable --reverse --classify");
+        assert_eq!(r_ls.exit_code, 0, "stderr={}", r_ls.stderr);
+        assert!(r_ls.stdout.contains(".hidden"));
+        assert!(r_ls.stdout.contains("a.txt"));
+
+        // sort long options
+        let r_sort = eval_c(
+            h,
+            "sort --field-separator=: --key=2 --numeric-sort --reverse --unique kv.txt",
+        );
+        assert_eq!(r_sort.exit_code, 0, "stderr={}", r_sort.stderr);
+        assert_eq!(r_sort.stdout, "b:10\na:2\nC:1\n");
+
+        // wc long options + -m / --chars vs -c / --bytes
+        let r_wc = eval_c(h, "printf 'hé\\n' | wc --lines --words --bytes --chars");
+        assert_eq!(r_wc.exit_code, 0, "stderr={}", r_wc.stderr);
+        assert_eq!(r_wc.stdout.trim(), "1 1 4 3");
+
+        // head / tail long options
+        let r_ht = eval_c(
+            h,
+            "head --lines=2 a.txt; tail --lines 1 a.txt; printf 'abcdef' | tail --bytes=3",
+        );
+        assert_eq!(r_ht.exit_code, 0, "stderr={}", r_ht.stderr);
+        assert_eq!(r_ht.stdout, "one\ntwo\nthree\ndef");
+
+        // tr long options
+        let r_tr = eval_c(h, "printf 'aaabbb' | tr --squeeze-repeats 'ab'");
+        assert_eq!(r_tr.exit_code, 0, "stderr={}", r_tr.stderr);
+        assert_eq!(r_tr.stdout, "ab");
+
+        let r_tr_del = eval_c(h, "printf 'a1b2' | tr --delete --complement '0-9'");
+        assert_eq!(r_tr_del.exit_code, 0, "stderr={}", r_tr_del.stderr);
+        assert_eq!(r_tr_del.stdout, "12");
+
+        // No fake GNU --version
+        for cmd in [
+            "ls --version",
+            "sort --version",
+            "wc --version",
+            "head --version",
+            "tail --version",
+            "tr --version",
+        ] {
+            assert_ne!(eval_c(h, cmd).exit_code, 0, "`{cmd}` must not fake GNU --version");
+        }
+
+        // Enriched help
+        let h_grep = eval_c(h, "help grep");
+        assert_eq!(h_grep.exit_code, 0);
+        assert!(h_grep.stdout.contains(".gitignore"));
+        assert!(h_grep.stdout.contains("--exclude-dir"));
+
+        let h_rg = eval_c(h, "help rg");
+        assert_eq!(h_rg.exit_code, 0);
+        assert!(h_rg.stdout.contains(".git is ALWAYS excluded"));
+
+        let h_lim = eval_c(h, "help limits");
+        assert_eq!(h_lim.exit_code, 0);
+        assert!(h_lim.stdout.contains("1048576"));
+        assert!(h_lim.stdout.contains("16777216"));
+        assert!(h_lim.stdout.contains("eval"));
+        assert!(h_lim.stdout.contains("yes"));
+
+        let h_eval = eval_c(h, "help eval");
+        assert_eq!(h_eval.exit_code, 0);
+        assert!(h_eval.stdout.contains("omitted"));
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn step1a_output_sinks_unit_tests() {
+        use crate::output::{
+            read_bounded_line, BoundedStringSink, DevNullSink, HeadBytesSink, HeadLinesSink,
+            OutputSink, QuietSink, SinkError, TailBytesSink, TailLinesSink, WcCountingSink,
+        };
+        use std::io::{BufReader, Cursor};
+
+        // HeadLinesSink(3) triggers BrokenPipe immediately on completing the 3rd line
+        let mut h3 = HeadLinesSink::new(3);
+        assert_eq!(h3.write_line("one"), Ok(()));
+        assert_eq!(h3.write_line("two"), Ok(()));
+        assert_eq!(h3.write_line("three"), Err(SinkError::BrokenPipe));
+        assert!(h3.is_broken());
+        assert_eq!(h3.take_string(), "one\ntwo\nthree\n");
+
+        // HeadLinesSink(0) starts broken
+        let mut h0 = HeadLinesSink::new(0);
+        assert!(h0.is_broken());
+        assert_eq!(h0.write_line("x"), Err(SinkError::BrokenPipe));
+
+        // HeadBytesSink
+        let mut hb = HeadBytesSink::new(4);
+        assert_eq!(hb.write_bytes(b"ab"), Ok(()));
+        assert_eq!(hb.write_bytes(b"cdef"), Err(SinkError::BrokenPipe));
+        assert_eq!(hb.take_string(), "abcd");
+
+        // TailLinesSink and TailBytesSink with huge cap
+        let mut tl = TailLinesSink::new(999_999_999);
+        tl.write_line("first").unwrap();
+        tl.write_line("second").unwrap();
+        assert_eq!(tl.finish(), "first\nsecond\n");
+
+        let mut tb = TailBytesSink::new(5);
+        tb.write_bytes(b"0123456789").unwrap();
+        assert_eq!(tb.finish(), "56789");
+
+        // WcCountingSink handles UTF-8 split across chunks
+        let mut wc = WcCountingSink::new();
+        let text = "héllo 🌍\nworld".as_bytes();
+        wc.write_bytes(&text[..2]).unwrap(); // splits 'é'
+        wc.write_bytes(&text[2..9]).unwrap(); // splits emoji
+        wc.write_bytes(&text[9..]).unwrap();
+        wc.finish();
+        assert_eq!(wc.lines, 1);
+        assert_eq!(wc.words, 3);
+        assert_eq!(wc.bytes, text.len() as u64);
+        assert_eq!(wc.chars, 13);
+
+        // QuietSink & DevNullSink & BoundedStringSink
+        let mut q = QuietSink::new();
+        assert_eq!(q.write_str(""), Ok(()));
+        assert_eq!(q.write_str("match"), Err(SinkError::BrokenPipe));
+        assert!(q.is_broken());
+
+        let mut dn = DevNullSink;
+        assert_eq!(dn.write_line("ignored"), Ok(()));
+        assert!(!dn.is_broken());
+
+        let mut bs = BoundedStringSink::new(5, 2);
+        assert_eq!(bs.write_line("hi"), Ok(()));
+        assert_eq!(bs.write_line("world"), Err(SinkError::LimitReached { bytes_cap: 5, lines_cap: 2 }));
+        assert!(bs.is_truncated());
+        assert_eq!(bs.as_str(), "hi\nwo");
+
+        // read_bounded_line handles giant line, CRLF, empty line, and EOF without newline
+        let input = b"abc\r\n\n0123456789\ntail";
+        let mut reader = BufReader::new(Cursor::new(&input[..]));
+        let mut buf = Vec::new();
+        let s1 = read_bounded_line(&mut reader, &mut buf, 6).unwrap();
+        assert_eq!((s1.eof, s1.truncated, s1.had_newline, &buf[..]), (false, false, true, &b"abc"[..]));
+        let s2 = read_bounded_line(&mut reader, &mut buf, 6).unwrap();
+        assert_eq!((s2.eof, s2.truncated, s2.had_newline, &buf[..]), (false, false, true, &b""[..]));
+        let s3 = read_bounded_line(&mut reader, &mut buf, 6).unwrap();
+        assert_eq!((s3.eof, s3.truncated, s3.had_newline, &buf[..]), (false, true, true, &b"012345"[..]));
+        let s4 = read_bounded_line(&mut reader, &mut buf, 6).unwrap();
+        assert_eq!((s4.eof, s4.truncated, s4.had_newline, &buf[..]), (false, false, false, &b"tail"[..]));
+        let s5 = read_bounded_line(&mut reader, &mut buf, 6).unwrap();
+        assert!(s5.eof);
+    }
+
+    #[test]
+    fn step1a_review_fixes_regression() {
+        use crate::output::{
+            open_text_file_checked, OutputSink, TailLinesSink, TextFileCheck, WcCountingSink,
+            MAX_LINE_BYTES, MAX_OUTPUT_BYTES,
+        };
+
+        // 1. P1: WcCountingSink 3-chunk UTF-8 tail sequence: [0xC3], [0x20, 0xF0, 0x9F, 0x98], [0x80]
+        let mut wc = WcCountingSink::new();
+        wc.write_bytes(&[0xC3]).unwrap();
+        wc.write_bytes(&[0x20, 0xF0, 0x9F, 0x98]).unwrap();
+        wc.write_bytes(&[0x80]).unwrap();
+        wc.finish();
+        assert_eq!(wc.bytes, 6);
+        assert_eq!(wc.chars, 3);
+        assert_eq!(wc.words, 2);
+        assert_eq!(wc.lines, 0);
+
+        // 2. TailLinesSink multibyte char at byte 65535 followed by "tail\n"
+        let mut tl = TailLinesSink::new(2);
+        let prefix = "a".repeat(MAX_LINE_BYTES - 1);
+        tl.write_str(&prefix).unwrap();
+        tl.write_str("étail\n").unwrap(); // 'é' is 2 bytes at offset 65535
+        tl.write_str("second\n").unwrap();
+        let out_tl = tl.finish();
+        let lines_tl: Vec<&str> = out_tl.lines().collect();
+        assert_eq!(lines_tl.len(), 2);
+        assert_eq!(lines_tl[0].len(), MAX_LINE_BYTES - 1);
+        assert!(!lines_tl[0].contains("tail"));
+        assert_eq!(lines_tl[1], "second");
+
+        // 3. open_text_file_checked skips non-regular files (e.g. directory) cleanly
+        let tmp = TempDir::new("step1a_review_fixes");
+        assert!(matches!(
+            open_text_file_checked(&tmp.path, 1024).unwrap(),
+            TextFileCheck::SkippedNonRegular
+        ));
+
+        // Create > 1.2 MiB file for shell truncation tests
+        let big_line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+        let big_body = big_line.repeat(20_000); // ~1.3 MiB
+        fs::write(tmp.path.join("big.txt"), &big_body).unwrap();
+
+        // Non-matching giant line + matching short line
+        let mut mixed = "x".repeat(100_000);
+        mixed.push_str("\nSHORT_NEEDLE\n");
+        fs::write(tmp.path.join("mixed.txt"), &mixed).unwrap();
+
+        // Two ~5 MiB JSON files for jq cumulative cap (> 8 MiB total)
+        let json_5m = format!("\"{}\"", "j".repeat(5 * 1024 * 1024));
+        fs::write(tmp.path.join("j1.json"), &json_5m).unwrap();
+        fs::write(tmp.path.join("j2.json"), &json_5m).unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // 4. eval_lists truncation stops before `|| fallback`
+        let r_or = eval_c(h, "cat big.txt || echo fallback_must_not_run");
+        assert_eq!(r_or.exit_code, 1);
+        assert!(!r_or.stdout.contains("fallback_must_not_run"));
+        assert!(r_or.stderr.contains("output truncated"), "stderr={}", r_or.stderr);
+
+        // 5. head -c 2000000 in pipeline & command substitution truncation warning
+        let r_hc = eval_c(h, "cat big.txt | head -c 2000000");
+        assert_eq!(r_hc.exit_code, 1);
+        assert_eq!(r_hc.stdout.len(), MAX_OUTPUT_BYTES);
+        assert!(r_hc.stderr.contains("output truncated"), "stderr={}", r_hc.stderr);
+
+        let r_subst = eval_c(h, "x=$(cat big.txt) && echo after_must_not_run");
+        assert_ne!(r_subst.exit_code, 0);
+        assert!(!r_subst.stdout.contains("after_must_not_run"));
+        assert!(r_subst.stderr.contains("output truncated"), "stderr={}", r_subst.stderr);
+
+        // 6. eval_xargs bounded output
+        let r_xargs = eval_c(h, "printf 'big.txt\\nbig.txt\\n' | xargs -n 1 cat");
+        assert_eq!(r_xargs.exit_code, 1);
+        assert!(r_xargs.stdout.len() <= MAX_OUTPUT_BYTES);
+        assert!(r_xargs.stderr.contains("output truncated"), "stderr={}", r_xargs.stderr);
+
+        // 7. search.rs does NOT emit truncated-line warning when only non-matching lines exceeded 64 KiB
+        let r_search = eval_c(h, "grep SHORT_NEEDLE mixed.txt");
+        assert_eq!(r_search.exit_code, 0);
+        assert_eq!(r_search.stdout, "SHORT_NEEDLE\n");
+        assert_eq!(r_search.stderr, "");
+
+        // 8. jq cumulative input cap across multiple file arguments
+        let r_jq_cum = eval_c(h, "jq -c '.' j1.json j2.json");
+        assert_eq!(r_jq_cum.exit_code, 2);
+        assert!(r_jq_cum.stderr.contains("cumulative input exceeds maximum size"), "stderr={}", r_jq_cum.stderr);
+
+        // 9. read_file_bounded rejects non-regular files (e.g. Unix domain socket) without blocking
+        #[cfg(unix)]
+        {
+            use crate::output::{read_file_bounded, ReadBoundedError};
+            use std::os::unix::net::UnixListener;
+            struct ShortGuard(PathBuf);
+            impl Drop for ShortGuard {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let short_dir = std::env::temp_dir().join(format!("vs_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&short_dir);
+            fs::create_dir_all(&short_dir).unwrap();
+            let _guard = ShortGuard(short_dir.clone());
+            let canon_short = fs::canonicalize(&short_dir).unwrap_or(short_dir);
+            let sock_path = canon_short.join("s");
+            let _listener = UnixListener::bind(&sock_path).unwrap();
+            assert!(matches!(
+                open_text_file_checked(&sock_path, 1024).unwrap(),
+                TextFileCheck::SkippedNonRegular
+            ));
+            match read_file_bounded(&sock_path, 1024) {
+                Err(ReadBoundedError::Io(e)) => {
+                    assert!(e.to_string().contains("Not a regular file"), "err={e}");
+                }
+                _ => panic!("expected ReadBoundedError::Io(Not a regular file)"),
+            }
+            let h_sock = create_shell(&canon_short, None, None, ptr::null_mut());
+            let r_sock = eval_c(h_sock, "cat < s");
+            unsafe { vibearbor_shell_destroy(h_sock) };
+            assert_ne!(r_sock.exit_code, 0);
+            assert!(r_sock.stderr.contains("Not a regular file"), "stderr={}", r_sock.stderr);
+        }
+
+        // 10. eval_pipeline and eval_if bound accumulated stderr to MAX_OUTPUT_BYTES
+        let r_pipe_err = eval_c(h, "cat big.txt 1>&2 | cat big.txt 1>&2");
+        assert!(r_pipe_err.stderr.len() <= MAX_OUTPUT_BYTES);
+
+        let r_if_err = eval_c(h, "if cat big.txt 1>&2; then cat big.txt 1>&2; fi");
+        assert!(r_if_err.stderr.len() <= MAX_OUTPUT_BYTES);
 
         unsafe { vibearbor_shell_destroy(h) };
     }

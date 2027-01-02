@@ -130,9 +130,10 @@ pub fn should_include_with_globs(filters: &[GlobFilter], rel_path: &str, file_na
 
 fn load_gitignore_rules(dir: &Path) -> Vec<IgnoreRule> {
     let gitignore_path = dir.join(".gitignore");
-    let Ok(contents) = fs::read_to_string(&gitignore_path) else {
+    let Ok(bytes) = crate::output::read_file_bounded(&gitignore_path, crate::output::MAX_PATTERN_FILE_BYTES) else {
         return Vec::new();
     };
+    let contents = String::from_utf8_lossy(&bytes);
     contents
         .lines()
         .filter_map(|line| IgnoreRule::parse(dir, line))
@@ -155,25 +156,35 @@ pub struct WalkOptions {
     pub no_ignore: bool,
 }
 
-/// Walks `roots` with explicit traversal options while strictly enforcing sandbox, `.git`, and symlink exclusions.
-pub fn walk_files_with_options(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalkStop {
+    Interrupted,
+    Stopped,
+}
+
+/// Streams files under `roots` in deterministic sorted order per directory without collecting a
+/// global path list, strictly enforcing sandbox, `.git`, and symlink exclusions.
+pub fn walk_files_streaming<F>(
     roots: &[PathBuf],
     display_prefixes: &[PathBuf],
     globs: &[GlobFilter],
     opts: WalkOptions,
     sandbox: &SandboxPolicy,
     interrupt_flag: &AtomicBool,
-) -> Result<Vec<(PathBuf, String)>, &'static str> {
-    let mut results = Vec::new();
-
+    mut on_file: F,
+) -> Result<(), WalkStop>
+where
+    F: FnMut(PathBuf, String) -> Result<(), WalkStop>,
+{
     for (root, display_root) in roots.iter().zip(display_prefixes.iter()) {
         if interrupt_flag.load(Ordering::SeqCst) {
-            return Err("Interrupted");
+            return Err(WalkStop::Interrupted);
         }
         if !root.starts_with(&sandbox.root) || sandbox.is_protected_db_path(root) {
             continue;
         }
-        if root
+        let rel_root = root.strip_prefix(&sandbox.root).unwrap_or(root);
+        if rel_root
             .components()
             .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git"))
         {
@@ -189,7 +200,7 @@ pub fn walk_files_with_options(
                 .unwrap_or_default();
             let display = display_root.to_string_lossy().into_owned();
             if should_include_with_globs(globs, &display, &file_name) {
-                results.push((root.clone(), display));
+                on_file(root.clone(), display)?;
             }
             continue;
         }
@@ -208,7 +219,7 @@ pub fn walk_files_with_options(
                     }
                 }
             }
-            walk_dir_recursive(
+            walk_dir_streaming(
                 root,
                 root,
                 display_root,
@@ -217,16 +228,45 @@ pub fn walk_files_with_options(
                 opts,
                 sandbox,
                 interrupt_flag,
-                &mut results,
+                &mut on_file,
             )?;
         }
     }
 
-    Ok(results)
+    Ok(())
+}
+
+/// Walks `roots` with explicit traversal options while strictly enforcing sandbox, `.git`, and symlink exclusions.
+#[allow(dead_code)]
+pub fn walk_files_with_options(
+    roots: &[PathBuf],
+    display_prefixes: &[PathBuf],
+    globs: &[GlobFilter],
+    opts: WalkOptions,
+    sandbox: &SandboxPolicy,
+    interrupt_flag: &AtomicBool,
+) -> Result<Vec<(PathBuf, String)>, &'static str> {
+    let mut results = Vec::new();
+    match walk_files_streaming(
+        roots,
+        display_prefixes,
+        globs,
+        opts,
+        sandbox,
+        interrupt_flag,
+        |path, display| {
+            results.push((path, display));
+            Ok(())
+        },
+    ) {
+        Ok(()) => Ok(results),
+        Err(WalkStop::Interrupted) => Err("Interrupted"),
+        Err(WalkStop::Stopped) => Ok(results),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn walk_dir_recursive(
+fn walk_dir_streaming<F>(
     base_root: &Path,
     dir: &Path,
     display_root: &Path,
@@ -235,10 +275,13 @@ fn walk_dir_recursive(
     opts: WalkOptions,
     sandbox: &SandboxPolicy,
     interrupt_flag: &AtomicBool,
-    out: &mut Vec<(PathBuf, String)>,
-) -> Result<(), &'static str> {
+    on_file: &mut F,
+) -> Result<(), WalkStop>
+where
+    F: FnMut(PathBuf, String) -> Result<(), WalkStop>,
+{
     if interrupt_flag.load(Ordering::SeqCst) {
-        return Err("Interrupted");
+        return Err(WalkStop::Interrupted);
     }
     if !dir.starts_with(&sandbox.root) || sandbox.is_protected_db_path(dir) {
         return Ok(());
@@ -260,7 +303,7 @@ fn walk_dir_recursive(
     for entry in sorted_entries {
         if interrupt_flag.load(Ordering::SeqCst) {
             rules.truncate(prev_len);
-            return Err("Interrupted");
+            return Err(WalkStop::Interrupted);
         }
 
         let file_name = entry.file_name();
@@ -291,7 +334,7 @@ fn walk_dir_recursive(
         }
 
         if is_dir {
-            walk_dir_recursive(
+            if let Err(stop) = walk_dir_streaming(
                 base_root,
                 &path,
                 display_root,
@@ -300,8 +343,11 @@ fn walk_dir_recursive(
                 opts,
                 sandbox,
                 interrupt_flag,
-                out,
-            )?;
+                on_file,
+            ) {
+                rules.truncate(prev_len);
+                return Err(stop);
+            }
         } else if ft.is_file() {
             let rel = path.strip_prefix(base_root).unwrap_or(&path);
             let rel_str = rel.to_string_lossy().replace('\\', "/");
@@ -311,7 +357,10 @@ fn walk_dir_recursive(
                 } else {
                     display_root.join(rel).to_string_lossy().replace('\\', "/")
                 };
-                out.push((path, display));
+                if let Err(stop) = on_file(path, display) {
+                    rules.truncate(prev_len);
+                    return Err(stop);
+                }
             }
         }
     }

@@ -12,6 +12,7 @@ public struct EntitlementProductSummary: Sendable, Identifiable, Equatable {
     public let price: Decimal?
     public let introTrialLabel: String?
     public let isLifetime: Bool
+    public let isEligibleForIntroOffer: Bool
 
     public init(
         id: String,
@@ -20,7 +21,8 @@ public struct EntitlementProductSummary: Sendable, Identifiable, Equatable {
         displayPrice: String,
         price: Decimal? = nil,
         introTrialLabel: String? = nil,
-        isLifetime: Bool = false
+        isLifetime: Bool = false,
+        isEligibleForIntroOffer: Bool = true
     ) {
         self.id = id
         self.displayName = displayName
@@ -29,6 +31,7 @@ public struct EntitlementProductSummary: Sendable, Identifiable, Equatable {
         self.price = price
         self.introTrialLabel = introTrialLabel
         self.isLifetime = isLifetime
+        self.isEligibleForIntroOffer = !isLifetime && isEligibleForIntroOffer && introTrialLabel != nil
     }
 
     /// Computes the rounded annual savings percentage versus 12 monthly payments (`1...99`),
@@ -115,19 +118,34 @@ public struct LiveStoreKitEntitlementBacking: StoreKitEntitlementBacking {
             uniqueKeysWithValues: VibeArborProductID.allCases.enumerated().map { ($1.rawValue, $0) }
         )
 
-        return storeProducts
-            .sorted { (orderLookup[$0.id] ?? Int.max) < (orderLookup[$1.id] ?? Int.max) }
-            .map { product in
+        let sortedProducts = storeProducts.sorted {
+            (orderLookup[$0.id] ?? Int.max) < (orderLookup[$1.id] ?? Int.max)
+        }
+        var summaries: [EntitlementProductSummary] = []
+        summaries.reserveCapacity(sortedProducts.count)
+        for product in sortedProducts {
+            let isLifetime = product.id == VibeArborProductID.lifetime.rawValue || product.type == .nonConsumable
+            let rawTrialLabel = Self.formatIntroTrialLabel(for: product.subscription?.introductoryOffer)
+            let eligible: Bool
+            if let subscription = product.subscription, rawTrialLabel != nil {
+                eligible = await subscription.isEligibleForIntroOffer
+            } else {
+                eligible = false
+            }
+            summaries.append(
                 EntitlementProductSummary(
                     id: product.id,
                     displayName: product.displayName,
                     description: product.description,
                     displayPrice: product.displayPrice,
                     price: product.price,
-                    introTrialLabel: Self.formatIntroTrialLabel(for: product.subscription?.introductoryOffer),
-                    isLifetime: product.id == VibeArborProductID.lifetime.rawValue || product.type == .nonConsumable
+                    introTrialLabel: eligible ? rawTrialLabel : nil,
+                    isLifetime: isLifetime,
+                    isEligibleForIntroOffer: eligible
                 )
-            }
+            )
+        }
+        return summaries
     }
 
     public func currentTransactionSnapshots() async -> [EntitlementTransactionSnapshot] {
@@ -493,6 +511,7 @@ public final class EntitlementGate {
         let outcome = await backing.purchase(productID: productID)
         switch outcome {
         case .purchased:
+            await refreshProductsAfterEntitlementChange()
             await refreshEntitlements()
         case .unverified:
             lastError = "Purchase could not be verified by the App Store."
@@ -511,9 +530,22 @@ public final class EntitlementGate {
 
         do {
             try await backing.restorePurchases()
+            await refreshProductsAfterEntitlementChange()
             await refreshEntitlements()
         } catch {
             lastError = error.localizedDescription
+        }
+    }
+
+    private func refreshProductsAfterEntitlementChange() async {
+        #if DEBUG
+        if let debugOverrideProducts {
+            products = debugOverrideProducts
+            return
+        }
+        #endif
+        if let refreshed = try? await backing.loadProducts() {
+            products = refreshed
         }
     }
 

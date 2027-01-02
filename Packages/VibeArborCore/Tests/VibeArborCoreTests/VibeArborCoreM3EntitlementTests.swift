@@ -52,6 +52,10 @@ struct VibeArborCoreM3EntitlementTests {
             snapshots = value
         }
 
+        func setProducts(_ value: [EntitlementProductSummary]) {
+            products = value
+        }
+
         func setNextPurchaseOutcome(
             _ outcome: EntitlementPurchaseOutcome,
             resultingSnapshots: [EntitlementTransactionSnapshot]? = nil
@@ -431,6 +435,20 @@ struct VibeArborCoreM3EntitlementTests {
         #expect(gate.lastError == nil)
         #expect(await backing.state.purchaseHistory == [VibeArborProductID.yearly.rawValue])
 
+        // Simulate StoreKit updating intro-offer eligibility after trial consumption; restore refreshes products.
+        await backing.state.setProducts([
+            EntitlementProductSummary(
+                id: VibeArborProductID.yearly.rawValue,
+                displayName: "VibeArbor Pro Yearly",
+                description: "Annual subscription",
+                displayPrice: "99,99 €",
+                price: Decimal(string: "99.99")!,
+                introTrialLabel: nil,
+                isLifetime: false,
+                isEligibleForIntroOffer: false
+            ),
+        ])
+
         // Restore failure surfaces error cleanly
         await backing.state.setRestoreBehavior(error: MockError.syncFailed)
         await gate.restorePurchases()
@@ -449,6 +467,7 @@ struct VibeArborCoreM3EntitlementTests {
         await gate.restorePurchases()
         #expect(gate.lastError == nil)
         #expect(gate.status == .lifetimeUnlocked)
+        #expect(gate.products.first?.isEligibleForIntroOffer == false)
 
         #if DEBUG
         gate.setDebugOverrideStatus(.readAndExportOnly(reason: .subscriptionExpired))
@@ -491,6 +510,56 @@ struct VibeArborCoreM3EntitlementTests {
         #expect(gate.annualSavingsPercent == nil)
         await gate.refreshAll()
         #expect(gate.annualSavingsPercent == 17)
+    }
+
+    @Test("EntitlementProductSummary normalizes isEligibleForIntroOffer across true, false, nil label, and lifetime")
+    func introOfferEligibilityNormalization() {
+        let eligibleSub = EntitlementProductSummary(
+            id: VibeArborProductID.yearly.rawValue,
+            displayName: "VibeArbor Pro Yearly",
+            description: "Annual",
+            displayPrice: "99,99 €",
+            price: Decimal(string: "99.99")!,
+            introTrialLabel: "14-day free trial",
+            isLifetime: false
+        )
+        #expect(eligibleSub.isEligibleForIntroOffer == true)
+
+        let ineligibleSub = EntitlementProductSummary(
+            id: VibeArborProductID.monthly.rawValue,
+            displayName: "VibeArbor Pro Monthly",
+            description: "Monthly",
+            displayPrice: "9,99 €",
+            price: Decimal(string: "9.99")!,
+            introTrialLabel: "14-day free trial",
+            isLifetime: false,
+            isEligibleForIntroOffer: false
+        )
+        #expect(ineligibleSub.isEligibleForIntroOffer == false)
+
+        let nilLabelSub = EntitlementProductSummary(
+            id: VibeArborProductID.monthly.rawValue,
+            displayName: "VibeArbor Pro Monthly",
+            description: "Monthly",
+            displayPrice: "9,99 €",
+            price: Decimal(string: "9.99")!,
+            introTrialLabel: nil,
+            isLifetime: false,
+            isEligibleForIntroOffer: true
+        )
+        #expect(nilLabelSub.isEligibleForIntroOffer == false)
+
+        let lifetimeWithTrialFlag = EntitlementProductSummary(
+            id: VibeArborProductID.lifetime.rawValue,
+            displayName: "VibeArbor Pro Lifetime",
+            description: "Lifetime",
+            displayPrice: "299,99 €",
+            price: Decimal(string: "299.99")!,
+            introTrialLabel: "14-day free trial",
+            isLifetime: true,
+            isEligibleForIntroOffer: true
+        )
+        #expect(lifetimeWithTrialFlag.isEligibleForIntroOffer == false)
     }
 
     // MARK: - WorkspaceExporter Tests

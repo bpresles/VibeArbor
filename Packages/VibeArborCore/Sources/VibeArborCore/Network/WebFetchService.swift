@@ -415,7 +415,7 @@ public final class WebFetchService: @unchecked Sendable {
             if rawOutputPath == "/dev/null" {
                 sink = .devNull
             } else {
-                switch activeSandbox.resolvePath(rawOutputPath, relativeTo: cwd) {
+                switch activeSandbox.resolveWritePath(rawOutputPath, relativeTo: cwd) {
                 case let .success(path):
                     sink = .file(path)
                 case let .failure(sandboxError):

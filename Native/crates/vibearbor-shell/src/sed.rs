@@ -5,6 +5,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::output::{
+    floor_char_boundary, read_file_bounded, ReadBoundedError, MAX_OUTPUT_BYTES,
+    MAX_READ_FILE_BYTES,
+};
 use crate::regex_engine::RegexPattern;
 use crate::sandbox::SandboxPolicy;
 
@@ -246,16 +250,42 @@ pub fn run_sed(
                 Ok(p) => p,
                 Err(err) => return (1, String::new(), format!("sed: {err}\n")),
             };
-            if path.is_dir() {
-                return (1, String::new(), format!("sed: {raw}: Is a directory\n"));
-            }
-            let content = match fs::read(&path) {
+            let content = match read_file_bounded(&path, MAX_READ_FILE_BYTES) {
                 Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-                Err(err) => return (1, String::new(), format!("sed: {raw}: {err}\n")),
+                Err(ReadBoundedError::IsDirectory) => {
+                    return (1, String::new(), format!("sed: {raw}: Is a directory\n"));
+                }
+                Err(ReadBoundedError::TooLarge(_)) => {
+                    return (
+                        1,
+                        String::new(),
+                        format!(
+                            "sed: {raw}: input exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"
+                        ),
+                    );
+                }
+                Err(ReadBoundedError::Io(err)) => {
+                    return (1, String::new(), format!("sed: {raw}: {err}\n"));
+                }
             };
             let mut file_cmds = cmds.clone();
-            let result = match run_sed_on_text(&content, &mut file_cmds, quiet, interrupt_flag) {
-                Ok(out) => out,
+            let result = match run_sed_on_text(
+                &content,
+                &mut file_cmds,
+                quiet,
+                MAX_READ_FILE_BYTES as usize,
+                interrupt_flag,
+            ) {
+                Ok((out, false)) => out,
+                Ok((_, true)) => {
+                    return (
+                        1,
+                        String::new(),
+                        format!(
+                            "sed: {raw}: output exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"
+                        ),
+                    );
+                }
                 Err(()) => return (130, String::new(), "Interrupted\n".to_string()),
             };
             if !ext.is_empty() {
@@ -280,11 +310,25 @@ pub fn run_sed(
     }
 
     let combined_input = if files.is_empty() {
+        if stdin.len() as u64 > MAX_READ_FILE_BYTES {
+            return (
+                1,
+                String::new(),
+                format!("sed: stdin exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"),
+            );
+        }
         stdin.to_string()
     } else {
         let mut buf = String::new();
         for raw in &files {
             if raw == "-" {
+                if buf.len().saturating_add(stdin.len()) as u64 > MAX_READ_FILE_BYTES {
+                    return (
+                        1,
+                        String::new(),
+                        format!("sed: input exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"),
+                    );
+                }
                 buf.push_str(stdin);
                 continue;
             }
@@ -292,20 +336,48 @@ pub fn run_sed(
                 Ok(p) => p,
                 Err(err) => return (1, String::new(), format!("sed: {err}\n")),
             };
-            if path.is_dir() {
-                return (1, String::new(), format!("sed: {raw}: Is a directory\n"));
-            }
-            match fs::read(&path) {
-                Ok(bytes) => buf.push_str(&String::from_utf8_lossy(&bytes)),
-                Err(err) => return (1, String::new(), format!("sed: {raw}: {err}\n")),
+            match read_file_bounded(&path, MAX_READ_FILE_BYTES) {
+                Ok(bytes) => {
+                    let s = String::from_utf8_lossy(&bytes);
+                    if buf.len().saturating_add(s.len()) as u64 > MAX_READ_FILE_BYTES {
+                        return (
+                            1,
+                            String::new(),
+                            format!(
+                                "sed: input exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"
+                            ),
+                        );
+                    }
+                    buf.push_str(&s);
+                }
+                Err(ReadBoundedError::IsDirectory) => {
+                    return (1, String::new(), format!("sed: {raw}: Is a directory\n"));
+                }
+                Err(ReadBoundedError::TooLarge(_)) => {
+                    return (
+                        1,
+                        String::new(),
+                        format!(
+                            "sed: {raw}: input exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"
+                        ),
+                    );
+                }
+                Err(ReadBoundedError::Io(err)) => {
+                    return (1, String::new(), format!("sed: {raw}: {err}\n"));
+                }
             }
         }
         buf
     };
 
     let mut run_cmds = cmds;
-    match run_sed_on_text(&combined_input, &mut run_cmds, quiet, interrupt_flag) {
-        Ok(out) => (0, out, String::new()),
+    match run_sed_on_text(&combined_input, &mut run_cmds, quiet, MAX_OUTPUT_BYTES, interrupt_flag) {
+        Ok((out, false)) => (0, out, String::new()),
+        Ok((out, true)) => (
+            1,
+            out,
+            format!("sed: output truncated at {MAX_OUTPUT_BYTES} bytes\n"),
+        ),
         Err(()) => (130, String::new(), "Interrupted\n".to_string()),
     }
 }
@@ -332,6 +404,12 @@ fn resolve_inplace_target(raw: &str, cwd: &Path, sandbox: &SandboxPolicy) -> Res
         }
         if sandbox.is_protected_git_hooks_path(&direct) {
             return Err("Access denied: writing to .git/hooks is prohibited".to_string());
+        }
+        if sandbox.is_protected_git_path(&direct) {
+            return Err(
+                "Access denied: direct writes to .git are prohibited (use git subcommands)"
+                    .to_string(),
+            );
         }
         if let Ok(meta) = fs::symlink_metadata(&direct) {
             if meta.file_type().is_symlink() {
@@ -399,20 +477,25 @@ fn write_atomic_in_place(path: &Path, content: &[u8]) -> Result<(), std::io::Err
 
 fn read_sed_script_file(raw: &str, cwd: &Path, sandbox: &SandboxPolicy) -> Result<String, String> {
     let path = sandbox.resolve_path(cwd, raw)?;
-    if path.is_dir() {
-        return Err(format!("{raw}: Is a directory"));
+    match read_file_bounded(&path, MAX_READ_FILE_BYTES) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(ReadBoundedError::IsDirectory) => Err(format!("{raw}: Is a directory")),
+        Err(ReadBoundedError::TooLarge(_)) => Err(format!(
+            "{raw}: script file exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)"
+        )),
+        Err(ReadBoundedError::Io(e)) => Err(format!("{raw}: {e}")),
     }
-    fs::read_to_string(&path).map_err(|e| format!("{raw}: {e}"))
 }
 
 fn run_sed_on_text(
     input: &str,
     cmds: &mut [SedCommand],
     quiet: bool,
+    max_out_bytes: usize,
     interrupt_flag: &AtomicBool,
-) -> Result<String, ()> {
+) -> Result<(String, bool), ()> {
     if input.is_empty() {
-        return Ok(String::new());
+        return Ok((String::new(), false));
     }
     let lines: Vec<&str> = input.lines().collect();
     let total = lines.len();
@@ -450,12 +533,17 @@ fn run_sed_on_text(
             out.push_str(&app);
             out.push('\n');
         }
+        if out.len() > max_out_bytes {
+            let cut = floor_char_boundary(&out, max_out_bytes);
+            out.truncate(cut);
+            return Ok((out, true));
+        }
         if quit_after {
             break;
         }
     }
 
-    Ok(out)
+    Ok((out, false))
 }
 
 #[allow(clippy::too_many_arguments)]

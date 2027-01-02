@@ -386,6 +386,20 @@ struct M17PackageManagersTests {
         }
     }
 
+    @Test("FileMaterializer.availableDiskSpaceBytes returns positive count on temp directory and uncreated descendant")
+    func fileMaterializerAvailableDiskSpaceBytes() throws {
+        let root = makeTempDirectory(prefix: "m17-diskspace")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let materializer = FileMaterializer()
+        let rootAvailable = try #require(materializer.availableDiskSpaceBytes(at: root))
+        #expect(rootAvailable > 0)
+
+        let nestedMissing = root.appendingPathComponent("nested/not-yet-created/pkg", isDirectory: true)
+        let nestedAvailable = try #require(materializer.availableDiskSpaceBytes(at: nestedMissing))
+        #expect(nestedAvailable > 0)
+    }
+
     // MARK: - 6. npm v12 End-to-End (install, ci, add -D, remove, ls, why, cache clean, shared store)
 
     @Test("npm install, ci, add -D, remove, ls, why, cache clean, and shared sha512 store across bun/npm/pnpm")

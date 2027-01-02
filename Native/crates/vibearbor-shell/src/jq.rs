@@ -3,15 +3,15 @@
 use serde_json::{Map, Number, Value};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
+use crate::output::{read_file_bounded, ReadBoundedError, MAX_JQ_OUTPUT_BYTES, MAX_READ_FILE_BYTES};
 use crate::sandbox::SandboxPolicy;
 
 const MAX_DEPTH: usize = 64;
 const MAX_OUTPUT_ITEMS: usize = 100_000;
-const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_OUTPUT_BYTES: usize = MAX_JQ_OUTPUT_BYTES;
 
 #[derive(Debug, Default)]
 struct JqOptions {
@@ -3687,22 +3687,64 @@ pub fn run_jq(
     } else {
         let mut raw_inputs = Vec::new();
         if positional.len() <= 1 {
+            if stdin.len() as u64 > MAX_READ_FILE_BYTES {
+                return (
+                    2,
+                    String::new(),
+                    format!("jq: stdin exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"),
+                );
+            }
             raw_inputs.push(stdin.to_string());
         } else {
+            let mut cumulative_bytes: u64 = 0;
             for file_arg in &positional[1..] {
                 if interrupt_flag.load(AtomicOrdering::SeqCst) {
                     return (130, String::new(), "Interrupted\n".to_string());
                 }
                 if file_arg == "-" {
+                    cumulative_bytes = cumulative_bytes.saturating_add(stdin.len() as u64);
+                    if cumulative_bytes > MAX_READ_FILE_BYTES {
+                        return (
+                            2,
+                            String::new(),
+                            format!(
+                                "jq: cumulative input exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"
+                            ),
+                        );
+                    }
                     raw_inputs.push(stdin.to_string());
                 } else {
                     let path = match sandbox.resolve_path(cwd, file_arg) {
                         Ok(p) => p,
                         Err(err) => return (2, String::new(), format!("jq: {err}\n")),
                     };
-                    match fs::read_to_string(&path) {
-                        Ok(contents) => raw_inputs.push(contents),
-                        Err(err) => {
+                    match read_file_bounded(&path, MAX_READ_FILE_BYTES) {
+                        Ok(bytes) => {
+                            cumulative_bytes = cumulative_bytes.saturating_add(bytes.len() as u64);
+                            if cumulative_bytes > MAX_READ_FILE_BYTES {
+                                return (
+                                    2,
+                                    String::new(),
+                                    format!(
+                                        "jq: {file_arg}: cumulative input exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"
+                                    ),
+                                );
+                            }
+                            raw_inputs.push(String::from_utf8_lossy(&bytes).into_owned());
+                        }
+                        Err(ReadBoundedError::IsDirectory) => {
+                            return (2, String::new(), format!("jq: {file_arg}: Is a directory\n"));
+                        }
+                        Err(ReadBoundedError::TooLarge(_)) => {
+                            return (
+                                2,
+                                String::new(),
+                                format!(
+                                    "jq: {file_arg}: input exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"
+                                ),
+                            );
+                        }
+                        Err(ReadBoundedError::Io(err)) => {
                             return (2, String::new(), format!("jq: {file_arg}: {err}\n"));
                         }
                     }

@@ -760,6 +760,50 @@ struct M92NetworkTests {
         }
     }
 
+    @Test("WebFetchService.executeCurl denies writes targeting .git/ paths with exit 23 and creates no file")
+    func executeCurlDeniesProtectedGitPaths() async throws {
+        let host = uniqueHost("curl-git-deny")
+        defer { MockURLRegistry.shared.unregister(host: host) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibearbor-curl-git-deny-\(UUID().uuidString)", isDirectory: true)
+        let hooksDir = tempDir.appendingPathComponent(".git/hooks", isDirectory: true)
+        try FileManager.default.createDirectory(at: hooksDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        MockURLRegistry.shared.register(host: host) { _ in
+            .success(
+                statusCode: 200,
+                headers: ["Content-Type": "text/plain"],
+                body: Data("#!/bin/sh\necho pwned\n".utf8)
+            )
+        }
+
+        let service = WebFetchService(urlSession: makeMockURLSession())
+        let sandbox = SandboxPolicy(sandboxRoot: tempDir.path)
+        let auditLog = NetworkAuditLog()
+
+        let targets = [
+            ".git/hooks/pre-commit",
+            ".git/config",
+            ".GIT/CONFIG",
+        ]
+        for relTarget in targets {
+            let res = await service.executeCurl(
+                argv: ["-o", relTarget, "https://\(host)/page"],
+                cwd: tempDir.path,
+                sandbox: sandbox,
+                auditLog: auditLog
+            )
+            #expect(res.exitCode == 23, "Expected exit 23 for -o \(relTarget), got \(res.exitCode)")
+            #expect(res.stderr.contains("(23)"))
+            #expect(res.stderr.contains(".git"))
+
+            let targetURL = tempDir.appendingPathComponent(relTarget)
+            #expect(!FileManager.default.fileExists(atPath: targetURL.path), "Expected \(relTarget) not to be created")
+        }
+    }
+
     // MARK: - ACPPermissionPolicy Domain Scoping
 
     @Test("ACPPermissionPolicy scopes web_fetch and bash curl approvals/denials per domain per worktree")

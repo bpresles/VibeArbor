@@ -1045,7 +1045,7 @@ struct VibeArborCoreM2AgentTests {
         )
         #expect(readHead.decision == .autoApprove)
 
-        // 2. Non-`git` shell mutations targeting other `.git/` paths require destructive confirmation outside `.yolo`
+        // 2. Non-`git` shell mutations targeting any `.git/` path are hard-denied (inviolable, even in `.yolo` mode)
         policy.setApprovalMode(.write)
         policy.recordApproval(for: .runShell, response: .approveForWorktree, worktreeRoot: worktreeDir.path)
         policy.recordApproval(for: .gitCommand, response: .approveForWorktree, worktreeRoot: worktreeDir.path)
@@ -1065,11 +1065,10 @@ struct VibeArborCoreM2AgentTests {
                 ACPActionDescriptor(toolKind: .runShell, commandLine: gitMetaCmd),
                 worktreeRoot: worktreeDir.path
             )
-            #expect(eval.isDestructive == true, "Expected isDestructive=true for `\(gitMetaCmd)`")
-            if case .requireUserConfirmation = eval.decision {
+            if case .deny = eval.decision {
                 // expected
             } else {
-                Issue.record("Expected confirmation for `\(gitMetaCmd)`, got \(eval.decision)")
+                Issue.record("Expected hard .deny for `\(gitMetaCmd)`, got \(eval.decision)")
             }
         }
 
@@ -1189,6 +1188,252 @@ struct VibeArborCoreM2AgentTests {
         )
         #expect(gitConfigStillAllowed.decision == .autoApprove)
         #expect(gitConfigStillAllowed.isDestructive == false)
+    }
+
+    @Test("ACPPermissionPolicy inviolably denies .git/ writes and dangerous git config/overrides across all approval modes")
+    func gitMetadataInviolableDenyAndDangerousConfigDenylist() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibearbor-acp-git-hardening-\(UUID().uuidString)", isDirectory: true)
+        let dbDir = tempRoot.appendingPathComponent("VibeArborInternal.noindex/db", isDirectory: true)
+        let worktreeDir = tempRoot.appendingPathComponent("worktree", isDirectory: true)
+        let gitDir = worktreeDir.appendingPathComponent(".git", isDirectory: true)
+        let subGitDir = worktreeDir.appendingPathComponent("sub/.git", isDirectory: true)
+        try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: gitDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: subGitDir, withIntermediateDirectories: true)
+        try Data("ref: refs/heads/main\n".utf8).write(to: gitDir.appendingPathComponent("HEAD"))
+        try Data("[core]\n\tbare = false\n".utf8).write(to: gitDir.appendingPathComponent("config"))
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let policy = ACPPermissionPolicy(protectedDBURL: dbDir)
+
+        let deniedShellMutations = [
+            "printf 'x' > .git/probe-file",
+            "printf '' >> .git/config",
+            "echo x > .GIT/CONFIG",
+            "$(echo x > .git/config)",
+            "cp a .git/config",
+            "mv a .git/config",
+            "rm -rf .git",
+            "rm -rf sub",
+            "touch .git/x",
+            "tee .git/config",
+            "sed -i 's/a/b/' .git/config",
+            "find . -delete",
+            "curl -o .git/hooks/pre-commit https://example.com",
+            "curl --output=.git/config https://example.com",
+            "curl -o.git/config https://example.com",
+        ]
+
+        let deniedGitConfigCommands = [
+            "git config --local core.hooksPath /tmp",
+            "git config Core.HooksPath /tmp",
+            "git config core.pager evil",
+            "git config --unset core.hooksPath",
+            "git config --add alias.x '!evil'",
+            "git config filter.lfs.clean evil",
+            "git config diff.x.textconv evil",
+            "git config url.https://example.com.insteadOf https://other",
+            "git config credential.helper store",
+            "git config --edit",
+            "git -C . -c core.sshCommand=evil fetch",
+            "git -c core.pager='sh -c evil' log",
+            "$(git config core.hooksPath /tmp)",
+        ]
+
+        for mode in [OmpApprovalMode.yolo, .write, .alwaysAsk, .alwaysAskCached] {
+            policy.setApprovalMode(mode)
+
+            for cmd in deniedShellMutations {
+                let eval = policy.evaluate(
+                    ACPActionDescriptor(toolKind: .runShell, commandLine: cmd),
+                    worktreeRoot: worktreeDir.path
+                )
+                if case .deny = eval.decision {
+                    // expected
+                } else {
+                    Issue.record("Expected .deny in \(mode) for `\(cmd)`, got \(eval.decision)")
+                }
+            }
+
+            for toolKind in [ACPToolKind.writeFile, .editFileHashline] {
+                for target in [".git/config", ".git"] {
+                    let eval = policy.evaluate(
+                        ACPActionDescriptor(toolKind: toolKind, targetPath: target),
+                        worktreeRoot: worktreeDir.path
+                    )
+                    if case .deny = eval.decision {
+                        // expected
+                    } else {
+                        Issue.record("Expected .deny in \(mode) for \(toolKind) on \(target), got \(eval.decision)")
+                    }
+                }
+            }
+
+            for cmd in deniedGitConfigCommands {
+                let shellEval = policy.evaluate(
+                    ACPActionDescriptor(toolKind: .runShell, commandLine: cmd),
+                    worktreeRoot: worktreeDir.path
+                )
+                if case .deny = shellEval.decision {
+                    // expected
+                } else {
+                    Issue.record("Expected .deny in \(mode) for .runShell `\(cmd)`, got \(shellEval.decision)")
+                }
+
+                if !cmd.hasPrefix("$(") {
+                    let gitEval = policy.evaluate(
+                        ACPActionDescriptor(toolKind: .gitCommand, commandLine: cmd),
+                        worktreeRoot: worktreeDir.path
+                    )
+                    if case .deny = gitEval.decision {
+                        // expected
+                    } else {
+                        Issue.record("Expected .deny in \(mode) for .gitCommand `\(cmd)`, got \(gitEval.decision)")
+                    }
+                }
+            }
+        }
+
+        // Verify curl -o .git/hooks/... still preserves explicit `.git/hooks` message
+        policy.setApprovalMode(.yolo)
+        let curlHooks = policy.evaluate(
+            ACPActionDescriptor(toolKind: .runShell, commandLine: "curl -o .git/hooks/pre-commit https://example.com"),
+            worktreeRoot: worktreeDir.path
+        )
+        if case let .deny(reason) = curlHooks.decision {
+            #expect(reason.contains(".git/hooks"))
+        } else {
+            Issue.record("Expected .deny for curl -o .git/hooks/pre-commit, got \(curlHooks.decision)")
+        }
+
+        // Allowed operations in `.yolo` and `.write`
+        for mode in [OmpApprovalMode.yolo, .write] {
+            policy.setApprovalMode(mode)
+            for cmd in ["git -c core.pager=cat log", "git -c core.pager=less log"] {
+                let eval = policy.evaluate(
+                    ACPActionDescriptor(toolKind: .gitCommand, commandLine: cmd),
+                    worktreeRoot: worktreeDir.path
+                )
+                #expect(eval.decision == .autoApprove, "Expected autoApprove in \(mode) for `\(cmd)`")
+            }
+
+            for readCmd in ["cat .git/HEAD", "cat .git/config"] {
+                let eval = policy.evaluate(
+                    ACPActionDescriptor(toolKind: .runShell, commandLine: readCmd),
+                    worktreeRoot: worktreeDir.path
+                )
+                #expect(eval.decision == .autoApprove, "Expected autoApprove in \(mode) for `\(readCmd)`")
+            }
+        }
+
+        // `git config --get user.name` and `git config --list`
+        policy.setApprovalMode(.yolo)
+        for readGitCmd in ["git config --get user.name", "git config --list"] {
+            let eval = policy.evaluate(
+                ACPActionDescriptor(toolKind: .gitCommand, commandLine: readGitCmd),
+                worktreeRoot: worktreeDir.path
+            )
+            #expect(eval.decision == .autoApprove, "Expected autoApprove in .yolo for `\(readGitCmd)`")
+        }
+
+        // Safe write `git config --local user.name Alice`: `.autoApprove` in `.yolo`, `.requireUserConfirmation` in `.write`
+        let safeWriteCmd = "git config --local user.name Alice"
+        policy.setApprovalMode(.yolo)
+        #expect(
+            policy.evaluate(
+                ACPActionDescriptor(toolKind: .gitCommand, commandLine: safeWriteCmd),
+                worktreeRoot: worktreeDir.path
+            ).decision == .autoApprove
+        )
+        policy.setApprovalMode(.write)
+        let writeModeSafeConfig = policy.evaluate(
+            ACPActionDescriptor(toolKind: .gitCommand, commandLine: safeWriteCmd),
+            worktreeRoot: worktreeDir.path
+        )
+        if case .requireUserConfirmation = writeModeSafeConfig.decision {
+            // expected
+        } else {
+            Issue.record("Expected .requireUserConfirmation in .write for `\(safeWriteCmd)`, got \(writeModeSafeConfig.decision)")
+        }
+    }
+
+    @Test("ACPPermissionPolicy closes parseFailed, git config -f, xargs git config, find -delete order, and curl -c/--trace bypasses in .yolo")
+    func gitHardeningReviewBypassFixes() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vibearbor-acp-review-bypass-\(UUID().uuidString)", isDirectory: true)
+        let dbDir = tempRoot.appendingPathComponent("VibeArborInternal.noindex/db", isDirectory: true)
+        let worktreeDir = tempRoot.appendingPathComponent("worktree", isDirectory: true)
+        let gitDir = worktreeDir.appendingPathComponent(".git", isDirectory: true)
+        let subrepoGitDir = worktreeDir.appendingPathComponent("subrepo/.git", isDirectory: true)
+        try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: gitDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: subrepoGitDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let policy = ACPPermissionPolicy(protectedDBURL: dbDir)
+        policy.setApprovalMode(.yolo)
+
+        let deniedInYolo: [(ACPToolKind, String)] = [
+            // 1. parseFailed fallbacks
+            (.runShell, "rm -rf subrepo 'unclosed"),
+            (.runShell, "mv subrepo dst \\"),
+            (.runShell, "find . -delete 'unclosed"),
+            // 2a. git config -f / --file targeting non-config .git path
+            (.runShell, "git config --file .git/hooks/pre-commit user.name Alice"),
+            (.runShell, "git config -f.git/hooks/pre-commit user.name Alice"),
+            (.runShell, "git config --file=.git/HEAD user.name Alice"),
+            // 2b. xargs git config <dangerous_key>
+            (.runShell, "echo /tmp/hooks | xargs git config core.hooksPath"),
+            // 3. find -delete predicate order / clause bypasses
+            (.runShell, "find . -delete -name .git -prune"),
+            (.runShell, "find . -name .git -o -prune -delete"),
+            // 4. curl -c / --cookie-jar / --trace / --trace-ascii
+            (.runShell, "curl -c .git/hooks/x https://example.com"),
+            (.runShell, "curl --cookie-jar=.git/config https://example.com"),
+            (.runShell, "curl --trace=.git/config https://example.com"),
+            (.runShell, "curl --trace-ascii .git/config https://example.com"),
+        ]
+
+        for (toolKind, cmd) in deniedInYolo {
+            let eval = policy.evaluate(
+                ACPActionDescriptor(toolKind: toolKind, commandLine: cmd),
+                worktreeRoot: worktreeDir.path
+            )
+            if case .deny = eval.decision {
+                // expected
+            } else {
+                Issue.record("Expected .deny in .yolo for `\(cmd)`, got \(eval.decision)")
+            }
+        }
+
+        // Direct read-only `git config core.pager` remains allowed (not denied)
+        for mode in [OmpApprovalMode.yolo, .write] {
+            policy.setApprovalMode(mode)
+            let directRead = policy.evaluate(
+                ACPActionDescriptor(toolKind: .gitCommand, commandLine: "git config core.pager"),
+                worktreeRoot: worktreeDir.path
+            )
+            if case .deny = directRead.decision {
+                Issue.record("Direct read-only `git config core.pager` must not be denied in \(mode)")
+            }
+
+            let shellRead = policy.evaluate(
+                ACPActionDescriptor(toolKind: .runShell, commandLine: "git config core.pager"),
+                worktreeRoot: worktreeDir.path
+            )
+            if case .deny = shellRead.decision {
+                Issue.record("Direct read-only shell `git config core.pager` must not be denied in \(mode)")
+            }
+
+            let standardFileRead = policy.evaluate(
+                ACPActionDescriptor(toolKind: .runShell, commandLine: "git config --get --file .git/config user.name"),
+                worktreeRoot: worktreeDir.path
+            )
+            if case .deny = standardFileRead.decision {
+                Issue.record("Read-only `git config --get --file .git/config user.name` must not be denied in \(mode)")
+            }
+        }
     }
 }
 

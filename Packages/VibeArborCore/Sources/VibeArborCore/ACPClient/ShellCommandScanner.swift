@@ -619,12 +619,32 @@ enum ShellCommandScanner {
         unwrappedCommandTokens(in: segment).map(\.text)
     }
 
+    /// Returns the unwrapped command word list along with whether an `xargs` wrapper was traversed.
+    static func unwrappedCommandWordsWithXargsFlag(in segment: ScannedShellSegment) -> (words: [String], fromXargs: Bool) {
+        let wordTokens = normalizeGroupingTokens(in: segment.tokens.filter { $0.kind == .word })
+        var ignoredPaths: [String] = []
+        var fromXargs = false
+        guard let idx = unwrapPrefixesAndWrappers(
+            in: wordTokens,
+            pathOperands: &ignoredPaths,
+            fromXargs: &fromXargs
+        ) else {
+            return ([], fromXargs)
+        }
+        return (Array(wordTokens[idx...]).map(\.text), fromXargs)
+    }
+
     /// Returns the unwrapped command and argument `ScannedShellToken`s after stripping leading
     /// grouping tokens, `VAR=VAL` assignments, and `command`/`timeout`/`xargs`/`env`/`time`/`nohup`/`nice` wrappers.
     static func unwrappedCommandTokens(in segment: ScannedShellSegment) -> [ScannedShellToken] {
         let wordTokens = normalizeGroupingTokens(in: segment.tokens.filter { $0.kind == .word })
         var ignoredPaths: [String] = []
-        guard let idx = unwrapPrefixesAndWrappers(in: wordTokens, pathOperands: &ignoredPaths) else {
+        var ignoredXargs = false
+        guard let idx = unwrapPrefixesAndWrappers(
+            in: wordTokens,
+            pathOperands: &ignoredPaths,
+            fromXargs: &ignoredXargs
+        ) else {
             return []
         }
         return Array(wordTokens[idx...])
@@ -687,6 +707,15 @@ enum ShellCommandScanner {
     private static func unwrapPrefixesAndWrappers(
         in wordTokens: [ScannedShellToken],
         pathOperands: inout [String]
+    ) -> Int? {
+        var ignoredXargs = false
+        return unwrapPrefixesAndWrappers(in: wordTokens, pathOperands: &pathOperands, fromXargs: &ignoredXargs)
+    }
+
+    private static func unwrapPrefixesAndWrappers(
+        in wordTokens: [ScannedShellToken],
+        pathOperands: inout [String],
+        fromXargs: inout Bool
     ) -> Int? {
         var idx = 0
         let compoundPrefixKeywords: Set<String> = ["{", "(", "!", "then", "do", "else", "elif"]
@@ -872,6 +901,7 @@ enum ShellCommandScanner {
                 continue unwrapLoop
 
             case "xargs":
+                fromXargs = true
                 idx += 1
                 let valueFlagsLong: Set<String> = [
                     "--max-args", "--max-lines", "--replace", "--delimiter",

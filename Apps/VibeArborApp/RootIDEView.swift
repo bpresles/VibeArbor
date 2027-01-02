@@ -437,7 +437,7 @@ struct RootIDEView: View {
         resizableRootSplitContainer
         .preferredColorScheme(preferencesStore.appearanceMode.swiftUIColorScheme)
         .background(alignment: .bottomTrailing) {
-            // Keep headless 1x1 WebKit hosts mounted in the active window hierarchy for JIT Wasm execution.
+            // Keep headless 1x1 WebKit hosts mounted in the active window hierarchy for WebKit WebContent Wasm execution.
             ZStack {
                 WASIHostView(host: wasiHost)
                 #if os(iOS)
@@ -691,7 +691,8 @@ struct RootIDEView: View {
         }
         #endif
         .onDisappear {
-            aiConsentWaiter.resolve(allowed: false)
+            aiConsentWaiter.cancelAll()
+            pendingAIConsentRequest = nil
             entitlementExpiryTask?.cancel()
             entitlementExpiryTask = nil
             diffSummaryRefreshTask?.cancel()
@@ -839,7 +840,7 @@ struct RootIDEView: View {
             }
         }
         .sheet(item: $pendingAIConsentRequest, onDismiss: {
-            aiConsentWaiter.resolve(allowed: false)
+            finishCloudAIConsent(allowed: false)
         }) { request in
             CloudAIDataConsentSheet(
                 request: request,
@@ -2743,9 +2744,6 @@ struct RootIDEView: View {
         if preferencesStore.hasCloudAIConsent(forProvider: provider) {
             return true
         }
-        if pendingAIConsentRequest != nil || aiConsentWaiter.isActive {
-            return false
-        }
         let host = AppPreferencesStore.normalizedConsentHost(from: provider.baseURL) ?? provider.baseURL
         let request = CloudAIConsentRequest(
             providerName: provider.displayName,
@@ -2753,12 +2751,59 @@ struct RootIDEView: View {
             featureDescription: "Third-Party Cloud AI Provider",
             dataSummary: "Your prompts, code snippets, and relevant workspace file context will be sent directly to \(provider.displayName) when you use AI features."
         )
+        return await enqueueCloudAIConsent(request)
+    }
+
+    @MainActor
+    private func requestCloudAIConsent(forRemoteMCPServer serverID: String, endpointURL: URL) async -> Bool {
+        let host = AppPreferencesStore.normalizedConsentHost(from: endpointURL.absoluteString)
+            ?? endpointURL.host
+            ?? endpointURL.absoluteString
+        if preferencesStore.hasCloudAIConsent(forHost: host) {
+            return true
+        }
+        let request = CloudAIConsentRequest(
+            providerName: "MCP: \(serverID)",
+            host: host,
+            featureDescription: "Remote MCP Server",
+            dataSummary: "Your prompts, tool arguments, and relevant workspace context may be sent to remote MCP server '\(serverID)' (\(host)) when invoking MCP tools."
+        )
+        return await enqueueCloudAIConsent(request)
+    }
+
+    @MainActor
+    private func enqueueCloudAIConsent(_ request: CloudAIConsentRequest) async -> Bool {
+        if preferencesStore.hasCloudAIConsent(forHost: request.host) {
+            return true
+        }
         return await withCheckedContinuation { continuation in
-            guard aiConsentWaiter.begin(requestID: request.id, continuation: continuation) else {
-                continuation.resume(returning: false)
-                return
+            if pendingAIConsentRequest == nil && !aiConsentWaiter.isActive,
+               aiConsentWaiter.begin(requestID: request.id, continuation: continuation)
+            {
+                pendingAIConsentRequest = request
+            } else {
+                aiConsentWaiter.enqueue(request: request, continuation: continuation)
             }
-            pendingAIConsentRequest = request
+        }
+    }
+
+    @MainActor
+    private func finishCloudAIConsent(allowed: Bool) {
+        aiConsentWaiter.resolve(allowed: allowed)
+        guard pendingAIConsentRequest == nil, !aiConsentWaiter.isActive else {
+            return
+        }
+        while let next = aiConsentWaiter.popNextRequest() {
+            if preferencesStore.hasCloudAIConsent(forHost: next.request.host) {
+                next.continuation.resume(returning: true)
+                continue
+            }
+            if aiConsentWaiter.begin(requestID: next.request.id, continuation: next.continuation) {
+                pendingAIConsentRequest = next.request
+                break
+            } else {
+                next.continuation.resume(returning: false)
+            }
         }
     }
 
@@ -3686,6 +3731,9 @@ struct RootIDEView: View {
             },
             endpointSpecAugmenter: { [mcpServerStore] url, transport in
                 mcpServerStore.lookupMetadataForEndpoint(url: url, transport: transport)
+            },
+            cloudConsentChecker: { serverID, endpointURL in
+                await self.requestCloudAIConsent(forRemoteMCPServer: serverID, endpointURL: endpointURL)
             }
         )
         ompHost.mcpClient = mcpClient
@@ -11223,6 +11271,7 @@ private enum ReadOnlyMutationError: LocalizedError {
 private final class CloudAIConsentWaiter {
     private var continuation: CheckedContinuation<Bool, Never>?
     private var activeRequestID: UUID?
+    private var queue: [(request: CloudAIConsentRequest, continuation: CheckedContinuation<Bool, Never>)] = []
 
     var isActive: Bool {
         continuation != nil || activeRequestID != nil
@@ -11237,6 +11286,15 @@ private final class CloudAIConsentWaiter {
         return true
     }
 
+    func enqueue(request: CloudAIConsentRequest, continuation: CheckedContinuation<Bool, Never>) {
+        queue.append((request: request, continuation: continuation))
+    }
+
+    func popNextRequest() -> (request: CloudAIConsentRequest, continuation: CheckedContinuation<Bool, Never>)? {
+        guard !queue.isEmpty else { return nil }
+        return queue.removeFirst()
+    }
+
     func resolve(allowed: Bool, forRequestID requestID: UUID? = nil) {
         if let requestID, let activeRequestID, requestID != activeRequestID {
             return
@@ -11245,6 +11303,15 @@ private final class CloudAIConsentWaiter {
         continuation = nil
         activeRequestID = nil
         cont?.resume(returning: allowed)
+    }
+
+    func cancelAll() {
+        resolve(allowed: false)
+        let pending = queue
+        queue.removeAll()
+        for entry in pending {
+            entry.continuation.resume(returning: false)
+        }
     }
 }
 

@@ -192,7 +192,7 @@ public struct DiagnosticsSettingsSectionView: View {
                     .foregroundStyle(.secondary)
             }
         } header: {
-            Text("Jetsam & MetricKit Telemetry")
+            Text("Jetsam & MetricKit Diagnostics")
         }
     }
 

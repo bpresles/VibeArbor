@@ -51,6 +51,20 @@ public struct FileMaterializer: Sendable {
 
     // MARK: - Volume & Symlink Capability Detection
 
+    /// Returns available unprivileged disk space in bytes on the volume containing `url`
+    /// (or its closest existing ancestor).
+    public func availableDiskSpaceBytes(at url: URL) -> UInt64? {
+        guard let existingPath = closestExistingPath(for: url.path) ?? closestExistingDirectory(for: url.path) else {
+            return nil
+        }
+        var fs = statfs()
+        guard statfs(existingPath, &fs) == 0 else {
+            return nil
+        }
+        let (bytes, overflow) = UInt64(fs.f_bavail).multipliedReportingOverflow(by: UInt64(fs.f_bsize))
+        return overflow ? UInt64.max : bytes
+    }
+
     /// Returns `true` when `srcDir` and `dstDir` reside on the same APFS volume (`st_dev` + `f_fstypename == "apfs"`).
     public func canUseClonefile(from srcDir: URL, to dstDir: URL) -> Bool {
         if forcePlainCopyFallback {
@@ -123,6 +137,9 @@ public struct FileMaterializer: Sendable {
         to destURL: URL,
         confinementRoot: URL? = nil
     ) throws -> MaterializationStats {
+        if let available = availableDiskSpaceBytes(at: destURL), available < 4_096 {
+            throw FileMaterializerError.posixError(code: ENOSPC, path: destURL.path)
+        }
         let fm = FileManager.default
         let effectiveRoot = confinementRoot ?? destURL
 

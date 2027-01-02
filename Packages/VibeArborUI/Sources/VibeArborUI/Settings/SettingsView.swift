@@ -423,7 +423,7 @@ public struct SettingsView: View {
         case .subscription:
             return "Plan & Restore"
         case .diagnostics:
-            return "Memory · Telemetry · Licenses"
+            return "Memory · Diagnostics · Licenses"
         }
     }
 

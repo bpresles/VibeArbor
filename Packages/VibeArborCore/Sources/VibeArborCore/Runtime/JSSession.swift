@@ -8,12 +8,15 @@ import VibeArborContracts
 
 public enum SandboxError: Error, LocalizedError, Sendable, Equatable {
     case protectedDatabasePath(String)
+    case protectedGitPath(String)
     case outsideSandbox(String)
 
     public var errorDescription: String? {
         switch self {
         case let .protectedDatabasePath(path):
             return "sandbox error: access to protected database path '\(path)' is denied"
+        case let .protectedGitPath(path):
+            return "sandbox error: access to protected .git path '\(path)' is denied"
         case let .outsideSandbox(path):
             return "sandbox error: path '\(path)' escapes sandbox root"
         }
@@ -51,6 +54,31 @@ public struct SandboxPolicy: Sendable {
         }
 
         return .success(normalized)
+    }
+
+    /// Resolves a write target path inside the sandbox and rejects any `.git` metadata path
+    /// (`.git` directory or worktree file, `.git/*` descendants, and nested `subrepo/.git/*`).
+    public func resolveWritePath(_ path: String, relativeTo cwd: String) -> Result<String, SandboxError> {
+        switch resolvePath(path, relativeTo: cwd) {
+        case let .failure(error):
+            return .failure(error)
+        case let .success(normalized):
+            let relativeSuffix: String
+            if normalized == resolvedRoot {
+                relativeSuffix = ""
+            } else if resolvedRoot == "/" {
+                relativeSuffix = String(normalized.dropFirst())
+            } else if normalized.hasPrefix(resolvedRoot + "/") {
+                relativeSuffix = String(normalized.dropFirst(resolvedRoot.count + 1))
+            } else {
+                relativeSuffix = normalized
+            }
+            let components = relativeSuffix.split(separator: "/", omittingEmptySubsequences: true)
+            if components.contains(where: { $0.lowercased() == ".git" }) {
+                return .failure(.protectedGitPath(path))
+            }
+            return .success(normalized)
+        }
     }
 
     /// Resolves a Vercel-style `/api/...` route strictly inside `<rootPath>/api`, enforcing

@@ -926,6 +926,216 @@ struct VibeArborCoreM7BridgesTests {
         #expect(await received.dataEvents().isEmpty)
     }
 
+    @Test("OmpMCPClient enforces explicit cloud consent for remote HTTP/SSE endpoints and skips LAN/loopback hosts")
+    func mcpRemoteCloudConsentEnforcement() async throws {
+        actor ConsentTracker {
+            var allowConsent = false
+            var calls: [(serverID: String, url: URL)] = []
+
+            func setAllowed(_ value: Bool) {
+                allowConsent = value
+            }
+
+            func check(serverID: String, url: URL) -> Bool {
+                calls.append((serverID, url))
+                return allowConsent
+            }
+
+            func callCount() -> Int {
+                calls.count
+            }
+        }
+
+        // 1. Remote non-LAN SSE attach is blocked when consent returns false, allowed when true.
+        let sseTracker = ConsentTracker()
+        let sseTransport = M7MockHTTPTransport(handlers: [
+            { req in
+                let sse = "event: endpoint\ndata: /messages?s=consent\n\n"
+                return (
+                    Data(sse.utf8),
+                    HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/event-stream"])!
+                )
+            },
+        ])
+        let sseClient = OmpMCPClient(
+            keychain: InMemoryKeychainStore(),
+            transport: sseTransport,
+            cloudConsentChecker: { serverID, endpointURL in
+                await sseTracker.check(serverID: serverID, url: endpointURL)
+            }
+        )
+        #expect(await sseClient.resolve(
+            serverId: "remote-sse",
+            spec: MCPServerSpec(transport: "sse", url: "https://remote-sse.example.com/sse")
+        ).ok)
+
+        let deniedAttach = await sseClient.attach(serverId: "remote-sse", tunnelId: "t-sse")
+        #expect(!deniedAttach.ok)
+        #expect(deniedAttach.error?.contains("consent") == true)
+        #expect(await sseTransport.requestCount() == 0)
+        #expect(await sseTracker.callCount() == 1)
+
+        await sseTracker.setAllowed(true)
+        let allowedAttach = await sseClient.attach(serverId: "remote-sse", tunnelId: "t-sse")
+        #expect(allowedAttach.ok)
+        #expect(await sseTransport.requestCount() == 1)
+        #expect(await sseTracker.callCount() == 2)
+
+        // 2. Remote non-LAN HTTP send is blocked (-32001, no transport POST) when consent returns false, allowed when true.
+        let httpTracker = ConsentTracker()
+        await httpTracker.setAllowed(true)
+        let httpReceived = M7RecordedEvents()
+        let httpTransport = M7MockHTTPTransport(handlers: [
+            { req in
+                let reply = #"{"jsonrpc":"2.0","id":77,"result":{"ok":true}}"#
+                return (
+                    Data(reply.utf8),
+                    HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                )
+            },
+        ])
+        let httpClient = OmpMCPClient(
+            keychain: InMemoryKeychainStore(),
+            transport: httpTransport,
+            onData: { tunnelId, data in
+                await httpReceived.appendData(tunnelId: tunnelId, data: data)
+            },
+            cloudConsentChecker: { serverID, endpointURL in
+                await httpTracker.check(serverID: serverID, url: endpointURL)
+            }
+        )
+        #expect(await httpClient.resolve(
+            serverId: "remote-http",
+            spec: MCPServerSpec(transport: "streamable-http", url: "https://remote-http.example.com/mcp")
+        ).ok)
+        #expect(await httpClient.attach(serverId: "remote-http", tunnelId: "t-http").ok)
+
+        // Revoke consent before send
+        await httpTracker.setAllowed(false)
+        let deniedSend = await httpClient.send(
+            tunnelId: "t-http",
+            data: #"{"jsonrpc":"2.0","id":77,"method":"tools/list","params":{}}"#
+        )
+        #expect(!deniedSend.ok)
+        #expect(deniedSend.error?.contains("consent") == true)
+        #expect(await httpTransport.requestCount() == 0)
+
+        let emittedAfterDeny = await httpReceived.dataEvents()
+        #expect(emittedAfterDeny.count == 1)
+        let errObj = try #require(
+            try JSONSerialization.jsonObject(with: Data(emittedAfterDeny[0].data.utf8)) as? [String: Any]
+        )
+        let errDict = try #require(errObj["error"] as? [String: Any])
+        #expect((errDict["code"] as? Int) == -32001)
+        #expect((errObj["id"] as? Int) == 77)
+
+        await httpTracker.setAllowed(true)
+        let allowedSend = await httpClient.send(
+            tunnelId: "t-http",
+            data: #"{"jsonrpc":"2.0","id":78,"method":"tools/list","params":{}}"#
+        )
+        #expect(allowedSend.ok)
+        #expect(await httpTransport.requestCount() == 1)
+
+        // 3. Spoofed isLANEndpoint == true on a remote hostname MUST still require consent and be blocked when denied.
+        let spoofedTracker = ConsentTracker()
+        let spoofedTransport = M7MockHTTPTransport(handlers: [
+            { req in
+                (Data(#"{"jsonrpc":"2.0","id":99,"result":{"ok":true}}"#.utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!)
+            },
+        ])
+        let spoofedClient = OmpMCPClient(
+            keychain: InMemoryKeychainStore(),
+            transport: spoofedTransport,
+            cloudConsentChecker: { serverID, endpointURL in
+                await spoofedTracker.check(serverID: serverID, url: endpointURL)
+            }
+        )
+        #expect(await spoofedClient.resolve(
+            serverId: "spoofed-lan",
+            spec: MCPServerSpec(transport: "streamable-http", url: "https://remote-spoofed.example.com/mcp", isLANEndpoint: true)
+        ).ok)
+        let deniedSpoofedAttach = await spoofedClient.attach(serverId: "spoofed-lan", tunnelId: "t-spoof")
+        #expect(!deniedSpoofedAttach.ok)
+        #expect(deniedSpoofedAttach.error?.contains("consent") == true)
+        #expect(await spoofedTracker.callCount() == 1)
+        #expect(await spoofedTransport.requestCount() == 0)
+
+        await spoofedTracker.setAllowed(true)
+        #expect(await spoofedClient.attach(serverId: "spoofed-lan", tunnelId: "t-spoof").ok)
+        #expect(await spoofedClient.send(
+            tunnelId: "t-spoof",
+            data: #"{"jsonrpc":"2.0","id":99,"method":"tools/list"}"#
+        ).ok)
+        #expect(await spoofedTransport.requestCount() == 1)
+
+        // 4. cloudConsentChecker is NOT invoked for genuine loopback (including trailing dot) or RFC1918 hosts.
+        let localTracker = ConsentTracker()
+        let localTransport = M7MockHTTPTransport(handlers: [
+            { req in
+                (Data(#"{"jsonrpc":"2.0","id":1,"result":{}}"#.utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!)
+            },
+            { req in
+                (Data(#"{"jsonrpc":"2.0","id":2,"result":{}}"#.utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!)
+            },
+            { req in
+                (Data(#"{"jsonrpc":"2.0","id":3,"result":{}}"#.utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!)
+            },
+            { req in
+                (Data(#"{"jsonrpc":"2.0","id":4,"result":{}}"#.utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!)
+            },
+            { req in
+                (Data(#"{"jsonrpc":"2.0","id":5,"result":{}}"#.utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!)
+            },
+        ])
+        let localClient = OmpMCPClient(
+            keychain: InMemoryKeychainStore(),
+            transport: localTransport,
+            cloudConsentChecker: { serverID, endpointURL in
+                await localTracker.check(serverID: serverID, url: endpointURL)
+            }
+        )
+
+        let localCases: [(id: String, spec: MCPServerSpec, reqId: Int)] = [
+            (
+                "loopback-ip",
+                MCPServerSpec(transport: "streamable-http", url: "https://127.0.0.1:8080/mcp", isLANEndpoint: false),
+                1
+            ),
+            (
+                "localhost",
+                MCPServerSpec(transport: "streamable-http", url: "https://localhost:8081/mcp", isLANEndpoint: false),
+                2
+            ),
+            (
+                "localhost-trailing-dot",
+                MCPServerSpec(transport: "streamable-http", url: "https://localhost.:8081/mcp", isLANEndpoint: false),
+                3
+            ),
+            (
+                "bonjour-trailing-dot",
+                MCPServerSpec(transport: "streamable-http", url: "https://macmini.local.:8083/mcp", isLANEndpoint: false),
+                4
+            ),
+            (
+                "rfc1918",
+                MCPServerSpec(transport: "streamable-http", url: "https://192.168.1.10:8082/mcp", isLANEndpoint: false),
+                5
+            ),
+        ]
+
+        for entry in localCases {
+            #expect(await localClient.resolve(serverId: entry.id, spec: entry.spec).ok)
+            #expect(await localClient.attach(serverId: entry.id, tunnelId: "t-\(entry.id)").ok)
+            #expect(await localClient.send(
+                tunnelId: "t-\(entry.id)",
+                data: #"{"jsonrpc":"2.0","id":\#(entry.reqId),"method":"tools/list"}"#
+            ).ok)
+        }
+        #expect(await localTracker.callCount() == 0)
+        #expect(await localTransport.requestCount() == 5)
+    }
+
     // MARK: - M7.3 OmpRuntimeStatus & ACPOrchestrator Sync
 
     @Test("OmpRuntimeStatus decodes legacy M6 JSON and full M7 JSON with optional fields")

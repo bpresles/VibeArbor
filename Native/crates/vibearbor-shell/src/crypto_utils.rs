@@ -6,10 +6,11 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::output::{read_file_bounded, ReadBoundedError, MAX_READ_FILE_BYTES};
 use crate::sandbox::SandboxPolicy;
 
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
-const MAX_BASE64_INPUT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BASE64_INPUT_BYTES: usize = MAX_READ_FILE_BYTES as usize;
 
 // FIPS 180-4 SHA-256 initial hash values (first 32 bits of fractional parts of square roots of first 8 primes).
 const SHA256_H0: [u32; 8] = [
@@ -828,25 +829,23 @@ pub fn run_base64(
                 Ok(p) => p,
                 Err(e) => return (1, String::new(), format!("base64: {e}\n")),
             };
-            let meta = match fs::metadata(&resolved) {
-                Ok(m) => m,
-                Err(e) => return (1, String::new(), format!("base64: {raw}: {e}\n")),
-            };
-            if meta.is_dir() {
-                return (1, String::new(), format!("base64: {raw}: Is a directory\n"));
-            }
-            if meta.len() > MAX_BASE64_INPUT_BYTES as u64 {
-                return (
-                    1,
-                    String::new(),
-                    format!(
-                        "base64: {raw}: input exceeds maximum size ({MAX_BASE64_INPUT_BYTES} bytes)\n"
-                    ),
-                );
-            }
-            match fs::read(&resolved) {
+            match read_file_bounded(&resolved, MAX_READ_FILE_BYTES) {
                 Ok(b) => b,
-                Err(e) => return (1, String::new(), format!("base64: {raw}: {e}\n")),
+                Err(ReadBoundedError::IsDirectory) => {
+                    return (1, String::new(), format!("base64: {raw}: Is a directory\n"));
+                }
+                Err(ReadBoundedError::TooLarge(_)) => {
+                    return (
+                        1,
+                        String::new(),
+                        format!(
+                            "base64: {raw}: input exceeds maximum size ({MAX_BASE64_INPUT_BYTES} bytes)\n"
+                        ),
+                    );
+                }
+                Err(ReadBoundedError::Io(e)) => {
+                    return (1, String::new(), format!("base64: {raw}: {e}\n"));
+                }
             }
         }
     };

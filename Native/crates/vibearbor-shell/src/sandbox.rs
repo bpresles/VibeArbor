@@ -95,10 +95,25 @@ impl SandboxPolicy {
                 })
     }
 
+    pub fn is_protected_git_path(&self, resolved: &Path) -> bool {
+        let rel = resolved.strip_prefix(&self.root).unwrap_or(resolved);
+        rel.components().any(|c| {
+            c.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(".git")
+        })
+    }
+
     pub fn resolve_write_path(&self, cwd: &Path, raw: &str) -> Result<PathBuf, String> {
         let resolved = self.resolve_path(cwd, raw)?;
         if self.is_protected_git_hooks_path(&resolved) {
             return Err("Access denied: writing to .git/hooks is prohibited".to_string());
+        }
+        if self.is_protected_git_path(&resolved) {
+            return Err(
+                "Access denied: direct writes to .git are prohibited (use git subcommands)"
+                    .to_string(),
+            );
         }
         Ok(resolved)
     }

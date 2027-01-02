@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 
 use crate::builtins::BuiltinContext;
+use crate::output::{floor_char_boundary, trim_incomplete_utf8_tail, MAX_PAGER_BYTES};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PagerOptions {
@@ -359,14 +361,14 @@ pub fn run_less_or_more(
 
     let mut code = 0;
     let mut err_out = String::new();
-    let mut items: Vec<(String, String)> = Vec::new();
+    let mut items: Vec<(String, String, bool)> = Vec::new();
 
     if files.is_empty() {
-        items.push(("(stdin)".to_string(), ctx.stdin.to_string()));
+        items.push(("(stdin)".to_string(), ctx.stdin.to_string(), false));
     } else {
         for raw in &files {
             if raw == "-" {
-                items.push(("(stdin)".to_string(), ctx.stdin.to_string()));
+                items.push(("(stdin)".to_string(), ctx.stdin.to_string(), false));
                 continue;
             }
             let path = match ctx.sandbox.resolve_path(ctx.cwd, raw) {
@@ -382,9 +384,26 @@ pub fn run_less_or_more(
                 code = 1;
                 continue;
             }
-            match fs::read(&path) {
-                Ok(bytes) => {
-                    items.push((raw.clone(), String::from_utf8_lossy(&bytes).into_owned()));
+            match fs::File::open(&path) {
+                Ok(file) => {
+                    let mut buf = Vec::new();
+                    let cap = (MAX_PAGER_BYTES + 1) as u64;
+                    if let Err(err) = file.take(cap).read_to_end(&mut buf) {
+                        err_out.push_str(&format!("{cmd_name}: {raw}: {err}\n"));
+                        code = 1;
+                    } else {
+                        let truncated_file = buf.len() > MAX_PAGER_BYTES;
+                        let slice = if truncated_file {
+                            trim_incomplete_utf8_tail(&buf[..MAX_PAGER_BYTES])
+                        } else {
+                            &buf[..]
+                        };
+                        items.push((
+                            raw.clone(),
+                            String::from_utf8_lossy(slice).into_owned(),
+                            truncated_file,
+                        ));
+                    }
                 }
                 Err(err) => {
                     err_out.push_str(&format!("{cmd_name}: {raw}: {err}\n"));
@@ -396,14 +415,42 @@ pub fn run_less_or_more(
 
     let multi = items.len() > 1;
     let mut content = String::new();
-    for (idx, (label, text)) in items.iter().enumerate() {
+    let mut truncated = false;
+    for (idx, (label, text, file_trunc)) in items.iter().enumerate() {
+        if *file_trunc {
+            truncated = true;
+        }
+        if content.len() >= MAX_PAGER_BYTES {
+            truncated = true;
+            break;
+        }
         if multi {
-            if idx > 0 && !content.ends_with('\n') {
+            if idx > 0 && !content.ends_with('\n') && content.len() < MAX_PAGER_BYTES {
                 content.push('\n');
             }
-            content.push_str(&format!("==> {label} <==\n"));
+            let header = format!("==> {label} <==\n");
+            let avail = MAX_PAGER_BYTES.saturating_sub(content.len());
+            if header.len() <= avail {
+                content.push_str(&header);
+            } else {
+                content.push_str(&header[..floor_char_boundary(&header, avail)]);
+                truncated = true;
+                break;
+            }
         }
-        content.push_str(text);
+        let avail = MAX_PAGER_BYTES.saturating_sub(content.len());
+        if text.len() <= avail {
+            content.push_str(text);
+        } else {
+            content.push_str(&text[..floor_char_boundary(text, avail)]);
+            truncated = true;
+            break;
+        }
+    }
+    if truncated {
+        err_out.push_str(&format!(
+            "{cmd_name}: output truncated at {MAX_PAGER_BYTES} bytes\n"
+        ));
     }
 
     if !ctx.stdout_is_tty {

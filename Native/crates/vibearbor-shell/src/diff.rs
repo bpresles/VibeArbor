@@ -5,7 +5,43 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::output::{
+    floor_char_boundary, read_file_bounded, ReadBoundedError, MAX_OUTPUT_BYTES,
+    MAX_READ_FILE_BYTES,
+};
 use crate::sandbox::SandboxPolicy;
+
+fn read_diff_file(p: &Path, label: &str) -> Result<String, String> {
+    match read_file_bounded(p, MAX_READ_FILE_BYTES) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(ReadBoundedError::IsDirectory) => Err(format!("diff: {label}: Is a directory\n")),
+        Err(ReadBoundedError::TooLarge(_)) => Err(format!(
+            "diff: {label}: input exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"
+        )),
+        Err(ReadBoundedError::Io(err)) => Err(format!("diff: {label}: {err}\n")),
+    }
+}
+
+fn append_bounded_diff(out: &mut String, chunk: &str, err_out: &mut String) -> bool {
+    if out.len() >= MAX_OUTPUT_BYTES {
+        err_out.push_str(&format!(
+            "diff: output truncated at {MAX_OUTPUT_BYTES} bytes\n"
+        ));
+        return false;
+    }
+    let avail = MAX_OUTPUT_BYTES - out.len();
+    if chunk.len() <= avail {
+        out.push_str(chunk);
+        true
+    } else {
+        let cut = floor_char_boundary(chunk, avail);
+        out.push_str(&chunk[..cut]);
+        err_out.push_str(&format!(
+            "diff: output truncated at {MAX_OUTPUT_BYTES} bytes\n"
+        ));
+        false
+    }
+}
 
 #[derive(Clone, Copy)]
 struct DiffOpts {
@@ -304,21 +340,48 @@ pub fn run_diff(
     }
 
     let text_a = match path_a {
-        None => stdin.to_string(),
-        Some(ref p) => match fs::read(p) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            Err(err) => return (2, String::new(), format!("diff: {raw_a}: {err}\n")),
+        None => {
+            if stdin.len() as u64 > MAX_READ_FILE_BYTES {
+                return (
+                    2,
+                    String::new(),
+                    format!("diff: {raw_a}: input exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"),
+                );
+            }
+            stdin.to_string()
+        }
+        Some(ref p) => match read_diff_file(p, raw_a) {
+            Ok(s) => s,
+            Err(e) => return (2, String::new(), e),
         },
     };
     let text_b = match path_b {
-        None => stdin.to_string(),
-        Some(ref p) => match fs::read(p) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            Err(err) => return (2, String::new(), format!("diff: {raw_b}: {err}\n")),
+        None => {
+            if stdin.len() as u64 > MAX_READ_FILE_BYTES {
+                return (
+                    2,
+                    String::new(),
+                    format!("diff: {raw_b}: input exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"),
+                );
+            }
+            stdin.to_string()
+        }
+        Some(ref p) => match read_diff_file(p, raw_b) {
+            Ok(s) => s,
+            Err(e) => return (2, String::new(), e),
         },
     };
 
-    let (differ, output) = diff_texts(&text_a, &text_b, &label_a, &label_b, opts);
+    let (differ, mut output) = diff_texts(&text_a, &text_b, &label_a, &label_b, opts);
+    if output.len() > MAX_OUTPUT_BYTES {
+        let cut = floor_char_boundary(&output, MAX_OUTPUT_BYTES);
+        output.truncate(cut);
+        return (
+            1,
+            output,
+            format!("diff: output truncated at {MAX_OUTPUT_BYTES} bytes\n"),
+        );
+    }
     (if differ { 1 } else { 0 }, output, String::new())
 }
 
@@ -366,7 +429,13 @@ fn diff_dirs_recursive(
                 } else {
                     format!("{disp_a}/{parent_rel}")
                 };
-                out.push_str(&format!("Only in {dir_label}: {name}\n"));
+                if !append_bounded_diff(
+                    &mut out,
+                    &format!("Only in {dir_label}: {name}\n"),
+                    &mut err_out,
+                ) {
+                    return (1, out, err_out);
+                }
             }
             (None, Some(_)) => {
                 any_diff = true;
@@ -376,27 +445,39 @@ fn diff_dirs_recursive(
                 } else {
                     format!("{disp_b}/{parent_rel}")
                 };
-                out.push_str(&format!("Only in {dir_label}: {name}\n"));
+                if !append_bounded_diff(
+                    &mut out,
+                    &format!("Only in {dir_label}: {name}\n"),
+                    &mut err_out,
+                ) {
+                    return (1, out, err_out);
+                }
             }
             (Some(pa), Some(pb)) => {
-                let Ok(ba) = fs::read(pa) else {
-                    err_out.push_str(&format!("diff: {disp_a}/{rel}: read error\n"));
-                    any_err = true;
-                    continue;
+                let ta = match read_diff_file(pa, &format!("{disp_a}/{rel}")) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        err_out.push_str(&e);
+                        any_err = true;
+                        continue;
+                    }
                 };
-                let Ok(bb) = fs::read(pb) else {
-                    err_out.push_str(&format!("diff: {disp_b}/{rel}: read error\n"));
-                    any_err = true;
-                    continue;
+                let tb = match read_diff_file(pb, &format!("{disp_b}/{rel}")) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        err_out.push_str(&e);
+                        any_err = true;
+                        continue;
+                    }
                 };
-                let ta = String::from_utf8_lossy(&ba);
-                let tb = String::from_utf8_lossy(&bb);
                 let la = format!("{disp_a}/{rel}");
                 let lb = format!("{disp_b}/{rel}");
                 let (differ, diff_out) = diff_texts(&ta, &tb, &la, &lb, opts);
                 if differ {
                     any_diff = true;
-                    out.push_str(&diff_out);
+                    if !append_bounded_diff(&mut out, &diff_out, &mut err_out) {
+                        return (1, out, err_out);
+                    }
                 }
             }
             (None, None) => {}

@@ -2994,6 +2994,93 @@ pub(crate) fn cmd_ls_tree(cwd: &Path, args: &[String]) -> Result<CliOutput, Stri
     Ok(CliOutput::ok(out))
 }
 
+pub(crate) fn is_dangerous_git_config_key(key: &str) -> bool {
+    let normalized = key.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+
+    const EXACT_KEYS: &[&str] = &[
+        "core.hookspath",
+        "core.pager",
+        "core.editor",
+        "core.sshcommand",
+        "core.fsmonitor",
+        "core.gitproxy",
+        "core.askpass",
+        "core.attributesfile",
+        "core.excludesfile",
+        "core.alternaterefscommand",
+        "core.worktree",
+        "core.bare",
+        "core.filemode",
+        "sequence.editor",
+        "diff.external",
+        "protocol.allow",
+        "http.proxy",
+        "http.sslcainfo",
+        "http.sslverify",
+        "http.cookiefile",
+        "http.extraheader",
+        "gpg.program",
+        "web.browser",
+    ];
+    if EXACT_KEYS.contains(&normalized.as_str()) {
+        return true;
+    }
+
+    const PREFIX_FAMILIES: &[&str] = &[
+        "credential.",
+        "alias.",
+        "filter.",
+        "mergetool.",
+        "difftool.",
+        "include.",
+        "includeif.",
+        "sendemail.",
+        "uploadpack.",
+        "receive.",
+        "browser.",
+        "man.",
+        "pager.",
+    ];
+    if PREFIX_FAMILIES.iter().any(|p| normalized.starts_with(p)) {
+        return true;
+    }
+
+    if let (Some(first_dot), Some(last_dot)) = (normalized.find('.'), normalized.rfind('.')) {
+        if first_dot < last_dot {
+            let section = &normalized[..first_dot];
+            let variable = &normalized[last_dot + 1..];
+            match (section, variable) {
+                ("diff", "command" | "textconv") => return true,
+                ("merge", "driver") => return true,
+                ("url", "insteadof" | "pushinsteadof") => return true,
+                ("protocol", "allow") => return true,
+                ("http", "proxy" | "sslcainfo" | "sslverify" | "cookiefile" | "extraheader") => {
+                    return true;
+                }
+                ("gpg", "program") => return true,
+                _ => {}
+            }
+        }
+    }
+
+    false
+}
+
+pub(crate) fn is_safe_ephemeral_pager_override(key: &str, value: &str) -> bool {
+    let norm_key = key.trim().to_ascii_lowercase();
+    if norm_key != "core.pager" && !norm_key.starts_with("pager.") {
+        return false;
+    }
+    let norm_val = value.trim().to_ascii_lowercase();
+    matches!(
+        norm_val.as_str(),
+        "" | "cat" | "less" | "more" | "false" | "true" | "0" | "1" | "no" | "yes" | "off" | "on"
+    )
+}
+
 pub(crate) fn cmd_config(cwd: &Path, args: &[String]) -> Result<CliOutput, String> {
     let mut mode_get = false;
     let mut mode_unset = false;
@@ -3110,6 +3197,12 @@ pub(crate) fn cmd_config(cwd: &Path, args: &[String]) -> Result<CliOutput, Strin
             return Err("usage: git config --unset <name>".to_string());
         }
         let key = &positional[0];
+        if is_dangerous_git_config_key(key) {
+            return Err(format!(
+                "error: modifying security-sensitive git config key '{}' is prohibited in VibeArbor",
+                key
+            ));
+        }
         let mut cfg = open_cfg(true)?;
         if cfg.remove(key).is_err() {
             return Ok(CliOutput {
@@ -3150,9 +3243,16 @@ pub(crate) fn cmd_config(cwd: &Path, args: &[String]) -> Result<CliOutput, Strin
     }
 
     if positional.len() == 2 {
+        let key = &positional[0];
+        if is_dangerous_git_config_key(key) {
+            return Err(format!(
+                "error: modifying security-sensitive git config key '{}' is prohibited in VibeArbor",
+                key
+            ));
+        }
         let mut cfg = open_cfg(true)?;
-        cfg.set_str(&positional[0], &positional[1])
-            .map_err(|e| format!("failed to set config '{}': {}", positional[0], e))?;
+        cfg.set_str(key, &positional[1])
+            .map_err(|e| format!("failed to set config '{}': {}", key, e))?;
         return Ok(CliOutput::ok(String::new()));
     }
 

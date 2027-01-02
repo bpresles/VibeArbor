@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::output::{BoundedStringSink, OutputSink, SinkError};
 use crate::sandbox::SandboxPolicy;
 
 const MAX_FS_DEPTH: usize = 256;
@@ -177,13 +178,13 @@ pub fn run_du(
         opts.max_depth = Some(0);
     }
 
-    let mut out = String::new();
+    let mut sink = BoundedStringSink::default_bounded();
     let mut err = String::new();
     let mut exit_code = 0;
 
     for raw in &paths {
         if interrupt_flag.load(Ordering::SeqCst) {
-            return (130, out, "Interrupted\n".to_string());
+            return (130, sink.take_string(), "Interrupted\n".to_string());
         }
         let resolved = match sandbox.resolve_path(cwd, raw) {
             Ok(p) => p,
@@ -212,20 +213,37 @@ pub fn run_du(
                 opts,
                 sandbox,
                 interrupt_flag,
-                &mut out,
+                &mut sink,
                 &mut err,
                 &mut exit_code,
             ) {
                 Ok(_) => {}
-                Err(()) => return (130, out, "Interrupted\n".to_string()),
+                Err(SinkError::Interrupted) => {
+                    return (130, sink.take_string(), "Interrupted\n".to_string())
+                }
+                Err(SinkError::BrokenPipe) => return (141, sink.take_string(), err),
+                Err(SinkError::LimitReached { .. }) => {
+                    err.push_str(&sink.limit_warning("du"));
+                    return (1, sink.take_string(), err);
+                }
             }
         } else {
             let sz = format_du_size(meta.len(), opts);
-            out.push_str(&format!("{sz}\t{raw}\n"));
+            match sink.write_line(&format!("{sz}\t{raw}")) {
+                Ok(()) => {}
+                Err(SinkError::LimitReached { .. }) => {
+                    err.push_str(&sink.limit_warning("du"));
+                    return (1, sink.take_string(), err);
+                }
+                Err(SinkError::BrokenPipe) => return (141, sink.take_string(), err),
+                Err(SinkError::Interrupted) => {
+                    return (130, sink.take_string(), "Interrupted\n".to_string())
+                }
+            }
         }
     }
 
-    (exit_code, out, err)
+    (exit_code, sink.take_string(), err)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -236,12 +254,15 @@ fn du_visit_dir(
     opts: DuOpts,
     sandbox: &SandboxPolicy,
     interrupt_flag: &AtomicBool,
-    out: &mut String,
+    out: &mut dyn OutputSink,
     err: &mut String,
     exit_code: &mut i32,
-) -> Result<u64, ()> {
+) -> Result<u64, SinkError> {
     if interrupt_flag.load(Ordering::SeqCst) {
-        return Err(());
+        return Err(SinkError::Interrupted);
+    }
+    if out.is_broken() {
+        return Err(SinkError::BrokenPipe);
     }
     if !path.starts_with(&sandbox.root) || sandbox.is_protected_db_path(path) {
         return Ok(0);
@@ -262,7 +283,7 @@ fn du_visit_dir(
     let mut entries: Vec<(String, std::path::PathBuf, fs::Metadata)> = Vec::new();
     for item in read_dir.flatten() {
         if interrupt_flag.load(Ordering::SeqCst) {
-            return Err(());
+            return Err(SinkError::Interrupted);
         }
         let child_path = item.path();
         if !child_path.starts_with(&sandbox.root) || sandbox.is_protected_db_path(&child_path) {
@@ -304,14 +325,14 @@ fn du_visit_dir(
             total_bytes = total_bytes.saturating_add(fbytes);
             if opts.all_files && opts.max_depth.is_none_or(|d| depth + 1 <= d) {
                 let sz = format_du_size(fbytes, opts);
-                out.push_str(&format!("{sz}\t{child_disp}\n"));
+                out.write_line(&format!("{sz}\t{child_disp}"))?;
             }
         }
     }
 
     if opts.max_depth.is_none_or(|d| depth <= d) {
         let sz = format_du_size(total_bytes, opts);
-        out.push_str(&format!("{sz}\t{display}\n"));
+        out.write_line(&format!("{sz}\t{display}"))?;
     }
 
     Ok(total_bytes)
@@ -331,6 +352,18 @@ pub fn run_tree(
     sandbox: &SandboxPolicy,
     interrupt_flag: &AtomicBool,
 ) -> (i32, String, String) {
+    let mut sink = BoundedStringSink::default_bounded();
+    let (code, err) = run_tree_to_sink(args, cwd, sandbox, interrupt_flag, &mut sink);
+    (code, sink.take_string(), err)
+}
+
+pub fn run_tree_to_sink(
+    args: &[String],
+    cwd: &Path,
+    sandbox: &SandboxPolicy,
+    interrupt_flag: &AtomicBool,
+    out: &mut dyn OutputSink,
+) -> (i32, String) {
     let mut opts = TreeOpts {
         max_level: None,
         show_all: false,
@@ -354,7 +387,7 @@ pub fn run_tree(
             continue;
         }
         if !end_of_opts && arg.starts_with("--") {
-            return (2, String::new(), format!("tree: unknown option '{arg}'\n"));
+            return (2, format!("tree: unknown option '{arg}'\n"));
         }
         if !end_of_opts && arg.starts_with('-') && arg.len() > 1 {
             let chars: Vec<char> = arg[1..].chars().collect();
@@ -372,7 +405,6 @@ pub fn run_tree(
                             let Some(next) = args.get(i) else {
                                 return (
                                     2,
-                                    String::new(),
                                     "tree: -L requires a positive integer depth\n".to_string(),
                                 );
                             };
@@ -383,7 +415,6 @@ pub fn run_tree(
                             _ => {
                                 return (
                                     2,
-                                    String::new(),
                                     format!("tree: invalid level '{val}', must be >= 1\n"),
                                 );
                             }
@@ -391,11 +422,7 @@ pub fn run_tree(
                         break;
                     }
                     other => {
-                        return (
-                            2,
-                            String::new(),
-                            format!("tree: unknown option '-{other}'\n"),
-                        );
+                        return (2, format!("tree: unknown option '-{other}'\n"));
                     }
                 }
                 j += 1;
@@ -411,15 +438,33 @@ pub fn run_tree(
         paths.push(".".to_string());
     }
 
-    let mut out = String::new();
     let mut err = String::new();
     let mut exit_code = 0;
     let mut dir_count = 0usize;
     let mut file_count = 0usize;
 
+    let map_sink_err = |e: SinkError, err_buf: &mut String| -> (i32, String) {
+        match e {
+            SinkError::Interrupted => (130, "Interrupted\n".to_string()),
+            SinkError::BrokenPipe => (141, err_buf.clone()),
+            SinkError::LimitReached {
+                bytes_cap,
+                lines_cap,
+            } => {
+                err_buf.push_str(&format!(
+                    "tree: output truncated at {bytes_cap} bytes / {lines_cap} lines\n"
+                ));
+                (1, err_buf.clone())
+            }
+        }
+    };
+
     for raw in &paths {
         if interrupt_flag.load(Ordering::SeqCst) {
-            return (130, out, "Interrupted\n".to_string());
+            return (130, "Interrupted\n".to_string());
+        }
+        if out.is_broken() {
+            return (141, err);
         }
         let resolved = match sandbox.resolve_path(cwd, raw) {
             Ok(p) => p,
@@ -438,26 +483,28 @@ pub fn run_tree(
             }
         };
         if !meta.is_dir() {
-            out.push_str(&format!("{raw} [error opening dir]\n"));
+            if let Err(e) = out.write_line(&format!("{raw} [error opening dir]")) {
+                return map_sink_err(e, &mut err);
+            }
             exit_code = 1;
             continue;
         }
 
-        out.push_str(raw);
-        out.push('\n');
-        match tree_visit_dir(
+        if let Err(e) = out.write_line(raw) {
+            return map_sink_err(e, &mut err);
+        }
+        if let Err(e) = tree_visit_dir(
             &resolved,
             "",
             1,
             opts,
             sandbox,
             interrupt_flag,
-            &mut out,
+            out,
             &mut dir_count,
             &mut file_count,
         ) {
-            Ok(()) => {}
-            Err(()) => return (130, out, "Interrupted\n".to_string()),
+            return map_sink_err(e, &mut err);
         }
     }
 
@@ -467,15 +514,18 @@ pub fn run_tree(
         } else {
             "directories"
         };
-        if opts.dirs_only {
-            out.push_str(&format!("\n{dir_count} {dir_word}\n"));
+        let report = if opts.dirs_only {
+            format!("\n{dir_count} {dir_word}")
         } else {
             let file_word = if file_count == 1 { "file" } else { "files" };
-            out.push_str(&format!("\n{dir_count} {dir_word}, {file_count} {file_word}\n"));
+            format!("\n{dir_count} {dir_word}, {file_count} {file_word}")
+        };
+        if let Err(e) = out.write_line(&report) {
+            return map_sink_err(e, &mut err);
         }
     }
 
-    (exit_code, out, err)
+    (exit_code, err)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -486,12 +536,15 @@ fn tree_visit_dir(
     opts: TreeOpts,
     sandbox: &SandboxPolicy,
     interrupt_flag: &AtomicBool,
-    out: &mut String,
+    out: &mut dyn OutputSink,
     dir_count: &mut usize,
     file_count: &mut usize,
-) -> Result<(), ()> {
+) -> Result<(), SinkError> {
     if interrupt_flag.load(Ordering::SeqCst) {
-        return Err(());
+        return Err(SinkError::Interrupted);
+    }
+    if out.is_broken() {
+        return Err(SinkError::BrokenPipe);
     }
     if depth > MAX_FS_DEPTH || opts.max_level.is_some_and(|max| depth > max) {
         return Ok(());
@@ -507,10 +560,10 @@ fn tree_visit_dir(
     let mut entries: Vec<(String, std::path::PathBuf, bool)> = Vec::new();
     for item in read_dir.flatten() {
         if interrupt_flag.load(Ordering::SeqCst) {
-            return Err(());
+            return Err(SinkError::Interrupted);
         }
         let name = item.file_name().to_string_lossy().into_owned();
-        if name == ".git" {
+        if name.eq_ignore_ascii_case(".git") {
             continue;
         }
         if !opts.show_all && name.starts_with('.') {
@@ -539,10 +592,7 @@ fn tree_visit_dir(
     for (idx, (name, child_path, is_dir)) in entries.into_iter().enumerate() {
         let is_last = idx + 1 == total;
         let connector = if is_last { "└── " } else { "├── " };
-        out.push_str(prefix);
-        out.push_str(connector);
-        out.push_str(&name);
-        out.push('\n');
+        out.write_line(&format!("{prefix}{connector}{name}"))?;
 
         if is_dir {
             *dir_count += 1;

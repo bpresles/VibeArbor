@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import VibeArborContracts
 
@@ -76,6 +77,7 @@ public actor OmpMCPClient {
     public typealias CanExecuteProvider = @Sendable () async -> Bool
     public typealias PermissionChecker = @Sendable (_ serverID: String, _ toolName: String, _ argumentsJSON: String) async -> Bool
     public typealias EndpointSpecAugmenter = @Sendable (_ url: URL, _ transport: MCPTransportKind) -> (headerKeychainTags: [String: String], isLANEndpoint: Bool, allowPlaintextLAN: Bool)?
+    public typealias CloudConsentChecker = @Sendable (_ serverID: String, _ endpointURL: URL) async -> Bool
 
     public static let stdioUnavailableMessage =
         "Local stdio MCP servers are unavailable on iPadOS. Use an HTTP Streamable or SSE endpoint."
@@ -107,6 +109,7 @@ public actor OmpMCPClient {
     private var onData: DataHandler?
     private var onClose: CloseHandler?
     private var endpointSpecAugmenter: EndpointSpecAugmenter?
+    private var cloudConsentChecker: CloudConsentChecker?
 
     private var servers: [String: ResolvedServer] = [:]
     private var tunnels: [String: AttachedTunnel] = [:]
@@ -133,7 +136,8 @@ public actor OmpMCPClient {
         permissionChecker: PermissionChecker? = nil,
         onData: DataHandler? = nil,
         onClose: CloseHandler? = nil,
-        endpointSpecAugmenter: EndpointSpecAugmenter? = nil
+        endpointSpecAugmenter: EndpointSpecAugmenter? = nil,
+        cloudConsentChecker: CloudConsentChecker? = nil
     ) {
         self.keychain = keychain
         self.transport = transport
@@ -143,6 +147,7 @@ public actor OmpMCPClient {
         self.onData = onData
         self.onClose = onClose
         self.endpointSpecAugmenter = endpointSpecAugmenter
+        self.cloudConsentChecker = cloudConsentChecker
     }
 
     public func setCallbacks(
@@ -150,7 +155,8 @@ public actor OmpMCPClient {
         permissionChecker: PermissionChecker? = nil,
         onData: DataHandler? = nil,
         onClose: CloseHandler? = nil,
-        endpointSpecAugmenter: EndpointSpecAugmenter? = nil
+        endpointSpecAugmenter: EndpointSpecAugmenter? = nil,
+        cloudConsentChecker: CloudConsentChecker? = nil
     ) {
         if let canExecute {
             self.canExecute = canExecute
@@ -166,6 +172,9 @@ public actor OmpMCPClient {
         }
         if let endpointSpecAugmenter {
             self.endpointSpecAugmenter = endpointSpecAugmenter
+        }
+        if let cloudConsentChecker {
+            self.cloudConsentChecker = cloudConsentChecker
         }
     }
 
@@ -304,20 +313,36 @@ public actor OmpMCPClient {
         let attachToken = attachCounter
         activeTunnelTokens[cleanTunnelID] = attachToken
 
-        switch server.transportKind {
+        if let consentError = await ensureRemoteCloudConsent(for: server) {
+            if activeTunnelTokens[cleanTunnelID] == attachToken {
+                activeTunnelTokens.removeValue(forKey: cleanTunnelID)
+            }
+            return MCPAttachOutcome(ok: false, error: consentError)
+        }
+        guard activeTunnelTokens[cleanTunnelID] == attachToken,
+              let latestServer = servers[cleanServerID],
+              latestServer.generation == server.generation
+        else {
+            if activeTunnelTokens[cleanTunnelID] == attachToken {
+                activeTunnelTokens.removeValue(forKey: cleanTunnelID)
+            }
+            return MCPAttachOutcome(ok: false, error: "MCP tunnel '\(cleanTunnelID)' was detached during attach.")
+        }
+
+        switch latestServer.transportKind {
         case .streamableHTTP:
             tunnels[cleanTunnelID] = AttachedTunnel(
                 tunnelId: cleanTunnelID,
                 serverId: cleanServerID,
                 transportKind: .streamableHTTP,
                 token: attachToken,
-                postEndpointURL: server.endpointURL,
+                postEndpointURL: latestServer.endpointURL,
                 sseTask: nil
             )
             return MCPAttachOutcome(ok: true)
 
         case .legacySSE:
-            return await attachLegacySSE(server: server, tunnelId: cleanTunnelID, token: attachToken)
+            return await attachLegacySSE(server: latestServer, tunnelId: cleanTunnelID, token: attachToken)
         }
     }
 
@@ -332,6 +357,7 @@ public actor OmpMCPClient {
         }
 
         let expectedTunnelToken = initialTunnel.token
+        let expectedServerGeneration = initialServer.generation
         let extractedIds = Self.extractJSONRPCIds(from: data)
         if let blockedReason = await checkToolsCallPermission(data: data, serverId: initialServer.serverId) {
             guard tunnels[tunnelId]?.token == expectedTunnelToken else {
@@ -347,9 +373,34 @@ public actor OmpMCPClient {
             return MCPSendOutcome(ok: false, error: blockedReason)
         }
 
+        guard let preConsentTunnel = tunnels[tunnelId],
+              preConsentTunnel.token == expectedTunnelToken,
+              let preConsentServer = servers[preConsentTunnel.serverId],
+              preConsentServer.generation == expectedServerGeneration
+        else {
+            return MCPSendOutcome(ok: false, error: "MCP tunnel '\(tunnelId)' is not attached.")
+        }
+
+        if let consentError = await ensureRemoteCloudConsent(for: preConsentServer) {
+            guard tunnels[tunnelId]?.token == expectedTunnelToken,
+                  servers[preConsentServer.serverId]?.generation == expectedServerGeneration
+            else {
+                return MCPSendOutcome(ok: false, error: "MCP tunnel '\(tunnelId)' is not attached.")
+            }
+            await emitJSONRPCErrorIfPossible(
+                ids: extractedIds,
+                tunnelId: tunnelId,
+                expectedToken: expectedTunnelToken,
+                code: -32001,
+                message: consentError
+            )
+            return MCPSendOutcome(ok: false, error: consentError)
+        }
+
         guard let activeTunnel = tunnels[tunnelId],
               activeTunnel.token == expectedTunnelToken,
-              let activeServer = servers[activeTunnel.serverId]
+              let activeServer = servers[activeTunnel.serverId],
+              activeServer.generation == expectedServerGeneration
         else {
             return MCPSendOutcome(ok: false, error: "MCP tunnel '\(tunnelId)' is not attached.")
         }
@@ -544,7 +595,12 @@ public actor OmpMCPClient {
         // Mock HTTPTransport path (used in unit tests without URLProtocol).
         do {
             let (data, response) = try await transport.send(built.request)
-            guard activeTunnelTokens[tunnelId] == token else {
+            guard activeTunnelTokens[tunnelId] == token,
+                  servers[server.serverId]?.generation == server.generation
+            else {
+                if activeTunnelTokens[tunnelId] == token {
+                    activeTunnelTokens.removeValue(forKey: tunnelId)
+                }
                 return MCPAttachOutcome(ok: false, error: "MCP tunnel '\(tunnelId)' was detached during attach.")
             }
             if let finalURL = response.url {
@@ -810,8 +866,13 @@ public actor OmpMCPClient {
             pendingAttachCancels.removeValue(forKey: tunnelId)
         }
 
-        guard activeTunnelTokens[tunnelId] == token else {
+        guard activeTunnelTokens[tunnelId] == token,
+              servers[server.serverId]?.generation == server.generation
+        else {
             readerTask.cancel()
+            if activeTunnelTokens[tunnelId] == token {
+                activeTunnelTokens.removeValue(forKey: tunnelId)
+            }
             return MCPAttachOutcome(ok: false, error: "MCP tunnel '\(tunnelId)' was detached during attach.")
         }
 
@@ -866,6 +927,80 @@ public actor OmpMCPClient {
     }
 
     // MARK: - Permission & Request Helpers
+
+    private nonisolated static func isLoopbackOrLocalHost(_ url: URL) -> Bool {
+        guard let rawHost = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !rawHost.isEmpty
+        else {
+            return false
+        }
+        var bareHost: String
+        if rawHost.hasPrefix("["), rawHost.hasSuffix("]") {
+            bareHost = String(rawHost.dropFirst().dropLast())
+        } else {
+            bareHost = rawHost
+        }
+        if bareHost.hasSuffix(".") {
+            bareHost.removeLast()
+        }
+        guard !bareHost.isEmpty else {
+            return false
+        }
+
+        if bareHost == "localhost"
+            || bareHost == "127.0.0.1"
+            || bareHost == "::1"
+            || (bareHost.count > 6 && bareHost.hasSuffix(".local"))
+        {
+            return true
+        }
+
+        var v4 = in_addr()
+        if inet_pton(AF_INET, bareHost, &v4) == 1 {
+            let hostOrder = UInt32(bigEndian: v4.s_addr)
+            let a = (hostOrder >> 24) & 0xFF
+            let b = (hostOrder >> 16) & 0xFF
+            if a == 127 { return true }
+            if a == 10 { return true }
+            if a == 172 && (16...31).contains(b) { return true }
+            if a == 192 && b == 168 { return true }
+            if a == 169 && b == 254 { return true }
+            return false
+        }
+
+        let unzonedV6 = bareHost.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false)
+            .first
+            .map(String.init) ?? bareHost
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, unzonedV6, &v6) == 1 {
+            let bytes = withUnsafeBytes(of: v6) { Array($0) }
+            guard bytes.count == 16 else { return false }
+            if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 {
+                return true
+            }
+            if (bytes[0] & 0xFE) == 0xFC {
+                return true
+            }
+            if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private func ensureRemoteCloudConsent(for server: ResolvedServer) async -> String? {
+        guard !Self.isLoopbackOrLocalHost(server.endpointURL),
+              let cloudConsentChecker
+        else {
+            return nil
+        }
+        let allowed = await cloudConsentChecker(server.serverId, server.endpointURL)
+        guard allowed else {
+            return "Third-party AI data sharing consent is required for remote MCP server '\(server.serverId)' before sending requests."
+        }
+        return nil
+    }
 
     private func checkToolsCallPermission(data: String, serverId: String) async -> String? {
         let trimmed = data.trimmingCharacters(in: .whitespacesAndNewlines)
