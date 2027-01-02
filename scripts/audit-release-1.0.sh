@@ -298,6 +298,13 @@ check_strict_dir_files "VibeArborApp.app/OmpRuntime" "${APP_PATH}/OmpRuntime" \
     "index.html" "omp-ios.bundle.js" "pi_natives.wasm32-wasip1.wasm"
 verify_non_exec_non_symlink_dir "VibeArborApp.app/OmpRuntime" "${APP_PATH}/OmpRuntime"
 
+OMP_BUNDLE_FILE="${APP_PATH}/OmpRuntime/omp-ios.bundle.js"
+if omp_leaks="$(grep -oiE 'omp pass|Stencil Cloud|plan_past_due|insufficient_credits|/v1/media/' "${OMP_BUNDLE_FILE}" || true)"; [[ -n "${omp_leaks}" ]]; then
+    echo "${omp_leaks}" >&2
+    fail "VibeArborApp.app/OmpRuntime/omp-ios.bundle.js contains forbidden billing/media string(s)"
+fi
+pass "VibeArborApp.app/OmpRuntime/omp-ios.bundle.js CLEAN (zero omp pass / Stencil Cloud / /v1/media/ strings)"
+
 check_strict_dir_files "VibeArborApp.app/BunRuntime" "${APP_PATH}/BunRuntime" \
     "tailwind-v3-compiler.js" "tailwind-v4-compiler.js" "vite-client.js"
 verify_non_exec_non_symlink_dir "VibeArborApp.app/BunRuntime" "${APP_PATH}/BunRuntime"
@@ -375,6 +382,10 @@ DEBUG_LEAK_STRINGS=(
     "copilot/1.300.0"
     "Lifetime access is available exclusively"
     "Offline fallback pricing"
+    "omp pass"
+    "plan_past_due"
+    "insufficient_credits"
+    "/v1/media/"
 )
 for m in $(seq 1 12); do
     DEBUG_LEAK_STRINGS+=("auto-m${m}-smoke")

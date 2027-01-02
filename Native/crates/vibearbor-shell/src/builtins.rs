@@ -1,6 +1,7 @@
 //! Pure-Rust built-in POSIX utilities, coreutils, `jq`, `rg`, and `docker` stub.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as FmtWrite;
 use std::fs::{self, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use chrono::format::{Item, StrftimeItems};
 use chrono::{DateTime, Utc};
 
 use crate::eval::StdinCursor;
@@ -5264,6 +5266,27 @@ fn cmd_uname(args: &[String]) -> (i32, String, String) {
     (0, format!("{}\n", parts.join(" ")), String::new())
 }
 
+fn translate_gnu_date_format(fmt: &str) -> String {
+    let mut out = String::with_capacity(fmt.len());
+    let mut chars = fmt.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            match chars.next() {
+                Some('%') => out.push_str("%%"),
+                Some('N') => out.push_str("%9f"),
+                Some(other) => {
+                    out.push('%');
+                    out.push(other);
+                }
+                None => out.push('%'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn cmd_date(args: &[String]) -> (i32, String, String) {
     let mut utc = false;
     let mut format_str: Option<&str> = None;
@@ -5288,12 +5311,34 @@ fn cmd_date(args: &[String]) -> (i32, String, String) {
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let formatted = {
-        let dt: DateTime<Utc> = now.into();
-        match format_str {
-            Some(fmt) => dt.format(fmt).to_string(),
-            None => dt.format("%a %b %e %H:%M:%S UTC %Y").to_string(),
+    let dt: DateTime<Utc> = now.into();
+    let formatted = match format_str {
+        Some(fmt) => {
+            let mapped = translate_gnu_date_format(fmt);
+            let items: Vec<Item<'_>> = StrftimeItems::new(&mapped).collect();
+            if items.iter().any(|item| matches!(item, Item::Error)) {
+                return (
+                    1,
+                    String::new(),
+                    format!("date: unsupported format '{fmt}'\n"),
+                );
+            }
+            let mut out = String::new();
+            if FmtWrite::write_fmt(
+                &mut out,
+                format_args!("{}", dt.format_with_items(items.into_iter())),
+            )
+            .is_err()
+            {
+                return (
+                    1,
+                    String::new(),
+                    format!("date: unsupported format '{fmt}'\n"),
+                );
+            }
+            out
         }
+        None => dt.format("%a %b %e %H:%M:%S UTC %Y").to_string(),
     };
     let _ = utc;
 
@@ -5318,9 +5363,12 @@ fn cmd_help(args: &[String]) -> (i32, String, String) {
         "limits" => format!(
             "VibeArbor Shell Jetsam & Memory Limits:\n\
              - Standard output cap: {MAX_OUTPUT_BYTES} bytes (1 MiB) / 10000 lines\n\
-             - Line length cap (streaming search): 65536 bytes (64 KiB)\n\
-             - Search file size cap (grep/rg): 16777216 bytes (16 MiB)\n\
-             - File read cap (<, sort, uniq, sed, awk, diff, base64, text utils, jq input): {MAX_READ_FILE_BYTES} bytes (8 MiB)\n\
+             - Search sliding-window chunk cap: 65536 bytes (64 KiB) with 4 KiB overlap\n\
+               (no false negatives past 64 KiB; matched line display truncated at 64 KiB with marker)\n\
+             - Search file argument cap (grep/rg): 16777216 bytes (16 MiB)\n\
+             - Input redirection (< file) & buffered tool read cap (sort, uniq, sed, awk, diff, base64, text utils, jq input): {MAX_READ_FILE_BYTES} bytes (8 MiB)\n\
+             - Streaming file-argument builtins (wc, cat, head, tail, sha256sum, shasum) read file\n\
+               arguments directly in O(1) chunks without the 8 MiB '<' redirection cap.\n\
              - Pattern file cap (grep -f): 1048576 bytes (1 MiB)\n\
              - Pager (less/more) & jq output cap: 2097152 bytes (2 MiB)\n\
              - Sequence/item/loop limits: 100000 (seq, jq items, shell loops)\n\
@@ -5343,8 +5391,9 @@ fn cmd_help(args: &[String]) -> (i32, String, String) {
              Behavior vs rg: grep -r does NOT read .gitignore (so node_modules/dist/*.map are\n\
                             searched unless excluded with --exclude-dir/--exclude), and skips\n\
                             .git directories during recursion unless explicitly targeted.\n\
-             Limits: 1 MiB / 10000 lines output cap (exit 2), 64 KiB line cap, 16 MiB file cap,\n\
-                     1 MiB pattern file (-f) cap; binaries (NUL in first 8 KiB) are skipped.\n"
+             Limits: 1 MiB / 10000 lines output cap (exit 2), 64 KiB sliding-window line matching\n\
+                     (display truncated at 64 KiB), 16 MiB file cap, 1 MiB pattern file (-f) cap;\n\
+                     binaries (NUL in first 8 KiB) are skipped (-a/--text is not supported).\n"
                 .to_string()
         }
         "rg" => {

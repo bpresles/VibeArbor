@@ -500,6 +500,14 @@ export async function write(filePath: string, data: string | Uint8Array | ArrayB
 export function which() { return null; }
 export function deepEquals(a: unknown, b: unknown): boolean { return JSON.stringify(a) === JSON.stringify(b); }
 export const hash = fallbackHash;
+export function escapeHTML(s: unknown): string {
+	return String(s ?? "")
+		.replace(/&/g, "&amp;")
+		.replace(/</g, "&lt;")
+		.replace(/>/g, "&gt;")
+		.replace(/"/g, "&quot;")
+		.replace(/'/g, "&#x27;");
+}
 export function randomUUIDv7(): string { return globalThis.crypto?.randomUUID?.() ?? String(Date.now()); }
 export function sleep(ms: number): Promise<void> { return new Promise(r => setTimeout(r, ms)); }
 export const semver = { satisfies: () => true, order: () => 0 };
@@ -913,6 +921,7 @@ export default {
 	fork,
 	which,
 	deepEquals,
+	escapeHTML,
 	hash,
 	CryptoHasher,
 	SHA256,

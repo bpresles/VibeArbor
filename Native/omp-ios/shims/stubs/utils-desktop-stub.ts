@@ -74,6 +74,13 @@ export class CwdLookupMemo<T = unknown> {
 }
 export interface ForgeCliResult { exitCode: number; stdout: string; stderr: string; }
 export interface ForgeCliSpec { [key: string]: unknown; }
+export type ForgeFailureCode = "no_repository" | "cli_missing" | "signed_out";
+export class ForgeCliError extends Error {
+	constructor(message: string, readonly code: ForgeFailureCode) {
+		super(message);
+		this.name = "ForgeCliError";
+	}
+}
 export const FORGE_NON_INTERACTIVE_ENV: Record<string, string | undefined> = {};
 export async function runForgeCli(): Promise<ForgeCliResult> {
 	return { exitCode: 1, stdout: "", stderr: "forge CLI is unavailable on iPadOS" };

@@ -56,9 +56,9 @@ struct VibeArborCoreM6OmpTests {
     @Test("OmpRuntimeStatus and OmpSmokeCheckResult Codable round-trips preserve all fields")
     func ompRuntimeContractsCodableRoundTrip() throws {
         let status = OmpRuntimeStatus(
-            ompVersion: "19.8.15",
+            ompVersion: "19.9.2",
             wasmLoaded: true,
-            wasmVersion: "19.8.15-wasi",
+            wasmVersion: "19.9.2-wasi",
             wasmError: nil,
             tuiRunning: true,
             modelId: "claude-sonnet-4-5",
@@ -70,9 +70,9 @@ struct VibeArborCoreM6OmpTests {
         #expect(decodedStatus == status)
 
         let statusWithError = OmpRuntimeStatus(
-            ompVersion: "19.8.15",
+            ompVersion: "19.9.2",
             wasmLoaded: false,
-            wasmVersion: "19.8.15",
+            wasmVersion: "19.9.2",
             wasmError: "WASM instantiate failed",
             tuiRunning: false,
             modelId: "unconfigured",
@@ -84,7 +84,7 @@ struct VibeArborCoreM6OmpTests {
         #expect(decodedErrStatus == statusWithError)
 
         let smoke = OmpSmokeCheckResult(
-            ompVersion: "19.8.15",
+            ompVersion: "19.9.2",
             wasmLoaded: true,
             wasmTarget: "wasm32-wasip1",
             visibleWidth: 16,

@@ -3607,4 +3607,22 @@ mod tests {
             assert_eq!(code, 0, "expected safe -c '{safe_pager}' allowed: {err}");
         }
     }
+
+    #[test]
+    fn test_config_unknown_option_returns_129() {
+        let tmp = TempDir::new("cfg_unknown_opt");
+        let repo = tmp.path.join("repo");
+        assert_eq!(
+            run_cli(&tmp.path, &["init", "-b", "main", repo.to_str().unwrap()]).0,
+            0
+        );
+
+        let (code, out, err) = run_cli(&repo, &["config", "--list", "--show-origin"]);
+        assert_eq!(code, 129, "expected exit code 129, got {code}, stderr={err}");
+        assert!(out.is_empty(), "expected empty stdout, got: {out}");
+        assert!(
+            err.contains("unknown option '--show-origin'"),
+            "expected stderr to mention unknown option '--show-origin', got: {err}"
+        );
+    }
 }

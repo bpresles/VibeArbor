@@ -31,7 +31,7 @@
 - **Persistent Terminal Sessions** — `SwiftTerm`-backed terminals (`HackNerdFontMono-Regular.ttf` bundled offline) preserve scrollback and live sessions across project, worktree, and tab switches via `TerminalSessionStore`.
 
 ### Oh My Pi (`omp`) Coding Agent (Terminal TUI)
-- **Bundled `omp` v19.8.15** — Runs offline-locked inside `WKWebView` (`vibearbor-omp://local`) under strict CSP (`'wasm-unsafe-eval'`), bridged to the active worktree through a confined 3-layer VFS (`OmpVfsBridge`) and native SQLite (`omp_kv`) storage.
+- **Bundled `omp` v19.9.2** — Runs offline-locked inside `WKWebView` (`vibearbor-omp://local`) under strict CSP (`'wasm-unsafe-eval'`), bridged to the active worktree through a confined 3-layer VFS (`OmpVfsBridge`) and native SQLite (`omp_kv`) storage.
 - **BYOK Cloud, Local LAN & Tailscale HTTPS** — Configure Cloud API keys, OpenAI/Anthropic-compatible endpoints, or local servers (Ollama, LM Studio, `tailscale serve` `https://*.ts.net`), with optional **Face ID** biometric Keychain gating (`.biometryCurrentSet`) and automatic dynamic model discovery (`ProviderModelCatalogService`).
 - **Customization & Portability** — Manage model roles, context window overrides (`128K`/`200K`/`1M`), custom agents (`agents/*.md`), skills (`skills/<slug>/SKILL.md`), prompt templates (`prompts/<slug>.md`), worktree `AGENTS.md`/`CLAUDE.md`, fine-grained approval rules, and secret-scrubbed **`.omp-profile.zip`** import/export (pure Swift + `zlib`).
 - **Light & Dark Mode + Pastel Statusline** — Theme-aware ANSI-256 statusline (`P_DARK` / `P_LIGHT`) with optional native Swift OpenRouter budget/usage limits and 4 display presets.
@@ -100,7 +100,7 @@
 
 2. **Prepare external/offline build prerequisites:**
 
-   - Clone `oh-my-pi` (`v19.8.15`) into the gitignored `Native/vendor/oh-my-pi` directory and run `(cd Native/vendor/oh-my-pi && bun install)` so `build-omp-ios.sh` and `bun run build:stats` can bundle the upstream runtime and `/stats` React client.
+   - Clone `oh-my-pi` (`v19.9.2`) into the gitignored `Native/vendor/oh-my-pi` directory and run `(cd Native/vendor/oh-my-pi && bun install)` so `build-omp-ios.sh` and `bun run build:stats` can bundle the upstream runtime and `/stats` React client.
    - Because `build-shell-ios.sh`, `build-git-ios.sh`, and `build-omp-natives-ios.sh` invoke `cargo build --offline`, populate your local Cargo cache first on a clean machine (e.g. `cargo fetch --manifest-path Native/crates/<crate>/Cargo.toml`).
 
 3. **Build native XCFrameworks and bundled runtime assets:**

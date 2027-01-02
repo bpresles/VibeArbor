@@ -438,13 +438,12 @@ fn try_prepare_streaming_consumer(
         _ => return None,
     };
 
-    let (input_override, stdout_dest, stderr_dest) =
-        resolve_redirections(&simple.redirections, session, interrupt_flag).ok()?;
-    if input_override.is_some() {
+    let resolved = resolve_redirections(&simple.redirections, session, interrupt_flag).ok()?;
+    if resolved.first_input_err.is_some() || resolved.input_override.is_some() {
         return None;
     }
 
-    Some((consumer, stdout_dest, stderr_dest))
+    Some((consumer, resolved.stdout_dest, resolved.stderr_dest))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -468,9 +467,26 @@ fn eval_producer_into_sink(
                     | RedirKind::DupOutToErr
             )
         }) {
-            if let Ok((input_override, stdout_dest, stderr_dest)) =
+            if let Ok(resolved) =
                 resolve_redirections(&simple.redirections, session, interrupt_flag)
             {
+                let ResolvedRedirections {
+                    input_override,
+                    stdout_dest,
+                    stderr_dest,
+                    first_input_err,
+                } = resolved;
+                if let Some(err) = first_input_err {
+                    let res = apply_stream_destinations(
+                        EvalOutput::simple(1, String::new(), err),
+                        stdout_dest,
+                        stderr_dest,
+                    );
+                    if !res.stdout.is_empty() && !sink.is_broken() {
+                        let _ = sink.write_str(&res.stdout);
+                    }
+                    return (res.exit_code, res.stderr, None, FlowControl::None);
+                }
                 if matches!(stdout_dest, StreamDest::CaptureOut) {
                     let mut expanded_args = Vec::new();
                     let mut arg_err: Option<String> = None;
@@ -1132,11 +1148,22 @@ fn eval_with_redirections<F>(
 where
     F: FnOnce(&mut ShellSession, &str, bool, bool, bool, &AtomicBool) -> EvalOutput,
 {
-    let (input_override, stdout_dest, stderr_dest) =
-        match resolve_redirections(redirections, session, interrupt_flag) {
-            Ok(v) => v,
-            Err(err) => return EvalOutput::simple(1, String::new(), err),
-        };
+    let ResolvedRedirections {
+        input_override,
+        stdout_dest,
+        stderr_dest,
+        first_input_err,
+    } = match resolve_redirections(redirections, session, interrupt_flag) {
+        Ok(v) => v,
+        Err(err) => return EvalOutput::simple(1, String::new(), err),
+    };
+    if let Some(err) = first_input_err {
+        return apply_stream_destinations(
+            EvalOutput::simple(1, String::new(), err),
+            stdout_dest,
+            stderr_dest,
+        );
+    }
 
     let sub_stdout_captured =
         outer_stdout_captured || !matches!(stdout_dest, StreamDest::CaptureOut);
@@ -1184,11 +1211,22 @@ fn eval_subshell(
     outer_stderr_captured: bool,
     interrupt_flag: &AtomicBool,
 ) -> EvalOutput {
-    let (input_override, stdout_dest, stderr_dest) =
-        match resolve_redirections(redirections, session, interrupt_flag) {
-            Ok(v) => v,
-            Err(err) => return EvalOutput::simple(1, String::new(), err),
-        };
+    let ResolvedRedirections {
+        input_override,
+        stdout_dest,
+        stderr_dest,
+        first_input_err,
+    } = match resolve_redirections(redirections, session, interrupt_flag) {
+        Ok(v) => v,
+        Err(err) => return EvalOutput::simple(1, String::new(), err),
+    };
+    if let Some(err) = first_input_err {
+        return apply_stream_destinations(
+            EvalOutput::simple(1, String::new(), err),
+            stdout_dest,
+            stderr_dest,
+        );
+    }
 
     let sub_stdout_captured =
         outer_stdout_captured || !matches!(stdout_dest, StreamDest::CaptureOut);
@@ -1821,11 +1859,22 @@ fn eval_simple_command(
     outer_stderr_captured: bool,
     interrupt_flag: &AtomicBool,
 ) -> EvalOutput {
-    let (input_override, stdout_dest, stderr_dest) =
-        match resolve_redirections(&simple.redirections, session, interrupt_flag) {
-            Ok(v) => v,
-            Err(err) => return EvalOutput::simple(1, String::new(), err),
-        };
+    let ResolvedRedirections {
+        input_override,
+        stdout_dest,
+        stderr_dest,
+        first_input_err,
+    } = match resolve_redirections(&simple.redirections, session, interrupt_flag) {
+        Ok(v) => v,
+        Err(err) => return EvalOutput::simple(1, String::new(), err),
+    };
+    if let Some(err) = first_input_err {
+        return apply_stream_destinations(
+            EvalOutput::simple(1, String::new(), err),
+            stdout_dest,
+            stderr_dest,
+        );
+    }
 
     let mut expanded_args = Vec::new();
     for word in &simple.args {
@@ -2919,14 +2968,22 @@ fn resolve_stream_dest(
     }
 }
 
+struct ResolvedRedirections {
+    input_override: Option<String>,
+    stdout_dest: StreamDest,
+    stderr_dest: StreamDest,
+    first_input_err: Option<String>,
+}
+
 fn resolve_redirections(
     redirections: &[Redirection],
     session: &mut ShellSession,
     interrupt_flag: &AtomicBool,
-) -> Result<(Option<String>, StreamDest, StreamDest), String> {
+) -> Result<ResolvedRedirections, String> {
     let mut input_override: Option<String> = None;
     let mut stdout_dest = StreamDest::CaptureOut;
     let mut stderr_dest = StreamDest::CaptureErr;
+    let mut first_input_err: Option<String> = None;
 
     for redir in redirections {
         match redir.kind {
@@ -2943,15 +3000,23 @@ fn resolve_redirections(
                             input_override = Some(String::from_utf8_lossy(&bytes).into_owned());
                         }
                         Err(ReadBoundedError::IsDirectory) => {
-                            return Err(format!("vibearbor-shell: {raw}: Is a directory\n"));
+                            if first_input_err.is_none() {
+                                first_input_err =
+                                    Some(format!("vibearbor-shell: {raw}: Is a directory\n"));
+                            }
                         }
                         Err(ReadBoundedError::TooLarge(_)) => {
-                            return Err(format!(
-                                "vibearbor-shell: {raw}: input exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"
-                            ));
+                            if first_input_err.is_none() {
+                                first_input_err = Some(format!(
+                                    "vibearbor-shell: {raw}: input exceeds maximum size ({MAX_READ_FILE_BYTES} bytes)\n"
+                                ));
+                            }
                         }
                         Err(ReadBoundedError::Io(e)) => {
-                            return Err(format!("vibearbor-shell: {raw}: {e}\n"));
+                            if first_input_err.is_none() {
+                                first_input_err =
+                                    Some(format!("vibearbor-shell: {raw}: {e}\n"));
+                            }
                         }
                     }
                 }
@@ -2994,7 +3059,12 @@ fn resolve_redirections(
         }
     }
 
-    Ok((input_override, stdout_dest, stderr_dest))
+    Ok(ResolvedRedirections {
+        input_override,
+        stdout_dest,
+        stderr_dest,
+        first_input_err,
+    })
 }
 
 fn truncate_if_file(dest: &StreamDest) -> Result<(), String> {

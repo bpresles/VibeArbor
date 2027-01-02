@@ -17,7 +17,7 @@ public struct OmpRuntimeStatus: Codable, Sendable, Equatable {
     public let sessionId: String?
 
     public init(
-        ompVersion: String = "19.8.15",
+        ompVersion: String = "19.9.2",
         wasmLoaded: Bool = false,
         wasmVersion: String = "",
         wasmError: String? = nil,
@@ -48,7 +48,7 @@ public struct OmpRuntimeStatus: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.ompVersion = try container.decodeIfPresent(String.self, forKey: .ompVersion) ?? "19.8.15"
+        self.ompVersion = try container.decodeIfPresent(String.self, forKey: .ompVersion) ?? "19.9.2"
         self.wasmLoaded = try container.decodeIfPresent(Bool.self, forKey: .wasmLoaded) ?? false
         self.wasmVersion = try container.decodeIfPresent(String.self, forKey: .wasmVersion) ?? ""
         self.wasmError = try container.decodeIfPresent(String.self, forKey: .wasmError)
@@ -78,7 +78,7 @@ public struct OmpSmokeCheckResult: Codable, Sendable, Equatable {
     public let tuiContainsBrand: Bool
 
     public init(
-        ompVersion: String = "19.8.15",
+        ompVersion: String = "19.9.2",
         wasmLoaded: Bool = false,
         wasmTarget: String = "unloaded",
         visibleWidth: Int = 0,
@@ -103,7 +103,7 @@ public struct OmpSmokeCheckResult: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.ompVersion = try container.decodeIfPresent(String.self, forKey: .ompVersion) ?? "19.8.15"
+        self.ompVersion = try container.decodeIfPresent(String.self, forKey: .ompVersion) ?? "19.9.2"
         self.wasmLoaded = try container.decodeIfPresent(Bool.self, forKey: .wasmLoaded) ?? false
         self.wasmTarget = try container.decodeIfPresent(String.self, forKey: .wasmTarget) ?? "unloaded"
         self.visibleWidth = try container.decodeIfPresent(Int.self, forKey: .visibleWidth) ?? 0

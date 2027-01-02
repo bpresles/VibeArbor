@@ -58,6 +58,7 @@ export function resolveFirstLaunchPythonEvalWarning(): null { return null; }
 export function isEvalBridgeToolCall(): boolean { return false; }
 export function isEvalBridgeToolCallable(): boolean { return false; }
 export const TOUCH_ID_ENV = "OMP_TOUCH_ID";
+export const TOUCH_HOOK_ENV = "PI_TOUCH_HOOK";
 export const TOUCH_SOCK_ENV = "OMP_TOUCH_SOCK";
 export const TOUCH_SYNC_ENV = "OMP_TOUCH_SYNC";
 export function touchHookEnv(): Record<string, string> { return {}; }

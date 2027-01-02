@@ -162,6 +162,21 @@ function matchCodingAgentStub(relPosix: string): string | "KEEP_REAL" | null {
 		return path.join(STUBS_DIR, "tools-desktop-stub.ts");
 	}
 
+	// Stencil Cloud / media tools (disabled on iPadOS; App Store compliance)
+	if (
+		clean === "stencil" ||
+		clean.startsWith("stencil/") ||
+		clean === "tools/media" ||
+		clean.startsWith("tools/media/") ||
+		clean === "tools/media-context" ||
+		clean === "tools/media-files" ||
+		clean === "tools/media-image" ||
+		clean === "tools/media-job" ||
+		clean === "tools/media-speech"
+	) {
+		return path.join(STUBS_DIR, "stencil-media-stub.ts");
+	}
+
 	// Desktop-only extensibility
 	if (clean === "extensibility/host-api") {
 		return path.join(STUBS_DIR, "coding-agent-host-api-stub.ts");
@@ -395,7 +410,8 @@ function matchCatalogStub(relPosix: string): string | null {
 		clean === "discovery/devin-proto" ||
 		clean === "discovery/gitlab-duo-workflow" ||
 		clean === "wire/cursor" ||
-		clean === "provider-models/amazon-bedrock"
+		clean === "provider-models/amazon-bedrock" ||
+		clean === "provider-models/stencil"
 	) {
 		return path.join(STUBS_DIR, "pi-catalog-discovery-stub.ts");
 	}
@@ -682,7 +698,7 @@ const RUNTIME_BANNER = `(() => {
       peek: v => v,
       nanoseconds: () => Math.floor((g.performance?.now?.() ?? Date.now()) * 1e6),
       stringWidth: s => String(s ?? "").length,
-      escapeHTML: s => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"),
+      escapeHTML: s => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#x27;"),
     };
   }
   if (!g.Buffer) {
@@ -814,7 +830,14 @@ const RUNTIME_BANNER = `(() => {
 		throw new Error(`bun build failed for ${BUNDLE_NAME}`);
 	}
 
+	const bundleOutPath = path.join(OUT_DIR, BUNDLE_NAME);
+	const rawBundle = await fs.readFile(bundleOutPath, "utf8");
+	const sanitizedBundle = sanitizeAppStoreDisplayStrings(rawBundle);
+	await fs.writeFile(bundleOutPath, sanitizedBundle, "utf8");
+	await fs.chmod(bundleOutPath, 0o644);
+
 	await fs.writeFile(path.join(OUT_DIR, "index.html"), INDEX_HTML, "utf8");
+	await fs.chmod(path.join(OUT_DIR, "index.html"), 0o644);
 
 	if (IS_M7 && result.metafile?.inputs) {
 		const buckets = new Map<string, { files: number; bytes: number }>();
@@ -843,6 +866,66 @@ const RUNTIME_BANNER = `(() => {
 		console.log(`  ${file}: ${(stat.size / 1024).toFixed(1)} KiB (${(stat.size / 1024 / 1024).toFixed(2)} MiB, ${stat.size} bytes)`);
 	}
 	console.log(`Built ${IS_M7 ? "OmpRuntime-M7" : "OmpRuntime"} -> ${path.relative(REPO_ROOT, OUT_DIR)}`);
+}
+
+function sanitizeAppStoreDisplayStrings(bundleCode: string): string {
+	const replacements: Array<[string, string]> = [
+		[
+			"Send omp pass and auth-gateway requests over one WebSocket per session",
+			"Send supported gateway requests over one WebSocket per session",
+		],
+		[
+			"Codex with an OpenAI Codex login, else Stencil Cloud with a Stencil account",
+			"External realtime voice provider (unavailable on iPadOS)",
+		],
+		[
+			'{value:"stencil",label:"Stencil Cloud",description:"GPT-Live through Stencil Cloud, billed to your omp pass"}',
+			'{value:"stencil",label:"External Voice",description:"External realtime voice provider (unavailable on iPadOS)"}',
+		],
+		[
+			"Voice model of live calls on Stencil Cloud; Codex and a custom live endpoint use their own",
+			"Voice model for live calls on external voice service; custom endpoints use their own",
+		],
+		[
+			"(Stencil Cloud: marin, Grok Voice: eve). Stencil Cloud and a custom live endpoint take other names",
+			"(external voice service: marin, Grok Voice: eve). Custom live endpoints take other names",
+		],
+		[
+			"used for live voice instead of Codex or Stencil Cloud; empty uses live.provider",
+			"used for live voice instead of default provider; empty uses live.provider",
+		],
+		[
+			"Start realtime voice mode (Codex or Stencil Cloud)",
+			"Realtime voice mode (unavailable on iPadOS)",
+		],
+		[
+			"the omp pass plan is not active, so no reset was spent.",
+			"the external plan is not active, so no reset was spent.",
+		],
+	];
+
+	let out = bundleCode;
+	for (const [needle, replacement] of replacements) {
+		if (!out.includes(needle)) {
+			throw new Error(`sanitizeAppStoreDisplayStrings: expected upstream string not found (check OMP upgrade drift): ${needle}`);
+		}
+		out = out.replaceAll(needle, replacement);
+	}
+
+	const forbiddenPatterns: Array<[string, RegExp]> = [
+		["omp pass", /omp pass/i],
+		["Stencil Cloud", /Stencil Cloud/i],
+		["plan_past_due", /plan_past_due/i],
+		["insufficient_credits", /insufficient_credits/i],
+		["/v1/media/", /\/v1\/media\//i],
+	];
+	for (const [label, regex] of forbiddenPatterns) {
+		if (regex.test(out)) {
+			throw new Error(`sanitizeAppStoreDisplayStrings: forbidden string '${label}' still present in ${BUNDLE_NAME}`);
+		}
+	}
+
+	return out;
 }
 
 await main();

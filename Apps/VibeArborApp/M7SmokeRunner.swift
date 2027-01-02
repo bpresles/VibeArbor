@@ -218,7 +218,7 @@ enum M7SmokeRunner {
         guard let status = await ompHost.refreshStatus() else {
             throw SmokeError.failed("refreshStatus() returned nil")
         }
-        guard status.ompVersion == "19.8.15",
+        guard status.ompVersion == "19.9.2",
               status.wasmLoaded,
               status.statusLineReady == true,
               (status.slashCommandCount ?? 0) >= 90
@@ -241,7 +241,7 @@ enum M7SmokeRunner {
             throw SmokeError.failed("shellReservedCommandNames() missing expected POSIX/Bash keywords in WKWebView")
         }
 
-        logger.notice("Check 2/8 OK: OmpWebKitHost ready (19.8.15, wasmLoaded=true, statusLineReady=true, slashCommands=\(status.slashCommandCount ?? 0), shellReservedCommandNames OK)")
+        logger.notice("Check 2/8 OK: OmpWebKitHost ready (19.9.2, wasmLoaded=true, statusLineReady=true, slashCommands=\(status.slashCommandCount ?? 0), shellReservedCommandNames OK)")
     }
 
     // MARK: - 3. VFS 3-Layer Round-Trip & Containment

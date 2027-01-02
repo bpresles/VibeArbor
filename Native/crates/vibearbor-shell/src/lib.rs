@@ -4703,4 +4703,362 @@ mod tests {
 
         unsafe { vibearbor_shell_destroy(h) };
     }
+
+    #[test]
+    fn build19_date_format_and_nanosecond_safety() {
+        let tmp = TempDir::new("date_fmt");
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // %N -> 9 zero-padded digits
+        let r_n = eval_c(h, "date +%N");
+        assert_eq!(r_n.exit_code, 0, "stderr={}", r_n.stderr);
+        let n_trim = r_n.stdout.trim_end_matches('\n');
+        assert_eq!(n_trim.len(), 9, "got: {:?}", r_n.stdout);
+        assert!(n_trim.chars().all(|c| c.is_ascii_digit()), "got: {n_trim}");
+
+        // %s.%N -> digits.9digits
+        let r_sn = eval_c(h, "date +%s.%N");
+        assert_eq!(r_sn.exit_code, 0, "stderr={}", r_sn.stderr);
+        let sn_trim = r_sn.stdout.trim_end_matches('\n');
+        let (secs, nanos) = sn_trim.split_once('.').expect("expected '.' in %s.%N");
+        assert!(!secs.is_empty() && secs.chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(nanos.len(), 9, "got: {sn_trim}");
+        assert!(nanos.chars().all(|c| c.is_ascii_digit()));
+
+        // %%N -> literal %N, %%%N -> % + 9 digits, %%%%N -> %%N
+        let r_esc = eval_c(h, "date +%%N");
+        assert_eq!(r_esc.exit_code, 0, "stderr={}", r_esc.stderr);
+        assert_eq!(r_esc.stdout, "%N\n");
+
+        let r_esc3 = eval_c(h, "date +%%%N");
+        assert_eq!(r_esc3.exit_code, 0, "stderr={}", r_esc3.stderr);
+        let esc3_trim = r_esc3.stdout.trim_end_matches('\n');
+        assert!(esc3_trim.starts_with('%'), "got: {esc3_trim}");
+        assert_eq!(esc3_trim.len(), 10, "got: {esc3_trim}");
+        assert!(esc3_trim[1..].chars().all(|c| c.is_ascii_digit()));
+
+        let r_esc4 = eval_c(h, "date +%%%%N");
+        assert_eq!(r_esc4.exit_code, 0, "stderr={}", r_esc4.stderr);
+        assert_eq!(r_esc4.stdout, "%%N\n");
+
+        // -u / --utc flag with %N and standard formats
+        let r_u = eval_c(h, "date -u +%N");
+        assert_eq!(r_u.exit_code, 0, "stderr={}", r_u.stderr);
+        let u_trim = r_u.stdout.trim_end_matches('\n');
+        assert_eq!(u_trim.len(), 9, "got: {u_trim}");
+        assert!(u_trim.chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(eval_c(h, "date -u +%Y-%m-%d").exit_code, 0);
+
+        // Common specifiers
+        for fmt in ["+%Y-%m-%d", "+%s", "+%H:%M:%S", "+%d"] {
+            let r = eval_c(h, &format!("date {fmt}"));
+            assert_eq!(r.exit_code, 0, "date {fmt} failed: {}", r.stderr);
+            assert!(!r.stdout.trim().is_empty());
+        }
+
+        // %Z must never panic (formats or returns clean rc=1)
+        let r_z = eval_c(h, "date +%Z");
+        assert!(r_z.exit_code == 0 || r_z.exit_code == 1);
+
+        // Unsupported / malformed formats must never panic and must return rc=1
+        for bad in ["+%Q", "+%"] {
+            let r_bad = eval_c(h, &format!("date {bad}"));
+            assert_eq!(r_bad.exit_code, 1, "date {bad} must return rc=1");
+            assert!(
+                r_bad.stderr.contains("unsupported format"),
+                "stderr={}",
+                r_bad.stderr
+            );
+        }
+
+        // Sequence around date +%N must complete cleanly
+        let r_seq = eval_c(h, "echo AVANT; date +%N; echo APRES");
+        assert_eq!(r_seq.exit_code, 0, "stderr={}", r_seq.stderr);
+        let lines: Vec<&str> = r_seq.stdout.lines().collect();
+        assert_eq!(lines.len(), 3, "got: {:?}", r_seq.stdout);
+        assert_eq!(lines[0], "AVANT");
+        assert_eq!(lines[1].len(), 9);
+        assert!(lines[1].chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(lines[2], "APRES");
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn build19_d4_sliding_window_long_line_search() {
+        let tmp = TempDir::new("d4_sliding");
+
+        // 1. Offset sweep including exact 64 KiB boundary straddle (65534..65538)
+        for offset in [65_000usize, 65_500, 65_530, 65_534, 65_536, 70_000] {
+            let name = format!("off_{offset}.txt");
+            let mut buf = vec![b'a'; 80_000];
+            buf[offset..offset + 4].copy_from_slice(b"MARK");
+            fs::write(tmp.path.join(&name), &buf).unwrap();
+        }
+
+        // 2. 4 MiB single-line synthetic .map with `mappings` at offset 2_500_000
+        let mut map_buf = vec![b'x'; 4 * 1024 * 1024];
+        map_buf[2_500_000..2_500_008].copy_from_slice(b"mappings");
+        fs::write(tmp.path.join("bundle.js.map"), &map_buf).unwrap();
+
+        // 3. Multibyte UTF-8 spanning the 64 KiB chunk boundary (65534..65538) + MARK right after
+        let mut utf8_buf = vec![b'z'; 70_000];
+        let emoji = "😀".as_bytes(); // 4 bytes: F0 9F 98 80
+        utf8_buf[65_534..65_538].copy_from_slice(emoji);
+        utf8_buf[65_538..65_542].copy_from_slice(b"MARK");
+        fs::write(tmp.path.join("utf8_boundary.txt"), &utf8_buf).unwrap();
+
+        // 4. Anchor test files (100 KiB single line)
+        let mut anchor_mid = vec![b'a'; 100_000];
+        anchor_mid[65_530..65_534].copy_from_slice(b"MARK");
+        anchor_mid[65_532..65_536].copy_from_slice(b"TAIL"); // at exact 65536 end of chunk 0, NOT end of line
+        anchor_mid[70_000..70_004].copy_from_slice(b"MARK");
+        fs::write(tmp.path.join("anchor_mid.txt"), &anchor_mid).unwrap();
+
+        let mut anchor_end = vec![b'a'; 100_000];
+        anchor_end[99_996..100_000].copy_from_slice(b"MARK");
+        fs::write(tmp.path.join("anchor_end.txt"), &anchor_end).unwrap();
+
+        let mut no_mark = vec![b'b'; 90_000];
+        no_mark[89_999] = b'\n';
+        fs::write(tmp.path.join("nomark.txt"), &no_mark).unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        for offset in [65_000usize, 65_500, 65_530, 65_534, 65_536, 70_000] {
+            let name = format!("off_{offset}.txt");
+
+            let r_c = eval_c(h, &format!("grep -c MARK {name}"));
+            assert_eq!(r_c.exit_code, 0, "offset {offset} -c stderr={}", r_c.stderr);
+            assert_eq!(r_c.stdout, "1\n", "offset {offset}");
+
+            let r_def = eval_c(h, &format!("grep MARK {name}"));
+            assert_eq!(r_def.exit_code, 0, "offset {offset} stderr={}", r_def.stderr);
+            assert!(r_def.stdout.contains("MARK"), "offset {offset}");
+            assert!(
+                r_def.stdout.contains("[line truncated at 65536 bytes"),
+                "offset {offset} stdout={}",
+                r_def.stdout
+            );
+            if offset >= 65_534 {
+                assert!(
+                    r_def.stdout.contains(&format!("match at byte {offset}]")),
+                    "offset {offset} stdout={}",
+                    r_def.stdout
+                );
+            }
+
+            let r_o = eval_c(h, &format!("grep -o MARK {name}"));
+            assert_eq!(r_o.exit_code, 0, "offset {offset} -o stderr={}", r_o.stderr);
+            assert_eq!(r_o.stdout, "MARK\n", "offset {offset}");
+
+            let r_l = eval_c(h, &format!("grep -l MARK {name}"));
+            assert_eq!(r_l.exit_code, 0);
+            assert_eq!(r_l.stdout, format!("{name}\n"));
+
+            let r_q = eval_c(h, &format!("grep -q MARK {name}"));
+            assert_eq!(r_q.exit_code, 0);
+            assert!(r_q.stdout.is_empty());
+
+            // -v must NOT match a line that has MARK past 64 KiB
+            let r_v = eval_c(h, &format!("grep -v MARK {name}"));
+            assert_eq!(r_v.exit_code, 1, "offset {offset} -v falsely matched");
+        }
+
+        // -v DOES match a long line with zero MARK occurrences
+        let r_v_hit = eval_c(h, "grep -v MARK nomark.txt");
+        assert_eq!(r_v_hit.exit_code, 0);
+        assert!(r_v_hit.stdout.contains("[line truncated at 65536 bytes]"));
+
+        // 4 MiB .map with grep and rg
+        let r_grep_map = eval_c(h, "grep mappings bundle.js.map");
+        assert_eq!(r_grep_map.exit_code, 0, "stderr={}", r_grep_map.stderr);
+        assert!(r_grep_map.stdout.contains("mappings"));
+        assert!(r_grep_map.stdout.contains("match at byte 2500000]"));
+
+        assert_eq!(eval_c(h, "grep -c mappings bundle.js.map").stdout, "1\n");
+        assert_eq!(
+            eval_c(h, "grep -l mappings bundle.js.map").stdout,
+            "bundle.js.map\n"
+        );
+
+        let r_rg_map = eval_c(h, "rg mappings bundle.js.map");
+        assert_eq!(r_rg_map.exit_code, 0, "stderr={}", r_rg_map.stderr);
+        assert!(r_rg_map.stdout.contains("mappings"));
+        assert!(r_rg_map.stdout.contains("match at byte 2500000]"));
+        assert_eq!(eval_c(h, "rg -c mappings bundle.js.map").stdout, "1\n");
+        assert_eq!(
+            eval_c(h, "rg -l mappings bundle.js.map").stdout,
+            "bundle.js.map\n"
+        );
+
+        // Multibyte UTF-8 across 64 KiB chunk boundary
+        let r_u1 = eval_c(h, "grep MARK utf8_boundary.txt");
+        assert_eq!(r_u1.exit_code, 0, "stderr={}", r_u1.stderr);
+        assert!(r_u1.stdout.contains("MARK"));
+        let r_u2 = eval_c(h, "grep '😀MARK' utf8_boundary.txt");
+        assert_eq!(r_u2.exit_code, 0, "stderr={}", r_u2.stderr);
+        assert!(r_u2.stdout.contains("😀MARK"));
+
+        // Anchors on > 64 KiB lines
+        assert_eq!(eval_c(h, "grep '^MARK' anchor_mid.txt").exit_code, 1);
+        assert_eq!(eval_c(h, "grep 'MARK$' anchor_mid.txt").exit_code, 1);
+        assert_eq!(eval_c(h, "grep 'TAIL$' anchor_mid.txt").exit_code, 1);
+        let r_end = eval_c(h, "grep 'MARK$' anchor_end.txt");
+        assert_eq!(r_end.exit_code, 0, "stderr={}", r_end.stderr);
+        assert!(r_end.stdout.contains("MARK"));
+
+        // -x on > 64 KiB line emits explicit stderr warning (never silent)
+        let r_x = eval_c(h, "grep -x MARK anchor_mid.txt");
+        assert_eq!(r_x.exit_code, 1);
+        assert!(
+            r_x.stderr.contains("-x/--line-regexp") && r_x.stderr.contains("65536"),
+            "stderr={}",
+            r_x.stderr
+        );
+
+        // -qo / -co / -lo / -Lo on > 64 KiB lines must honor suppressing/counting modes
+        let r_qo = eval_c(h, "grep -qo MARK off_70000.txt");
+        assert_eq!(r_qo.exit_code, 0);
+        assert!(r_qo.stdout.is_empty(), "stdout={}", r_qo.stdout);
+
+        let r_co = eval_c(h, "grep -co MARK off_70000.txt");
+        assert_eq!(r_co.exit_code, 0);
+        assert_eq!(r_co.stdout, "1\n");
+
+        let r_lo = eval_c(h, "grep -lo MARK off_70000.txt");
+        assert_eq!(r_lo.exit_code, 0);
+        assert_eq!(r_lo.stdout, "off_70000.txt\n");
+
+        let r_cap_l = eval_c(h, "grep -L MARK off_70000.txt nomark.txt");
+        assert_eq!(r_cap_l.exit_code, 0);
+        assert_eq!(r_cap_l.stdout, "nomark.txt\n");
+
+        let r_cap_lo = eval_c(h, "grep -Lo MARK off_70000.txt nomark.txt");
+        assert_eq!(r_cap_lo.exit_code, 0);
+        assert_eq!(r_cap_lo.stdout, "nomark.txt\n");
+
+        // Multi-line file with > 64 KiB lines for -A / -B / -C / -m / -x + -A
+        let long_a = format!("{}MARK{}\n", "a".repeat(70_000), "a".repeat(100));
+        let long_b = format!("{}MARK{}\n", "b".repeat(70_000), "b".repeat(100));
+        let ctx_long = format!("before_line\n{long_a}after_line\n{long_b}tail_line\n");
+        fs::write(tmp.path.join("ctx_long.txt"), &ctx_long).unwrap();
+
+        let r_abc = eval_c(h, "grep -n -B 1 -A 1 MARK ctx_long.txt");
+        assert_eq!(r_abc.exit_code, 0, "stderr={}", r_abc.stderr);
+        assert!(r_abc.stdout.contains("1-before_line\n"));
+        assert!(r_abc.stdout.contains("2:"));
+        assert!(r_abc.stdout.contains("3-after_line\n"));
+        assert!(r_abc.stdout.contains("4:"));
+        assert!(r_abc.stdout.contains("5-tail_line\n"));
+
+        let r_c1 = eval_c(h, "grep -n -C 1 MARK ctx_long.txt");
+        assert_eq!(r_c1.exit_code, 0);
+        assert_eq!(r_c1.stdout, r_abc.stdout);
+
+        let r_m1 = eval_c(h, "grep -n -m 1 MARK ctx_long.txt");
+        assert_eq!(r_m1.exit_code, 0);
+        assert_eq!(r_m1.stdout.lines().count(), 1);
+        assert!(r_m1.stdout.starts_with("2:"));
+
+        // -x with -A 1 must still emit after-context even if the next line is > 64 KiB
+        let x_ctx = format!("EXACT\n{long_a}end\n");
+        fs::write(tmp.path.join("x_ctx.txt"), &x_ctx).unwrap();
+        let r_xa = eval_c(h, "grep -n -x -A 1 EXACT x_ctx.txt");
+        assert_eq!(r_xa.exit_code, 0);
+        assert!(r_xa.stdout.contains("1:EXACT\n"));
+        assert!(r_xa.stdout.contains("2-"));
+        assert!(r_xa.stdout.contains("[line truncated at 65536 bytes]"));
+        assert!(r_xa.stderr.contains("-x/--line-regexp"));
+
+        // \b word boundary right at chunk boundary (65532..65536)
+        let mut wb_hit = vec![b' '; 70_000];
+        wb_hit[65_532..65_536].copy_from_slice(b"MARK");
+        fs::write(tmp.path.join("wb_hit.txt"), &wb_hit).unwrap();
+        let mut wb_miss = vec![b' '; 70_000];
+        wb_miss[65_532..65_537].copy_from_slice(b"MARKX");
+        fs::write(tmp.path.join("wb_miss.txt"), &wb_miss).unwrap();
+
+        assert_eq!(eval_c(h, "grep '\\bMARK\\b' wb_hit.txt").exit_code, 0);
+        assert_eq!(eval_c(h, "grep -o '\\bMARK\\b' wb_hit.txt").stdout, "MARK\n");
+        assert_eq!(eval_c(h, "grep '\\bMARK\\b' wb_miss.txt").exit_code, 1);
+
+        // Invalid UTF-8 bytes before overlap boundary must not drift -o dedup
+        let mut raw_lossy = vec![b'a'; 70_000];
+        raw_lossy[100] = 0xFF;
+        raw_lossy[101] = 0xFE;
+        raw_lossy[62_000..62_004].copy_from_slice(b"MARK");
+        raw_lossy[66_000..66_004].copy_from_slice(b"MARK");
+        fs::write(tmp.path.join("lossy_o.txt"), &raw_lossy).unwrap();
+        let r_lossy_o = eval_c(h, "grep -o MARK lossy_o.txt");
+        assert_eq!(r_lossy_o.exit_code, 0);
+        assert_eq!(r_lossy_o.stdout, "MARK\nMARK\n");
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
+
+    #[test]
+    fn build19_input_redir_cap_captured_by_stderr_and_help_limits() {
+        let tmp = TempDir::new("redir_cap");
+        let big_9mb = vec![b'a'; 9 * 1024 * 1024];
+        fs::write(tmp.path.join("big_9mb"), &big_9mb).unwrap();
+        fs::write(tmp.path.join("out.txt"), "stale_content\n").unwrap();
+
+        let h = create_shell(&tmp.path, None, None, ptr::null_mut());
+
+        // < big_9mb cap error must be captured by 2> err.txt and > out.txt must be truncated
+        let r_cap = eval_c(h, "wc -c < big_9mb > out.txt 2> err.txt");
+        assert_eq!(r_cap.exit_code, 1);
+        assert_eq!(r_cap.stdout, "");
+        assert_eq!(r_cap.stderr, "");
+        assert_eq!(fs::read_to_string(tmp.path.join("out.txt")).unwrap(), "");
+        let err_txt = fs::read_to_string(tmp.path.join("err.txt")).unwrap();
+        assert!(
+            err_txt.contains("input exceeds maximum size (8388608 bytes)"),
+            "err_txt={err_txt:?}"
+        );
+
+        // Missing file via < must also be captured by 2> err2.txt
+        let r_miss = eval_c(h, "cat < missing.txt 2> err2.txt");
+        assert_eq!(r_miss.exit_code, 1);
+        assert_eq!(r_miss.stderr, "");
+        let err2 = fs::read_to_string(tmp.path.join("err2.txt")).unwrap();
+        assert!(err2.contains("missing.txt"), "err2={err2:?}");
+
+        // Producer-side pipeline (`eval_producer_into_sink`): 2>&1 pipes cap error to head
+        let r_prod = eval_c(h, "wc -c < big_9mb 2>&1 | head -n 3");
+        assert_eq!(r_prod.exit_code, 0, "stderr={}", r_prod.stderr);
+        assert!(
+            r_prod
+                .stdout
+                .contains("input exceeds maximum size (8388608 bytes)"),
+            "stdout={:?}",
+            r_prod.stdout
+        );
+
+        // Consumer-side pipeline (`try_prepare_streaming_consumer`): < big_9mb cap error captured by 2>
+        let r_cons = eval_c(h, "echo hi | cat < big_9mb 2> err_cons.txt");
+        assert_eq!(r_cons.exit_code, 1);
+        assert_eq!(r_cons.stdout, "");
+        assert_eq!(r_cons.stderr, "");
+        let err_cons = fs::read_to_string(tmp.path.join("err_cons.txt")).unwrap();
+        assert!(
+            err_cons.contains("input exceeds maximum size (8388608 bytes)"),
+            "err_cons={err_cons:?}"
+        );
+
+        // help limits & help grep clarity
+        let h_lim = eval_c(h, "help limits");
+        assert_eq!(h_lim.exit_code, 0);
+        assert!(h_lim.stdout.contains("8388608"));
+        assert!(h_lim.stdout.contains("16777216"));
+        assert!(h_lim.stdout.contains("sliding-window"));
+        assert!(h_lim.stdout.contains("wc, cat, head, tail, sha256sum, shasum"));
+
+        let h_grep = eval_c(h, "help grep");
+        assert_eq!(h_grep.exit_code, 0);
+        assert!(h_grep.stdout.contains("-a/--text is not supported"));
+
+        unsafe { vibearbor_shell_destroy(h) };
+    }
 }

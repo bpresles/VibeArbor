@@ -1142,9 +1142,9 @@ struct VibeArborCoreM7BridgesTests {
     func ompRuntimeStatusM6AndM7Decoding() throws {
         let legacyM6JSON = Data("""
         {
-          "ompVersion": "19.8.15",
+          "ompVersion": "19.9.2",
           "wasmLoaded": true,
-          "wasmVersion": "19.8.15-wasi",
+          "wasmVersion": "19.9.2-wasi",
           "wasmError": null,
           "tuiRunning": false,
           "modelId": "claude-sonnet-4-5",
@@ -1154,7 +1154,7 @@ struct VibeArborCoreM7BridgesTests {
         """.utf8)
 
         let decodedM6 = try JSONDecoder().decode(OmpRuntimeStatus.self, from: legacyM6JSON)
-        #expect(decodedM6.ompVersion == "19.8.15")
+        #expect(decodedM6.ompVersion == "19.9.2")
         #expect(decodedM6.wasmLoaded == true)
         #expect(decodedM6.modelId == "claude-sonnet-4-5")
         #expect(decodedM6.worktreeRoot == "/tmp/m6-repo")
@@ -1166,9 +1166,9 @@ struct VibeArborCoreM7BridgesTests {
 
         let fullM7JSON = Data("""
         {
-          "ompVersion": "19.8.15",
+          "ompVersion": "19.9.2",
           "wasmLoaded": true,
-          "wasmVersion": "19.8.15-wasi",
+          "wasmVersion": "19.9.2-wasi",
           "wasmError": null,
           "tuiRunning": true,
           "modelId": "gpt-5",

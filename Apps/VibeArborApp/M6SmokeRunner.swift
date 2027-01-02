@@ -173,7 +173,7 @@ enum M6SmokeRunner {
         }
 
         guard let status,
-              status.ompVersion == "19.8.15",
+              status.ompVersion == "19.9.2",
               status.wasmLoaded
         else {
             throw SmokeError.failed(
@@ -181,7 +181,7 @@ enum M6SmokeRunner {
             )
         }
 
-        logger.notice("Check 2/6 OK: OmpWebKitHost ready (19.8.15, wasmLoaded=true)")
+        logger.notice("Check 2/6 OK: OmpWebKitHost ready (19.9.2, wasmLoaded=true)")
     }
 
     // MARK: - 3. Built-in Wasm & OmpTUISurface Smoke Check
@@ -303,7 +303,7 @@ enum M6SmokeRunner {
     ) async throws {
         let versionResult = await context.executeExternalCommand(["omp", "version"], worktreeRoot)
         guard versionResult.exitCode == 0,
-              versionResult.stdout.contains("oh-my-pi 19.8.15")
+              versionResult.stdout.contains("oh-my-pi 19.9.2")
         else {
             throw SmokeError.failed(
                 "omp version failed (exit=\(versionResult.exitCode)): stdout='\(versionResult.stdout)' stderr='\(versionResult.stderr)'"
@@ -312,7 +312,7 @@ enum M6SmokeRunner {
 
         let statusResult = await context.executeExternalCommand(["omp", "status"], worktreeRoot)
         guard statusResult.exitCode == 0,
-              statusResult.stdout.contains("19.8.15"),
+              statusResult.stdout.contains("19.9.2"),
               statusResult.stdout.contains("ready=true")
         else {
             throw SmokeError.failed(

@@ -1037,6 +1037,109 @@ pub struct BoundedLineStatus {
     pub had_newline: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineChunkStatus {
+    pub eof: bool,
+    pub more_on_line: bool,
+    pub had_newline: bool,
+}
+
+/// Appends up to `max_new_bytes` of the current `\n`-delimited line into `buf` without draining
+/// excess bytes when a line exceeds `max_new_bytes`. Sets `more_on_line = true` if bytes remain
+/// before the next `\n` or EOF, and strips trailing `\r` on `\r\n`.
+pub fn read_line_chunk_append<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_new_bytes: usize,
+) -> io::Result<LineChunkStatus> {
+    let start_len = buf.len();
+    let mut read_new = 0usize;
+
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(LineChunkStatus {
+                eof: buf.len() == start_len,
+                more_on_line: false,
+                had_newline: false,
+            });
+        }
+
+        let remaining_cap = max_new_bytes.saturating_sub(read_new);
+        if let Some(nl_pos) = avail.iter().position(|&b| b == b'\n') {
+            if nl_pos <= remaining_cap {
+                buf.extend_from_slice(&avail[..nl_pos]);
+                reader.consume(nl_pos + 1);
+                if buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
+                return Ok(LineChunkStatus {
+                    eof: false,
+                    more_on_line: false,
+                    had_newline: true,
+                });
+            }
+            buf.extend_from_slice(&avail[..remaining_cap]);
+            reader.consume(remaining_cap);
+            return Ok(LineChunkStatus {
+                eof: false,
+                more_on_line: true,
+                had_newline: false,
+            });
+        }
+
+        if avail.len() < remaining_cap {
+            buf.extend_from_slice(avail);
+            let n = avail.len();
+            read_new += n;
+            reader.consume(n);
+        } else {
+            buf.extend_from_slice(&avail[..remaining_cap]);
+            reader.consume(remaining_cap);
+            let more = reader.fill_buf()?;
+            if more.is_empty() {
+                return Ok(LineChunkStatus {
+                    eof: false,
+                    more_on_line: false,
+                    had_newline: false,
+                });
+            }
+            if more[0] == b'\n' {
+                reader.consume(1);
+                if buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
+                return Ok(LineChunkStatus {
+                    eof: false,
+                    more_on_line: false,
+                    had_newline: true,
+                });
+            }
+            return Ok(LineChunkStatus {
+                eof: false,
+                more_on_line: true,
+                had_newline: false,
+            });
+        }
+    }
+}
+
+/// Drains remaining bytes of the current `\n`-delimited line up to and including `\n` or EOF.
+pub fn skip_rest_of_line<R: BufRead>(reader: &mut R) -> io::Result<()> {
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(());
+        }
+        if let Some(nl_pos) = avail.iter().position(|&b| b == b'\n') {
+            reader.consume(nl_pos + 1);
+            return Ok(());
+        }
+        let n = avail.len();
+        reader.consume(n);
+    }
+}
+
 /// Reads a single `\n`-delimited line into `buf` capped at `max_bytes`, draining any excess bytes
 /// up to `\n` or EOF without additional allocations. Strips trailing `\r` when `\r\n` is read.
 pub fn read_bounded_line<R: BufRead>(

@@ -2,7 +2,7 @@
 
 **Date :** 28 décembre 2026  
 **Dépôt analysé :** `https://github.com/can1357/oh-my-pi` (clone shallow dans `Native/vendor/oh-my-pi`, ignoré par Git)  
-**Commit / Version analysée :** `36265ec531b2fa270c5ca55c7ef0fafc171e0b7f` — **`@oh-my-pi/*` v19.8.15**  
+**Commit / Version analysée :** `7b1cdd452dae9650787ed1a42058ea1ee646d643` — **`@oh-my-pi/*` v19.9.2**  
 **Taille du clone shallow :** `378 Mo` (`packages/coding-agent`: `75 Mo`, `crates/`: `100 Mo`, `packages/ai`: `15 Mo`, `packages/tui`: `3,1 Mo`, `packages/agent`: `2,2 Mo`)
 
 ---
@@ -11,7 +11,7 @@
 
 **Verdict : FAISABLE SANS `libbun-ios` — GO recommandé sur une intégration par couches (Piste B2 : `WKWebView` JIT JS/Wasm + `TerminalDriver` → SwiftTerm), plutôt que d'attendre 7 à 9 semaines de portage complet de `libbun-ios`.**
 
-Bonne surprise empirique : le dépôt upstream `can1357/oh-my-pi` v19.8.15 est **beaucoup plus modulaire et prêt pour un environnement sandboxé** que prévu :
+Bonne surprise empirique : le dépôt upstream `can1357/oh-my-pi` v19.9.2 est **beaucoup plus modulaire et prêt pour un environnement sandboxé** que prévu :
 - Il intègre déjà un **chargeur WebAssembly pur ESM sans import `node:*` / `bun` top-level** (`packages/natives/native/browser.js` + `packages/natives/native/wasm.js`) avec shim WASI Preview 1 embarqué (`@emnapi/core` + `@emnapi/runtime`) et cible `bun --cwd=packages/natives run build:wasm` (`wasm32-wasip1`).
 - Il intègre déjà des **shims ESM navigateur** (`packages/utils/src/bun/shims/{bun,bundler,ffi,jsc,sqlite}.ts`) et un pattern de repli gracieux (`missingNativeClass` / `missingNativeExport`).
 - Son moteur TUI (`@oh-my-pi/pi-tui`) expose un **contrat `TerminalDriver` totalement découplé** (`packages/tui/src/driver/contract.ts`), parfaitement connectable à **SwiftTerm** (`TerminalView.feed` / `TerminalViewDelegate.send`) sans PTY Unix.
@@ -21,7 +21,7 @@ En revanche, **embarquer tel quel `packages/coding-agent` (`src/cli.ts`) en mode
 
 ---
 
-## 2. Mesures Empiriques du Dépôt Upstream (`v19.8.15`)
+## 2. Mesures Empiriques du Dépôt Upstream (`v19.9.2`)
 
 ### 2.1 Volumétrie & Dépendances Critiques par Package
 

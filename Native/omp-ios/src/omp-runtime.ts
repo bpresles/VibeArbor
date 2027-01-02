@@ -154,7 +154,7 @@ import { ApprovalDialog } from "@oh-my-pi/pi-coding-agent/ui/overlays/panels/app
 import { singleNode } from "@oh-my-pi/pi-coding-agent/ui/extensions/render-output";
 import { setSymbolPreset, setTheme, setThemeSlot } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 
-const OMP_VERSION = "19.8.15";
+const OMP_VERSION = "19.9.2";
 const DEFAULT_WASM_URL = "vibearbor-omp://local/pi_natives.wasm32-wasip1.wasm";
 
 // Upgrade globalThis.Bun so upstream modules using Bun.file / Bun.write / YAML / JSONC / CryptoHasher
@@ -164,6 +164,7 @@ if (g.Bun) {
 	g.Bun.file = bunStubs.file;
 	g.Bun.write = bunStubs.write;
 	g.Bun.Glob = bunStubs.Glob;
+	g.Bun.escapeHTML = bunStubs.escapeHTML;
 	if (!g.Bun.JSONL?.parseChunk) {
 		g.Bun.JSONL = bunStubs.JSONL;
 	}
@@ -667,6 +668,7 @@ function createModelRegistryAdapter(
 			onDisabled: noopUnsub,
 			onGeneration: noopUnsub,
 			onChange: noopUnsub,
+			get: () => undefined,
 			has: (provider: string) => shim.isAuthenticated(provider) || adHocProviders.has(provider),
 			hasOAuth: () => false,
 			list: () => [],
@@ -789,6 +791,7 @@ function createModelRegistryAdapter(
 		resolver: () => undefined,
 		getProviderBaseUrl: (provider: string) => shim.getProvider(provider)?.baseURL,
 		createStartupModelCacheHydrator: () => async () => {},
+		dispose: () => {},
 	} as unknown as ModelRegistry;
 }
 

@@ -300,8 +300,19 @@ impl RegexPattern {
     }
 
     pub fn is_match(&self, text: &str) -> bool {
+        self.is_match_with_bounds(text, true, true)
+    }
+
+    pub fn is_match_with_bounds(
+        &self,
+        text: &str,
+        at_line_start: bool,
+        at_line_end: bool,
+    ) -> bool {
         if self.capture.is_some() {
-            return self.find_captures(text).is_some();
+            return self
+                .find_captures_with_bounds(text, 0, at_line_start, at_line_end)
+                .is_some();
         }
         if let Some(fixed) = &self.fixed {
             if fixed.is_empty() {
@@ -317,7 +328,7 @@ impl RegexPattern {
 
         let chars: Vec<char> = text.chars().collect();
         for start_idx in 0..=chars.len() {
-            if self.matches_at(&chars, start_idx) {
+            if self.matches_at(&chars, start_idx, at_line_start, at_line_end) {
                 return true;
             }
         }
@@ -326,6 +337,15 @@ impl RegexPattern {
 
     /// Returns non-overlapping byte-offset ranges `(start, end)` for all matches in `text`.
     pub fn find_all_matches(&self, text: &str) -> Vec<(usize, usize)> {
+        self.find_all_matches_with_bounds(text, true, true)
+    }
+
+    pub fn find_all_matches_with_bounds(
+        &self,
+        text: &str,
+        at_line_start: bool,
+        at_line_end: bool,
+    ) -> Vec<(usize, usize)> {
         let (chars, byte_offsets) = chars_with_byte_offsets(text);
         let mut results = Vec::new();
 
@@ -363,7 +383,13 @@ impl RegexPattern {
         if self.capture.is_some() {
             let mut idx = 0;
             while idx <= chars.len() {
-                if let Some(caps) = self.find_captures_in_chars(&chars, &byte_offsets, idx) {
+                if let Some(caps) = self.find_captures_in_chars(
+                    &chars,
+                    &byte_offsets,
+                    idx,
+                    at_line_start,
+                    at_line_end,
+                ) {
                     if let Some((sb, eb)) = caps[0] {
                         results.push((sb, eb));
                         if eb > sb {
@@ -386,7 +412,9 @@ impl RegexPattern {
 
         let mut idx = 0;
         while idx <= chars.len() {
-            if let Some(end_idx) = self.longest_match_at(&chars, idx) {
+            if let Some(end_idx) =
+                self.longest_match_at(&chars, idx, at_line_start, at_line_end)
+            {
                 results.push((byte_offsets[idx], byte_offsets[end_idx]));
                 if end_idx > idx {
                     idx = end_idx;
@@ -400,21 +428,27 @@ impl RegexPattern {
         results
     }
 
-    pub fn find_captures(&self, text: &str) -> Option<Vec<Option<(usize, usize)>>> {
-        self.find_captures_from(text, 0)
-    }
-
     pub fn find_captures_from(
         &self,
         text: &str,
         start_byte: usize,
+    ) -> Option<Vec<Option<(usize, usize)>>> {
+        self.find_captures_with_bounds(text, start_byte, true, true)
+    }
+
+    fn find_captures_with_bounds(
+        &self,
+        text: &str,
+        start_byte: usize,
+        at_line_start: bool,
+        at_line_end: bool,
     ) -> Option<Vec<Option<(usize, usize)>>> {
         let (chars, byte_offsets) = chars_with_byte_offsets(text);
         let start_char = byte_offsets
             .iter()
             .position(|&b| b >= start_byte)
             .unwrap_or(chars.len());
-        self.find_captures_in_chars(&chars, &byte_offsets, start_char)
+        self.find_captures_in_chars(&chars, &byte_offsets, start_char, at_line_start, at_line_end)
     }
 
     fn find_captures_in_chars(
@@ -422,6 +456,8 @@ impl RegexPattern {
         chars: &[char],
         byte_offsets: &[usize],
         min_start_char: usize,
+        at_line_start: bool,
+        at_line_end: bool,
     ) -> Option<Vec<Option<(usize, usize)>>> {
         if let Some(prog) = self.capture.as_ref() {
             let mut steps = 0usize;
@@ -432,6 +468,8 @@ impl RegexPattern {
                     chars,
                     start_idx,
                     self.case_insensitive,
+                    at_line_start,
+                    at_line_end,
                     &mut caps,
                     &mut steps,
                 ) {
@@ -480,7 +518,9 @@ impl RegexPattern {
         }
 
         for start_idx in min_start_char..=chars.len() {
-            if let Some(end_idx) = self.longest_match_at(chars, start_idx) {
+            if let Some(end_idx) =
+                self.longest_match_at(chars, start_idx, at_line_start, at_line_end)
+            {
                 return Some(vec![Some((
                     byte_offsets[start_idx],
                     byte_offsets[end_idx],
@@ -490,17 +530,39 @@ impl RegexPattern {
         None
     }
 
-    fn matches_at(&self, chars: &[char], start_idx: usize) -> bool {
-        self.longest_match_at(chars, start_idx).is_some()
+    fn matches_at(
+        &self,
+        chars: &[char],
+        start_idx: usize,
+        at_line_start: bool,
+        at_line_end: bool,
+    ) -> bool {
+        self.longest_match_at(chars, start_idx, at_line_start, at_line_end)
+            .is_some()
     }
 
-    fn longest_match_at(&self, chars: &[char], start_idx: usize) -> Option<usize> {
+    fn longest_match_at(
+        &self,
+        chars: &[char],
+        start_idx: usize,
+        at_line_start: bool,
+        at_line_end: bool,
+    ) -> Option<usize> {
         let mut current = Vec::new();
         let mut seen = vec![0usize; self.states.len()];
         let mut gen = 1usize;
         let mut last_match = None;
 
-        self.add_state(self.start, chars, start_idx, &mut current, &mut seen, gen);
+        self.add_state(
+            self.start,
+            chars,
+            start_idx,
+            at_line_start,
+            at_line_end,
+            &mut current,
+            &mut seen,
+            gen,
+        );
 
         for idx in start_idx..=chars.len() {
             if current
@@ -520,7 +582,16 @@ impl RegexPattern {
             for &s in &current {
                 if let State::Atom { ref atom, next } = self.states[s] {
                     if atom.matches(ch, self.case_insensitive) {
-                        self.add_state(next, chars, idx + 1, &mut next_states, &mut seen, gen);
+                        self.add_state(
+                            next,
+                            chars,
+                            idx + 1,
+                            at_line_start,
+                            at_line_end,
+                            &mut next_states,
+                            &mut seen,
+                            gen,
+                        );
                     }
                 }
             }
@@ -531,11 +602,14 @@ impl RegexPattern {
         last_match
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_state(
         &self,
         state: usize,
         chars: &[char],
         idx: usize,
+        at_line_start: bool,
+        at_line_end: bool,
         out: &mut Vec<usize>,
         seen: &mut [usize],
         gen: usize,
@@ -556,7 +630,7 @@ impl RegexPattern {
                     queue.push_back(*b);
                 }
                 State::Anchor { anchor, next } => {
-                    if check_anchor(*anchor, chars, idx) {
+                    if check_anchor(*anchor, chars, idx, at_line_start, at_line_end) {
                         queue.push_back(*next);
                     }
                 }
@@ -681,11 +755,14 @@ fn backtrack<'a>(
 }
 
 /// Iterative heap-allocated trampoline for capture/backref regex matching (zero stack recursion).
+#[allow(clippy::too_many_arguments)]
 fn eval_capture_iterative<'a>(
     root: &'a CaptureNode,
     chars: &[char],
     start_pos: usize,
     case_insensitive: bool,
+    at_line_start: bool,
+    at_line_end: bool,
     caps: &mut Vec<Option<(usize, usize)>>,
     steps: &mut usize,
 ) -> Result<Option<usize>, ()> {
@@ -767,7 +844,7 @@ fn eval_capture_iterative<'a>(
                     }
                 }
                 CaptureNode::Anchor(anchor) => {
-                    if check_anchor(*anchor, chars, pos) {
+                    if check_anchor(*anchor, chars, pos, at_line_start, at_line_end) {
                         work = Work::NextCont;
                     } else if !backtrack(&mut pos, caps, &mut conts, &mut choices, &mut work) {
                         return Ok(None);
@@ -883,13 +960,33 @@ pub fn is_word_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
 
-fn check_anchor(anchor: Anchor, chars: &[char], idx: usize) -> bool {
+fn check_anchor(
+    anchor: Anchor,
+    chars: &[char],
+    idx: usize,
+    at_line_start: bool,
+    at_line_end: bool,
+) -> bool {
     match anchor {
-        Anchor::Start => idx == 0 || chars[idx - 1] == '\n',
-        Anchor::End => idx == chars.len() || chars[idx] == '\n',
+        Anchor::Start => (idx == 0 && at_line_start) || (idx > 0 && chars[idx - 1] == '\n'),
+        Anchor::End => {
+            (idx == chars.len() && at_line_end) || (idx < chars.len() && chars[idx] == '\n')
+        }
         Anchor::WordBoundary => {
-            let left = idx > 0 && is_word_char(chars[idx - 1]);
-            let right = idx < chars.len() && is_word_char(chars[idx]);
+            let left = if idx > 0 {
+                is_word_char(chars[idx - 1])
+            } else if at_line_start {
+                false
+            } else {
+                return false;
+            };
+            let right = if idx < chars.len() {
+                is_word_char(chars[idx])
+            } else if at_line_end {
+                false
+            } else {
+                return false;
+            };
             left != right
         }
     }

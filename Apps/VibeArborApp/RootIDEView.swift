@@ -11630,11 +11630,11 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
             let sub = args.first?.lowercased() ?? ""
             switch sub {
             case "version", "--version", "-v":
-                return ExternalCommandExecutionResult(exitCode: 0, stdout: "oh-my-pi 19.8.15\n", stderr: "", wantsPager: false)
+                return ExternalCommandExecutionResult(exitCode: 0, stdout: "oh-my-pi 19.9.2\n", stderr: "", wantsPager: false)
 
             case "--help", "-h", "help":
                 let usage = """
-                oh-my-pi 19.8.15
+                oh-my-pi 19.9.2
                 Usage:
                   omp [--yolo | --approval-mode <mode>]                    Launch interactive oh-my-pi TUI in Terminal
                   omp tui [--yolo | --approval-mode <mode>]                Launch interactive oh-my-pi TUI in Terminal
@@ -11659,10 +11659,10 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
                 }
                 #if os(iOS)
                 let runtimeStatus = await ompHost.refreshStatus()
-                let ompVersion = runtimeStatus?.ompVersion ?? "19.8.15"
+                let ompVersion = runtimeStatus?.ompVersion ?? "19.9.2"
                 let wasmLoaded = runtimeStatus?.wasmLoaded ?? false
                 #else
-                let ompVersion = "19.8.15"
+                let ompVersion = "19.9.2"
                 let wasmLoaded = false
                 #endif
                 return ExternalCommandExecutionResult(
@@ -11732,7 +11732,7 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
                 let mode = extracted.modeOverride ?? configuredApprovalMode()
                 return ExternalCommandExecutionResult(
                     exitCode: 0,
-                    stdout: "Run '\(mode.launchCommandLine)' in Terminal or switch to Agent → Terminal TUI (oh-my-pi 19.8.15).\n",
+                    stdout: "Run '\(mode.launchCommandLine)' in Terminal or switch to Agent → Terminal TUI (oh-my-pi 19.9.2).\n",
                     stderr: "",
                     wantsPager: false
                 )
@@ -11741,7 +11741,7 @@ private struct RootExternalCommandRouter: ExternalCommandRouting {
                 if sub.hasPrefix("-") {
                     return ExternalCommandExecutionResult(exitCode: 1, stdout: "", stderr: "Unknown option '\(sub)'. Run 'omp --help' for usage.\n", wantsPager: false)
                 }
-                return ExternalCommandExecutionResult(exitCode: 0, stdout: "Run 'omp tui' in Terminal or switch to Agent → Terminal TUI (oh-my-pi 19.8.15).\n", stderr: "", wantsPager: false)
+                return ExternalCommandExecutionResult(exitCode: 0, stdout: "Run 'omp tui' in Terminal or switch to Agent → Terminal TUI (oh-my-pi 19.9.2).\n", stderr: "", wantsPager: false)
             }
         }
         return await composite.executeExternalCommand(

@@ -20,3 +20,8 @@ export function bedrockRuntimeReference(): undefined { return undefined; }
 export function amazonBedrockModelManagerOptions() {
 	return { providerId: "amazon-bedrock", staticModels: [] as unknown[] };
 }
+
+export function mapStencilModel(): null { return null; }
+export function stencilModelManagerOptions() {
+	return { providerId: "stencil", staticModels: [] as unknown[] };
+}

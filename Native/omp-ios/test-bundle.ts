@@ -340,7 +340,22 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 	assert.equal(capToolOutput("🚀abc", 2), "");
 }
 
-// 2. WASM loaded (19.8.15) + smokeCheck() ANSI/diff/highlight/brand.
+// 1b. App Store compliance check: zero external billing / Stencil Cloud UI strings in bundle.
+{
+	const bundleText = await bundleFile.text();
+	const forbiddenPatterns: Array<[string, RegExp]> = [
+		["omp pass", /omp pass/i],
+		["Stencil Cloud", /Stencil Cloud/i],
+		["plan_past_due", /plan_past_due/i],
+		["insufficient_credits", /insufficient_credits/i],
+		["/v1/media/", /\/v1\/media\//i],
+	];
+	for (const [label, regex] of forbiddenPatterns) {
+		assert.ok(!regex.test(bundleText), `omp-ios.bundle.js must not contain forbidden App Store string '${label}'`);
+	}
+}
+
+// 2. WASM loaded (19.9.2) + smokeCheck() ANSI/diff/highlight/brand.
 {
 	const probeEvents: Array<Record<string, unknown>> = [];
 	const probeRuntime = new OmpAgentRuntime({
@@ -350,7 +365,7 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 		transport: (msg: Record<string, unknown>) => probeEvents.push(msg),
 	});
 	const status = await probeRuntime.init(wasmBytes);
-	assert.equal(status.ompVersion, "19.8.15");
+	assert.equal(status.ompVersion, "19.9.2");
 	assert.equal(status.wasmLoaded, true, `WASM failed to load: ${status.wasmError}`);
 	assert.equal(status.statusLineReady, true);
 	assert.ok((status.slashCommandCount as number) >= BUILTIN_SLASH_COMMANDS.length);
@@ -3594,6 +3609,30 @@ assert.equal(piAiBarrelShim.getHostDefaultStreamFn, getHostDefaultStreamFn, "pi-
 			"Rejected pre-hydration /workspace/.omp/agent/sessions must NOT invalidate hydrated real ompConfigRoot session files",
 		);
 		setVfsErrorHandler(null);
+	}
+
+	// 7i. 19.9.2 desktop & Stencil/media stubs remain safely disabled on iPadOS
+	{
+		const domainStub = await import("./shims/stubs/domain-desktop-stub.ts");
+		assert.equal(domainStub.TOUCH_HOOK_ENV, "PI_TOUCH_HOOK");
+
+		const utilsStub = await import("./shims/stubs/utils-desktop-stub.ts");
+		const forgeErr = new utilsStub.ForgeCliError("missing", "cli_missing");
+		assert.equal(forgeErr instanceof Error, true);
+		assert.equal(forgeErr.name, "ForgeCliError");
+		assert.equal(forgeErr.code, "cli_missing");
+
+		const stencilMediaStub = await import("./shims/stubs/stencil-media-stub.ts");
+		assert.equal(stencilMediaStub.peekStencilAuth().status, "missing");
+		assert.equal(stencilMediaStub.ternStencilTokenState().state, "absent");
+		assert.equal(await stencilMediaStub.ternStencilToken(), null);
+		const media = stencilMediaStub.mediaAvailability();
+		assert.equal(media.image, undefined);
+		assert.deepEqual(media.speechTts, []);
+		assert.deepEqual(media.speechStt, []);
+		assert.equal(media.openrouterVideo, false);
+		assert.deepEqual(media.kinds, []);
+		assert.equal(stencilMediaStub.createMediaPrelude().enabled(), false);
 	}
 
 	console.log("[7/7] Track C: Bun.Glob + VfsFileHandle.readLines & lazy-load + agentDir/getSessionsDir + /resume lifecycle OK");

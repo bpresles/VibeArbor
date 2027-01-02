@@ -3112,7 +3112,12 @@ pub(crate) fn cmd_config(cwd: &Path, args: &[String]) -> Result<CliOutput, Strin
             s if s.starts_with("--default=") => {
                 default_val = Some(s.strip_prefix("--default=").unwrap_or("").to_string());
             }
-            s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
+            s if s.starts_with('-') => {
+                return Ok(CliOutput::err(
+                    129,
+                    format!("error: unknown option '{}'\n", s),
+                ))
+            }
             p => positional.push(p.to_string()),
         }
         i += 1;

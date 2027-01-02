@@ -57,11 +57,13 @@ export class AuthStorage {
 
 	readonly credentials = {
 		list: () => [] as unknown[],
+		get: () => undefined,
 		reload: async () => {},
 		onChange: (fn: () => void) => {
 			this.#listeners.add(fn);
 			return () => this.#listeners.delete(fn);
 		},
+		onGeneration: () => () => {},
 		onDisabled: () => () => {},
 		snapshot: () => ({ credentials: [] }),
 	};

@@ -10,9 +10,10 @@ use std::time::{Duration, SystemTime};
 
 use crate::gitignore::{self, GlobFilter, WalkOptions, WalkStop};
 use crate::output::{
-    open_text_file_checked, read_bounded_line, read_file_bounded, trim_incomplete_utf8_tail,
-    BoundedStringSink, OutputSink, ReadBoundedError, SinkError, TextFileCheck, MAX_LINE_BYTES,
-    MAX_OUTPUT_LINES, MAX_PATTERN_FILE_BYTES, MAX_SEARCH_FILE_BYTES,
+    floor_char_boundary, open_text_file_checked, read_file_bounded, read_line_chunk_append,
+    skip_rest_of_line, trim_incomplete_utf8_tail, BoundedStringSink, OutputSink, ReadBoundedError,
+    SinkError, TextFileCheck, MAX_LINE_BYTES, MAX_OUTPUT_LINES, MAX_PATTERN_FILE_BYTES,
+    MAX_SEARCH_FILE_BYTES,
 };
 use crate::regex_engine::{glob_match, glob_match_path, is_word_char, RegexPattern};
 use crate::sandbox::SandboxPolicy;
@@ -84,27 +85,35 @@ fn compile_patterns(
     Ok(compiled)
 }
 
-fn matching_ranges(
+fn matching_ranges_with_bounds(
     line: &str,
     regexes: &[RegexPattern],
     fixed_strings: bool,
     whole_word: bool,
     whole_line: bool,
+    at_line_start: bool,
+    at_line_end: bool,
 ) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     for re in regexes {
-        for (s, e) in re.find_all_matches(line) {
-            if fixed_strings && whole_line && !(s == 0 && e == line.len()) {
+        for (s, e) in re.find_all_matches_with_bounds(line, at_line_start, at_line_end) {
+            if fixed_strings && whole_line && !(at_line_start && at_line_end && s == 0 && e == line.len()) {
                 continue;
             }
             if fixed_strings && whole_word {
-                let left_ok = s == 0
-                    || !line[..s]
+                let left_ok = if s > 0 {
+                    !line[..s]
                         .chars()
                         .next_back()
-                        .is_some_and(is_word_char);
-                let right_ok = e == line.len()
-                    || !line[e..].chars().next().is_some_and(is_word_char);
+                        .is_some_and(is_word_char)
+                } else {
+                    at_line_start
+                };
+                let right_ok = if e < line.len() {
+                    !line[e..].chars().next().is_some_and(is_word_char)
+                } else {
+                    at_line_end
+                };
                 if !(left_ok && right_ok) {
                     continue;
                 }
@@ -142,10 +151,33 @@ fn line_is_match(
     whole_word: bool,
     whole_line: bool,
 ) -> bool {
+    line_is_match_with_bounds(line, regexes, fixed_strings, whole_word, whole_line, true, true)
+}
+
+fn line_is_match_with_bounds(
+    line: &str,
+    regexes: &[RegexPattern],
+    fixed_strings: bool,
+    whole_word: bool,
+    whole_line: bool,
+    at_line_start: bool,
+    at_line_end: bool,
+) -> bool {
     if fixed_strings && (whole_word || whole_line) {
-        !matching_ranges(line, regexes, true, whole_word, whole_line).is_empty()
+        !matching_ranges_with_bounds(
+            line,
+            regexes,
+            true,
+            whole_word,
+            whole_line,
+            at_line_start,
+            at_line_end,
+        )
+        .is_empty()
     } else {
-        regexes.iter().any(|re| re.is_match(line))
+        regexes
+            .iter()
+            .any(|re| re.is_match_with_bounds(line, at_line_start, at_line_end))
     }
 }
 
@@ -169,6 +201,134 @@ enum StreamSearchOutcome {
     IoErr(io::Error),
 }
 
+#[derive(Default)]
+struct SearchStreamStats {
+    printed_any_hunk: bool,
+    truncated_lines: usize,
+    whole_line_truncated: bool,
+}
+
+const LONG_LINE_OVERLAP_BYTES: usize = 4_096;
+const LONG_LINE_EXCERPT_BYTES: usize = 4_096;
+
+fn build_long_line_excerpt(
+    chunk: &str,
+    match_start: usize,
+    match_end: usize,
+    abs_offset: usize,
+) -> String {
+    let half = LONG_LINE_EXCERPT_BYTES / 2;
+    let mut ex_start = match_start.saturating_sub(half);
+    let mut ex_end = ex_start
+        .saturating_add(LONG_LINE_EXCERPT_BYTES)
+        .min(chunk.len());
+    if ex_end < match_end {
+        ex_end = match_end.min(chunk.len());
+        ex_start = ex_end.saturating_sub(LONG_LINE_EXCERPT_BYTES);
+    }
+    while ex_start < chunk.len() && !chunk.is_char_boundary(ex_start) {
+        ex_start += 1;
+    }
+    let ex_end = floor_char_boundary(chunk, ex_end);
+    let excerpt = if ex_start <= ex_end {
+        &chunk[ex_start..ex_end]
+    } else {
+        ""
+    };
+    format!("{excerpt} [line truncated at {MAX_LINE_BYTES} bytes; match at byte {abs_offset}]")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_matched_display_line(
+    label: Option<&str>,
+    line_no: usize,
+    display_line: &str,
+    truncated: bool,
+    opts: SearchDisplayOpts,
+    out: &mut dyn OutputSink,
+    before_buf: &mut VecDeque<(usize, String, bool)>,
+    last_emitted_line: &mut Option<usize>,
+    after_remaining: &mut usize,
+    stats: &mut SearchStreamStats,
+) -> Result<(), SinkError> {
+    let has_context = opts.before_context > 0 || opts.after_context > 0;
+    for (b_no, b_line, b_trunc) in before_buf.drain(..) {
+        if last_emitted_line.is_some_and(|prev| b_no <= prev) {
+            continue;
+        }
+        if has_context {
+            if let Some(prev) = *last_emitted_line {
+                if b_no > prev + 1 {
+                    out.write_line("--")?;
+                }
+            } else if stats.printed_any_hunk {
+                out.write_line("--")?;
+            }
+            stats.printed_any_hunk = true;
+        }
+        *last_emitted_line = Some(b_no);
+        if b_trunc {
+            stats.truncated_lines += 1;
+        }
+        let lno = opts.line_numbers.then_some(b_no);
+        let formatted = format_line_prefix(label, lno, '-', &b_line);
+        out.write_str(&formatted)?;
+    }
+
+    if has_context {
+        if let Some(prev) = *last_emitted_line {
+            if line_no > prev + 1 {
+                out.write_line("--")?;
+            }
+        } else if stats.printed_any_hunk {
+            out.write_line("--")?;
+        }
+        stats.printed_any_hunk = true;
+    }
+    *last_emitted_line = Some(line_no);
+    if truncated {
+        stats.truncated_lines += 1;
+    }
+    let lno = opts.line_numbers.then_some(line_no);
+    let formatted = format_line_prefix(label, lno, ':', display_line);
+    out.write_str(&formatted)?;
+    *after_remaining = opts.after_context;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_non_match_display_line(
+    label: Option<&str>,
+    line_no: usize,
+    display_line: Cow<'_, str>,
+    truncated: bool,
+    opts: SearchDisplayOpts,
+    out: &mut dyn OutputSink,
+    before_cap: usize,
+    before_buf: &mut VecDeque<(usize, String, bool)>,
+    last_emitted_line: &mut Option<usize>,
+    after_remaining: &mut usize,
+    stats: &mut SearchStreamStats,
+) -> Result<(), SinkError> {
+    if *after_remaining > 0 {
+        stats.printed_any_hunk = true;
+        *last_emitted_line = Some(line_no);
+        if truncated {
+            stats.truncated_lines += 1;
+        }
+        let lno = opts.line_numbers.then_some(line_no);
+        let formatted = format_line_prefix(label, lno, '-', &display_line);
+        out.write_str(&formatted)?;
+        *after_remaining -= 1;
+    } else if before_cap > 0 {
+        if before_buf.len() == before_cap {
+            before_buf.pop_front();
+        }
+        before_buf.push_back((line_no, display_line.into_owned(), truncated));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn search_reader_streaming<R: BufRead>(
     reader: &mut R,
@@ -177,8 +337,7 @@ fn search_reader_streaming<R: BufRead>(
     regexes: &[RegexPattern],
     opts: SearchDisplayOpts,
     out: &mut dyn OutputSink,
-    printed_any_hunk: &mut bool,
-    truncated_lines: &mut usize,
+    stats: &mut SearchStreamStats,
     interrupt_flag: &AtomicBool,
 ) -> StreamSearchOutcome {
     let mut line_buf = Vec::with_capacity(4096);
@@ -186,7 +345,6 @@ fn search_reader_streaming<R: BufRead>(
     let mut match_count = 0usize;
     let mut matched = false;
 
-    let has_context = opts.before_context > 0 || opts.after_context > 0;
     let before_cap = if opts.count_only
         || opts.files_with_matches
         || opts.files_without_match
@@ -214,7 +372,8 @@ fn search_reader_streaming<R: BufRead>(
             break;
         }
 
-        let status = match read_bounded_line(reader, &mut line_buf, MAX_LINE_BYTES) {
+        line_buf.clear();
+        let mut status = match read_line_chunk_append(reader, &mut line_buf, MAX_LINE_BYTES) {
             Ok(s) => s,
             Err(e) => return StreamSearchOutcome::IoErr(e),
         };
@@ -223,33 +382,308 @@ fn search_reader_streaming<R: BufRead>(
         }
         line_no += 1;
 
-        let slice = if status.truncated {
-            trim_incomplete_utf8_tail(&line_buf)
-        } else {
-            &line_buf
-        };
-        let raw_cow = String::from_utf8_lossy(slice);
-        let raw_line: &str = &raw_cow;
+        if !status.more_on_line {
+            // Fast path: complete line fit within MAX_LINE_BYTES.
+            let raw_cow = String::from_utf8_lossy(&line_buf);
+            let raw_line: &str = &raw_cow;
 
-        let hit = if max_reached {
-            false
-        } else {
-            line_is_match(
-                raw_line,
-                regexes,
-                opts.fixed_strings,
-                opts.whole_word,
-                opts.whole_line,
-            ) ^ opts.invert
-        };
+            let hit = if max_reached {
+                false
+            } else {
+                line_is_match(
+                    raw_line,
+                    regexes,
+                    opts.fixed_strings,
+                    opts.whole_word,
+                    opts.whole_line,
+                ) ^ opts.invert
+            };
 
-        if hit {
+            if hit {
+                matched = true;
+                match_count += 1;
+                if opts.quiet || opts.files_without_match {
+                    return StreamSearchOutcome::Done { matched: true };
+                }
+                if opts.files_with_matches {
+                    if let Err(e) = out.write_line(l_label) {
+                        return StreamSearchOutcome::SinkErr(e);
+                    }
+                    return StreamSearchOutcome::Done { matched: true };
+                }
+                if opts.count_only {
+                    continue;
+                }
+                if opts.only_matching {
+                    if !opts.invert {
+                        let ranges = matching_ranges_with_bounds(
+                            raw_line,
+                            regexes,
+                            opts.fixed_strings,
+                            opts.whole_word,
+                            opts.whole_line,
+                            true,
+                            true,
+                        );
+                        for (s, e) in ranges {
+                            let piece = &raw_line[s..e];
+                            if piece.is_empty() {
+                                continue;
+                            }
+                            let lno = opts.line_numbers.then_some(line_no);
+                            let formatted = format_line_prefix(label, lno, ':', piece);
+                            if let Err(err) = out.write_str(&formatted) {
+                                return StreamSearchOutcome::SinkErr(err);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if let Err(e) = emit_matched_display_line(
+                    label,
+                    line_no,
+                    raw_line,
+                    false,
+                    opts,
+                    out,
+                    &mut before_buf,
+                    &mut last_emitted_line,
+                    &mut after_remaining,
+                    stats,
+                ) {
+                    return StreamSearchOutcome::SinkErr(e);
+                }
+            } else if let Err(e) = emit_non_match_display_line(
+                label,
+                line_no,
+                Cow::Borrowed(raw_line),
+                false,
+                opts,
+                out,
+                before_cap,
+                &mut before_buf,
+                &mut last_emitted_line,
+                &mut after_remaining,
+                stats,
+            ) {
+                return StreamSearchOutcome::SinkErr(e);
+            }
+            continue;
+        }
+
+        // Long-line path (> MAX_LINE_BYTES): sliding-window bounded RAM search.
+        if opts.whole_line || max_reached {
+            if opts.whole_line {
+                stats.whole_line_truncated = true;
+            }
+            if after_remaining > 0 {
+                let valid_prefix = trim_incomplete_utf8_tail(&line_buf);
+                let prefix_cow = String::from_utf8_lossy(valid_prefix);
+                let display = format!("{prefix_cow} [line truncated at {MAX_LINE_BYTES} bytes]");
+                if let Err(e) = emit_non_match_display_line(
+                    label,
+                    line_no,
+                    Cow::Owned(display),
+                    true,
+                    opts,
+                    out,
+                    before_cap,
+                    &mut before_buf,
+                    &mut last_emitted_line,
+                    &mut after_remaining,
+                    stats,
+                ) {
+                    return StreamSearchOutcome::SinkErr(e);
+                }
+            }
+            if let Err(e) = skip_rest_of_line(reader) {
+                return StreamSearchOutcome::IoErr(e);
+            }
+            continue;
+        }
+
+        let need_saved_prefix = opts.invert || after_remaining > 0 || before_cap > 0;
+        let mut saved_prefix: Option<String> = None;
+        let mut chunk_abs_start = 0usize;
+        let mut chunk_lossy_start = 0usize;
+        let mut is_first_chunk = true;
+        let mut line_matched_positive = false;
+        let mut line_emitted = false;
+        let mut last_emitted_lossy_end = 0usize;
+
+        loop {
+            if !is_first_chunk {
+                if interrupt_flag.load(Ordering::SeqCst) {
+                    return StreamSearchOutcome::SinkErr(SinkError::Interrupted);
+                }
+                if out.is_broken() {
+                    return StreamSearchOutcome::SinkErr(SinkError::BrokenPipe);
+                }
+                status = match read_line_chunk_append(reader, &mut line_buf, MAX_LINE_BYTES) {
+                    Ok(s) => s,
+                    Err(e) => return StreamSearchOutcome::IoErr(e),
+                };
+            }
+
+            let is_last_chunk = !status.more_on_line;
+            let valid_len = if is_last_chunk {
+                line_buf.len()
+            } else {
+                trim_incomplete_utf8_tail(&line_buf).len()
+            };
+            let raw_cow = String::from_utf8_lossy(&line_buf[..valid_len]);
+            let raw_line: &str = &raw_cow;
+
+            if is_first_chunk && need_saved_prefix {
+                saved_prefix = Some(raw_line.to_string());
+            }
+
+            if opts.only_matching
+                && !opts.invert
+                && !opts.quiet
+                && !opts.files_without_match
+                && !opts.files_with_matches
+                && !opts.count_only
+            {
+                let ranges = matching_ranges_with_bounds(
+                    raw_line,
+                    regexes,
+                    opts.fixed_strings,
+                    opts.whole_word,
+                    opts.whole_line,
+                    is_first_chunk,
+                    is_last_chunk,
+                );
+                for (s, e) in ranges {
+                    let lossy_s = chunk_lossy_start + s;
+                    let lossy_e = chunk_lossy_start + e;
+                    if lossy_s < last_emitted_lossy_end {
+                        continue;
+                    }
+                    let piece = &raw_line[s..e];
+                    if piece.is_empty() {
+                        continue;
+                    }
+                    last_emitted_lossy_end = lossy_e;
+                    if !line_matched_positive {
+                        line_matched_positive = true;
+                        matched = true;
+                        match_count += 1;
+                    }
+                    let lno = opts.line_numbers.then_some(line_no);
+                    let formatted = format_line_prefix(label, lno, ':', piece);
+                    if let Err(err) = out.write_str(&formatted) {
+                        return StreamSearchOutcome::SinkErr(err);
+                    }
+                }
+            } else {
+                let hit_positive = line_is_match_with_bounds(
+                    raw_line,
+                    regexes,
+                    opts.fixed_strings,
+                    opts.whole_word,
+                    opts.whole_line,
+                    is_first_chunk,
+                    is_last_chunk,
+                );
+
+                if hit_positive {
+                    line_matched_positive = true;
+                    if opts.invert {
+                        if !is_last_chunk {
+                            if let Err(e) = skip_rest_of_line(reader) {
+                                return StreamSearchOutcome::IoErr(e);
+                            }
+                        }
+                        break;
+                    }
+
+                    matched = true;
+                    match_count += 1;
+                    if opts.quiet || opts.files_without_match {
+                        return StreamSearchOutcome::Done { matched: true };
+                    }
+                    if opts.files_with_matches {
+                        if let Err(e) = out.write_line(l_label) {
+                            return StreamSearchOutcome::SinkErr(e);
+                        }
+                        return StreamSearchOutcome::Done { matched: true };
+                    }
+                    if opts.count_only || opts.only_matching {
+                        if !is_last_chunk {
+                            if let Err(e) = skip_rest_of_line(reader) {
+                                return StreamSearchOutcome::IoErr(e);
+                            }
+                        }
+                        break;
+                    }
+
+                    let display_line = if is_first_chunk {
+                        format!("{raw_line} [line truncated at {MAX_LINE_BYTES} bytes]")
+                    } else {
+                        let ranges = matching_ranges_with_bounds(
+                            raw_line,
+                            regexes,
+                            opts.fixed_strings,
+                            opts.whole_word,
+                            opts.whole_line,
+                            is_first_chunk,
+                            is_last_chunk,
+                        );
+                        if let Some(&(s, e)) = ranges.first() {
+                            build_long_line_excerpt(raw_line, s, e, chunk_abs_start + s)
+                        } else {
+                            format!(
+                                "[line truncated at {MAX_LINE_BYTES} bytes; match at byte {chunk_abs_start}]"
+                            )
+                        }
+                    };
+                    if let Err(e) = emit_matched_display_line(
+                        label,
+                        line_no,
+                        &display_line,
+                        true,
+                        opts,
+                        out,
+                        &mut before_buf,
+                        &mut last_emitted_line,
+                        &mut after_remaining,
+                        stats,
+                    ) {
+                        return StreamSearchOutcome::SinkErr(e);
+                    }
+                    line_emitted = true;
+                    if !is_last_chunk {
+                        if let Err(e) = skip_rest_of_line(reader) {
+                            return StreamSearchOutcome::IoErr(e);
+                        }
+                    }
+                    break;
+                }
+            }
+
+            if is_last_chunk {
+                break;
+            }
+
+            // Carry trailing LONG_LINE_OVERLAP_BYTES (plus any incomplete UTF-8 tail bytes).
+            let mut overlap_start = valid_len.saturating_sub(LONG_LINE_OVERLAP_BYTES);
+            while overlap_start < valid_len && (line_buf[overlap_start] & 0xC0) == 0x80 {
+                overlap_start += 1;
+            }
+            chunk_lossy_start += String::from_utf8_lossy(&line_buf[..overlap_start]).len();
+            let kept_len = line_buf.len() - overlap_start;
+            line_buf.copy_within(overlap_start.., 0);
+            line_buf.truncate(kept_len);
+            chunk_abs_start += overlap_start;
+            is_first_chunk = false;
+        }
+
+        if opts.invert && !line_matched_positive {
             matched = true;
             match_count += 1;
-            if opts.quiet {
-                return StreamSearchOutcome::Done { matched: true };
-            }
-            if opts.files_without_match {
+            if opts.quiet || opts.files_without_match {
                 return StreamSearchOutcome::Done { matched: true };
             }
             if opts.files_with_matches {
@@ -258,123 +692,50 @@ fn search_reader_streaming<R: BufRead>(
                 }
                 return StreamSearchOutcome::Done { matched: true };
             }
-            if opts.count_only {
-                continue;
-            }
-            if opts.only_matching {
-                if !opts.invert {
-                    let ranges = matching_ranges(
-                        raw_line,
-                        regexes,
-                        opts.fixed_strings,
-                        opts.whole_word,
-                        opts.whole_line,
-                    );
-                    for (s, e) in ranges {
-                        let piece = &raw_line[s..e];
-                        if piece.is_empty() {
-                            continue;
-                        }
-                        let lno = opts.line_numbers.then_some(line_no);
-                        let formatted = format_line_prefix(label, lno, ':', piece);
-                        if let Err(err) = out.write_str(&formatted) {
-                            return StreamSearchOutcome::SinkErr(err);
-                        }
-                    }
-                }
-                continue;
-            }
-
-            let display_line: Cow<'_, str> = if status.truncated {
-                Cow::Owned(format!(
-                    "{raw_line} [line truncated at {MAX_LINE_BYTES} bytes]"
-                ))
-            } else {
-                Cow::Borrowed(raw_line)
-            };
-
-            for (b_no, b_line, b_trunc) in before_buf.drain(..) {
-                if last_emitted_line.is_some_and(|prev| b_no <= prev) {
-                    continue;
-                }
-                if has_context {
-                    if let Some(prev) = last_emitted_line {
-                        if b_no > prev + 1 {
-                            if let Err(e) = out.write_line("--") {
-                                return StreamSearchOutcome::SinkErr(e);
-                            }
-                        }
-                    } else if *printed_any_hunk {
-                        if let Err(e) = out.write_line("--") {
-                            return StreamSearchOutcome::SinkErr(e);
-                        }
-                    }
-                    *printed_any_hunk = true;
-                }
-                last_emitted_line = Some(b_no);
-                if b_trunc {
-                    *truncated_lines += 1;
-                }
-                let lno = opts.line_numbers.then_some(b_no);
-                let formatted = format_line_prefix(label, lno, '-', &b_line);
-                if let Err(e) = out.write_str(&formatted) {
+            if !opts.count_only && !opts.only_matching {
+                let prefix = saved_prefix.as_deref().unwrap_or("");
+                let display_line = format!("{prefix} [line truncated at {MAX_LINE_BYTES} bytes]");
+                if let Err(e) = emit_matched_display_line(
+                    label,
+                    line_no,
+                    &display_line,
+                    true,
+                    opts,
+                    out,
+                    &mut before_buf,
+                    &mut last_emitted_line,
+                    &mut after_remaining,
+                    stats,
+                ) {
                     return StreamSearchOutcome::SinkErr(e);
                 }
             }
-
-            if has_context {
-                if let Some(prev) = last_emitted_line {
-                    if line_no > prev + 1 {
-                        if let Err(e) = out.write_line("--") {
-                            return StreamSearchOutcome::SinkErr(e);
-                        }
-                    }
-                } else if *printed_any_hunk {
-                    if let Err(e) = out.write_line("--") {
-                        return StreamSearchOutcome::SinkErr(e);
-                    }
+        } else if !line_emitted && !opts.only_matching {
+            let hit = line_matched_positive ^ opts.invert;
+            if !hit
+                && !opts.count_only
+                && !opts.files_with_matches
+                && !opts.files_without_match
+                && !opts.quiet
+            {
+                let prefix = saved_prefix.as_deref().unwrap_or("");
+                let display_line = format!("{prefix} [line truncated at {MAX_LINE_BYTES} bytes]");
+                if let Err(e) = emit_non_match_display_line(
+                    label,
+                    line_no,
+                    Cow::Owned(display_line),
+                    true,
+                    opts,
+                    out,
+                    before_cap,
+                    &mut before_buf,
+                    &mut last_emitted_line,
+                    &mut after_remaining,
+                    stats,
+                ) {
+                    return StreamSearchOutcome::SinkErr(e);
                 }
-                *printed_any_hunk = true;
             }
-            last_emitted_line = Some(line_no);
-            if status.truncated {
-                *truncated_lines += 1;
-            }
-            let lno = opts.line_numbers.then_some(line_no);
-            let formatted = format_line_prefix(label, lno, ':', &display_line);
-            if let Err(e) = out.write_str(&formatted) {
-                return StreamSearchOutcome::SinkErr(e);
-            }
-            after_remaining = opts.after_context;
-        } else if after_remaining > 0 {
-            let display_line: Cow<'_, str> = if status.truncated {
-                Cow::Owned(format!(
-                    "{raw_line} [line truncated at {MAX_LINE_BYTES} bytes]"
-                ))
-            } else {
-                Cow::Borrowed(raw_line)
-            };
-            *printed_any_hunk = true;
-            last_emitted_line = Some(line_no);
-            if status.truncated {
-                *truncated_lines += 1;
-            }
-            let lno = opts.line_numbers.then_some(line_no);
-            let formatted = format_line_prefix(label, lno, '-', &display_line);
-            if let Err(e) = out.write_str(&formatted) {
-                return StreamSearchOutcome::SinkErr(e);
-            }
-            after_remaining -= 1;
-        } else if before_cap > 0 {
-            let display_line = if status.truncated {
-                format!("{raw_line} [line truncated at {MAX_LINE_BYTES} bytes]")
-            } else {
-                raw_line.to_string()
-            };
-            if before_buf.len() == before_cap {
-                before_buf.pop_front();
-            }
-            before_buf.push_back((line_no, display_line, status.truncated));
         }
     }
 
@@ -886,6 +1247,7 @@ fn emit_search_summary_notes(
     cmd: &str,
     skipped_large_count: usize,
     truncated_line_count: usize,
+    whole_line_truncated: bool,
     quiet: bool,
     no_messages: bool,
     err_out: &mut String,
@@ -901,6 +1263,11 @@ fn emit_search_summary_notes(
     if truncated_line_count > 0 {
         err_out.push_str(&format!(
             "{cmd}: {truncated_line_count} matched line(s) truncated at {MAX_LINE_BYTES} bytes\n"
+        ));
+    }
+    if whole_line_truncated {
+        err_out.push_str(&format!(
+            "{cmd}: -x/--line-regexp cannot verify full-line equality past {MAX_LINE_BYTES} bytes\n"
         ));
     }
 }
@@ -932,8 +1299,7 @@ pub fn run_grep_to_sink(
 
     if parsed.paths.is_empty() {
         let mut err_out = String::new();
-        let mut printed_any_hunk = false;
-        let mut truncated_line_count = 0usize;
+        let mut stats = SearchStreamStats::default();
         let lbl = if parsed.filename_mode == Some(true) {
             Some("(standard input)")
         } else {
@@ -947,15 +1313,15 @@ pub fn run_grep_to_sink(
             &parsed.regexes,
             parsed.display_opts,
             out,
-            &mut printed_any_hunk,
-            &mut truncated_line_count,
+            &mut stats,
             interrupt_flag,
         ) {
             StreamSearchOutcome::Done { matched } => {
                 emit_search_summary_notes(
                     "grep",
                     0,
-                    truncated_line_count,
+                    stats.truncated_lines,
+                    stats.whole_line_truncated,
                     parsed.display_opts.quiet,
                     parsed.no_messages,
                     &mut err_out,
@@ -1014,18 +1380,16 @@ pub fn run_grep_to_sink(
         err_out: String,
         had_error: bool,
         matched_any: bool,
-        printed_any_hunk: bool,
         skipped_large_count: usize,
-        truncated_line_count: usize,
+        stream_stats: SearchStreamStats,
     }
 
     let mut state = GrepRunState {
         err_out: String::new(),
         had_error: false,
         matched_any: false,
-        printed_any_hunk: false,
         skipped_large_count: 0,
-        truncated_line_count: 0,
+        stream_stats: SearchStreamStats::default(),
     };
 
     #[allow(clippy::too_many_arguments)]
@@ -1062,8 +1426,7 @@ pub fn run_grep_to_sink(
                         &parsed.regexes,
                         parsed.display_opts,
                         out,
-                        &mut state.printed_any_hunk,
-                        &mut state.truncated_line_count,
+                        &mut state.stream_stats,
                         interrupt_flag,
                     )
                 }
@@ -1084,8 +1447,7 @@ pub fn run_grep_to_sink(
                 &parsed.regexes,
                 parsed.display_opts,
                 out,
-                &mut state.printed_any_hunk,
-                &mut state.truncated_line_count,
+                &mut state.stream_stats,
                 interrupt_flag,
             )
         };
@@ -1237,7 +1599,8 @@ pub fn run_grep_to_sink(
     emit_search_summary_notes(
         "grep",
         state.skipped_large_count,
-        state.truncated_line_count,
+        state.stream_stats.truncated_lines,
+        state.stream_stats.whole_line_truncated,
         quiet,
         parsed.no_messages,
         &mut state.err_out,
@@ -1945,8 +2308,7 @@ pub fn run_rg_to_sink(
     }
 
     let mut err_out = String::new();
-    let mut printed_any_hunk = false;
-    let mut truncated_line_count = 0usize;
+    let mut stream_stats = SearchStreamStats::default();
 
     // If stdin was piped and no explicit path was passed, search stdin (like ripgrep).
     if parsed.no_explicit_path && !stdin.is_empty() {
@@ -1960,15 +2322,15 @@ pub fn run_rg_to_sink(
             &parsed.regexes,
             stdin_opts,
             out,
-            &mut printed_any_hunk,
-            &mut truncated_line_count,
+            &mut stream_stats,
             interrupt_flag,
         ) {
             StreamSearchOutcome::Done { matched } => {
                 emit_search_summary_notes(
                     "rg",
                     0,
-                    truncated_line_count,
+                    stream_stats.truncated_lines,
+                    stream_stats.whole_line_truncated,
                     parsed.display_opts.quiet,
                     false,
                     &mut err_out,
@@ -2041,8 +2403,7 @@ pub fn run_rg_to_sink(
                 &parsed.regexes,
                 parsed.display_opts,
                 out,
-                &mut printed_any_hunk,
-                &mut truncated_line_count,
+                &mut stream_stats,
                 interrupt_flag,
             ) {
                 StreamSearchOutcome::Done { matched } => {
@@ -2086,7 +2447,8 @@ pub fn run_rg_to_sink(
     emit_search_summary_notes(
         "rg",
         skipped_large_count,
-        truncated_line_count,
+        stream_stats.truncated_lines,
+        stream_stats.whole_line_truncated,
         parsed.display_opts.quiet,
         false,
         &mut err_out,
