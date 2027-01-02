@@ -447,12 +447,29 @@ public struct SemverRange: Equatable, Sendable {
         let orBranches = splitByOr(trimmed)
         var sets: [ComparatorSet] = []
         for branch in orBranches {
-            guard let parsedSet = parseComparatorSet(branch) else {
+            if branch.isEmpty {
                 return nil
             }
-            sets.append(parsedSet)
+            if let parsedSet = parseComparatorSet(branch) {
+                sets.append(parsedSet)
+            } else if orBranches.count > 1 && isDistTagIdentifier(branch) {
+                // Skip dist-tag branches (e.g. `>=3.0.0 || insiders`) inside multi-branch unions,
+                // while keeping single dist-tags (`"insiders"`) returning nil so they map to `.distTag`.
+                continue
+            } else {
+                return nil
+            }
         }
         return sets.isEmpty ? nil : SemverRange(raw: raw, comparatorSets: sets)
+    }
+
+    static func isDistTagIdentifier(_ branch: String) -> Bool {
+        guard let first = branch.first, first.isASCII, first.isLetter else {
+            return false
+        }
+        return branch.allSatisfy { ch in
+            ch.isASCII && (ch.isLetter || ch.isNumber || ch == "." || ch == "-" || ch == "_")
+        }
     }
 
     // MARK: - Range Parsing Helpers
@@ -464,7 +481,7 @@ public struct SemverRange: Equatable, Sendable {
         let prerelease: [SemverVersion.PrereleaseIdentifier]
     }
 
-    private static func splitByOr(_ input: String) -> [String] {
+    static func splitByOr(_ input: String) -> [String] {
         var branches: [String] = []
         var current = ""
         var i = input.startIndex
@@ -483,7 +500,7 @@ public struct SemverRange: Equatable, Sendable {
         return branches
     }
 
-    private static func parseComparatorSet(_ rawBranch: String) -> ComparatorSet? {
+    static func parseComparatorSet(_ rawBranch: String) -> ComparatorSet? {
         let branch = rawBranch.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !branch.isEmpty else {
             return nil

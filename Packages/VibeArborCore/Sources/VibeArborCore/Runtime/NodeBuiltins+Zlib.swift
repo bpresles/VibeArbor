@@ -27,7 +27,7 @@ extension NodeBuiltins {
                 session?.throwJS("Error: Unsupported zlib operation '\(opName)'")
                 return JSValue(undefinedIn: ctx)
             }
-            guard let input = extractZlibInputData(from: dataVal, in: ctx) else {
+            guard let input = extractZlibInputData(from: dataVal, in: ctx, wasmBridge: session?.wasmBridge) else {
                 session?.throwJS("TypeError: The \"chunk\" argument must be of type string or an instance of Buffer, TypedArray, or ArrayBuffer.")
                 return JSValue(undefinedIn: ctx)
             }
@@ -52,7 +52,7 @@ extension NodeBuiltins {
                 _ = callbackVal.call(withArguments: [err as Any])
                 return
             }
-            guard let input = extractZlibInputData(from: dataVal, in: ctx) else {
+            guard let input = extractZlibInputData(from: dataVal, in: ctx, wasmBridge: session.wasmBridge) else {
                 let err = JSValue(newErrorFromMessage: "TypeError: Invalid zlib input buffer", in: ctx)
                 _ = callbackVal.call(withArguments: [err as Any])
                 return
@@ -125,11 +125,15 @@ extension NodeBuiltins {
         return defaultZlibMaxOutputBytes
     }
 
-    private static func extractZlibInputData(from value: JSValue, in context: JSContext) -> Data? {
+    private static func extractZlibInputData(
+        from value: JSValue,
+        in context: JSContext,
+        wasmBridge: WebAssemblyBridge? = nil
+    ) -> Data? {
         if value.isString {
             return Data((value.toString() ?? "").utf8)
         }
-        return JSEventLoop.extractBytes(from: value, in: context)
+        return JSEventLoop.extractBytes(from: value, in: context, wasmBridge: wasmBridge)
     }
 
     static func performZlibOperation(

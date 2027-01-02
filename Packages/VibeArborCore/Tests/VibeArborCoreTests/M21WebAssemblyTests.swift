@@ -32,6 +32,7 @@ private final class FakeCompiledModule: WebAssemblyCompiledModule, @unchecked Se
 private final class FakeWasmStoreSession: WebAssemblyStoreSession, @unchecked Sendable {
     private final class MemBuffer {
         var bytes: UnsafeMutablePointer<UInt8>
+        var retiredBuffers: [UnsafeMutablePointer<UInt8>] = []
         var byteLength: Int
         var currentPages: UInt32
         var maxPages: UInt32?
@@ -50,10 +51,16 @@ private final class FakeWasmStoreSession: WebAssemblyStoreSession, @unchecked Se
 
         deinit {
             bytes.deallocate()
+            for ptr in retiredBuffers {
+                ptr.deallocate()
+            }
         }
 
         func grow(by delta: UInt32) -> Int32? {
-            let newPages = currentPages + delta
+            let (newPages, overflow) = currentPages.addingReportingOverflow(delta)
+            if overflow || newPages > 65_536 {
+                return nil
+            }
             if let maxPages, newPages > maxPages {
                 return nil
             }
@@ -65,7 +72,7 @@ private final class FakeWasmStoreSession: WebAssemblyStoreSession, @unchecked Se
                 if byteLength > 0 {
                     newPtr.initialize(from: bytes, count: byteLength)
                 }
-                bytes.deallocate()
+                retiredBuffers.append(bytes)
                 bytes = newPtr
                 byteLength = newLen
                 currentPages = newPages
@@ -98,7 +105,12 @@ private final class FakeWasmStoreSession: WebAssemblyStoreSession, @unchecked Se
     }
 
     private var nextId: UInt64 = 1
+    private let maxMemoryPages: UInt32
     private var memories: [UInt64: MemBuffer] = [:]
+
+    init(maxMemoryPages: UInt32 = WasmStoreOptions().maxMemoryPages) {
+        self.maxMemoryPages = maxMemoryPages
+    }
     private var tables: [UInt64: TableBox] = [:]
     private var globals: [UInt64: GlobalBox] = [:]
     private var signatures: [UInt64: WasmFuncSignature] = [:]
@@ -250,7 +262,7 @@ private final class FakeWasmStoreSession: WebAssemblyStoreSession, @unchecked Se
             return .failure(WasmEngineError(status: .range, message: "unknown memory"))
         }
         return .success(WasmMemoryView(
-            data: mem.bytes,
+            data: mem.byteLength > 0 ? mem.bytes : nil,
             byteLength: mem.byteLength,
             currentPages: mem.currentPages,
             maxPages: mem.maxPages.map { Int32(clamping: $0) } ?? -1,
@@ -261,6 +273,10 @@ private final class FakeWasmStoreSession: WebAssemblyStoreSession, @unchecked Se
     func growMemory(memId: UInt64, deltaPages: UInt32) -> Result<Int32, WasmEngineError> {
         guard let mem = memories[memId] else {
             return .failure(WasmEngineError(status: .range, message: "unknown memory"))
+        }
+        let (newPages, overflow) = mem.currentPages.addingReportingOverflow(deltaPages)
+        if overflow || newPages > maxMemoryPages {
+            return .failure(WasmEngineError(status: .range, message: "Memory grow exceeds store maximum"))
         }
         guard let prev = mem.grow(by: deltaPages) else {
             return .failure(WasmEngineError(status: .range, message: "Memory grow out of bounds"))
@@ -348,8 +364,8 @@ private final class FakeWebAssemblyEngine: WebAssemblyEngineProviding, @unchecke
         return .success(())
     }
 
-    func makeStoreSession(options _: WasmStoreOptions) -> Result<any WebAssemblyStoreSession, WasmEngineError> {
-        let s = FakeWasmStoreSession()
+    func makeStoreSession(options: WasmStoreOptions) -> Result<any WebAssemblyStoreSession, WasmEngineError> {
+        let s = FakeWasmStoreSession(maxMemoryPages: options.maxMemoryPages)
         createdSessions.append(s)
         return .success(s)
     }
@@ -722,5 +738,212 @@ struct M21WebAssemblyTests {
         #expect(store.seenExternRefIds[2] == 1)
         #expect(store.seenExternRefIds[3] >= 2)
         #expect(store.seenExternRefIds[4] == store.seenExternRefIds[3])
+    }
+
+    @Test("Zero-copy WebAssembly.Memory.buffer: direct visibility, identity stability, pin-free views, transfer copy isolation, 0-page, and failing grow")
+    func zeroCopyMemoryBufferSemantics() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fakeEngine = FakeWebAssemblyEngine()
+        let sandbox = SandboxPolicy(sandboxRoot: dir.path)
+        let session = try #require(JSSession(
+            cwd: dir.path,
+            env: [:],
+            sandbox: sandbox,
+            urlSession: .shared,
+            moduleCompiler: NoOpJSModuleCompiler(),
+            wasmEngine: fakeEngine
+        ))
+
+        let script = #"""
+        (function() {
+            const out = {};
+
+            // 1. Zero-copy visibility without host calls + identity stability across no-grow calls
+            const wasmTag1 = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 1]);
+            const mod = new WebAssembly.Module(wasmTag1);
+            const inst = new WebAssembly.Instance(mod, { env: { hostFn: (x) => x } });
+            const mem = inst.exports.memory;
+            const buf0 = mem.buffer;
+            new Uint8Array(buf0)[0] = 0x42;
+            out.zeroCopyRead = (inst.exports.readMemByte0() === 0x42);
+            out.identityStable = (mem.buffer === buf0 && inst.exports.echo64(7n) === 7n && mem.buffer === buf0);
+
+            // 2. Pin-free TextDecoder.decode, WebAssembly.Module, and crypto.getRandomValues on subview, then grow(1) detaches
+            const sub16 = new Uint8Array(buf0, 0, 16);
+            sub16.set([0x68, 0x65, 0x6c, 0x6c, 0x6f]); // "hello"
+            const decoded = new TextDecoder().decode(new Uint8Array(buf0, 0, 5));
+            out.textDecoderOk = (decoded === "hello");
+
+            crypto.getRandomValues(sub16);
+            out.randomValuesCalled = true;
+
+            // Place a valid 8-byte wasm header into [0..8) and construct WebAssembly.Module over it
+            sub16.set([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00], 0);
+            const modFromWasmBuf = new WebAssembly.Module(new Uint8Array(buf0, 0, 8));
+            out.moduleFromWasmViewOk = (modFromWasmBuf instanceof WebAssembly.Module);
+
+            // grow(1) MUST detach buf0 (no JSC pinning!)
+            mem.grow(1);
+            out.detachedAfterPinFreeAPIs = (buf0.detached === true && buf0.byteLength === 0);
+
+            // 3. Same-length transfer(), transfer(byteLength), and transferToFixedLength()
+            const b1 = mem.buffer;
+            const expectedLen = b1.byteLength;
+            const b1View = new Uint8Array(b1);
+            b1View[0] = 0x11;
+            let valueOfCalls = 0;
+            const lenObj = { valueOf() { valueOfCalls += 1; return expectedLen; } };
+            const copy1 = b1.transfer(lenObj);
+            out.valueOfEvaluatedOnce = (valueOfCalls === 1);
+            out.b1Detached = (b1.detached === true && b1.byteLength === 0);
+            out.copy1NotDetached = (copy1.detached === false && copy1.byteLength === expectedLen);
+            out.copy1PreservedByte = (new Uint8Array(copy1)[0] === 0x11);
+
+            // Mutating copy1 must NOT affect WASM linear memory
+            new Uint8Array(copy1)[0] = 0xAA;
+            out.copy1NonAliasing = (inst.exports.readMemByte0() === 0x11);
+
+            // transfer() with no args
+            const b2 = mem.buffer;
+            new Uint8Array(b2)[0] = 0x22;
+            const copy2 = b2.transfer();
+            out.b2Detached = (b2.detached === true);
+            new Uint8Array(copy2)[0] = 0xBB;
+            out.copy2NonAliasing = (inst.exports.readMemByte0() === 0x22);
+
+            // transferToFixedLength()
+            const b3 = mem.buffer;
+            new Uint8Array(b3)[0] = 0x33;
+            const copy3 = b3.transferToFixedLength();
+            out.b3Detached = (b3.detached === true);
+            new Uint8Array(copy3)[0] = 0xCC;
+            out.copy3NonAliasing = (inst.exports.readMemByte0() === 0x33);
+
+            // 4. 0-page initial memory
+            const mem0 = new WebAssembly.Memory({ initial: 0, maximum: 2 });
+            const zBuf = mem0.buffer;
+            out.zeroPageInit = (zBuf.byteLength === 0 && zBuf.detached === false);
+            out.zeroPageDecode = (new TextDecoder().decode(new Uint8Array(zBuf)) === "");
+            crypto.getRandomValues(new Uint8Array(zBuf));
+            mem0.grow(1);
+            out.zeroPageDetachedOnGrow = (zBuf.detached === true && zBuf.byteLength === 0 && mem0.buffer.byteLength === 65536);
+
+            // 5. Failing mem.grow(tooMany) throwing RangeError does NOT detach existing mem.buffer
+            const memMax = new WebAssembly.Memory({ initial: 1, maximum: 2 });
+            const liveBuf = memMax.buffer;
+            let growThrewRange = false;
+            try { memMax.grow(2); } catch (e) { growThrewRange = (e instanceof RangeError); }
+            out.growTooManyRangeErr = growThrewRange;
+            out.liveBufNotDetachedOnFail = (liveBuf.detached === false && liveBuf.byteLength === 65536 && memMax.buffer === liveBuf);
+
+            // Unbounded memory exceeding store maxMemoryPages (4096) also preserves buffer
+            const memUnbounded = new WebAssembly.Memory({ initial: 1 });
+            const unboundedBuf = memUnbounded.buffer;
+            let storeMaxThrewRange = false;
+            try { memUnbounded.grow(5000); } catch (e) { storeMaxThrewRange = (e instanceof RangeError); }
+            out.storeMaxRangeErr = storeMaxThrewRange;
+            out.unboundedNotDetachedOnFail = (unboundedBuf.detached === false && unboundedBuf.byteLength === 65536 && memUnbounded.buffer === unboundedBuf);
+
+            globalThis.__m21CopyKeepAlive = copy1;
+            globalThis.__m21ZeroCopyOut = out;
+        })();
+        """#
+
+        _ = session.evaluateScript(script)
+        #expect(session.lastError == nil, "JS error: \(session.lastError ?? "")")
+
+        let dict = try #require(session.eventLoop.performSync {
+            session.context?.objectForKeyedSubscript("__m21ZeroCopyOut")?.toDictionary() as? [String: Any]
+        } ?? nil)
+
+        #expect(dict["zeroCopyRead"] as? Bool == true)
+        #expect(dict["identityStable"] as? Bool == true)
+        #expect(dict["textDecoderOk"] as? Bool == true)
+        #expect(dict["randomValuesCalled"] as? Bool == true)
+        #expect(dict["moduleFromWasmViewOk"] as? Bool == true)
+        #expect(dict["detachedAfterPinFreeAPIs"] as? Bool == true)
+        #expect(dict["valueOfEvaluatedOnce"] as? Bool == true)
+        #expect(dict["b1Detached"] as? Bool == true)
+        #expect(dict["copy1NotDetached"] as? Bool == true)
+        #expect(dict["copy1PreservedByte"] as? Bool == true)
+        #expect(dict["copy1NonAliasing"] as? Bool == true)
+        #expect(dict["b2Detached"] as? Bool == true)
+        #expect(dict["copy2NonAliasing"] as? Bool == true)
+        #expect(dict["b3Detached"] as? Bool == true)
+        #expect(dict["copy3NonAliasing"] as? Bool == true)
+        #expect(dict["zeroPageInit"] as? Bool == true)
+        #expect(dict["zeroPageDecode"] as? Bool == true)
+        #expect(dict["zeroPageDetachedOnGrow"] as? Bool == true)
+        #expect(dict["growTooManyRangeErr"] as? Bool == true)
+        #expect(dict["liveBufNotDetachedOnFail"] as? Bool == true)
+        #expect(dict["storeMaxRangeErr"] as? Bool == true)
+        #expect(dict["unboundedNotDetachedOnFail"] as? Bool == true)
+
+        let keptCopy = session.eventLoop.performSync {
+            session.context?.objectForKeyedSubscript("__m21CopyKeepAlive")
+        } ?? nil
+
+        // Transfer copy must survive session.closeAll() without detaching or corrupting data
+        session.closeAll()
+        let copyDetachedAfterClose = keptCopy?.objectForKeyedSubscript("detached")?.toBool()
+        let copyByteAfterClose = keptCopy?.context?.evaluateScript("(function(ab){ return new Uint8Array(ab)[0]; })")?.call(withArguments: [keptCopy as Any])?.toInt32()
+        #expect(copyDetachedAfterClose == false)
+        #expect(copyByteAfterClose == 0xAA)
+    }
+
+    @Test("VIBEARBOR_TRACE_REJECTIONS=1 logs unhandled WebAssembly.instantiate(...).then(...) rejections to stderr without changing exitCode, and stays silent when unset")
+    func optInTraceRejectionsDiagnostics() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sandbox = SandboxPolicy(sandboxRoot: dir.path)
+        let fakeEngine = FakeWebAssemblyEngine()
+
+        // 1. Enabled: unawaited WebAssembly.instantiate(...).then(...) logs to stderr without changing exitCode or lastError
+        let tracedSession = try #require(JSSession(
+            cwd: dir.path,
+            env: ["VIBEARBOR_TRACE_REJECTIONS": "1"],
+            sandbox: sandbox,
+            urlSession: .shared,
+            moduleCompiler: NoOpJSModuleCompiler(),
+            wasmEngine: fakeEngine
+        ))
+        defer { tracedSession.closeAll() }
+
+        _ = tracedSession.evaluateScript("""
+        WebAssembly.instantiate(new Uint8Array([1, 2, 3])).then(function() {});
+        WebAssembly.instantiate(new Uint8Array([1, 2, 3])).then(function() {}).catch(function() {});
+        """)
+        _ = tracedSession.drainUntilIdle(timeout: 2.0)
+
+        let tracedOut = tracedSession.snapshotOutput()
+        #expect(tracedOut.stderr.contains("UnhandledPromiseRejection:"))
+        #expect(tracedSession.exitCode == nil)
+        #expect(tracedSession.lastError == nil)
+        let rejectionLines = tracedOut.stderr.split(separator: "\n").filter { $0.contains("UnhandledPromiseRejection:") }
+        #expect(rejectionLines.count == 1)
+
+        // 2. Unset: silent
+        let silentSession = try #require(JSSession(
+            cwd: dir.path,
+            env: [:],
+            sandbox: sandbox,
+            urlSession: .shared,
+            moduleCompiler: NoOpJSModuleCompiler(),
+            wasmEngine: fakeEngine
+        ))
+        defer { silentSession.closeAll() }
+
+        _ = silentSession.evaluateScript("""
+        WebAssembly.instantiate(new Uint8Array([1, 2, 3])).then(function() {});
+        """)
+        _ = silentSession.drainUntilIdle(timeout: 2.0)
+
+        let silentOut = silentSession.snapshotOutput()
+        #expect(silentOut.stderr.isEmpty)
+        #expect(silentSession.exitCode == nil)
+        #expect(silentSession.lastError == nil)
     }
 }

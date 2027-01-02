@@ -20,9 +20,9 @@ extension NodeBuiltins {
         }
 
         let sendHTTPResponse: @convention(block) (Int, Int, String, JSValue, JSValue) -> Void = {
-            [weak context] connID, statusCode, statusMessage, headersVal, bodyVal in
+            [weak session, weak context] connID, statusCode, statusMessage, headersVal, bodyVal in
             let bodyData: Data
-            if let ctx = context, let extracted = JSEventLoop.extractBytes(from: bodyVal, in: ctx) {
+            if let ctx = context, let extracted = JSEventLoop.extractBytes(from: bodyVal, in: ctx, wasmBridge: session?.wasmBridge) {
                 bodyData = extracted
             } else {
                 bodyData = Data()
@@ -43,11 +43,11 @@ extension NodeBuiltins {
         }
 
         let netWrite: @convention(block) (Int, JSValue, Bool) -> Void = {
-            [weak context] connID, dataVal, closeAfter in
+            [weak session, weak context] connID, dataVal, closeAfter in
             let data: Data
             if dataVal.isString {
                 data = Data((dataVal.toString() ?? "").utf8)
-            } else if let ctx = context, let bytes = JSEventLoop.extractBytes(from: dataVal, in: ctx) {
+            } else if let ctx = context, let bytes = JSEventLoop.extractBytes(from: dataVal, in: ctx, wasmBridge: session?.wasmBridge) {
                 data = bytes
             } else {
                 data = Data()

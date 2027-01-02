@@ -3,14 +3,19 @@ import Foundation
 import JavaScriptCore
 
 /// Per-`JSSession` WebAssembly runtime bridge installing `globalThis.WebAssembly`
-/// onto `JSContext` with Option B lazy shadow `ArrayBuffer` memory synchronization,
+/// onto `JSContext` with zero-copy `ArrayBuffer` memory views,
 /// exact `BigInt` `i64` transport, `externref`/`funcref` identity tables, and
 /// exact JS exception tunneling across host imports.
 final class WebAssemblyBridge: @unchecked Sendable {
+    enum WasmBufferResolution {
+        case notWasmBuffer
+        case detachedOrStale
+        case live(pointer: UnsafeMutableRawPointer?, byteLength: Int)
+    }
+
     private final class WasmMemoryBox {
         let memId: UInt64
         var jsBuffer: JSValue?
-        var shadowPtr: UnsafeMutableRawPointer?
         var jsWrapper: JSValue?
         var lastGeneration: UInt64 = 0
         var lastByteLength: Int = 0
@@ -23,6 +28,7 @@ final class WebAssemblyBridge: @unchecked Sendable {
     private unowned let session: JSSession
     private weak var context: JSContext?
     private let engine: any WebAssemblyEngineProviding
+    private let storeOptions = WasmStoreOptions()
     private var storeSession: (any WebAssemblyStoreSession)?
 
     private var nextModuleId: UInt64 = 1
@@ -53,6 +59,8 @@ final class WebAssemblyBridge: @unchecked Sendable {
     private var jsMakeMemoryFromId: JSValue?
     private var jsMakeTableFromId: JSValue?
     private var jsMakeGlobalFromId: JSValue?
+    private var jsRegisterWasmBuffer: JSValue?
+    private var jsMakeEmptyBuffer: JSValue?
 
     private var activeCallDepth: Int = 0
     private var disposed: Bool = false
@@ -82,6 +90,8 @@ final class WebAssemblyBridge: @unchecked Sendable {
         jsMakeMemoryFromId = helpers.objectForKeyedSubscript("makeMemoryFromId")
         jsMakeTableFromId = helpers.objectForKeyedSubscript("makeTableFromId")
         jsMakeGlobalFromId = helpers.objectForKeyedSubscript("makeGlobalFromId")
+        jsRegisterWasmBuffer = helpers.objectForKeyedSubscript("registerWasmBuffer")
+        jsMakeEmptyBuffer = helpers.objectForKeyedSubscript("makeEmptyBuffer")
     }
 
     func dispose() {
@@ -90,7 +100,6 @@ final class WebAssemblyBridge: @unchecked Sendable {
 
         if let ctx = context {
             for box in memoryMap.values {
-                box.shadowPtr = nil
                 detachBufferIfNeeded(box.jsBuffer, in: ctx)
                 box.jsBuffer = nil
                 box.jsWrapper = nil
@@ -117,6 +126,8 @@ final class WebAssemblyBridge: @unchecked Sendable {
         jsMakeMemoryFromId = nil
         jsMakeTableFromId = nil
         jsMakeGlobalFromId = nil
+        jsRegisterWasmBuffer = nil
+        jsMakeEmptyBuffer = nil
 
         storeSession?.dispose()
         storeSession = nil
@@ -132,7 +143,7 @@ final class WebAssemblyBridge: @unchecked Sendable {
         if let existing = storeSession {
             return .success(existing)
         }
-        switch engine.makeStoreSession(options: WasmStoreOptions()) {
+        switch engine.makeStoreSession(options: storeOptions) {
         case let .success(created):
             storeSession = created
             return .success(created)
@@ -228,7 +239,7 @@ final class WebAssemblyBridge: @unchecked Sendable {
             for (idx, data) in sections.enumerated() {
                 let ab: JSValue? = data.withUnsafeBytes { raw in
                     let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
-                    return self.makeArrayBuffer(byteLength: data.count, copyFrom: ptr, in: ctx)
+                    return self.makeOwnedArrayBuffer(byteLength: data.count, copyFrom: ptr, in: ctx)
                 }
                 if let ab {
                     arr.setValue(ab, at: idx)
@@ -313,8 +324,6 @@ final class WebAssemblyBridge: @unchecked Sendable {
                 }
             }
 
-            self.syncAllMemoriesToWasm(store: store, in: ctx)
-
             let hostHandler: WasmHostCallHandler = { [weak self, weak store, importResultKinds] importId, args in
                 guard let self, let store, let liveCtx = self.context else {
                     return .failure(WasmEngineError(status: .runtime, message: "Runtime or WebAssembly store closed during host import call"))
@@ -323,9 +332,9 @@ final class WebAssemblyBridge: @unchecked Sendable {
                     return .failure(WasmEngineError(status: .link, message: "Missing JS host function for import \(importId)"))
                 }
 
-                self.syncAllMemoriesFromWasm(store: store, in: liveCtx)
+                self.reconcileAllMemories(store: store, in: liveCtx)
                 defer {
-                    self.syncAllMemoriesToWasm(store: store, in: liveCtx)
+                    self.reconcileAllMemories(store: store, in: liveCtx)
                 }
 
                 var jsArgs: [JSValue] = []
@@ -398,7 +407,7 @@ final class WebAssemblyBridge: @unchecked Sendable {
             }
 
             let instantiateResult = store.instantiate(module: mod, imports: bindings, hostCallHandler: hostHandler)
-            self.syncAllMemoriesFromWasm(store: store, in: ctx)
+            self.reconcileAllMemories(store: store, in: ctx)
 
             switch instantiateResult {
             case let .success(exports):
@@ -481,12 +490,11 @@ final class WebAssemblyBridge: @unchecked Sendable {
             }
             let box = self.memoryMap[memId] ?? WasmMemoryBox(memId: memId)
             self.memoryMap[memId] = box
-            if let buf = self.syncMemoryFromWasm(
+            if let buf = self.reconcileMemory(
                 box,
                 store: store,
                 in: ctx,
-                forceCreateBuffer: true,
-                copyIfUnchanged: false
+                forceCreateBuffer: true
             ) {
                 return buf
             }
@@ -504,18 +512,22 @@ final class WebAssemblyBridge: @unchecked Sendable {
             }
             let box = self.memoryMap[memId] ?? WasmMemoryBox(memId: memId)
             self.memoryMap[memId] = box
-            self.syncMemoryToWasm(box, store: store, in: ctx)
+
+            if delta > 0, case let .success(view) = store.memoryView(memId: memId) {
+                let (newPages, overflow) = view.currentPages.addingReportingOverflow(delta)
+                let exceedsDeclaredMax = view.maxPages >= 0 && newPages > UInt32(view.maxPages)
+                let exceedsStoreMax = newPages > self.storeOptions.maxMemoryPages
+                if !overflow && !exceedsDeclaredMax && !exceedsStoreMax {
+                    self.detachBufferIfNeeded(box.jsBuffer, in: ctx)
+                    box.jsBuffer = nil
+                }
+            }
 
             switch store.growMemory(memId: memId, deltaPages: delta) {
             case let .success(prev):
-                if delta > 0 {
-                    box.shadowPtr = nil
-                    self.detachBufferIfNeeded(box.jsBuffer, in: ctx)
-                    box.jsBuffer = nil
-                    if case let .success(view) = store.memoryView(memId: memId) {
-                        box.lastGeneration = view.generation
-                        box.lastByteLength = view.byteLength
-                    }
+                if delta > 0, case let .success(view) = store.memoryView(memId: memId) {
+                    box.lastGeneration = view.generation
+                    box.lastByteLength = view.byteLength
                 }
                 return prev
             case let .failure(err):
@@ -765,9 +777,8 @@ final class WebAssemblyBridge: @unchecked Sendable {
                 }
             }
 
-            self.syncAllMemoriesToWasm(store: store, in: ctx)
             let callRes = store.callFunction(funcId: funcId, args: args, resultCount: sig.results.count)
-            self.syncAllMemoriesFromWasm(store: store, in: ctx)
+            self.reconcileAllMemories(store: store, in: ctx)
 
             switch callRes {
             case let .success(results):
@@ -814,9 +825,37 @@ final class WebAssemblyBridge: @unchecked Sendable {
         return hooks
     }
 
-    // MARK: - Option B ArrayBuffer Memory Sync
+    // MARK: - Zero-Copy ArrayBuffer Memory Reconciliation
 
-    private func isLiveShadowBuffer(_ buf: JSValue, expectedByteLength: Int, in ctx: JSContext) -> Bool {
+    func resolveRawBuffer(bufferObjRef: JSObjectRef, in ctx: JSContext) -> WasmBufferResolution {
+        let ctxRef = ctx.jsGlobalContextRef
+        for box in memoryMap.values {
+            guard let existingBuf = box.jsBuffer,
+                  let existingRef = existingBuf.jsValueRef,
+                  JSValueIsStrictEqual(ctxRef, existingRef, bufferObjRef)
+            else {
+                continue
+            }
+            if box.lastByteLength == 0 {
+                return isLiveBuffer(existingBuf, expectedByteLength: 0, in: ctx)
+                    ? .live(pointer: nil, byteLength: 0)
+                    : .detachedOrStale
+            }
+            guard isLiveBuffer(existingBuf, expectedByteLength: box.lastByteLength, in: ctx),
+                  case let .success(store) = ensureStoreSession(),
+                  case let .success(view) = store.memoryView(memId: box.memId),
+                  view.generation == box.lastGeneration,
+                  view.byteLength == box.lastByteLength,
+                  let ptr = view.data
+            else {
+                return .detachedOrStale
+            }
+            return .live(pointer: UnsafeMutableRawPointer(ptr), byteLength: view.byteLength)
+        }
+        return .notWasmBuffer
+    }
+
+    private func isLiveBuffer(_ buf: JSValue, expectedByteLength: Int, in ctx: JSContext) -> Bool {
         let ctxRef = ctx.jsGlobalContextRef
         var exc: JSValueRef?
         guard let valRef = buf.jsValueRef,
@@ -848,25 +887,41 @@ final class WebAssemblyBridge: @unchecked Sendable {
             if ctx.exception != nil {
                 ctx.exception = nil
             }
-            return
+        } else {
+            _ = buf.invokeMethod("transfer", withArguments: [0])
+            if ctx.exception != nil {
+                ctx.exception = nil
+            }
         }
-        _ = buf.invokeMethod("transfer", withArguments: [0])
-        if ctx.exception != nil {
-            ctx.exception = nil
+
+        let ctxRef = ctx.jsGlobalContextRef
+        var exc: JSValueRef?
+        if let valRef = buf.jsValueRef,
+           let objRef = JSValueToObject(ctxRef, valRef, &exc),
+           exc == nil
+        {
+            let remainingLen = JSObjectGetArrayBufferByteLength(ctxRef, objRef, &exc)
+            let isDetached = jsIsBufferDetached?.call(withArguments: [buf])?.toBool() ?? true
+            if exc != nil || remainingLen != 0 || !isDetached {
+                fputs("WebAssemblyBridge: failed to detach ArrayBuffer (remainingLen=\(remainingLen), isDetached=\(isDetached))\n", stderr)
+                assertionFailure("WebAssemblyBridge failed to detach ArrayBuffer; remainingLen=\(remainingLen)")
+            }
         }
     }
 
-    private func makeShadowArrayBuffer(
+    private func makeOwnedArrayBuffer(
         byteLength: Int,
         copyFrom src: UnsafePointer<UInt8>?,
         in ctx: JSContext
-    ) -> (buffer: JSValue, ptr: UnsafeMutableRawPointer)? {
-        let allocSize = max(1, byteLength)
-        let rawPtr = UnsafeMutableRawPointer.allocate(byteCount: allocSize, alignment: 16)
-        if byteLength > 0, let src {
+    ) -> JSValue? {
+        if byteLength == 0 {
+            return jsMakeEmptyBuffer?.call(withArguments: [])
+        }
+        let rawPtr = UnsafeMutableRawPointer.allocate(byteCount: byteLength, alignment: 16)
+        if let src {
             memcpy(rawPtr, src, byteLength)
         } else {
-            rawPtr.storeBytes(of: 0, as: UInt8.self)
+            memset(rawPtr, 0, byteLength)
         }
         let ctxRef = ctx.jsGlobalContextRef
         var exc: JSValueRef?
@@ -881,108 +936,79 @@ final class WebAssemblyBridge: @unchecked Sendable {
             rawPtr.deallocate()
             return nil
         }
-        return (buf, rawPtr)
+        return buf
     }
 
-    private func makeArrayBuffer(
-        byteLength: Int,
-        copyFrom src: UnsafePointer<UInt8>?,
-        in ctx: JSContext
-    ) -> JSValue? {
-        makeShadowArrayBuffer(byteLength: byteLength, copyFrom: src, in: ctx)?.buffer
-    }
-
-    private func syncMemoryToWasm(
-        _ box: WasmMemoryBox,
-        store: any WebAssemblyStoreSession,
-        in ctx: JSContext
-    ) {
-        guard let buf = box.jsBuffer, let shadowPtr = box.shadowPtr else { return }
-        guard isLiveShadowBuffer(buf, expectedByteLength: box.lastByteLength, in: ctx) else {
-            box.shadowPtr = nil
-            box.jsBuffer = nil
-            return
+    private func makeZeroCopyArrayBuffer(view: WasmMemoryView, in ctx: JSContext) -> JSValue? {
+        if view.byteLength == 0 {
+            guard let buf = jsMakeEmptyBuffer?.call(withArguments: []),
+                  !buf.isUndefined,
+                  !buf.isNull
+            else {
+                return nil
+            }
+            return buf
         }
-        guard case let .success(view) = store.memoryView(memId: box.memId) else { return }
-        if view.generation != box.lastGeneration || view.byteLength != box.lastByteLength {
-            box.shadowPtr = nil
-            detachBufferIfNeeded(buf, in: ctx)
-            box.jsBuffer = nil
-            box.lastGeneration = view.generation
-            box.lastByteLength = view.byteLength
-            return
+        guard let ptr = view.data else {
+            return nil
         }
-        if view.byteLength > 0, let wasmPtr = view.data {
-            memcpy(wasmPtr, shadowPtr, view.byteLength)
+        let ctxRef = ctx.jsGlobalContextRef
+        var exc: JSValueRef?
+        guard let abRef = JSObjectMakeArrayBufferWithBytesNoCopy(
+            ctxRef,
+            UnsafeMutableRawPointer(ptr),
+            view.byteLength,
+            { _, _ in },
+            nil,
+            &exc
+        ), exc == nil, let buf = JSValue(jsValueRef: abRef, in: ctx) else {
+            return nil
         }
+        _ = jsRegisterWasmBuffer?.call(withArguments: [buf])
+        return buf
     }
 
     @discardableResult
-    private func syncMemoryFromWasm(
+    private func reconcileMemory(
         _ box: WasmMemoryBox,
         store: any WebAssemblyStoreSession,
         in ctx: JSContext,
-        forceCreateBuffer: Bool,
-        copyIfUnchanged: Bool = true
+        forceCreateBuffer: Bool
     ) -> JSValue? {
         guard case let .success(view) = store.memoryView(memId: box.memId) else { return nil }
-        if let oldBuf = box.jsBuffer, let shadowPtr = box.shadowPtr {
-            if !isLiveShadowBuffer(oldBuf, expectedByteLength: box.lastByteLength, in: ctx) {
-                box.shadowPtr = nil
-                box.jsBuffer = nil
-                box.lastGeneration = view.generation
-                box.lastByteLength = view.byteLength
-                if forceCreateBuffer,
-                   let created = makeShadowArrayBuffer(byteLength: view.byteLength, copyFrom: view.data, in: ctx)
-                {
-                    box.jsBuffer = created.buffer
-                    box.shadowPtr = created.ptr
-                    return created.buffer
-                }
-                return nil
-            }
-            if view.generation != box.lastGeneration || view.byteLength != box.lastByteLength {
-                box.shadowPtr = nil
-                detachBufferIfNeeded(oldBuf, in: ctx)
-                box.lastGeneration = view.generation
-                box.lastByteLength = view.byteLength
-                if forceCreateBuffer,
-                   let created = makeShadowArrayBuffer(byteLength: view.byteLength, copyFrom: view.data, in: ctx)
-                {
-                    box.jsBuffer = created.buffer
-                    box.shadowPtr = created.ptr
-                    return created.buffer
-                }
-                box.jsBuffer = nil
-                return nil
-            }
-            if copyIfUnchanged && view.byteLength > 0, let wasmPtr = view.data {
-                memcpy(shadowPtr, wasmPtr, view.byteLength)
-            }
-            return oldBuf
-        } else {
-            box.shadowPtr = nil
-            box.jsBuffer = nil
+        if box.jsBuffer == nil && !forceCreateBuffer {
             box.lastGeneration = view.generation
             box.lastByteLength = view.byteLength
-            guard forceCreateBuffer,
-                  let created = makeShadowArrayBuffer(byteLength: view.byteLength, copyFrom: view.data, in: ctx)
-            else { return nil }
-            box.jsBuffer = created.buffer
-            box.shadowPtr = created.ptr
-            return created.buffer
+            return nil
         }
+        if let oldBuf = box.jsBuffer {
+            if !isLiveBuffer(oldBuf, expectedByteLength: box.lastByteLength, in: ctx) {
+                box.jsBuffer = nil
+                box.lastGeneration = view.generation
+                box.lastByteLength = view.byteLength
+            } else if view.generation != box.lastGeneration || view.byteLength != box.lastByteLength {
+                detachBufferIfNeeded(oldBuf, in: ctx)
+                box.jsBuffer = nil
+                box.lastGeneration = view.generation
+                box.lastByteLength = view.byteLength
+            } else {
+                return oldBuf
+            }
+        }
+        guard forceCreateBuffer,
+              let buf = makeZeroCopyArrayBuffer(view: view, in: ctx)
+        else {
+            return nil
+        }
+        box.jsBuffer = buf
+        box.lastGeneration = view.generation
+        box.lastByteLength = view.byteLength
+        return buf
     }
 
-    private func syncAllMemoriesToWasm(store: any WebAssemblyStoreSession, in ctx: JSContext) {
-        for box in memoryMap.values where box.jsBuffer != nil {
-            syncMemoryToWasm(box, store: store, in: ctx)
-        }
-    }
-
-    private func syncAllMemoriesFromWasm(store: any WebAssemblyStoreSession, in ctx: JSContext) {
-        for box in memoryMap.values where box.jsBuffer != nil {
-            _ = syncMemoryFromWasm(box, store: store, in: ctx, forceCreateBuffer: false)
+    private func reconcileAllMemories(store: any WebAssemblyStoreSession, in ctx: JSContext) {
+        for box in memoryMap.values {
+            _ = reconcileMemory(box, store: store, in: ctx, forceCreateBuffer: false)
         }
     }
 
@@ -1176,10 +1202,10 @@ final class WebAssemblyBridge: @unchecked Sendable {
                 return nil
             }
             if let normalized {
-                return JSEventLoop.extractBytes(from: normalized, in: ctx)
+                return JSEventLoop.extractBytes(from: normalized, in: ctx, wasmBridge: self)
             }
         }
-        return JSEventLoop.extractBytes(from: value, in: ctx)
+        return JSEventLoop.extractBytes(from: value, in: ctx, wasmBridge: self)
     }
 
     private func throwError(_ error: WasmEngineError, in ctx: JSContext) {
@@ -1212,11 +1238,18 @@ final class WebAssemblyBridge: @unchecked Sendable {
         // Capture intrinsic ArrayBuffer prototype descriptors & transfer before user JS executes
         // so spoofed own/prototype properties on `buf.detached` or `buf.transfer` cannot bypass checks.
         var ReflectApply = Reflect.apply;
+        var nativeArrayBuffer = ArrayBuffer;
+        var nativeUint8Array = Uint8Array;
+        var nativeTypedArraySet = Uint8Array.prototype.set;
         var nativeAbTransfer = ArrayBuffer.prototype.transfer;
+        var nativeAbTransferToFixedLength = ArrayBuffer.prototype.transferToFixedLength;
+        var nativeAbByteLengthDesc = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength");
+        var nativeAbByteLengthGet = nativeAbByteLengthDesc ? nativeAbByteLengthDesc.get : null;
         var nativeAbDetachedDesc = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "detached");
         var nativeAbDetachedGet = nativeAbDetachedDesc ? nativeAbDetachedDesc.get : null;
 
-        // Private WeakMaps keep all wrapper IDs & metadata hidden and unforgeable.
+        // Private WeakMaps/WeakSet keep all wrapper IDs & metadata hidden and unforgeable.
+        var wasmBuffers = new WeakSet();
         var moduleIds = new WeakMap();
         var memIds = new WeakMap();
         var tableIds = new WeakMap();
@@ -1225,6 +1258,28 @@ final class WebAssemblyBridge: @unchecked Sendable {
         var globalKinds = new WeakMap();
         var globalMutables = new WeakMap();
         var funcIds = new WeakMap();
+
+        function registerWasmBuffer(buf) {
+            if (buf && typeof buf === "object") {
+                wasmBuffers.add(buf);
+            }
+        }
+
+        function makeEmptyBuffer() {
+            return new nativeArrayBuffer(0);
+        }
+
+        function toIndexStrict(val) {
+            if (val === undefined) return 0;
+            var n = Number(val);
+            if (Number.isNaN(n) || n === 0) return 0;
+            if (!Number.isFinite(n)) throw new RangeError("Invalid array buffer length");
+            var intVal = Math.trunc(n);
+            if (intVal < 0 || intVal > 9007199254740991) {
+                throw new RangeError("Invalid array buffer length");
+            }
+            return intVal;
+        }
 
         function isBufferDetached(buf) {
             if (!buf || typeof buf !== "object") return false;
@@ -1246,6 +1301,43 @@ final class WebAssemblyBridge: @unchecked Sendable {
                 buf.transfer(0);
             }
         }
+
+        function wrapAbTransfer(origFn, fnName) {
+            if (typeof origFn !== "function") return;
+            var wrapped = function() {
+                if (!this || typeof this !== "object" || !wasmBuffers.has(this)) {
+                    return ReflectApply(origFn, this, arguments);
+                }
+                if (isBufferDetached(this)) {
+                    return ReflectApply(origFn, this, []);
+                }
+                var curLen = nativeAbByteLengthGet ? ReflectApply(nativeAbByteLengthGet, this, []) : this.byteLength;
+                var targetLen = (arguments.length === 0 || arguments[0] === undefined)
+                    ? curLen
+                    : toIndexStrict(arguments[0]);
+                if (isBufferDetached(this)) {
+                    return ReflectApply(origFn, this, [targetLen]);
+                }
+                if (targetLen === curLen && curLen > 0) {
+                    var copy = new nativeArrayBuffer(curLen);
+                    ReflectApply(nativeTypedArraySet, new nativeUint8Array(copy), [new nativeUint8Array(this)]);
+                    ReflectApply(nativeAbTransfer, this, [0]);
+                    return copy;
+                }
+                return ReflectApply(origFn, this, [targetLen]);
+            };
+            Object.defineProperty(wrapped, "name", { value: fnName, configurable: true });
+            Object.defineProperty(wrapped, "length", { value: 0, configurable: true });
+            Object.defineProperty(ArrayBuffer.prototype, fnName, {
+                value: wrapped,
+                writable: true,
+                enumerable: false,
+                configurable: true
+            });
+        }
+
+        wrapAbTransfer(nativeAbTransfer, "transfer");
+        wrapAbTransfer(nativeAbTransferToFixedLength, "transferToFixedLength");
 
         function makeWasmErrorClass(name) {
             function WasmError(message) {
@@ -1695,25 +1787,32 @@ final class WebAssemblyBridge: @unchecked Sendable {
         });
 
         // --- Streaming & Async Functions ---
+        function trackPromise(p) {
+            if (typeof global.__vaTrackRejection === "function") {
+                return global.__vaTrackRejection(p);
+            }
+            return p;
+        }
+
         function validate(bytes) {
             return Boolean(native.validate(bytes));
         }
 
         function compile(bytes) {
-            return Promise.resolve().then(function() {
+            return trackPromise(Promise.resolve().then(function() {
                 return new Module(bytes);
-            });
+            }));
         }
 
         function instantiate(bytesOrModule, importObject) {
-            return Promise.resolve().then(function() {
+            return trackPromise(Promise.resolve().then(function() {
                 if (bytesOrModule instanceof Module) {
                     return new Instance(bytesOrModule, importObject);
                 }
                 var mod = new Module(bytesOrModule);
                 var inst = new Instance(mod, importObject);
                 return { module: mod, instance: inst };
-            });
+            }));
         }
 
         function validateWasmResponse(resp) {
@@ -1735,15 +1834,15 @@ final class WebAssemblyBridge: @unchecked Sendable {
         }
 
         function compileStreaming(source) {
-            return Promise.resolve(source).then(validateWasmResponse).then(function(buf) {
+            return trackPromise(Promise.resolve(source).then(validateWasmResponse).then(function(buf) {
                 return compile(buf);
-            });
+            }));
         }
 
         function instantiateStreaming(source, importObject) {
-            return Promise.resolve(source).then(validateWasmResponse).then(function(buf) {
+            return trackPromise(Promise.resolve(source).then(validateWasmResponse).then(function(buf) {
                 return instantiate(buf, importObject);
-            });
+            }));
         }
 
         var WebAssemblyNS = {
@@ -1785,7 +1884,9 @@ final class WebAssemblyBridge: @unchecked Sendable {
             wrapExportedFunc: wrapExportedFunc,
             makeMemoryFromId: makeMemoryFromId,
             makeTableFromId: makeTableFromId,
-            makeGlobalFromId: makeGlobalFromId
+            makeGlobalFromId: makeGlobalFromId,
+            registerWasmBuffer: registerWasmBuffer,
+            makeEmptyBuffer: makeEmptyBuffer
         };
     })
     """#

@@ -53,7 +53,7 @@ enum NodeBuiltins {
     static func install(on context: JSContext, session: JSSession) {
         installFilesystemBindings(on: context, session: session)
         installPathAndProcessBindings(on: context, session: session)
-        installCryptoBindings(on: context)
+        installCryptoBindings(on: context, session: session)
         installSQLiteBindings(on: context, session: session)
         installBunBindings(on: context, session: session)
         installModuleHelperBindings(on: context, session: session)
@@ -159,7 +159,7 @@ enum NodeBuiltins {
             let data: Data
             if dataVal.isString {
                 data = Data((dataVal.toString() ?? "").utf8)
-            } else if let bytes = JSEventLoop.extractBytes(from: dataVal, in: ctx) {
+            } else if let bytes = JSEventLoop.extractBytes(from: dataVal, in: ctx, wasmBridge: session.wasmBridge) {
                 data = bytes
             } else {
                 session.throwJS("TypeError: The \"data\" argument must be of type string or Uint8Array/Buffer")
@@ -548,7 +548,7 @@ enum NodeBuiltins {
 
     // MARK: - CryptoKit Bindings
 
-    private static func installCryptoBindings(on context: JSContext) {
+    private static func installCryptoBindings(on context: JSContext, session: JSSession) {
         let randomBytes: @convention(block) (Int) -> JSValue = { [weak context] size in
             guard let ctx = context else { return JSValue() }
             guard size >= 0 else {
@@ -568,9 +568,9 @@ enum NodeBuiltins {
             return JSEventLoop.makeUint8Array(from: bytes, in: ctx)
         }
 
-        let digestHash: @convention(block) (String, JSValue) -> JSValue = { [weak context] algo, dataVal in
+        let digestHash: @convention(block) (String, JSValue) -> JSValue = { [weak session, weak context] algo, dataVal in
             guard let ctx = context else { return JSValue() }
-            let input = extractData(from: dataVal, in: ctx)
+            let input = extractData(from: dataVal, in: ctx, wasmBridge: session?.wasmBridge)
             let normalized = algo.lowercased().replacingOccurrences(of: "-", with: "")
             let digestData: Data
             switch normalized {
@@ -591,10 +591,10 @@ enum NodeBuiltins {
             return JSEventLoop.makeUint8Array(from: digestData, in: ctx)
         }
 
-        let digestHmac: @convention(block) (String, JSValue, JSValue) -> JSValue = { [weak context] algo, keyVal, dataVal in
+        let digestHmac: @convention(block) (String, JSValue, JSValue) -> JSValue = { [weak session, weak context] algo, keyVal, dataVal in
             guard let ctx = context else { return JSValue() }
-            let keyData = extractData(from: keyVal, in: ctx)
-            let input = extractData(from: dataVal, in: ctx)
+            let keyData = extractData(from: keyVal, in: ctx, wasmBridge: session?.wasmBridge)
+            let input = extractData(from: dataVal, in: ctx, wasmBridge: session?.wasmBridge)
             let key = SymmetricKey(data: keyData)
             let normalized = algo.lowercased().replacingOccurrences(of: "-", with: "")
             let macData: Data
@@ -616,11 +616,11 @@ enum NodeBuiltins {
             return JSEventLoop.makeUint8Array(from: macData, in: ctx)
         }
 
-        let verifyHmac: @convention(block) (String, JSValue, JSValue, JSValue) -> Bool = { [weak context] algo, keyVal, sigVal, dataVal in
+        let verifyHmac: @convention(block) (String, JSValue, JSValue, JSValue) -> Bool = { [weak session, weak context] algo, keyVal, sigVal, dataVal in
             guard let ctx = context else { return false }
-            let keyData = extractData(from: keyVal, in: ctx)
-            let sigData = extractData(from: sigVal, in: ctx)
-            let input = extractData(from: dataVal, in: ctx)
+            let keyData = extractData(from: keyVal, in: ctx, wasmBridge: session?.wasmBridge)
+            let sigData = extractData(from: sigVal, in: ctx, wasmBridge: session?.wasmBridge)
+            let input = extractData(from: dataVal, in: ctx, wasmBridge: session?.wasmBridge)
             let key = SymmetricKey(data: keyData)
             let normalized = algo.lowercased().replacingOccurrences(of: "-", with: "")
             switch normalized {
@@ -814,7 +814,7 @@ enum NodeBuiltins {
             }
             defer { sqlite3_finalize(stmt) }
 
-            if let bindErr = bindSQLiteParameters(stmt: stmt, paramsVal: paramsVal, in: ctx) {
+            if let bindErr = bindSQLiteParameters(stmt: stmt, paramsVal: paramsVal, in: ctx, wasmBridge: session.wasmBridge) {
                 session.throwJS(bindErr)
                 return NSNull()
             }
@@ -876,7 +876,7 @@ enum NodeBuiltins {
             }
             defer { sqlite3_finalize(stmt) }
 
-            if let bindErr = bindSQLiteParameters(stmt: stmt, paramsVal: paramsVal, in: ctx) {
+            if let bindErr = bindSQLiteParameters(stmt: stmt, paramsVal: paramsVal, in: ctx, wasmBridge: session.wasmBridge) {
                 session.throwJS(bindErr)
                 return NSNull()
             }
@@ -937,7 +937,12 @@ enum NodeBuiltins {
         }
     }
 
-    private static func bindSQLiteParameters(stmt: OpaquePointer, paramsVal: JSValue, in ctx: JSContext) -> String? {
+    private static func bindSQLiteParameters(
+        stmt: OpaquePointer,
+        paramsVal: JSValue,
+        in ctx: JSContext,
+        wasmBridge: WebAssemblyBridge? = nil
+    ) -> String? {
         if paramsVal.isNull || paramsVal.isUndefined {
             return nil
         }
@@ -947,7 +952,7 @@ enum NodeBuiltins {
             for idx in 0..<count {
                 let bindIdx = Int32(idx + 1)
                 let val = paramsVal.atIndex(idx) ?? JSValue(nullIn: ctx)!
-                if let err = bindSingleJSValue(stmt: stmt, index: bindIdx, value: val, in: ctx) {
+                if let err = bindSingleJSValue(stmt: stmt, index: bindIdx, value: val, in: ctx, wasmBridge: wasmBridge) {
                     return err
                 }
             }
@@ -970,7 +975,7 @@ enum NodeBuiltins {
                     }
                 }
                 if let chosen {
-                    if let err = bindSingleJSValue(stmt: stmt, index: bindIdx, value: chosen, in: ctx) {
+                    if let err = bindSingleJSValue(stmt: stmt, index: bindIdx, value: chosen, in: ctx, wasmBridge: wasmBridge) {
                         return err
                     }
                 }
@@ -985,7 +990,8 @@ enum NodeBuiltins {
         stmt: OpaquePointer,
         index bindIdx: Int32,
         value: JSValue,
-        in ctx: JSContext
+        in ctx: JSContext,
+        wasmBridge: WebAssemblyBridge? = nil
     ) -> String? {
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         let rc: Int32
@@ -1003,7 +1009,7 @@ enum NodeBuiltins {
         } else if value.isString {
             let str = value.toString() ?? ""
             rc = sqlite3_bind_text(stmt, bindIdx, str, -1, transient)
-        } else if let data = JSEventLoop.extractBytes(from: value, in: ctx) {
+        } else if let data = JSEventLoop.extractBytes(from: value, in: ctx, wasmBridge: wasmBridge) {
             if data.isEmpty {
                 rc = sqlite3_bind_blob(stmt, bindIdx, nil, 0, transient)
             } else {
@@ -1071,9 +1077,9 @@ enum NodeBuiltins {
             return matches.sorted()
         }
 
-        let bunHash: @convention(block) (JSValue) -> Double = { [weak context] input in
+        let bunHash: @convention(block) (JSValue) -> Double = { [weak session, weak context] input in
             guard let ctx = context else { return 0 }
-            let data = extractData(from: input, in: ctx)
+            let data = extractData(from: input, in: ctx, wasmBridge: session?.wasmBridge)
             // FNV-1a 53-bit safe integer hash (deterministic and fast)
             var hash: UInt64 = 14_695_981_039_346_656_037
             for byte in data {
@@ -1163,7 +1169,7 @@ enum NodeBuiltins {
             guard let session else { return }
             var bodyBytes: Data?
             if let ctx = context, !bytesVal.isNull && !bytesVal.isUndefined {
-                bodyBytes = JSEventLoop.extractBytes(from: bytesVal, in: ctx)
+                bodyBytes = JSEventLoop.extractBytes(from: bytesVal, in: ctx, wasmBridge: session.wasmBridge)
             }
             let textBody: String? = (!textVal.isNull && !textVal.isUndefined) ? textVal.toString() : nil
             session.completeServeRequest(
@@ -1184,11 +1190,15 @@ enum NodeBuiltins {
         context.setObject(serveComplete, forKeyedSubscript: "__vaServeComplete" as NSString)
     }
 
-    private static func extractData(from val: JSValue, in ctx: JSContext) -> Data {
+    private static func extractData(
+        from val: JSValue,
+        in ctx: JSContext,
+        wasmBridge: WebAssemblyBridge? = nil
+    ) -> Data {
         if val.isString {
             return Data((val.toString() ?? "").utf8)
         }
-        if let bytes = JSEventLoop.extractBytes(from: val, in: ctx) {
+        if let bytes = JSEventLoop.extractBytes(from: val, in: ctx, wasmBridge: wasmBridge) {
             return bytes
         }
         return Data((val.toString() ?? "").utf8)
@@ -1634,27 +1644,42 @@ enum NodeBuiltins {
         }
         return { canRead: canRead, canWrite: canWrite, create: create, exclusive: exclusive, truncate: truncate, append: append };
     }
+    function __vaNormalizeFSPath(p) {
+        if (p instanceof URL || (p && typeof p === "object" && p.protocol === "file:" && typeof p.pathname === "string")) {
+            return __vaURLModule.fileURLToPath(p);
+        }
+        if (typeof Buffer !== "undefined" && Buffer.isBuffer(p)) {
+            return p.toString("utf8");
+        }
+        if (p instanceof Uint8Array) {
+            return Buffer.from(p.buffer, p.byteOffset, p.byteLength).toString("utf8");
+        }
+        return String(p);
+    }
     var __vaFSModule = {
         constants: __vaFSConstants,
         readFileSync: function(path, options) {
+            var p = __vaNormalizeFSPath(path);
             try {
                 var enc = typeof options === "string" ? options : (options && options.encoding);
-                var bytes = __vaFSReadBytes(String(path));
+                var bytes = __vaFSReadBytes(p);
                 var buf = Buffer.from(bytes);
                 if (enc) return buf.toString(enc);
                 return buf;
             } catch (e) { throw __vaAttachFSErrorCode(e, "ENOENT"); }
         },
         writeFileSync: function(path, data) {
-            try { __vaFSWriteBytes(String(path), data, false); }
+            var p = __vaNormalizeFSPath(path);
+            try { __vaFSWriteBytes(p, data, false); }
             catch (e) { throw __vaAttachFSErrorCode(e, "EIO"); }
         },
         appendFileSync: function(path, data) {
-            try { __vaFSWriteBytes(String(path), data, true); }
+            var p = __vaNormalizeFSPath(path);
+            try { __vaFSWriteBytes(p, data, true); }
             catch (e) { throw __vaAttachFSErrorCode(e, "EIO"); }
         },
         openSync: function(path, flags) {
-            var p = String(path);
+            var p = __vaNormalizeFSPath(path);
             var mode = __vaParseOpenFlags(flags);
             try { __vaFSCheckPath(p, mode.canWrite); }
             catch (e) { throw __vaAttachFSErrorCode(e, "EACCES"); }
@@ -1759,36 +1784,41 @@ enum NodeBuiltins {
             delete __vaOpenFDs[fd];
         },
         existsSync: function(path) {
-            return __vaFileExists(String(path));
+            return __vaFileExists(__vaNormalizeFSPath(path));
         },
         mkdirSync: function(path, options) {
+            var p = __vaNormalizeFSPath(path);
             try {
                 var recursive = typeof options === "boolean" ? options : Boolean(options && options.recursive);
-                __vaFSMkdir(String(path), recursive);
+                __vaFSMkdir(p, recursive);
             } catch (e) { throw __vaAttachFSErrorCode(e, "EIO"); }
         },
         rmSync: function(path, options) {
+            var p = __vaNormalizeFSPath(path);
             try {
                 var recursive = Boolean(options && options.recursive);
                 var force = Boolean(options && options.force);
-                __vaFSRm(String(path), recursive, force);
+                __vaFSRm(p, recursive, force);
             } catch (e) { throw __vaAttachFSErrorCode(e, "ENOENT"); }
         },
         rmdirSync: function(path, options) {
+            var p = __vaNormalizeFSPath(path);
             try {
                 var recursive = Boolean(options && options.recursive);
-                __vaFSRmdir(String(path), recursive);
+                __vaFSRmdir(p, recursive);
             } catch (e) { throw __vaAttachFSErrorCode(e, "ENOENT"); }
         },
         unlinkSync: function(path) {
-            try { __vaFSUnlink(String(path)); }
+            var p = __vaNormalizeFSPath(path);
+            try { __vaFSUnlink(p); }
             catch (e) { throw __vaAttachFSErrorCode(e, "ENOENT"); }
         },
         readdirSync: function(path, options) {
+            var p = __vaNormalizeFSPath(path);
             try {
                 var withFileTypes = Boolean(options && options.withFileTypes);
                 var recursive = Boolean(options && options.recursive);
-                var raw = __vaFSReaddir(String(path), withFileTypes, recursive);
+                var raw = __vaFSReaddir(p, withFileTypes, recursive);
                 if (withFileTypes && Array.isArray(raw)) {
                     return raw.map(__vaMakeDirent);
                 }
@@ -1796,29 +1826,37 @@ enum NodeBuiltins {
             } catch (e) { throw __vaAttachFSErrorCode(e, "ENOENT"); }
         },
         statSync: function(path) {
-            try { return __vaMakeStats(__vaFSStat(String(path), true)); }
+            var p = __vaNormalizeFSPath(path);
+            try { return __vaMakeStats(__vaFSStat(p, true)); }
             catch (e) { throw __vaAttachFSErrorCode(e, "ENOENT"); }
         },
         lstatSync: function(path) {
-            try { return __vaMakeStats(__vaFSStat(String(path), false)); }
+            var p = __vaNormalizeFSPath(path);
+            try { return __vaMakeStats(__vaFSStat(p, false)); }
             catch (e) { throw __vaAttachFSErrorCode(e, "ENOENT"); }
         },
         copyFileSync: function(src, dest) {
-            try { __vaFSCopy(String(src), String(dest)); }
+            var s = __vaNormalizeFSPath(src);
+            var d = __vaNormalizeFSPath(dest);
+            try { __vaFSCopy(s, d); }
             catch (e) { throw __vaAttachFSErrorCode(e, "EIO"); }
         },
         renameSync: function(oldPath, newPath) {
-            try { __vaFSRename(String(oldPath), String(newPath)); }
+            var o = __vaNormalizeFSPath(oldPath);
+            var n = __vaNormalizeFSPath(newPath);
+            try { __vaFSRename(o, n); }
             catch (e) { throw __vaAttachFSErrorCode(e, "EIO"); }
         },
         realpathSync: function(path) {
-            try { return __vaFSRealpath(String(path)); }
+            var p = __vaNormalizeFSPath(path);
+            try { return __vaFSRealpath(p); }
             catch (e) { throw __vaAttachFSErrorCode(e, "ENOENT"); }
         },
         mkdtempSync: function(prefix, options) {
+            var p = __vaNormalizeFSPath(prefix);
             try {
                 var enc = typeof options === "string" ? options : (options && options.encoding);
-                var created = __vaFSMkdtemp(String(prefix));
+                var created = __vaFSMkdtemp(p);
                 if (enc === "buffer") return Buffer.from(created);
                 return created;
             } catch (e) { throw __vaAttachFSErrorCode(e, "EIO"); }
@@ -1869,6 +1907,9 @@ enum NodeBuiltins {
         URL: URL,
         URLSearchParams: URLSearchParams,
         fileURLToPath: function(input) {
+            if (input && typeof input === "object" && !(input instanceof URL) && input.protocol === "file:" && typeof input.pathname === "string") {
+                return decodeURIComponent(input.pathname);
+            }
             var u = input instanceof URL ? input : new URL(String(input));
             if (u.protocol !== "file:") throw new TypeError("The URL must be of scheme file");
             return decodeURIComponent(u.pathname);
@@ -1978,9 +2019,114 @@ enum NodeBuiltins {
         globalThis.crypto.subtle = __vaCryptoSubtle;
     }
 
+    function __vaValidateRandomFillArgs(buffer, offset, size) {
+        var ab, baseByteOffset, totalByteLength, elementSize;
+        if (ArrayBuffer.isView(buffer)) {
+            ab = buffer.buffer;
+            baseByteOffset = buffer.byteOffset;
+            totalByteLength = buffer.byteLength;
+            elementSize = (typeof buffer.BYTES_PER_ELEMENT === "number" && buffer.BYTES_PER_ELEMENT > 0)
+                ? buffer.BYTES_PER_ELEMENT
+                : 1;
+        } else if (buffer instanceof ArrayBuffer) {
+            ab = buffer;
+            baseByteOffset = 0;
+            totalByteLength = buffer.byteLength;
+            elementSize = 1;
+        } else {
+            throw new TypeError('The "buffer" argument must be an instance of ArrayBuffer or ArrayBufferView.');
+        }
+
+        var totalUnits = Math.floor(totalByteLength / elementSize);
+        var startUnits;
+        if (offset === undefined) {
+            startUnits = 0;
+        } else if (typeof offset !== "number") {
+            throw new TypeError('The "offset" argument must be of type number.');
+        } else if (!Number.isInteger(offset) || offset < 0 || offset > totalUnits) {
+            throw new RangeError('The value of "offset" is out of range. It must be >= 0 && <= ' + totalUnits + '. Received ' + offset);
+        } else {
+            startUnits = offset;
+        }
+
+        var maxCount = totalUnits - startUnits;
+        var countUnits;
+        if (size === undefined) {
+            countUnits = maxCount;
+        } else if (typeof size !== "number") {
+            throw new TypeError('The "size" argument must be of type number.');
+        } else if (!Number.isInteger(size) || size < 0 || size > maxCount) {
+            throw new RangeError('The value of "size" is out of range. It must be >= 0 && <= ' + maxCount + '. Received ' + size);
+        } else {
+            countUnits = size;
+        }
+
+        return {
+            ab: ab,
+            startByte: baseByteOffset + startUnits * elementSize,
+            byteCount: countUnits * elementSize
+        };
+    }
+
+    function __vaFillRandomBytes(ab, startByte, byteCount) {
+        var pos = 0;
+        while (pos < byteCount) {
+            var chunk = Math.min(65536, byteCount - pos);
+            __vaGetRandomValues(new Uint8Array(ab, startByte + pos, chunk));
+            pos += chunk;
+        }
+    }
+
     var __vaCryptoModule = {
         randomUUID: function() { return __vaRandomUUID(); },
-        randomBytes: function(size) { return Buffer.from(__vaCryptoRandomBytes(size | 0)); },
+        randomBytes: function(size, callback) {
+            if (callback !== undefined && typeof callback !== "function") {
+                throw new TypeError('The "callback" argument must be of type function.');
+            }
+            if (typeof size !== "number") {
+                throw new TypeError('The "size" argument must be of type number.');
+            }
+            if (!Number.isInteger(size) || size < 0 || size > 2147483647) {
+                throw new RangeError('The value of "size" is out of range.');
+            }
+            var buf = Buffer.from(__vaCryptoRandomBytes(size));
+            if (typeof callback === "function") {
+                queueMicrotask(function() { callback(null, buf); });
+                return;
+            }
+            return buf;
+        },
+        randomFillSync: function(buffer, offset, size) {
+            var range = __vaValidateRandomFillArgs(buffer, offset, size);
+            __vaFillRandomBytes(range.ab, range.startByte, range.byteCount);
+            return buffer;
+        },
+        randomFill: function(buffer, offset, size, callback) {
+            if (typeof offset === "function") {
+                callback = offset;
+                offset = undefined;
+                size = undefined;
+            } else if (typeof size === "function") {
+                if (offset === undefined) {
+                    throw new TypeError('The "offset" argument must be of type number.');
+                }
+                callback = size;
+                size = undefined;
+            }
+            if (typeof callback !== "function") {
+                throw new TypeError('The "cb" argument must be of type function.');
+            }
+            var range = __vaValidateRandomFillArgs(buffer, offset, size);
+            queueMicrotask(function() {
+                try {
+                    __vaFillRandomBytes(range.ab, range.startByte, range.byteCount);
+                } catch (err) {
+                    callback(err);
+                    return;
+                }
+                callback(null, buffer);
+            });
+        },
         getRandomValues: function(typedArray) { return __vaGetRandomValues(typedArray); },
         subtle: __vaCryptoSubtle,
         webcrypto: globalThis.crypto,
@@ -2590,7 +2736,7 @@ enum NodeBuiltins {
         Database: SQLiteDatabase,
         Glob: __vaBunGlob,
         file: function(path) {
-            var p = String(path);
+            var p = __vaNormalizeFSPath(path);
             return {
                 name: p,
                 get size() {
@@ -2608,7 +2754,7 @@ enum NodeBuiltins {
             };
         },
         write: function(path, content) {
-            var p = String(path);
+            var p = __vaNormalizeFSPath(path);
             if (content && typeof content === "object" && typeof content.arrayBuffer === "function" && !(content instanceof Uint8Array)) {
                 return content.arrayBuffer().then(function(ab) {
                     return __vaFSWriteBytes(p, new Uint8Array(ab), false);

@@ -761,6 +761,297 @@ struct M84RuntimeTests {
         #expect(json["rmdirFile"] as? String == "ENOTDIR")
     }
 
+    @Test("NodeBuiltins fs and Bun.file/Bun.write accept file:// URL and Buffer paths and reject non-file URLs with TypeError")
+    func nodeBuiltinsFSAndBunAcceptURLAndBufferPaths() throws {
+        let root = try makeTempDirectory(prefix: "m84-node-fs-url")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let targetURL = root.appendingPathComponent("hello world.txt")
+        try "url-buffer-ok".write(to: targetURL, atomically: true, encoding: .utf8)
+        let bunWriteURL = root.appendingPathComponent("bun-written.txt")
+
+        let runtime = VibeArborJSRuntime()
+        let script = """
+        const fs = require("node:fs");
+        const { pathToFileURL } = require("node:url");
+        const filePath = \(Self.jsStringLiteral(targetURL.path));
+        const fileUrl = pathToFileURL(filePath);
+        const pathBuf = Buffer.from(filePath, "utf8");
+        const bunWriteUrl = pathToFileURL(\(Self.jsStringLiteral(bunWriteURL.path)));
+
+        (async function() {
+            const readUrlSync = fs.readFileSync(fileUrl, "utf8");
+            const duckFileUrl = { protocol: "file:", pathname: fileUrl.pathname };
+            const readDuckUrlSync = fs.readFileSync(duckFileUrl, "utf8");
+            const readPromiseUrl = await fs.promises.readFile(fileUrl, "utf8");
+            const existsUrl = fs.existsSync(fileUrl);
+            const statUrlSize = fs.statSync(fileUrl).size;
+            const readBufSync = fs.readFileSync(pathBuf, "utf8");
+            const existsBuf = fs.existsSync(pathBuf);
+
+            await Bun.write(bunWriteUrl, "bun-url-payload");
+            const bunFileText = await Bun.file(bunWriteUrl).text();
+            const bunFileExists = await Bun.file(fileUrl).exists();
+
+            const httpsUrl = new URL("https://example.com/nope.txt");
+            let readSyncTypeErr = false;
+            try { fs.readFileSync(httpsUrl); } catch (e) { readSyncTypeErr = (e instanceof TypeError); }
+
+            let existsSyncTypeErr = false;
+            try { fs.existsSync(httpsUrl); } catch (e) { existsSyncTypeErr = (e instanceof TypeError); }
+
+            let promiseReadTypeErr = false;
+            try { await fs.promises.readFile(httpsUrl); } catch (e) { promiseReadTypeErr = (e instanceof TypeError); }
+
+            let bunFileTypeErr = false;
+            try { Bun.file(httpsUrl); } catch (e) { bunFileTypeErr = (e instanceof TypeError); }
+
+            console.log(JSON.stringify({
+                readUrlSync,
+                readDuckUrlSync,
+                readPromiseUrl,
+                existsUrl,
+                statUrlSize,
+                readBufSync,
+                existsBuf,
+                bunFileText,
+                bunFileExists,
+                readSyncTypeErr,
+                existsSyncTypeErr,
+                promiseReadTypeErr,
+                bunFileTypeErr
+            }));
+        })();
+        """
+
+        let res = runtime.execute(
+            argv: ["bun", "eval", script],
+            cwd: root.path,
+            env: ["VIBEARBOR_SANDBOX_ROOT": root.path]
+        )
+        #expect(res.exitCode == 0, "stderr: \(res.stderr)")
+        let trimmed = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let data = try #require(trimmed.data(using: .utf8))
+        let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(json["readUrlSync"] as? String == "url-buffer-ok")
+        #expect(json["readDuckUrlSync"] as? String == "url-buffer-ok")
+        #expect(json["readPromiseUrl"] as? String == "url-buffer-ok")
+        #expect(json["existsUrl"] as? Bool == true)
+        #expect(json["statUrlSize"] as? Int == 13)
+        #expect(json["readBufSync"] as? String == "url-buffer-ok")
+        #expect(json["existsBuf"] as? Bool == true)
+        #expect(json["bunFileText"] as? String == "bun-url-payload")
+        #expect(json["bunFileExists"] as? Bool == true)
+        #expect(json["readSyncTypeErr"] as? Bool == true)
+        #expect(json["existsSyncTypeErr"] as? Bool == true)
+        #expect(json["promiseReadTypeErr"] as? Bool == true)
+        #expect(json["bunFileTypeErr"] as? Bool == true)
+    }
+
+    @Test("node:crypto supports randomFillSync, randomFill, and callback randomBytes without pinning WebAssembly memory")
+    func cryptoRandomFillAndCallbackRandomBytes() async throws {
+        let root = try makeTempDirectory(prefix: "m84-crypto-fill")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let runtime = VibeArborJSRuntime(wasmEngine: MinimalMemoryOnlyWasmEngine())
+        let script = """
+        (async () => {
+            const crypto = require("node:crypto");
+            const out = {};
+            const hasNonZero = (view, start = 0, end = view.length) => {
+                for (let i = start; i < end; i++) {
+                    if (view[i] !== 0) return true;
+                }
+                return false;
+            };
+            const allZero = (view, start = 0, end = view.length) => {
+                for (let i = start; i < end; i++) {
+                    if (view[i] !== 0) return false;
+                }
+                return true;
+            };
+
+            // Buffer
+            const buf = Buffer.alloc(32);
+            const bufRet = crypto.randomFillSync(buf);
+            out.bufSameRef = (bufRet === buf);
+            out.bufFilled = hasNonZero(buf);
+
+            // Uint8Array with offset & size
+            const u8 = new Uint8Array(24);
+            crypto.randomFillSync(u8, 4, 16);
+            out.u8PrefixZero = allZero(u8, 0, 4);
+            out.u8SliceFilled = hasNonZero(u8, 4, 20);
+            out.u8SuffixZero = allZero(u8, 20, 24);
+
+            // Uint16Array uses element-indexed offset & size
+            const u16 = new Uint16Array(16);
+            crypto.randomFillSync(u16, 2, 10);
+            out.u16PrefixZero = allZero(u16, 0, 2);
+            out.u16SliceFilled = hasNonZero(u16, 2, 12);
+            out.u16SuffixZero = allZero(u16, 12, 16);
+
+            // DataView uses byte-indexed offset & size honoring non-zero byteOffset
+            const dvBacking = new Uint8Array(40);
+            const dv = new DataView(dvBacking.buffer, 8, 24);
+            crypto.randomFillSync(dv, 4, 16);
+            out.dvBackingBeforeZero = allZero(dvBacking, 0, 12);
+            out.dvSliceFilled = hasNonZero(dvBacking, 12, 28);
+            out.dvBackingAfterZero = allZero(dvBacking, 28, 40);
+
+            // ArrayBuffer
+            const ab = new ArrayBuffer(32);
+            const abRet = crypto.randomFillSync(ab, 8, 16);
+            const abView = new Uint8Array(ab);
+            out.abSameRef = (abRet === ab);
+            out.abPrefixZero = allZero(abView, 0, 8);
+            out.abSliceFilled = hasNonZero(abView, 8, 24);
+            out.abSuffixZero = allZero(abView, 24, 32);
+
+            // Large > 65536-byte buffer (verifies 64 KiB chunking)
+            const big = new Uint8Array(131072);
+            crypto.randomFillSync(big);
+            out.bigChunk1Filled = hasNonZero(big, 0, 65536);
+            out.bigChunk2Filled = hasNonZero(big, 65536, 131072);
+
+            // Zero-copy pin-free over WebAssembly.Memory.buffer
+            const mem = new WebAssembly.Memory({ initial: 1 });
+            const oldBuf = mem.buffer;
+            const wasmView = new Uint8Array(oldBuf, 16, 32);
+            crypto.randomFillSync(wasmView);
+            out.wasmFilled = hasNonZero(wasmView);
+            mem.grow(1);
+            out.wasmOldDetached = (oldBuf.detached === true && oldBuf.byteLength === 0);
+
+            // Validation errors
+            const throwsKind = (fn, Ctor) => {
+                try { fn(); return false; } catch (e) { return e instanceof Ctor; }
+            };
+            out.errNonBuffer = throwsKind(() => crypto.randomFillSync("nope"), TypeError);
+            out.errOffsetType = throwsKind(() => crypto.randomFillSync(new Uint8Array(8), "1"), TypeError);
+            out.errSizeType = throwsKind(() => crypto.randomFillSync(new Uint8Array(8), 0, "4"), TypeError);
+            out.errOffsetNeg = throwsKind(() => crypto.randomFillSync(new Uint8Array(8), -1), RangeError);
+            out.errOffsetFloat = throwsKind(() => crypto.randomFillSync(new Uint8Array(8), 1.5), RangeError);
+            out.errOffsetNaN = throwsKind(() => crypto.randomFillSync(new Uint8Array(8), NaN), RangeError);
+            out.errOffsetInf = throwsKind(() => crypto.randomFillSync(new Uint8Array(8), Infinity), RangeError);
+            out.errOffsetNegInf = throwsKind(() => crypto.randomFillSync(new Uint8Array(8), -Infinity), RangeError);
+            out.errOffsetOob = throwsKind(() => crypto.randomFillSync(new Uint8Array(8), 9), RangeError);
+            out.errSizeNaN = throwsKind(() => crypto.randomFillSync(new Uint8Array(8), 0, NaN), RangeError);
+            out.errSizeInf = throwsKind(() => crypto.randomFillSync(new Uint8Array(8), 0, Infinity), RangeError);
+            out.errSizeNegInf = throwsKind(() => crypto.randomFillSync(new Uint8Array(8), 0, -Infinity), RangeError);
+            out.errSizeOob = throwsKind(() => crypto.randomFillSync(new Uint8Array(8), 4, 5), RangeError);
+            out.errU16SizeOob = throwsKind(() => crypto.randomFillSync(new Uint16Array(4), 2, 3), RangeError);
+            out.errMissingCb = throwsKind(() => crypto.randomFill(new Uint8Array(8)), TypeError);
+            out.errUndefOffsetWithCb = throwsKind(() => crypto.randomFill(new Uint8Array(8), undefined, () => {}), TypeError);
+            out.errRandomBytesBadCb = throwsKind(() => crypto.randomBytes(16, "notfn"), TypeError);
+            out.errRandomBytesBadSizeType = throwsKind(() => crypto.randomBytes("16"), TypeError);
+            out.errRandomBytesNegSize = throwsKind(() => crypto.randomBytes(-1), RangeError);
+            out.errRandomBytesFloatSize = throwsKind(() => crypto.randomBytes(1.5), RangeError);
+            out.errRandomBytesNaNSize = throwsKind(() => crypto.randomBytes(NaN), RangeError);
+            out.errRandomBytesInfSize = throwsKind(() => crypto.randomBytes(Infinity), RangeError);
+            out.errRandomBytesHugeSize = throwsKind(() => crypto.randomBytes(2147483648), RangeError);
+
+            // Zero-length and pre-detached ArrayBuffer handling
+            const empty = new Uint8Array(0);
+            out.emptyFillOk = (crypto.randomFillSync(empty) === empty);
+            const preDetached = new ArrayBuffer(16);
+            preDetached.transfer(0);
+            out.preDetachedZeroLenOk = (crypto.randomFillSync(preDetached) === preDetached);
+
+            // Async randomFill forms: (buf, cb), (buf, off, cb), (buf, off, size, cb)
+            const a1 = new Uint8Array(24);
+            const r1 = await new Promise((resolve, reject) => {
+                crypto.randomFill(a1, (err, b) => err ? reject(err) : resolve(b));
+            });
+            out.async1Ok = (r1 === a1 && hasNonZero(a1));
+
+            const a2 = new Uint8Array(24);
+            const r2 = await new Promise((resolve, reject) => {
+                crypto.randomFill(a2, 8, (err, b) => err ? reject(err) : resolve(b));
+            });
+            out.async2Ok = (r2 === a2 && allZero(a2, 0, 8) && hasNonZero(a2, 8, 24));
+
+            const a3 = new Uint8Array(24);
+            const r3 = await new Promise((resolve, reject) => {
+                crypto.randomFill(a3, 4, 12, (err, b) => err ? reject(err) : resolve(b));
+            });
+            out.async3Ok = (r3 === a3 && allZero(a3, 0, 4) && hasNonZero(a3, 4, 16) && allZero(a3, 16, 24));
+
+            // Async randomFill forwards error when WebAssembly.Memory grows and detaches buffer before microtask runs
+            const mem2 = new WebAssembly.Memory({ initial: 1 });
+            const oldView2 = new Uint8Array(mem2.buffer, 0, 32);
+            const detachErr = await new Promise((resolve) => {
+                crypto.randomFill(oldView2, (err) => resolve(err));
+                mem2.grow(1);
+            });
+            out.asyncDetachedErr = (detachErr instanceof TypeError);
+
+            // Throwing callback is invoked exactly once and propagates original error instead of being caught and re-invoked
+            let cbCalls = 0;
+            let caughtCbErr = null;
+            const origQueueMicrotask = globalThis.queueMicrotask;
+            let capturedTask = null;
+            globalThis.queueMicrotask = (fn) => { capturedTask = fn; };
+            try {
+                crypto.randomFill(new Uint8Array(8), () => {
+                    cbCalls += 1;
+                    throw new Error("cb-boom");
+                });
+            } finally {
+                globalThis.queueMicrotask = origQueueMicrotask;
+            }
+            try {
+                capturedTask();
+            } catch (e) {
+                caughtCbErr = e;
+            }
+            out.throwingCbOnce = (cbCalls === 1 && caughtCbErr instanceof Error && caughtCbErr.message === "cb-boom");
+
+            // Async randomBytes(size, cb)
+            let syncRet = "sentinel";
+            const rb = await new Promise((resolve, reject) => {
+                syncRet = crypto.randomBytes(16, (err, b) => err ? reject(err) : resolve(b));
+            });
+            out.randomBytesCbSyncUndef = (syncRet === undefined);
+            out.randomBytesCbOk = (Buffer.isBuffer(rb) && rb.length === 16 && hasNonZero(rb));
+
+            console.log(JSON.stringify(out));
+        })();
+        """
+
+        let res = await runtime.executeAsync(
+            argv: ["bun", "eval", script],
+            cwd: root.path,
+            env: ["VIBEARBOR_SANDBOX_ROOT": root.path]
+        )
+        #expect(res.exitCode == 0, "stderr: \(res.stderr)")
+        let trimmed = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let data = try #require(trimmed.data(using: .utf8))
+        let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+
+        for key in [
+            "bufSameRef", "bufFilled",
+            "u8PrefixZero", "u8SliceFilled", "u8SuffixZero",
+            "u16PrefixZero", "u16SliceFilled", "u16SuffixZero",
+            "dvBackingBeforeZero", "dvSliceFilled", "dvBackingAfterZero",
+            "abSameRef", "abPrefixZero", "abSliceFilled", "abSuffixZero",
+            "bigChunk1Filled", "bigChunk2Filled",
+            "wasmFilled", "wasmOldDetached",
+            "errNonBuffer", "errOffsetType", "errSizeType",
+            "errOffsetNeg", "errOffsetFloat", "errOffsetNaN", "errOffsetInf", "errOffsetNegInf", "errOffsetOob",
+            "errSizeNaN", "errSizeInf", "errSizeNegInf", "errSizeOob", "errU16SizeOob",
+            "errMissingCb", "errUndefOffsetWithCb",
+            "errRandomBytesBadCb", "errRandomBytesBadSizeType", "errRandomBytesNegSize",
+            "errRandomBytesFloatSize", "errRandomBytesNaNSize", "errRandomBytesInfSize", "errRandomBytesHugeSize",
+            "emptyFillOk", "preDetachedZeroLenOk",
+            "async1Ok", "async2Ok", "async3Ok",
+            "asyncDetachedErr", "throwingCbOnce",
+            "randomBytesCbSyncUndef", "randomBytesCbOk",
+        ] {
+            #expect(json[key] as? Bool == true, "Expected \(key) == true, got \(String(describing: json[key]))")
+        }
+    }
+
     private static func jsStringLiteral(_ value: String) -> String {
         let data = try! JSONSerialization.data(withJSONObject: [value])
         let arr = String(decoding: data, as: UTF8.self)
@@ -830,4 +1121,119 @@ private final class MockServeCoordinatorBox: @unchecked Sendable {
         }
         throw NSError(domain: "M84RuntimeTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for Bun.serve registration"])
     }
+}
+
+private struct MinimalMemoryOnlyWasmEngine: WebAssemblyEngineProviding {
+    var isAvailable: Bool { true }
+    func validate(_ bytes: Data) -> Result<Void, WasmEngineError> { .success(()) }
+    func makeStoreSession(options: WasmStoreOptions) -> Result<any WebAssemblyStoreSession, WasmEngineError> {
+        .success(MinimalMemoryOnlyWasmStore(maxMemoryPages: options.maxMemoryPages))
+    }
+}
+
+private final class MinimalMemoryOnlyWasmStore: WebAssemblyStoreSession, @unchecked Sendable {
+    private final class MemBuffer {
+        var ptr: UnsafeMutablePointer<UInt8>
+        var retired: [UnsafeMutablePointer<UInt8>] = []
+        var byteLength: Int
+        var currentPages: UInt32
+        var maxPages: UInt32?
+        var generation: UInt64 = 0
+
+        init(pages: UInt32, maxPages: UInt32?) {
+            let len = Int(pages) * 65536
+            self.ptr = UnsafeMutablePointer<UInt8>.allocate(capacity: max(1, len))
+            if len > 0 { self.ptr.initialize(repeating: 0, count: len) }
+            self.byteLength = len
+            self.currentPages = pages
+            self.maxPages = maxPages
+        }
+
+        deinit {
+            ptr.deallocate()
+            for p in retired { p.deallocate() }
+        }
+    }
+
+    private let lock = NSLock()
+    private let maxStorePages: UInt32
+    private var nextId: UInt64 = 1
+    private var memories: [UInt64: MemBuffer] = [:]
+
+    init(maxMemoryPages: UInt32) {
+        self.maxStorePages = maxMemoryPages
+    }
+
+    func compileModule(_ bytes: Data) -> Result<any WebAssemblyCompiledModule, WasmEngineError> {
+        .failure(WasmEngineError(status: .runtime, message: "not implemented"))
+    }
+    func instantiate(module: any WebAssemblyCompiledModule, imports: [WasmImportBinding], hostCallHandler: WasmHostCallHandler?) -> Result<[WasmInstantiatedExport], WasmEngineError> {
+        .failure(WasmEngineError(status: .runtime, message: "not implemented"))
+    }
+    func callFunction(funcId: UInt64, args: [WasmValue], resultCount: Int) -> Result<[WasmValue], WasmEngineError> {
+        .failure(WasmEngineError(status: .runtime, message: "not implemented"))
+    }
+    func functionSignature(funcId: UInt64) -> WasmFuncSignature? { nil }
+
+    func createMemory(initialPages: UInt32, maxPages: UInt32?, shared: Bool) -> Result<UInt64, WasmEngineError> {
+        lock.withLock {
+            let id = nextId
+            nextId += 1
+            memories[id] = MemBuffer(pages: initialPages, maxPages: maxPages)
+            return .success(id)
+        }
+    }
+
+    func memoryView(memId: UInt64) -> Result<WasmMemoryView, WasmEngineError> {
+        lock.withLock {
+            guard let m = memories[memId] else {
+                return .failure(WasmEngineError(status: .runtime, message: "memory not found"))
+            }
+            return .success(WasmMemoryView(
+                data: m.byteLength == 0 ? nil : m.ptr,
+                byteLength: m.byteLength,
+                currentPages: m.currentPages,
+                maxPages: m.maxPages.map(Int32.init) ?? -1,
+                generation: m.generation
+            ))
+        }
+    }
+
+    func growMemory(memId: UInt64, deltaPages: UInt32) -> Result<Int32, WasmEngineError> {
+        lock.withLock {
+            guard let m = memories[memId] else {
+                return .failure(WasmEngineError(status: .runtime, message: "memory not found"))
+            }
+            let (newPages, overflow) = m.currentPages.addingReportingOverflow(deltaPages)
+            if overflow || newPages > maxStorePages || (m.maxPages != nil && newPages > m.maxPages!) {
+                return .failure(WasmEngineError(status: .runtime, message: "cannot grow memory"))
+            }
+            let prev = Int32(m.currentPages)
+            if deltaPages > 0 {
+                let newLen = Int(newPages) * 65536
+                let newPtr = UnsafeMutablePointer<UInt8>.allocate(capacity: max(1, newLen))
+                newPtr.initialize(repeating: 0, count: newLen)
+                if m.byteLength > 0 { newPtr.initialize(from: m.ptr, count: m.byteLength) }
+                m.retired.append(m.ptr)
+                m.ptr = newPtr
+                m.byteLength = newLen
+                m.currentPages = newPages
+                m.generation &+= 1
+            }
+            return .success(prev)
+        }
+    }
+
+    func createTable(elementKind: WasmValueKind, initialLength: UInt32, maxLength: UInt32?, initialValue: WasmValue) -> Result<UInt64, WasmEngineError> {
+        .failure(WasmEngineError(status: .runtime, message: "not implemented"))
+    }
+    func tableSize(tableId: UInt64) -> Result<UInt32, WasmEngineError> { .failure(WasmEngineError(status: .runtime, message: "not implemented")) }
+    func tableGet(tableId: UInt64, index: UInt32) -> Result<WasmValue, WasmEngineError> { .failure(WasmEngineError(status: .runtime, message: "not implemented")) }
+    func tableSet(tableId: UInt64, index: UInt32, value: WasmValue) -> Result<Void, WasmEngineError> { .failure(WasmEngineError(status: .runtime, message: "not implemented")) }
+    func tableGrow(tableId: UInt64, delta: UInt32, initialValue: WasmValue) -> Result<Int32, WasmEngineError> { .failure(WasmEngineError(status: .runtime, message: "not implemented")) }
+    func createGlobal(initialValue: WasmValue, mutable: Bool) -> Result<UInt64, WasmEngineError> { .failure(WasmEngineError(status: .runtime, message: "not implemented")) }
+    func globalGet(globalId: UInt64) -> Result<WasmValue, WasmEngineError> { .failure(WasmEngineError(status: .runtime, message: "not implemented")) }
+    func globalSet(globalId: UInt64, value: WasmValue) -> Result<Void, WasmEngineError> { .failure(WasmEngineError(status: .runtime, message: "not implemented")) }
+    func drainDroppedExternRefs() -> [UInt64] { [] }
+    func dispose() { lock.withLock { memories.removeAll() } }
 }

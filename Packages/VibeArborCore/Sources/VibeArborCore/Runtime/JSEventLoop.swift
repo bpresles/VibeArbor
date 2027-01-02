@@ -159,6 +159,7 @@ final class JSEventLoop: @unchecked Sendable {
     private var pendingAsyncCount = 0
     private var activeServeCount = 0
     private var stopped = false
+    private var traceRejections = false
 
     init(urlSession: URLSession, cancelFlag: JSCancelFlag = JSCancelFlag()) {
         self.urlSession = urlSession
@@ -246,6 +247,10 @@ final class JSEventLoop: @unchecked Sendable {
             self.context = context
             self.session = session
 
+            let traceRejections = session.env["VIBEARBOR_TRACE_REJECTIONS"] == "1"
+            self.traceRejections = traceRejections
+            context.setObject(traceRejections, forKeyedSubscript: "__vaTraceRejectionsEnabled" as NSString)
+
             self.installTimerBindings(on: context)
             self.installPlatformHelpers(on: context)
             self.installFetchBindings(on: context)
@@ -259,6 +264,8 @@ final class JSEventLoop: @unchecked Sendable {
         performSync {
             self.context = context
             self.session = nil
+            self.traceRejections = false
+            context.setObject(false, forKeyedSubscript: "__vaTraceRejectionsEnabled" as NSString)
 
             let noopLog: @convention(block) (String) -> Void = { _ in }
             if context.objectForKeyedSubscript("__vaStdout")?.isUndefined ?? true {
@@ -280,10 +287,16 @@ final class JSEventLoop: @unchecked Sendable {
         self.context = context
     }
 
+    private func flushUnhandledRejectionsOnWorkerThread() {
+        guard traceRejections, let ctx = self.context else { return }
+        _ = ctx.evaluateScript("if (typeof __vaFlushUnhandledRejections === 'function') __vaFlushUnhandledRejections();")
+    }
+
     func drainMicrotasks() {
         performSync {
             guard let ctx = self.context else { return }
             _ = ctx.evaluateScript("__vaDrainMicrotasks();")
+            self.flushUnhandledRejectionsOnWorkerThread()
         }
     }
 
@@ -302,6 +315,9 @@ final class JSEventLoop: @unchecked Sendable {
                 return .cancelled
             }
             if stopCondition?() == true {
+                performSync {
+                    self.flushUnhandledRejectionsOnWorkerThread()
+                }
                 return .idle
             }
 
@@ -317,14 +333,17 @@ final class JSEventLoop: @unchecked Sendable {
                 }
 
                 if let code = self.session?.exitCode {
+                    self.flushUnhandledRejectionsOnWorkerThread()
                     return .exited(code)
                 }
                 if stopCondition?() == true {
+                    self.flushUnhandledRejectionsOnWorkerThread()
                     return .idle
                 }
 
                 // 1. Drain microtasks
                 _ = ctx.evaluateScript("__vaDrainMicrotasks();")
+                self.flushUnhandledRejectionsOnWorkerThread()
                 if let code = self.session?.exitCode {
                     return .exited(code)
                 }
@@ -342,6 +361,7 @@ final class JSEventLoop: @unchecked Sendable {
                         }
                         _ = imm.callback.call(withArguments: imm.args)
                         _ = ctx.evaluateScript("__vaDrainMicrotasks();")
+                        self.flushUnhandledRejectionsOnWorkerThread()
                         if let code = self.session?.exitCode {
                             return .exited(code)
                         }
@@ -382,6 +402,7 @@ final class JSEventLoop: @unchecked Sendable {
 
                     _ = timer.callback.call(withArguments: timer.args)
                     _ = ctx.evaluateScript("__vaDrainMicrotasks();")
+                    self.flushUnhandledRejectionsOnWorkerThread()
                     if let code = self.session?.exitCode {
                         return .exited(code)
                     }
@@ -400,6 +421,7 @@ final class JSEventLoop: @unchecked Sendable {
 
                 let hasRefTimers = self.timers.values.contains(where: { $0.isRef })
                 if !hasRefTimers && self.pendingAsyncCount == 0 && self.activeServeCount == 0 {
+                    self.flushUnhandledRejectionsOnWorkerThread()
                     return .idle
                 }
 
@@ -422,6 +444,9 @@ final class JSEventLoop: @unchecked Sendable {
                 }
                 let now = Self.monotonicNowNs()
                 if !isInfinite && now >= deadlineNs {
+                    performSync {
+                        self.flushUnhandledRejectionsOnWorkerThread()
+                    }
                     return .timedOut
                 }
                 let targetNs = min(untilNs, deadlineNs)
@@ -509,9 +534,9 @@ final class JSEventLoop: @unchecked Sendable {
             UUID().uuidString.lowercased()
         }
 
-        let getRandomValues: @convention(block) (JSValue) -> JSValue = { [weak context] typedArrayVal in
+        let getRandomValues: @convention(block) (JSValue) -> JSValue = { [weak self, weak context] typedArrayVal in
             guard let ctx = context else { return typedArrayVal }
-            guard let ptrAndLen = Self.typedArrayMutableBytes(value: typedArrayVal, in: ctx) else {
+            guard let ptrAndLen = Self.typedArrayMutableBytes(value: typedArrayVal, in: ctx, wasmBridge: self?.session?.wasmBridge) else {
                 ctx.exception = JSValue(newErrorFromMessage: "TypeError: Failed to execute 'getRandomValues' on 'Crypto': parameter 1 is not of type 'ArrayBufferView'.", in: ctx)
                 return typedArrayVal
             }
@@ -519,8 +544,8 @@ final class JSEventLoop: @unchecked Sendable {
                 ctx.exception = JSValue(newErrorFromMessage: "QuotaExceededError: The ArrayBufferView's byte length (\(ptrAndLen.byteLength)) exceeds the number of bytes of entropy available via this API (65536).", in: ctx)
                 return typedArrayVal
             }
-            if ptrAndLen.byteLength > 0 {
-                let status = SecRandomCopyBytes(kSecRandomDefault, ptrAndLen.byteLength, ptrAndLen.pointer)
+            if ptrAndLen.byteLength > 0, let ptr = ptrAndLen.pointer {
+                let status = SecRandomCopyBytes(kSecRandomDefault, ptrAndLen.byteLength, ptr)
                 if status != errSecSuccess {
                     ctx.exception = JSValue(newErrorFromMessage: "CryptoError: SecRandomCopyBytes failed (\(status))", in: ctx)
                 }
@@ -534,9 +559,9 @@ final class JSEventLoop: @unchecked Sendable {
             return Self.makeUint8Array(from: data, in: ctx)
         }
 
-        let utf8Decode: @convention(block) (JSValue) -> String = { [weak context] val in
+        let utf8Decode: @convention(block) (JSValue) -> String = { [weak self, weak context] val in
             guard let ctx = context else { return "" }
-            guard let data = Self.extractBytes(from: val, in: ctx) else {
+            guard let data = Self.extractBytes(from: val, in: ctx, wasmBridge: self?.session?.wasmBridge) else {
                 return ""
             }
             return String(decoding: data, as: UTF8.self)
@@ -649,7 +674,7 @@ final class JSEventLoop: @unchecked Sendable {
             if bodyVal.isString {
                 request.httpBody = Data((bodyVal.toString() ?? "").utf8)
             } else if !bodyVal.isNull && !bodyVal.isUndefined {
-                if let bodyData = Self.extractBytes(from: bodyVal, in: ctx) {
+                if let bodyData = Self.extractBytes(from: bodyVal, in: ctx, wasmBridge: self.session?.wasmBridge) {
                     request.httpBody = bodyData
                 }
             }
@@ -800,7 +825,7 @@ final class JSEventLoop: @unchecked Sendable {
         return JSValue(jsValueRef: obj, in: context)
     }
 
-    static func extractBytes(from value: JSValue, in context: JSContext) -> Data? {
+    static func extractBytes(from value: JSValue, in context: JSContext, wasmBridge: WebAssemblyBridge? = nil) -> Data? {
         guard !value.isNull && !value.isUndefined else { return nil }
         let ctxRef = context.jsGlobalContextRef
         guard let objRef = JSValueToObject(ctxRef, value.jsValueRef, nil) else { return nil }
@@ -810,6 +835,16 @@ final class JSEventLoop: @unchecked Sendable {
         guard exc == nil else { return nil }
 
         if type == kJSTypedArrayTypeArrayBuffer {
+            if let wasmBridge {
+                switch wasmBridge.resolveRawBuffer(bufferObjRef: objRef, in: context) {
+                case let .live(ptr, len):
+                    return len == 0 ? Data() : Data(bytes: ptr!, count: len)
+                case .detachedOrStale:
+                    return nil
+                case .notWasmBuffer:
+                    break
+                }
+            }
             let len = JSObjectGetArrayBufferByteLength(ctxRef, objRef, &exc)
             guard exc == nil else { return nil }
             if len == 0 { return Data() }
@@ -820,16 +855,30 @@ final class JSEventLoop: @unchecked Sendable {
         if type != kJSTypedArrayTypeNone {
             let len = JSObjectGetTypedArrayByteLength(ctxRef, objRef, &exc)
             guard exc == nil else { return nil }
-            if len == 0 { return Data() }
             let offset = JSObjectGetTypedArrayByteOffset(ctxRef, objRef, &exc)
             guard exc == nil else { return nil }
-            if let bufObj = JSObjectGetTypedArrayBuffer(ctxRef, objRef, &exc),
-               exc == nil,
-               let bufPtr = JSObjectGetArrayBufferBytesPtr(ctxRef, bufObj, &exc),
-               exc == nil
-            {
-                return Data(bytes: bufPtr.advanced(by: offset), count: len)
+            if let bufObj = JSObjectGetTypedArrayBuffer(ctxRef, objRef, &exc), exc == nil {
+                if let wasmBridge {
+                    switch wasmBridge.resolveRawBuffer(bufferObjRef: bufObj, in: context) {
+                    case let .live(ptr, resolvedLen):
+                        guard offset >= 0, len >= 0, offset <= resolvedLen, len <= resolvedLen - offset else {
+                            return nil
+                        }
+                        if len == 0 { return Data() }
+                        guard let ptr else { return nil }
+                        return Data(bytes: ptr.advanced(by: offset), count: len)
+                    case .detachedOrStale:
+                        return nil
+                    case .notWasmBuffer:
+                        break
+                    }
+                }
+                if len == 0 { return Data() }
+                if let bufPtr = JSObjectGetArrayBufferBytesPtr(ctxRef, bufObj, &exc), exc == nil {
+                    return Data(bytes: bufPtr.advanced(by: offset), count: len)
+                }
             }
+            if len == 0 { return Data() }
             if let ptr = JSObjectGetTypedArrayBytesPtr(ctxRef, objRef, &exc), exc == nil {
                 return Data(bytes: ptr, count: len)
             }
@@ -845,8 +894,9 @@ final class JSEventLoop: @unchecked Sendable {
 
     private static func typedArrayMutableBytes(
         value: JSValue,
-        in context: JSContext
-    ) -> (pointer: UnsafeMutableRawPointer, byteLength: Int)? {
+        in context: JSContext,
+        wasmBridge: WebAssemblyBridge? = nil
+    ) -> (pointer: UnsafeMutableRawPointer?, byteLength: Int)? {
         let ctxRef = context.jsGlobalContextRef
         guard !value.isNull && !value.isUndefined,
               let objRef = JSValueToObject(ctxRef, value.jsValueRef, nil)
@@ -862,12 +912,33 @@ final class JSEventLoop: @unchecked Sendable {
         guard exc == nil else { return nil }
         let offset = JSObjectGetTypedArrayByteOffset(ctxRef, objRef, &exc)
         guard exc == nil else { return nil }
-        if let bufObj = JSObjectGetTypedArrayBuffer(ctxRef, objRef, &exc),
-           exc == nil,
-           let bufPtr = JSObjectGetArrayBufferBytesPtr(ctxRef, bufObj, &exc),
-           exc == nil
-        {
-            return (bufPtr.advanced(by: offset), len)
+        if let bufObj = JSObjectGetTypedArrayBuffer(ctxRef, objRef, &exc), exc == nil {
+            if let wasmBridge {
+                switch wasmBridge.resolveRawBuffer(bufferObjRef: bufObj, in: context) {
+                case let .live(ptr, resolvedLen):
+                    guard offset >= 0, len >= 0, offset <= resolvedLen, len <= resolvedLen - offset else {
+                        return nil
+                    }
+                    if len == 0 {
+                        return (nil, 0)
+                    }
+                    guard let ptr else { return nil }
+                    return (ptr.advanced(by: offset), len)
+                case .detachedOrStale:
+                    return nil
+                case .notWasmBuffer:
+                    break
+                }
+            }
+            if len == 0 {
+                return (nil, 0)
+            }
+            if let bufPtr = JSObjectGetArrayBufferBytesPtr(ctxRef, bufObj, &exc), exc == nil {
+                return (bufPtr.advanced(by: offset), len)
+            }
+        }
+        if len == 0 {
+            return (nil, 0)
         }
         guard let ptr = JSObjectGetTypedArrayBytesPtr(ctxRef, objRef, &exc), exc == nil else {
             return nil
@@ -986,14 +1057,76 @@ final class JSEventLoop: @unchecked Sendable {
         };
     }
 
+    var __vaTraceRejections = Boolean(typeof __vaTraceRejectionsEnabled !== "undefined" && __vaTraceRejectionsEnabled);
+    var __vaTrackedRejections = __vaTraceRejections ? new WeakMap() : null;
+    var __vaPendingRejections = __vaTraceRejections ? [] : null;
+    var __vaOrigPromiseThen = (typeof Promise === "function" && Promise.prototype) ? Promise.prototype.then : null;
+
+    function __vaTrackRejection(p) {
+        if (!__vaTraceRejections || !p || (typeof p !== "object" && typeof p !== "function")) {
+            return p;
+        }
+        if (__vaTrackedRejections.has(p)) {
+            return p;
+        }
+        var state = { handled: false, logged: false, rejected: false, reason: undefined };
+        __vaTrackedRejections.set(p, state);
+        if (__vaOrigPromiseThen) {
+            try {
+                __vaOrigPromiseThen.call(p, undefined, function(reason) {
+                    if (!state.handled && !state.rejected) {
+                        state.rejected = true;
+                        state.reason = reason;
+                        __vaPendingRejections.push({ promise: p, state: state });
+                    }
+                });
+            } catch (_e) {}
+        }
+        return p;
+    }
+
+    function __vaFlushUnhandledRejections() {
+        if (!__vaTraceRejections || !__vaPendingRejections || __vaPendingRejections.length === 0) {
+            return;
+        }
+        var items = __vaPendingRejections.splice(0, __vaPendingRejections.length);
+        for (var i = 0; i < items.length; i++) {
+            var entry = items[i];
+            if (!entry.state.handled && !entry.state.logged) {
+                entry.state.logged = true;
+                var reason = entry.state.reason;
+                entry.state.reason = undefined;
+                __vaStderr("UnhandledPromiseRejection: " + __vaFormatArg(reason));
+            } else {
+                entry.state.reason = undefined;
+            }
+        }
+    }
+
     (function() {
         if (typeof Promise !== "function" || !Promise.prototype || Promise.prototype.__vaAlsWrapped) return;
         var origThen = Promise.prototype.then;
+        __vaOrigPromiseThen = origThen;
         Promise.prototype.then = function(onFulfilled, onRejected) {
             var f = typeof onFulfilled === "function" ? __vaAlsWrapCallback(onFulfilled) : onFulfilled;
             var r = typeof onRejected === "function" ? __vaAlsWrapCallback(onRejected) : onRejected;
-            return origThen.call(this, f, r);
+            if (!__vaTraceRejections) {
+                return origThen.call(this, f, r);
+            }
+            var next = origThen.call(this, f, r);
+            var state = __vaTrackedRejections.get(this);
+            if (state) {
+                state.handled = true;
+            }
+            return __vaTrackRejection(next);
         };
+        if (__vaTraceRejections && typeof Promise.reject === "function") {
+            var origReject = Promise.reject;
+            Promise.reject = function(reason) {
+                var p = origReject.call(this, reason);
+                return __vaTrackRejection(p);
+            };
+        }
         Promise.prototype.__vaAlsWrapped = true;
     })();
 

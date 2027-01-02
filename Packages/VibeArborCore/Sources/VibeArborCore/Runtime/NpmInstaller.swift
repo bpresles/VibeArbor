@@ -1446,7 +1446,11 @@ public final class NpmInstaller: Sendable {
             return ver
         }
         guard let range = SemverRange.parse(trimmed) else {
-            return nil
+            return selectDistTagFromOrUnion(
+                in: metadata,
+                spec: trimmed,
+                pinnedVersions: pinnedVersions
+            )
         }
 
         // Fast-path: check pinned versions from bun.lock first.
@@ -1460,6 +1464,18 @@ public final class NpmInstaller: Sendable {
             return exact
         }
 
+        if !pinnedVersions.isEmpty,
+           trimmed.contains("||"),
+           let distTagPin = selectDistTagFromOrUnion(
+               in: metadata,
+               spec: trimmed,
+               pinnedVersions: pinnedVersions,
+               pinnedOnly: true
+           )
+        {
+            return distTagPin
+        }
+
         let parsedPairs: [(parsed: SemverVersion, meta: AbbreviatedVersion)] = metadata.versions.compactMap { key, meta in
             guard isSafeVersionString(meta.version),
                   let v = SemverVersion.parse(key) ?? SemverVersion.parse(meta.version)
@@ -1469,9 +1485,66 @@ public final class NpmInstaller: Sendable {
             return (v, meta)
         }
         guard let bestVersion = range.bestMatch(in: parsedPairs.map(\.parsed)) else {
-            return nil
+            return selectDistTagFromOrUnion(
+                in: metadata,
+                spec: trimmed,
+                pinnedVersions: pinnedVersions
+            )
         }
         return parsedPairs.first(where: { $0.parsed == bestVersion })?.meta
+    }
+
+    private static func selectDistTagFromOrUnion(
+        in metadata: AbbreviatedPackageMetadata,
+        spec: String,
+        pinnedVersions: [SemverVersion] = [],
+        pinnedOnly: Bool = false
+    ) -> AbbreviatedVersion? {
+        guard spec.contains("||") else {
+            return nil
+        }
+        let branches = SemverRange.splitByOr(spec)
+        guard !branches.contains(where: \.isEmpty) else {
+            return nil
+        }
+
+        var distTagBranches: [String] = []
+        for branch in branches {
+            if SemverRange.parseComparatorSet(branch) != nil {
+                continue
+            }
+            guard SemverRange.isDistTagIdentifier(branch) else {
+                // Reject malformed comparator branches such as `">= || latest"`.
+                return nil
+            }
+            distTagBranches.append(branch)
+        }
+
+        let resolvedTargets: [(parsed: SemverVersion?, meta: AbbreviatedVersion)] = distTagBranches.compactMap { branch in
+            guard let tagTarget = metadata.distTags[branch],
+                  isSafeVersionString(tagTarget),
+                  let ver = metadata.versions[tagTarget],
+                  isSafeVersionString(ver.version)
+            else {
+                return nil
+            }
+            let parsed = SemverVersion.parse(tagTarget) ?? SemverVersion.parse(ver.version)
+            return (parsed, ver)
+        }
+
+        if !pinnedVersions.isEmpty {
+            let matchingPins = resolvedTargets.compactMap { entry -> (SemverVersion, AbbreviatedVersion)? in
+                guard let parsed = entry.parsed, pinnedVersions.contains(parsed) else {
+                    return nil
+                }
+                return (parsed, entry.meta)
+            }
+            if let bestPin = matchingPins.max(by: { $0.0 < $1.0 }) {
+                return bestPin.1
+            }
+        }
+
+        return pinnedOnly ? nil : resolvedTargets.first?.meta
     }
 
     static func packageInstallURL(nodeModulesURL: URL, packageName: String) -> URL {

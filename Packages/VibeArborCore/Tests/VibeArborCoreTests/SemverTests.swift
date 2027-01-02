@@ -180,4 +180,72 @@ struct SemverTests {
             Issue.record("Expected workspace:^2.0.0")
         }
     }
+
+    @Test("Handles dist-tag branches inside || unions while preserving single dist-tags and empty-branch rejection")
+    func distTagUnions() {
+        #expect(SemverRange.satisfies("3.5.0", range: ">=3.0.0 || insiders") == true)
+        #expect(SemverRange.satisfies("2.9.0", range: ">=3.0.0 || insiders") == false)
+        #expect(SemverRange.satisfies("3.5.0", range: "insiders || >=3.0.0") == true)
+        #expect(SemverRange.satisfies("3.1.0", range: "^3.0.0 || ^4.0.0-alpha.0 || insiders") == true)
+        #expect(SemverRange.satisfies("4.0.0-alpha.2", range: "^3.0.0 || ^4.0.0-alpha.0 || insiders") == true)
+        #expect(SemverRange.satisfies("5.0.0", range: "^3.0.0 || ^4.0.0-alpha.0 || insiders") == false)
+
+        // Single dist-tag must remain nil in SemverRange.parse and parse as .distTag in SemverDependencySpec
+        #expect(SemverRange.parse("insiders") == nil)
+        #expect(SemverDependencySpec.parse("insiders") == .distTag("insiders"))
+
+        // Pure dist-tag union has no comparator sets so SemverRange.parse returns nil
+        #expect(SemverRange.parse("foo || bar") == nil)
+
+        // Empty or malformed || branches must still return nil
+        #expect(SemverRange.parse("^1.0.0 || ") == nil)
+        #expect(SemverRange.parse(" || ^1.0.0") == nil)
+        #expect(SemverRange.parse("||") == nil)
+        #expect(SemverRange.parse("^1.0.0 || || ^3.0.0") == nil)
+        #expect(SemverRange.parse(">=3.0.0 || >=") == nil)
+    }
+
+    @Test("selectBestVersion validates || dist-tag unions and honors pinned prerelease dist-tags")
+    func selectBestVersionDistTagUnions() throws {
+        let registryJSON = """
+        {
+          "name": "demo-pkg",
+          "dist-tags": {
+            "latest": "3.2.0",
+            "insiders": "4.0.0-insiders.1"
+          },
+          "versions": {
+            "3.2.0": { "version": "3.2.0" },
+            "4.0.0-insiders.1": { "version": "4.0.0-insiders.1" }
+          }
+        }
+        """
+        let metadata = try JSONDecoder().decode(AbbreviatedPackageMetadata.self, from: Data(registryJSON.utf8))
+        let pinnedInsiders = try #require(SemverVersion.parse("4.0.0-insiders.1"))
+
+        // Malformed union must be rejected even though `latest` is a valid dist-tag.
+        #expect(NpmInstaller.selectBestVersion(in: metadata, spec: ">= || latest") == nil)
+        #expect(NpmInstaller.selectBestVersion(in: metadata, spec: " || latest") == nil)
+
+        // Unpinned `>=3.0.0 || insiders` prefers the stable semver match.
+        #expect(NpmInstaller.selectBestVersion(in: metadata, spec: ">=3.0.0 || insiders")?.version == "3.2.0")
+
+        // Pinned prerelease matching the `insiders` dist-tag target is preferred over unpinned semver match.
+        let selectedPinned = NpmInstaller.selectBestVersion(
+            in: metadata,
+            spec: ">=3.0.0 || insiders",
+            pinnedVersions: [pinnedInsiders]
+        )
+        #expect(selectedPinned?.version == "4.0.0-insiders.1")
+
+        // Unsatisfied semver range falls back to dist-tag branch; pinned target also works there.
+        #expect(NpmInstaller.selectBestVersion(in: metadata, spec: ">=99.0.0 || latest")?.version == "3.2.0")
+        #expect(
+            NpmInstaller.selectBestVersion(
+                in: metadata,
+                spec: "canary || insiders",
+                pinnedVersions: [pinnedInsiders]
+            )?.version == "4.0.0-insiders.1"
+        )
+    }
 }

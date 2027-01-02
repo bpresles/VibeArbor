@@ -5515,7 +5515,7 @@ fn cmd_docker_stub(cmd: &str) -> (i32, String, String) {
     let msg = format!(
         "{cmd}: unavailable on iPadOS — Docker containers and local VMs are not supported.\n\
          Use one of these supported alternatives instead:\n\
-         - Local embedded database: bun:sqlite or PGlite\n\
+         - Local embedded database: bun:sqlite (built-in) or @electric-sql/pglite (PGlite WASM PostgreSQL)\n\
          - Remote database: configure DATABASE_URL in your project's .env file\n"
     );
     (1, String::new(), msg)

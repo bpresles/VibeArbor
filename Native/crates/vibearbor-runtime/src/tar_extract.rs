@@ -14,6 +14,7 @@ const MAX_FILE_COUNT: usize = 25_000;
 const MIN_RATIO_CHECK_BYTES: u64 = 64 * 1024; // 64 KiB
 const MAX_COMPRESSION_RATIO: u64 = 50;
 const MAGIC_INSPECT_LIMIT: usize = 65_536;
+const MAX_PAX_HEADER_BYTES: u64 = 1024 * 1024; // 1 MiB
 
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -430,6 +431,15 @@ fn extract_impl(
 
         let header = entry.header();
         let entry_type = header.entry_type();
+        if matches!(entry_type, EntryType::XGlobalHeader | EntryType::XHeader) {
+            let pax_size = header.size().unwrap_or(0);
+            if pax_size > MAX_PAX_HEADER_BYTES {
+                return Err(format!(
+                    "tar PAX metadata header exceeds maximum size ({MAX_PAX_HEADER_BYTES} bytes)"
+                ));
+            }
+            continue;
+        }
         let mode = header.mode().unwrap_or(0o644);
 
         // Reject setuid (0o4000) and setgid (0o2000) bits.
@@ -695,4 +705,148 @@ fn extract_impl(
             total_bytes: Some(total_extracted),
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    fn make_test_dir(label: &str) -> PathBuf {
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "vibearbor-tar-extract-test-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn build_tgz_in_memory(build_fn: impl FnOnce(&mut tar::Builder<GzEncoder<Vec<u8>>>)) -> Vec<u8> {
+        let gz = GzEncoder::new(Vec::new(), Compression::default());
+        let mut builder = tar::Builder::new(gz);
+        build_fn(&mut builder);
+        let gz = builder.into_inner().unwrap();
+        gz.finish().unwrap()
+    }
+
+    fn append_raw_entry(
+        builder: &mut tar::Builder<GzEncoder<Vec<u8>>>,
+        name: &str,
+        entry_type: EntryType,
+        link_name: Option<&str>,
+        data: &[u8],
+    ) {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(entry_type);
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        let raw = header.as_mut_bytes();
+        let name_bytes = name.as_bytes();
+        let name_len = name_bytes.len().min(100);
+        raw[..name_len].copy_from_slice(&name_bytes[..name_len]);
+        if let Some(link) = link_name {
+            let link_bytes = link.as_bytes();
+            let link_len = link_bytes.len().min(100);
+            raw[157..157 + link_len].copy_from_slice(&link_bytes[..link_len]);
+        }
+        header.set_cksum();
+        builder.append(&header, data).unwrap();
+    }
+
+    #[test]
+    fn pax_headers_are_ignored_within_cap_and_special_entries_rejected() {
+        let root = make_test_dir("pax");
+
+        // 1. Valid tarball containing pax_global_header + per-file XHeader + regular package/index.js.
+        let tgz_ok = root.join("pax_ok.tgz");
+        let dest_ok = root.join("dest_ok");
+        let pax_global_payload = b"52 comment=0123456789abcdef0123456789abcdef01234567\n";
+        let pax_per_file_payload = b"25 mtime=1700000000.123\n";
+        let tgz_bytes = build_tgz_in_memory(|b| {
+            append_raw_entry(
+                b,
+                "pax_global_header",
+                EntryType::XGlobalHeader,
+                None,
+                pax_global_payload,
+            );
+            append_raw_entry(
+                b,
+                "PaxHeaders.1/package/index.js",
+                EntryType::XHeader,
+                None,
+                pax_per_file_payload,
+            );
+            let mut hdr = tar::Header::new_gnu();
+            let js = b"module.exports = 42;\n";
+            hdr.set_size(js.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            b.append_data(&mut hdr, "package/index.js", &js[..]).unwrap();
+        });
+        fs::write(&tgz_ok, tgz_bytes).unwrap();
+
+        let (code_ok, report_ok) = extract_npm_tgz(&tgz_ok, &dest_ok, false);
+        assert_eq!(code_ok, 0, "unexpected error report: {report_ok}");
+        assert!(dest_ok.join("index.js").is_file());
+        assert_eq!(
+            fs::read_to_string(dest_ok.join("index.js")).unwrap(),
+            "module.exports = 42;\n"
+        );
+        assert!(!dest_ok.join("pax_global_header").exists());
+        assert!(!dest_ok.join("PaxHeaders.1").exists());
+
+        // 2. Oversized PAX global header (> 1 MiB) is rejected.
+        let tgz_big_pax = root.join("pax_oversized.tgz");
+        let dest_big_pax = root.join("dest_big_pax");
+        let oversized_payload = vec![b'a'; (MAX_PAX_HEADER_BYTES as usize) + 1];
+        let big_pax_bytes = build_tgz_in_memory(|b| {
+            append_raw_entry(
+                b,
+                "pax_global_header",
+                EntryType::XGlobalHeader,
+                None,
+                &oversized_payload,
+            );
+        });
+        fs::write(&tgz_big_pax, big_pax_bytes).unwrap();
+
+        let (code_big, report_big) = extract_npm_tgz(&tgz_big_pax, &dest_big_pax, false);
+        assert_eq!(code_big, 1);
+        assert!(report_big.contains("PAX metadata header exceeds maximum size"));
+
+        // 3. Hardlinks, device nodes (char/block), and FIFOs are still rejected.
+        for (label, entry_type, link_target, expected_substr) in [
+            ("hardlink", EntryType::Link, Some("package/index.js"), "hardlink"),
+            ("char_dev", EntryType::Char, None, "device node"),
+            ("block_dev", EntryType::Block, None, "device node"),
+            ("fifo", EntryType::Fifo, None, "FIFO"),
+        ] {
+            let tgz_bad = root.join(format!("{label}.tgz"));
+            let dest_bad = root.join(format!("dest_{label}"));
+            let bad_bytes = build_tgz_in_memory(|b| {
+                append_raw_entry(
+                    b,
+                    &format!("package/{label}"),
+                    entry_type,
+                    link_target,
+                    &[],
+                );
+            });
+            fs::write(&tgz_bad, bad_bytes).unwrap();
+            let (code_bad, report_bad) = extract_npm_tgz(&tgz_bad, &dest_bad, false);
+            assert_eq!(code_bad, 1, "expected failure for {label}: {report_bad}");
+            assert!(
+                report_bad.contains(expected_substr),
+                "unexpected report for {label}: {report_bad}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
