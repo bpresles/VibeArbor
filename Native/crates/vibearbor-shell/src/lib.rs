@@ -5357,6 +5357,23 @@ printf '<%s>|<%s>\n' "${PIPESTATUS[0}" "${ARR[0]:-fallback}""#,
         assert_eq!(r_braced_edge.exit_code, 0);
         assert_eq!(r_braced_edge.stdout, "<>|<fallback>\n");
 
+        // Documentation of special variables and deliberately omitted builtins in help
+        let help_top = eval_c(h, "help");
+        assert_eq!(help_top.exit_code, 0);
+        assert!(help_top.stdout.contains("PIPESTATUS"));
+        assert!(help_top.stdout.contains("$?"));
+
+        let help_limits = eval_c(h, "help limits");
+        assert_eq!(help_limits.exit_code, 0);
+        assert!(help_limits.stdout.contains("PIPESTATUS"));
+        assert!(help_limits.stdout.contains("$?"));
+        for omitted in ["exit", "return", "exec"] {
+            assert!(help_limits.stdout.contains(omitted));
+            let help_om = eval_c(h, &format!("help {omitted}"));
+            assert_eq!(help_om.exit_code, 0);
+            assert!(help_om.stdout.contains("deliberately omitted"));
+        }
+
         unsafe { vibearbor_shell_destroy(h) };
     }
 }

@@ -5352,7 +5352,8 @@ fn cmd_help(args: &[String]) -> (i32, String, String) {
             "VibeArbor Shell\n\
              Built-ins: {}\n\
              Delegated tools: {}\n\
-             Tip: run 'help <command>' for details (e.g. 'help grep', 'help rg', 'help ls'), or 'help limits' for active Jetsam/memory caps.\n",
+             Special variables: $?, $$, $PIPESTATUS (${{PIPESTATUS[n]}}, ${{PIPESTATUS[@]}}, ${{#PIPESTATUS[@]}}; see 'help set')\n\
+             Tip: run 'help <command>' for details (e.g. 'help grep', 'help rg', 'help ls', 'help set'), or 'help limits' for active Jetsam/memory caps.\n",
             BUILTIN_CMDS.join(", "),
             EXTERNAL_DELEGATED_CMDS.join(", ")
         );
@@ -5375,7 +5376,8 @@ fn cmd_help(args: &[String]) -> (i32, String, String) {
              - Sequence/item/loop limits: 100000 (seq, jq items, shell loops)\n\
              - Streaming pipelines (| head, | tail, | wc, | grep -q, | rg -q) run in bounded/O(1) RAM;\n\
                wc bypasses the 1 MiB output cap and counts arbitrarily large streams.\n\
-             - Deliberately omitted: 'eval' and 'yes' are omitted for iPadOS sandbox/hang safety.\n"
+             - Special variables: $? (last exit code), $$ (process id), $PIPESTATUS / ${{PIPESTATUS[n]}} / ${{PIPESTATUS[@]}} / ${{#PIPESTATUS[@]}} (pipeline stage exit codes; combine with 'set -o pipefail', see 'help set').\n\
+             - Deliberately omitted: 'eval' and 'yes' (iPadOS sandbox/hang safety), 'exec' (zero-fork iPadOS sandbox), and 'exit'/'return' (in-process shell without standalone scripts/functions).\n"
         ),
         "grep" => {
             "grep: search text in files or standard input\n\
@@ -5485,6 +5487,11 @@ fn cmd_help(args: &[String]) -> (i32, String, String) {
         "eval" | "yes" => {
             format!(
                 "{topic}: deliberately omitted in VibeArbor Shell for iPadOS sandbox safety and anti-hang guarantees.\n"
+            )
+        }
+        "exit" | "return" | "exec" => {
+            format!(
+                "{topic}: deliberately omitted in VibeArbor Shell (in-process zero-fork iPadOS shell without standalone scripts/functions; see 'help limits').\n"
             )
         }
         _ if is_builtin(topic) => {
