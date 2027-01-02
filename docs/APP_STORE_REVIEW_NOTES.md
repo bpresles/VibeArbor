@@ -44,9 +44,9 @@ Avant d'archiver en Release pour App Store Connect / TestFlight, vérifier dans 
 - **Clés SSH & `known_hosts`** : génération via `ssh-keygen` (ed25519 / ecdsa) avec stockage strictement local dans le Keychain (`ThisDeviceOnly`), authentification en mémoire (`Cred::ssh_key_from_memory`), et vérification d'empreinte hôte **TOFU** persistée dans `VibeArborInternal.noindex/db/known_hosts` (rejet MITM en cas de changement d'empreinte).
 - **Export Compliance (Chiffrement & déclaration ANSSI)** : `ITSAppUsesNonExemptEncryption` est positionné à `false` dans `Apps/VibeArborApp/Info.plist` (chiffrement de transport standard HTTPS/TLS + SSH open-source `libssh2`/OpenSSL `no-dso`, aucun algorithme propriétaire), **en attente de l'attribution du `ITSEncryptionExportComplianceCode` par Apple**. La déclaration préalable française auprès de l'ANSSI a été acceptée le **31/12/2026** (**dossier n° 36408545**, attestation archivée dans `docs/anssi/Attestation-Declaration-ANSSI-36408545-VibeArbor.pdf` et récépissé de dépôt dans `docs/anssi/Attestation-Depot-ANSSI-36408545-VibeArbor.pdf`). La déclaration d'encryption correspondante a été créée dans App Store Connect et l'attestation ANSSI y a été téléversée (`assetDeliveryState = COMPLETE`). Penser également à vérifier le questionnaire **Age Rating** dans App Store Connect (P1-5).
 
-### 5. Résumé de l'audit binaire Release 1.0 (référence M14 — tailles Mach-O Build 18 à rafraîchir juste après l'audit Build 18)
+### 5. Résumé de l'audit binaire Release 1.0 (Build 18 — `44/44 FINAL_M14_RELEASE_AUDIT_PASS`)
 
-Audit automatisé validé par `scripts/audit-release-1.0.sh` sur le build Release `generic/platform=iOS` (`build/DerivedData-M14Release/Build/Products/Release-iphoneos/VibeArborApp.app`). *(Note : les tailles exactes ci-dessous proviennent de la baseline M14 et seront rafraîchies juste après l'audit Release Build 18.)*
+Audit automatisé validé par `scripts/audit-release-1.0.sh` sur l'archive Release `generic/platform=iOS` (`build/VibeArbor-1.0-build18.xcarchive/Products/Applications/VibeArborApp.app`). Taille totale du bundle `VibeArborApp.app` : **`159,90 MiB`** (`163 740 KiB` ≤ 260 MiB), `BunRuntimeWorker` Mach-O : **`14,90 MiB`** (`15 622 544` o ≤ 25 MiB).
 
 - **Métadonnées `Info.plist`, icône & manifests de confidentialité** :
   - `CFBundleShortVersionString = 1.0`, `CFBundleVersion` lu dynamiquement depuis `CURRENT_PROJECT_VERSION` dans `Config/Base.xcconfig` (actuellement `18`), `UIDeviceFamily = [2]` (iPad uniquement), `UIRequiredDeviceCapabilities = [arm64, metal, ipad-minimum-performance-m1]`.
@@ -55,7 +55,7 @@ Audit automatisé validé par `scripts/audit-release-1.0.sh` sur le build Releas
   - **6/6 `PrivacyInfo.xcprivacy` OK** (`plutil -lint` valide, `NSPrivacyTracking = false`, `NSPrivacyCollectedDataTypes` vide `0` sur `VibeArborApp` + les 5 `.appex`, `NSPrivacyAccessedAPITypes` renseigné sur `VibeArborApp`).
   - **6/6 `strings` CLEAN** : zéro fuite DEBUG, smoke ou proxy tiers non autorisé dans aucun des 6 binaires Release ; `otool -L` exempt de `/System/Library/PrivateFrameworks/`.
 - **Ressources embarquées & moteurs natifs** :
-  - **`OmpRuntime/`** (strictement **3 fichiers** non exécutables : `index.html`, `omp-ios.bundle.js`, `pi_natives.wasm32-wasip1.wasm` — baseline M14 : `24 641 734` octets au total). Servi exclusivement depuis `Bundle.main` via `OmpSchemeHandler` (`vibearbor-omp://local`) sous CSP stricte `'wasm-unsafe-eval'` avec VFS 3 couches confiné (`/_va_bridge/vfs/*`), persistance SQLite `omp_kv`, MCP HTTP/SSE uniquement (`stdio` rejeté) et client OpenRouter natif Swift.
+  - **`OmpRuntime/`** (strictement **3 fichiers** non exécutables : `index.html`, `omp-ios.bundle.js`, `pi_natives.wasm32-wasip1.wasm` — Build 18 : `24 655 560` octets au total). Servi exclusivement depuis `Bundle.main` via `OmpSchemeHandler` (`vibearbor-omp://local`) sous CSP stricte `'wasm-unsafe-eval'` avec VFS 3 couches confiné (`/_va_bridge/vfs/*`), persistance SQLite `omp_kv`, MCP HTTP/SSE uniquement (`stdio` rejeté) et client OpenRouter natif Swift.
   - **`BunRuntime/`** (strictement **3 fichiers** non exécutables dans `VibeArborApp.app/BunRuntime` et `BunRuntimeWorker.appex/BunRuntime` : `tailwind-v3-compiler.js`, `tailwind-v4-compiler.js`, `vite-client.js` — baseline M14 : `850 391` octets au total), exécutés avec `Apple JavaScriptCore` + `SQLite3` (authorizer bloquant `ATTACH DATABASE` / `load_extension`) et les moteurs natifs **`VibeArborRuntimeFull.xcframework`** (app hôte), **`VibeArborRuntimeLite.xcframework`** (`BunRuntimeWorker`) et **`VibeArborBiome.xcframework`** (app hôte).
   - **`ToolingRuntime/`** (strictement **4 fichiers JS non exécutables** dans `VibeArborApp.app/ToolingRuntime` uniquement, absents de `BunRuntimeWorker.appex`) : `eslint-standalone.js`, `node26-polyfills.js`, `prettier-standalone.js`, `test-runtime.js`.
   - **`VibeArborCore_VibeArborCore.bundle/StatsWeb/`** (strictement **4 fichiers** — baseline M14 : `1 176 353` octets au total, répertoire renommé depuis `Resources/` pour conformité `codesign` des bundles plats iOS) : `favicon.ico`, `index.css`, `index.html` et `index.js`, servis localement par `OmpStatsServer` (`127.0.0.1` + SSE).
@@ -80,12 +80,12 @@ Audit automatisé validé par `scripts/audit-release-1.0.sh` sur le build Releas
 
 | Binaire Mach-O | Taille Release | Statut `nm -u -m` | Symboles détectés (`_fork`/`_exec*`/`_posix_spawn`/`_popen`/`_system`/`_ptrace`/`_dlopen`/`_dlsym`/`MAP_JIT`) |
 |---|---|---|---|
-| `VibeArborApp` | `45 084 512` o (`43M`) | **CLEAN (source & `.o`)** | Uniquement `_dlopen (from libSystem)`, `_dlsym (from libSystem)` et `_sqlite3_exec (from libsqlite3)`. |
-| `BunRuntimeWorker` | `19 333 952` o (`18M`) | **CLEAN (zéro `_fork`/`_exec*`/`_posix_spawn`)** | Uniquement `_dlopen (from libSystem)`, `_dlsym (from libSystem)` et `_sqlite3_exec (from libsqlite3)`. |
-| `GitCommandWorker` | `8 459 888` o (`8.1M`) | **CLEAN** | `(none)` — Aucun symbole restreint *(y compris avec `libssh2` + OpenSSL `no-dso` activés)*. |
-| `AgentRuntimeWorker` | `3 271 328` o (`3.1M`) | **CLEAN** | `(none)` — Aucun symbole restreint. |
-| `VibeArborFileProvider` | `11 955 136` o (`11M`) | **CLEAN (source & `.o`)** | Uniquement `_dlsym (from libSystem)` et `_sqlite3_exec (from libsqlite3)`. |
-| `VibeArborWidgets` | `2 744 496` o (`2.6M`) | **CLEAN** | `(none)` — Aucun symbole restreint. |
+| `VibeArborApp` | `96 257 760` o (`92M`) | **CLEAN (source & `.o`)** | Uniquement `_dlopen (from libSystem)`, `_dlsym (from libSystem)` et `_sqlite3_exec (from libsqlite3)`. |
+| `BunRuntimeWorker` | `15 622 544` o (`15M`) | **CLEAN (zéro `_fork`/`_exec*`/`_posix_spawn`)** | Uniquement `_dlopen (from libSystem)`, `_dlsym (from libSystem)` et `_sqlite3_exec (from libsqlite3)`. |
+| `GitCommandWorker` | `6 878 576` o (`6.6M`) | **CLEAN** | `(none)` — Aucun symbole restreint *(y compris avec `libssh2` + OpenSSL `no-dso` activés)*. |
+| `AgentRuntimeWorker` | `1 623 872` o (`1.6M`) | **CLEAN** | `(none)` — Aucun symbole restreint. |
+| `VibeArborFileProvider` | `8 624 960` o (`8.2M`) | **CLEAN (source & `.o`)** | Uniquement `_dlsym (from libSystem)` et `_sqlite3_exec (from libsqlite3)`. |
+| `VibeArborWidgets` | `1 146 320` o (`1.1M`) | **CLEAN** | `(none)` — Aucun symbole restreint. |
 
 ---
 
@@ -109,13 +109,13 @@ VibeArbor is a local-first software development IDE built specifically for M-ser
 - Outbound agent/terminal HTTP requests (`web_fetch`, sandboxed `curl`, and optional BYOK `web_search`) execute strictly through native Swift `URLSession` (`WebFetchService`, `WebSearchService`) with SSRF protection (`FetchURLSecurityPolicy`), streaming download caps (2 MiB for `web_fetch`/`curl`, 1 MiB for `web_search`), 15s timeouts, strict HTTP redirect blocking on credentialed `web_search` calls, per-domain / per-provider `ACPPermissionPolicy` scoping (`web-search:<provider>` isolated from `web_fetch` domains), and a bounded 200-entry `NetworkAuditLog` that redacts query parameters, userinfo, and API keys.
 - The integrated terminal bundles `HackNerdFontMono-Regular.ttf` (2,778,948 bytes, registered via `UIAppFonts`, PostScript name `HackNFM-Regular`) along with `LICENSE-HackNerdFont.txt` (5,270 bytes, MIT / Bitstream Vera / DejaVu / Nerd Fonts MIT license) so developer glyphs and powerline/Nerd symbols render offline without network font downloads.
 - VibeArbor does NOT download, patch, or execute any external native binaries, plugins, or executable code over the air.
-- Release 1.0 Binary Audit (verified via `scripts/audit-release-1.0.sh` across all 6 Mach-O binaries for `nm -u -m` Guideline 2.5.2 symbol compliance, `otool -L` zero PrivateFrameworks linkage, `strings -a` zero DEBUG/smoke/unauthorized-proxy leaks, and non-executable/non-symlink asset integrity across `OmpRuntime/`, `BunRuntime/`, and `ToolingRuntime/`; M14 baseline sizes below will be refreshed after the next Release archive audit):
-  * `VibeArborApp` (M14 baseline 45,084,512 B / 43M): only `_dlopen (from libSystem)`, `_dlsym (from libSystem)`, `_sqlite3_exec (from libsqlite3)`.
-  * `BunRuntimeWorker` (M14 baseline 19,333,952 B / 18M): only `_dlopen (from libSystem)`, `_dlsym (from libSystem)`, `_sqlite3_exec (from libsqlite3)`.
-  * `GitCommandWorker` (M14 baseline 8,459,888 B / 8.1M): `(none)` — zero restricted symbols.
-  * `AgentRuntimeWorker` (M14 baseline 3,271,328 B / 3.1M): `(none)` — zero restricted symbols.
-  * `VibeArborFileProvider` (M14 baseline 11,955,136 B / 11M): only `_dlsym (from libSystem)`, `_sqlite3_exec (from libsqlite3)`.
-  * `VibeArborWidgets` (M14 baseline 2,744,496 B / 2.6M): `(none)` — zero restricted symbols.
+- Release 1.0 Build 18 Binary Audit (verified via `scripts/audit-release-1.0.sh` — 44/44 checks passed, `VibeArborApp.app = 159.90 MiB` / `163,740 KiB`, `BunRuntimeWorker = 14.90 MiB` — across all 6 Mach-O binaries for `nm -u -m` Guideline 2.5.2 symbol compliance, `otool -L` zero PrivateFrameworks linkage, `strings -a` zero DEBUG/smoke/unauthorized-proxy leaks, and non-executable/non-symlink asset integrity across `OmpRuntime/`, `BunRuntime/`, and `ToolingRuntime/`):
+  * `VibeArborApp` (`96,257,760 B / 92M`): only `_dlopen (from libSystem)`, `_dlsym (from libSystem)`, `_sqlite3_exec (from libsqlite3)`.
+  * `BunRuntimeWorker` (`15,622,544 B / 15M`): only `_dlopen (from libSystem)`, `_dlsym (from libSystem)`, `_sqlite3_exec (from libsqlite3)`.
+  * `GitCommandWorker` (`6,878,576 B / 6.6M`): `(none)` — zero restricted symbols.
+  * `AgentRuntimeWorker` (`1,623,872 B / 1.6M`): `(none)` — zero restricted symbols.
+  * `VibeArborFileProvider` (`8,624,960 B / 8.2M`): only `_dlsym (from libSystem)`, `_sqlite3_exec (from libsqlite3)`.
+  * `VibeArborWidgets` (`1,146,320 B / 1.1M`): `(none)` — zero restricted symbols.
   * All 6 binaries contain zero DEBUG/smoke strings (`strings -a` clean).
 
 3. Guideline 3.1.1 & 3.1.2 Compliance (StoreKit 2 Subscriptions & Public Lifetime Purchase)
